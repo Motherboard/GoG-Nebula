@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/nebula-core",
+    "crates/nebula-cli",
 ]
 resolver = "2"
 

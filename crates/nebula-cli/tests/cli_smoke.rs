@@ -1,0 +1,112 @@
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn unique_test_dir(prefix: &str) -> PathBuf {
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "gog_nebula_cli_{prefix}_{}_{id}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn cli() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_gog-nebula"))
+}
+
+#[test]
+fn test_cli_games_add_status_and_offline_play() {
+    let dir = unique_test_dir("smoke");
+    let script = dir.join("stub.sh");
+    std::fs::write(&script, "exit 0\n").unwrap();
+
+    // 1. `games` auto-initializes config.toml with bg3
+    let out = cli()
+        .args(["--config-dir", dir.to_str().unwrap(), "games"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("bg3"), "stdout: {stdout}");
+    assert!(stdout.contains("Baldur's Gate 3"), "stdout: {stdout}");
+
+    // 2. `status` prints Not logged in cleanly
+    let out = cli()
+        .args(["--config-dir", dir.to_str().unwrap(), "status"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Not logged in"), "stdout: {stdout}");
+
+    // 3. `add` adds a game without losing bg3
+    let out = cli()
+        .args([
+            "--config-dir",
+            dir.to_str().unwrap(),
+            "add",
+            "--slug",
+            "stub",
+            "--name",
+            "Stub",
+            "--exe",
+            script.to_str().unwrap(),
+            "--prefix",
+            dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    // 4. `games` lists both bg3 and stub
+    let out = cli()
+        .args(["--config-dir", dir.to_str().unwrap(), "games"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("bg3") && stdout.contains("stub"), "stdout: {stdout}");
+
+    // 5. Switch runner.umu_path to /bin/sh and run `play stub --offline`
+    let cfg_path = dir.join("config.toml");
+    let raw = std::fs::read_to_string(&cfg_path).unwrap();
+    let updated = raw
+        .lines()
+        .map(|line| {
+            if line.starts_with("umu_path =") {
+                "umu_path = \"/bin/sh\"".to_string()
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&cfg_path, updated).unwrap();
+
+    let out = cli()
+        .args([
+            "--config-dir",
+            dir.to_str().unwrap(),
+            "play",
+            "stub",
+            "--offline",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    // 6. `play unknown_slug` fails with error mentioning unknown_slug
+    let out = cli()
+        .args(["--config-dir", dir.to_str().unwrap(), "play", "unknown_slug"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unknown_slug"), "stderr: {stderr}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
