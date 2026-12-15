@@ -1,0 +1,51 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum NebulaError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("protocol error: {0}")]
+    Protocol(String),
+
+    #[error("frame payload size {size} exceeds maximum {max} bytes")]
+    FrameTooLarge { size: usize, max: usize },
+
+    #[error("invalid authorization code: {0}")]
+    InvalidAuthCode(String),
+
+    #[error("authentication error: {0}")]
+    Auth(String),
+
+    #[error("authentication HTTP {status}: {message}")]
+    AuthHttp { status: u16, message: String },
+
+    #[error("not logged in — run `gog-nebula login` first")]
+    NotLoggedIn,
+
+    #[error("configuration error: {0}")]
+    Config(String),
+
+    #[error("unknown game slug: {0}")]
+    GameNotFound(String),
+
+    #[error("invalid path for `{field}`: {}", path.display())]
+    InvalidPath { field: &'static str, path: PathBuf },
+
+    #[error("address {0} is already in use (is GOG Galaxy running?)")]
+    PortInUse(SocketAddr),
+
+    #[error("HTTP request failed: {0}")]
+    Http(#[from] reqwest::Error),
+
+    #[error("JSON serialization/deserialization failed: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("TOML parse failed: {0}")]
+    TomlDe(#[from] toml::de::Error),
+
+    #[error("TOML serialize failed: {0}")]
+    TomlSer(#[from] toml::ser::Error),
+}

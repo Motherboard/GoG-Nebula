@@ -1,0 +1,75 @@
+syntax = "proto2";
+
+package galaxy.protocols.communication_service;
+
+enum MessageSort {
+    MESSAGE_SORT = 1;
+}
+
+enum MessageType {
+    UNKNOWN_MESSAGE = 0;
+    LIBRARY_INFO_REQUEST = 1;
+    LIBRARY_INFO_RESPONSE = 2;
+    AUTH_INFO_REQUEST = 3;
+    AUTH_INFO_RESPONSE = 4;
+    START_GAME_SESSION_REQUEST = 49;
+    START_GAME_SESSION_RESPONSE = 50;
+    OVERLAY_STATE_CHANGE_NOTIFICATION = 58;
+}
+
+enum EnvironmentType {
+    ENVIRONMENT_PRODUCTION = 0;
+    ENVIRONMENT_TEST = 1;
+    ENVIRONMENT_PREPROD = 2;
+}
+
+enum Region {
+    REGION_WORLD_WIDE = 0;
+    REGION_CHINA = 1;
+}
+
+enum UpdateStatus {
+    UNKNOWN_UPDATE_STATUS = 0;
+    UPDATE_PENDING = 1;
+    UPDATE_FAILED = 2;
+    UPDATE_COMPLETE = 3;
+}
+
+enum PlatformType {
+    PLATFORM_TYPE_UNDEFINED = 0;
+    PLATFORM_TYPE_GALAXY = 1;
+    PLATFORM_TYPE_STEAM = 2;
+}
+
+message LibraryInfoRequest {
+    optional uint32 bitness = 1;
+    optional uint32 compiler_type = 2;
+    optional string compiler_version = 3;
+}
+
+message LibraryInfoResponse {
+    optional string location = 1;
+    optional UpdateStatus update_status = 2;
+}
+
+message AuthInfoRequest {
+    optional string client_id = 1;
+    optional string client_secret = 2;
+    optional PlatformType platform_type = 3;
+    optional string steam_ticket = 4;
+    optional uint32 game_pid = 5;
+    optional bool openid = 6;
+}
+
+message AuthInfoResponse {
+    optional string refresh_token = 1;
+    optional EnvironmentType environment_type = 2;
+    optional fixed64 user_id = 3;
+    optional string user_name = 4;
+    optional Region region = 5;
+}
+
+message StartGameSessionRequest {
+    optional uint32 game_pid = 1;
+    optional uint32 overlay_support = 2;
+}

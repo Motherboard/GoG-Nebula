@@ -1,0 +1,28 @@
+syntax = "proto2";
+
+package gog.protocols.pb;
+
+enum ResponseStatus {
+    UNKNOWN_RESPONSE = 0;
+    OK = 200;
+    ACCEPTED = 202;
+    BAD_REQUEST = 400;
+    UNAUTHORIZED = 401;
+    FORBIDDEN = 403;
+    NOT_FOUND = 404;
+    CONFLICT = 409;
+    INTERNAL_ERROR = 500;
+    NOT_IMPLEMENTED = 501;
+    UNAVAILABLE = 503;
+}
+
+message Header {
+    required uint32 sort = 1;
+    required uint32 type = 2;
+    optional uint32 size = 3 [default = 0];
+    optional uint32 oseq = 4;
+    optional uint32 rseq = 100;
+    optional ResponseStatus code = 101 [default = OK];
+    optional string description = 102;
+    optional uint32 retry_after = 103;
+}
