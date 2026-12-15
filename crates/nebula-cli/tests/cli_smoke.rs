@@ -110,3 +110,56 @@ fn test_cli_games_add_status_and_offline_play() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_add_rejects_missing_exe_and_prefix_without_mutating_config() {
+    let dir = unique_test_dir("add_validate");
+    let valid_exe = dir.join("valid.exe");
+    std::fs::write(&valid_exe, b"stub").unwrap();
+    let missing_exe = dir.join("does_not_exist.exe");
+    let missing_prefix = dir.join("does_not_exist_prefix");
+
+    // Missing exe must fail and not write bad_exe to config.toml
+    let out = cli()
+        .args([
+            "--config-dir",
+            dir.to_str().unwrap(),
+            "add",
+            "--slug",
+            "bad_exe",
+            "--name",
+            "Bad Exe",
+            "--exe",
+            missing_exe.to_str().unwrap(),
+            "--prefix",
+            dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "expected failure for missing exe");
+    let raw = std::fs::read_to_string(dir.join("config.toml")).unwrap();
+    assert!(!raw.contains("bad_exe"), "config.toml was mutated: {raw}");
+
+    // Missing prefix must fail and not write bad_prefix to config.toml
+    let out = cli()
+        .args([
+            "--config-dir",
+            dir.to_str().unwrap(),
+            "add",
+            "--slug",
+            "bad_prefix",
+            "--name",
+            "Bad Prefix",
+            "--exe",
+            valid_exe.to_str().unwrap(),
+            "--prefix",
+            missing_prefix.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "expected failure for missing prefix");
+    let raw = std::fs::read_to_string(dir.join("config.toml")).unwrap();
+    assert!(!raw.contains("bad_prefix"), "config.toml was mutated: {raw}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

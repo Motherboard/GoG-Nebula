@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::time::Duration;
 
 use tokio::process::Command;
 use tokio::sync::oneshot;
@@ -56,6 +57,7 @@ pub fn build_launch_command(runner: &RunnerConfig, game: &GameConfig) -> Command
     cmd.arg(&game.exe);
     cmd.args(&game.args);
     cmd.envs(build_launch_env(runner, game));
+    cmd.kill_on_drop(true);
 
     if let Some(ref workdir) = game.working_dir {
         cmd.current_dir(workdir);
@@ -142,14 +144,32 @@ pub async fn launch_game<F: Future<Output = ()>>(
         }
         _ = &mut shutdown => {
             info!("received shutdown signal; stopping child process and Galaxy comm server");
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            terminate_child_gracefully(&mut child).await;
             130
         }
     };
 
     stop_comm(comm_shutdown_tx, comm_handle).await;
     Ok(exit_code)
+}
+
+async fn terminate_child_gracefully(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // SAFETY: sending SIGTERM to a live child PID owned by this process is safe.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+        if tokio::time::timeout(Duration::from_secs(3), child.wait())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        warn!(pid, "child did not exit after SIGTERM; escalating to SIGKILL");
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
 
 async fn stop_comm(
@@ -377,6 +397,62 @@ mod tests {
         let rebound = TcpListener::bind(comm_addr).await;
         assert!(rebound.is_ok());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_launch_game_shutdown_sends_sigterm_before_sigkill() {
+        let dir = unique_test_dir("sigterm");
+        let ready = dir.join("ready");
+        let term_marker = dir.join("got_sigterm");
+        let script = dir.join("trap_term.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "trap 'touch \"{}\"; exit 0' TERM\ntouch \"{}\"\nwhile true; do sleep 0.05; done\n",
+                term_marker.display(),
+                ready.display()
+            ),
+        )
+        .unwrap();
+
+        let cfg = make_stub_config(script, dir.clone());
+        let auth_client = AuthClient::new().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+
+        let ready_clone = ready.clone();
+        let trigger = tokio::spawn(async move {
+            for _ in 0..100 {
+                if ready_clone.exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let _ = tx.send(());
+        });
+
+        let code = launch_game(
+            &cfg,
+            "stub",
+            &auth_client,
+            &dir.join("unused.json"),
+            LaunchOptions {
+                offline: true,
+                comm_addr: "127.0.0.1:0".parse().unwrap(),
+            },
+            async {
+                let _ = rx.await;
+            },
+        )
+        .await
+        .unwrap();
+        trigger.await.unwrap();
+
+        assert_eq!(code, 130);
+        assert!(
+            term_marker.exists(),
+            "child process did not receive SIGTERM before SIGKILL"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

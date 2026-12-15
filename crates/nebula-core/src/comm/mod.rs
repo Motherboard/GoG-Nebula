@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use prost::Message;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, watch, Mutex};
+use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
@@ -126,11 +126,25 @@ impl CommServer {
 }
 
 async fn handle_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     peer: SocketAddr,
     state: Arc<HandlerState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let (mut reader, mut writer) = stream.into_split();
+    let (frame_tx, mut frame_rx) = mpsc::channel(16);
+
+    // Dedicated reader task ensures read_frame is never cancelled mid-frame by select!
+    let reader_task = tokio::spawn(async move {
+        loop {
+            let res = read_frame(&mut reader).await;
+            let done = matches!(res, Ok(None) | Err(_));
+            if frame_tx.send(res).await.is_err() || done {
+                break;
+            }
+        }
+    });
+
     let mut conn = ConnectionState::default();
     let mut events_rx = state.events.subscribe();
 
@@ -142,20 +156,20 @@ async fn handle_connection(
                     break;
                 }
             }
-            frame_res = read_frame(&mut stream) => {
-                match frame_res {
-                    Ok(Some(frame)) => {
+            maybe_frame = frame_rx.recv() => {
+                match maybe_frame {
+                    Some(Ok(Some(frame))) => {
                         let resp = dispatch_frame(frame, &state, &mut conn).await;
-                        if let Err(e) = write_frame(&mut stream, &resp.header, &resp.payload).await {
+                        if let Err(e) = write_frame(&mut writer, &resp.header, &resp.payload).await {
                             warn!(%peer, "failed to write Galaxy comm response: {e}");
                             break;
                         }
                     }
-                    Ok(None) => {
+                    Some(Ok(None)) | None => {
                         debug!(%peer, "Galaxy comm client disconnected cleanly");
                         break;
                     }
-                    Err(e) => {
+                    Some(Err(e)) => {
                         warn!(%peer, "Galaxy comm framing error: {e}");
                         break;
                     }
@@ -179,7 +193,7 @@ async fn handle_connection(
                             description: None,
                             retry_after: None,
                         };
-                        if let Err(e) = write_frame(&mut stream, &header, &body).await {
+                        if let Err(e) = write_frame(&mut writer, &header, &body).await {
                             warn!(%peer, "failed to forward webbroker topic message: {e}");
                             break;
                         }
@@ -188,6 +202,8 @@ async fn handle_connection(
             }
         }
     }
+
+    reader_task.abort();
 }
 
 #[cfg(test)]
@@ -456,5 +472,68 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, NebulaError::PortInUse(a) if a == addr));
+    }
+
+    #[tokio::test]
+    async fn test_comm_server_handles_fragmented_frame_across_concurrent_comm_events() {
+        let server = CommServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            AuthClient::new().unwrap(),
+            sample_tokens(),
+            None,
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        let events_tx = server.event_sender();
+        let (tx, rx) = oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            server
+                .run_until(async {
+                    let _ = rx.await;
+                })
+                .await
+        });
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let body = comm_service::StartGameSessionRequest {
+            game_pid: Some(4242),
+            overlay_support: Some(1),
+        }
+        .encode_to_vec();
+        let hdr = req_header(1, 49, 77, body.len());
+        let mut raw = Vec::new();
+        write_frame(&mut raw, &hdr, &body).await.unwrap();
+
+        // Send only the first 3 bytes so read_frame yields mid-header
+        stream.write_all(&raw[..3]).await.unwrap();
+        stream.flush().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        // Fire events that wake events_rx.recv() in handle_connection's select! loop
+        for i in 0..5 {
+            let _ = events_tx.send(CommEvent::GameSessionStarted { game_pid: i });
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        // Send remaining bytes; cancel-safe reader must reassemble the intact frame
+        stream.write_all(&raw[3..]).await.unwrap();
+        stream.flush().await.unwrap();
+
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_frame(&mut stream),
+        )
+        .await
+        .expect("timed out waiting for response")
+        .unwrap()
+        .expect("connection closed unexpectedly due to frame desync");
+        assert_eq!(resp.header.sort, 1);
+        assert_eq!(resp.header.r#type, 50);
+        assert_eq!(resp.header.rseq, Some(77));
+
+        drop(stream);
+        let _ = tx.send(());
+        handle.await.unwrap().unwrap();
     }
 }

@@ -187,6 +187,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                     env: BTreeMap::new(),
                 },
             );
+            cfg.validate_game(&slug)?;
             cfg.save_atomic(&cfg_path)?;
             println!("Saved game `{slug}` to {}", cfg_path.display());
             Ok(0)
