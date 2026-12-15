@@ -1,0 +1,510 @@
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::error::NebulaError;
+
+pub const GALAXY_CLIENT_ID: &str = "46899977096215655";
+pub const GALAXY_CLIENT_SECRET: &str =
+    "9d85c43b1482497dbbce61f6e4aa173a433796eeae2ca8c5f6129f2dc4de46d9";
+pub const GALAXY_REDIRECT_URI: &str = "https://embed.gog.com/on_login_success?origin=client";
+pub const REFRESH_LEEWAY_SECS: u64 = 300;
+
+const DEFAULT_AUTH_BASE_URL: &str = "https://auth.gog.com";
+const DEFAULT_USERS_BASE_URL: &str = "https://users.gog.com";
+const HTTP_TIMEOUT_SECS: u64 = 10;
+
+static AUTH_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AuthTokens {
+    pub user_id: String,
+    pub username: String,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_at: u64,
+}
+
+impl fmt::Debug for AuthTokens {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthTokens")
+            .field("user_id", &self.user_id)
+            .field("username", &self.username)
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+impl AuthTokens {
+    pub fn is_expired_or_near(&self, now_unix: u64) -> bool {
+        now_unix.saturating_add(REFRESH_LEEWAY_SECS) >= self.expires_at
+    }
+
+    pub fn numeric_user_id(&self) -> Result<u64, NebulaError> {
+        self.user_id
+            .parse::<u64>()
+            .map_err(|_| NebulaError::Auth(format!("invalid numeric user_id: {}", self.user_id)))
+    }
+}
+
+#[derive(Clone, Deserialize)]
+pub struct GameTokenResponse {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_in: u64,
+}
+
+impl fmt::Debug for GameTokenResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GameTokenResponse")
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("expires_in", &self.expires_in)
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
+struct GogTokenPayload {
+    access_token: String,
+    refresh_token: String,
+    expires_in: u64,
+    user_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GogUserProfile {
+    username: String,
+}
+
+pub fn authorization_url() -> String {
+    let mut url = Url::parse("https://auth.gog.com/auth").expect("valid static auth URL");
+    url.query_pairs_mut()
+        .append_pair("client_id", GALAXY_CLIENT_ID)
+        .append_pair("redirect_uri", GALAXY_REDIRECT_URI)
+        .append_pair("response_type", "code")
+        .append_pair("layout", "client2");
+    url.into()
+}
+
+pub fn extract_auth_code(input: &str) -> Result<String, NebulaError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(NebulaError::InvalidAuthCode(
+            "authorization input is empty".into(),
+        ));
+    }
+
+    if trimmed.contains("://") {
+        let url = Url::parse(trimmed)
+            .map_err(|e| NebulaError::InvalidAuthCode(format!("malformed redirect URL: {e}")))?;
+        let code = url
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                NebulaError::InvalidAuthCode("redirect URL does not contain a `code` parameter".into())
+            })?;
+        return Ok(code);
+    }
+
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(NebulaError::InvalidAuthCode(
+            "authorization code contains whitespace".into(),
+        ));
+    }
+
+    Ok(trimmed.to_string())
+}
+
+pub fn load_tokens(path: &Path) -> Result<AuthTokens, NebulaError> {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(NebulaError::NotLoggedIn),
+        Err(e) => return Err(NebulaError::Io(e)),
+    };
+    let tokens: AuthTokens = serde_json::from_str(&raw)?;
+    Ok(tokens)
+}
+
+pub fn save_tokens_atomic(path: &Path, tokens: &AuthTokens) -> Result<(), NebulaError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| NebulaError::Auth("auth file path has no parent directory".into()))?;
+    if !parent.exists() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    }
+
+    let serialized = serde_json::to_string_pretty(tokens)?;
+    let seq = AUTH_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("auth.json");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(serialized.as_bytes())?;
+        file.sync_all()?;
+    }
+
+    fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+pub fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[derive(Clone)]
+pub struct AuthClient {
+    client: reqwest::Client,
+    auth_base_url: String,
+    users_base_url: String,
+}
+
+impl AuthClient {
+    pub fn new() -> Result<Self, NebulaError> {
+        Self::with_base_urls(
+            DEFAULT_AUTH_BASE_URL.to_string(),
+            DEFAULT_USERS_BASE_URL.to_string(),
+        )
+    }
+
+    pub fn with_base_urls(
+        auth_base_url: String,
+        users_base_url: String,
+    ) -> Result<Self, NebulaError> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
+            .user_agent(concat!("gog-nebula/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        Ok(Self {
+            client,
+            auth_base_url: auth_base_url.trim_end_matches('/').to_string(),
+            users_base_url: users_base_url.trim_end_matches('/').to_string(),
+        })
+    }
+
+    pub async fn exchange_code(&self, code: &str) -> Result<AuthTokens, NebulaError> {
+        let mut url = Url::parse(&format!("{}/token", self.auth_base_url))
+            .map_err(|e| NebulaError::Auth(format!("invalid auth base URL: {e}")))?;
+        url.query_pairs_mut()
+            .append_pair("client_id", GALAXY_CLIENT_ID)
+            .append_pair("client_secret", GALAXY_CLIENT_SECRET)
+            .append_pair("grant_type", "authorization_code")
+            .append_pair("redirect_uri", GALAXY_REDIRECT_URI)
+            .append_pair("code", code);
+
+        let payload: GogTokenPayload = self.get_json_sanitized(url).await?;
+        let user_id = payload
+            .user_id
+            .ok_or_else(|| NebulaError::Auth("GOG token response missing user_id".into()))?;
+        let username = self.fetch_username(&user_id).await?;
+        let expires_at = current_unix_secs().saturating_add(payload.expires_in);
+
+        Ok(AuthTokens {
+            user_id,
+            username,
+            access_token: payload.access_token,
+            refresh_token: payload.refresh_token,
+            expires_at,
+        })
+    }
+
+    pub async fn refresh_galaxy_token(
+        &self,
+        tokens: &AuthTokens,
+    ) -> Result<AuthTokens, NebulaError> {
+        let mut url = Url::parse(&format!("{}/token", self.auth_base_url))
+            .map_err(|e| NebulaError::Auth(format!("invalid auth base URL: {e}")))?;
+        url.query_pairs_mut()
+            .append_pair("client_id", GALAXY_CLIENT_ID)
+            .append_pair("client_secret", GALAXY_CLIENT_SECRET)
+            .append_pair("grant_type", "refresh_token")
+            .append_pair("without_new_session", "1")
+            .append_pair("refresh_token", &tokens.refresh_token);
+
+        let payload: GogTokenPayload = self.get_json_sanitized(url).await?;
+        let user_id = payload.user_id.unwrap_or_else(|| tokens.user_id.clone());
+        let expires_at = current_unix_secs().saturating_add(payload.expires_in);
+
+        Ok(AuthTokens {
+            user_id,
+            username: tokens.username.clone(),
+            access_token: payload.access_token,
+            refresh_token: payload.refresh_token,
+            expires_at,
+        })
+    }
+
+    pub async fn ensure_fresh_tokens(&self, path: &Path) -> Result<AuthTokens, NebulaError> {
+        let tokens = load_tokens(path)?;
+        if !tokens.is_expired_or_near(current_unix_secs()) {
+            return Ok(tokens);
+        }
+        let refreshed = self.refresh_galaxy_token(&tokens).await?;
+        save_tokens_atomic(path, &refreshed)?;
+        Ok(refreshed)
+    }
+
+    pub async fn exchange_game_token(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+        refresh_token: &str,
+        openid: bool,
+    ) -> Result<GameTokenResponse, NebulaError> {
+        let mut url = Url::parse(&format!("{}/token", self.auth_base_url))
+            .map_err(|e| NebulaError::Auth(format!("invalid auth base URL: {e}")))?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("grant_type", "refresh_token")
+                .append_pair("without_new_session", "1")
+                .append_pair("client_id", client_id)
+                .append_pair("client_secret", client_secret)
+                .append_pair("refresh_token", refresh_token);
+            if openid {
+                q.append_pair("scope", "openid");
+            }
+        }
+        self.get_json_sanitized(url).await
+    }
+
+    async fn fetch_username(&self, user_id: &str) -> Result<String, NebulaError> {
+        let url = Url::parse(&format!("{}/users/{user_id}", self.users_base_url))
+            .map_err(|e| NebulaError::Auth(format!("invalid users base URL: {e}")))?;
+        let profile: GogUserProfile = self.get_json_sanitized(url).await?;
+        Ok(profile.username)
+    }
+
+    async fn get_json_sanitized<T: for<'de> Deserialize<'de>>(
+        &self,
+        url: Url,
+    ) -> Result<T, NebulaError> {
+        let resp = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| NebulaError::Http(e.without_url()))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let reason = status.canonical_reason().unwrap_or("request failed");
+            return Err(NebulaError::AuthHttp {
+                status: status.as_u16(),
+                message: reason.to_string(),
+            });
+        }
+        let parsed = resp
+            .json::<T>()
+            .await
+            .map_err(|e| NebulaError::Http(e.without_url()))?;
+        Ok(parsed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_test_dir(prefix: &str) -> PathBuf {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "gog_nebula_auth_{prefix}_{}_{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_tokens(expires_at: u64) -> AuthTokens {
+        AuthTokens {
+            user_id: "46988776515139971".into(),
+            username: "cantfind".into(),
+            access_token: "acc_token_1".into(),
+            refresh_token: "ref_token_1".into(),
+            expires_at,
+        }
+    }
+
+    async fn spawn_mock_http(
+        responses: Vec<(u16, String)>,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_clone = recorded.clone();
+        tokio::spawn(async move {
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let req_line = req.lines().next().unwrap_or("").to_string();
+                recorded_clone.lock().unwrap().push(req_line);
+
+                let reason = match status {
+                    200 => "OK",
+                    403 => "Forbidden",
+                    _ => "Error",
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), recorded)
+    }
+
+    #[test]
+    fn test_extract_auth_code_handles_urls_whitespace_and_rejects_invalid() {
+        let full =
+            "  https://embed.gog.com/on_login_success?origin=client&code=ABC_123-xyz&foo=bar \n";
+        assert_eq!(extract_auth_code(full).unwrap(), "ABC_123-xyz");
+        assert_eq!(extract_auth_code("  RAW_CODE_99  ").unwrap(), "RAW_CODE_99");
+        assert!(matches!(
+            extract_auth_code("   "),
+            Err(NebulaError::InvalidAuthCode(_))
+        ));
+        assert!(matches!(
+            extract_auth_code("https://embed.gog.com/on_login_success?origin=client&error=cancelled"),
+            Err(NebulaError::InvalidAuthCode(_))
+        ));
+    }
+
+    #[test]
+    fn test_auth_tokens_redacted_in_debug() {
+        let t = AuthTokens {
+            user_id: "46988776515139971".into(),
+            username: "cantfind".into(),
+            access_token: "SUPER_SECRET_ACCESS".into(),
+            refresh_token: "SUPER_SECRET_REFRESH".into(),
+            expires_at: 9_999_999_999,
+        };
+        let dbg = format!("{t:?}");
+        assert!(!dbg.contains("SUPER_SECRET_ACCESS"));
+        assert!(!dbg.contains("SUPER_SECRET_REFRESH"));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("cantfind"));
+    }
+
+    #[test]
+    fn test_save_and_load_tokens_atomic_sets_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_test_dir("auth_perm");
+        let path = dir.join("auth.json");
+        let t = sample_tokens(9_999_999_999);
+        save_tokens_atomic(&path, &t).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let loaded = load_tokens(&path).unwrap();
+        assert_eq!(loaded.user_id, t.user_id);
+        assert_eq!(loaded.refresh_token, t.refresh_token);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_exchange_code_refresh_and_game_token_against_mock_http() {
+        let responses = vec![
+            (
+                200,
+                r#"{"access_token":"acc1","refresh_token":"ref1","expires_in":3600,"user_id":"46988776515139971"}"#
+                    .into(),
+            ),
+            (
+                200,
+                r#"{"id":"46988776515139971","username":"cantfind"}"#.into(),
+            ),
+            (
+                200,
+                r#"{"access_token":"acc2","refresh_token":"ref2","expires_in":3600,"user_id":"46988776515139971"}"#
+                    .into(),
+            ),
+            (
+                200,
+                r#"{"access_token":"game_acc","refresh_token":"game_ref","expires_in":3600}"#
+                    .into(),
+            ),
+            (403, r#"{"error":"access_denied"}"#.into()),
+        ];
+        let (base, recorded) = spawn_mock_http(responses).await;
+        let client = AuthClient::with_base_urls(base.clone(), base).unwrap();
+
+        // 1. exchange_code fetches token + username
+        let tokens = client.exchange_code("CODE123").await.unwrap();
+        assert_eq!(tokens.user_id, "46988776515139971");
+        assert_eq!(tokens.username, "cantfind");
+        assert_eq!(tokens.refresh_token, "ref1");
+        assert!(!tokens.is_expired_or_near(current_unix_secs()));
+
+        // 2. ensure_fresh_tokens skips HTTP when valid (> now + 300)
+        let dir = unique_test_dir("auth_refresh");
+        let auth_path = dir.join("auth.json");
+        save_tokens_atomic(&auth_path, &tokens).unwrap();
+        let cached = client.ensure_fresh_tokens(&auth_path).await.unwrap();
+        assert_eq!(cached.refresh_token, "ref1");
+        assert_eq!(recorded.lock().unwrap().len(), 2);
+
+        // 3. ensure_fresh_tokens refreshes and atomically persists when near expiry
+        let mut near_expiry = tokens.clone();
+        near_expiry.expires_at = current_unix_secs() + 60;
+        save_tokens_atomic(&auth_path, &near_expiry).unwrap();
+        let refreshed = client.ensure_fresh_tokens(&auth_path).await.unwrap();
+        assert_eq!(refreshed.refresh_token, "ref2");
+        assert_eq!(load_tokens(&auth_path).unwrap().refresh_token, "ref2");
+
+        // 4. exchange_game_token sends without_new_session=1 and scope=openid when openid=true
+        let game_tok = client
+            .exchange_game_token("52906781386098560", "bg3_sec", "ref2", true)
+            .await
+            .unwrap();
+        assert_eq!(game_tok.refresh_token, "game_ref");
+        let reqs = recorded.lock().unwrap().clone();
+        assert!(reqs[3].contains("without_new_session=1"));
+        assert!(reqs[3].contains("client_id=52906781386098560"));
+        assert!(reqs[3].contains("scope=openid"));
+
+        // 5. HTTP 403 maps to NebulaError::AuthHttp { status: 403, .. }
+        let err = client
+            .exchange_game_token("52906781386098560", "bg3_sec", "bad_ref", false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NebulaError::AuthHttp { status: 403, .. }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
