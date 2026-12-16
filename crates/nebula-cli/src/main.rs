@@ -180,8 +180,10 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                 GameConfig {
                     name,
                     gog_id,
+                    os: nebula_core::config::GameOs::Windows,
                     exe,
                     prefix,
+                    install_dir: None,
                     working_dir,
                     args,
                     env: BTreeMap::new(),

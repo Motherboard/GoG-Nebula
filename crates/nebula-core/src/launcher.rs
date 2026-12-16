@@ -10,7 +10,7 @@ use tracing::{debug, info, warn};
 
 use crate::auth::AuthClient;
 use crate::comm::{CommServer, DEFAULT_COMM_ADDR};
-use crate::config::{AppConfig, GameConfig, RunnerConfig};
+use crate::config::{AppConfig, GameConfig, GameOs, RunnerConfig};
 use crate::error::NebulaError;
 
 #[derive(Debug, Clone)]
@@ -53,10 +53,21 @@ pub fn build_launch_env(runner: &RunnerConfig, game: &GameConfig) -> BTreeMap<St
 }
 
 pub fn build_launch_command(runner: &RunnerConfig, game: &GameConfig) -> Command {
-    let mut cmd = Command::new(&runner.umu_path);
-    cmd.arg(&game.exe);
-    cmd.args(&game.args);
-    cmd.envs(build_launch_env(runner, game));
+    let mut cmd = match game.os {
+        GameOs::Windows => {
+            let mut c = Command::new(&runner.umu_path);
+            c.arg(&game.exe);
+            c.args(&game.args);
+            c.envs(build_launch_env(runner, game));
+            c
+        }
+        GameOs::Linux => {
+            let mut c = Command::new(&game.exe);
+            c.args(&game.args);
+            c.envs(&game.env);
+            c
+        }
+    };
     cmd.kill_on_drop(true);
 
     if let Some(ref workdir) = game.working_dir {
@@ -79,7 +90,10 @@ pub async fn launch_game<F: Future<Output = ()>>(
     shutdown: F,
 ) -> Result<i32, NebulaError> {
     let game = config.validate_game(slug)?;
-    if config.runner.umu_path.components().count() > 1 && !config.runner.umu_path.is_file() {
+    if game.os == GameOs::Windows
+        && config.runner.umu_path.components().count() > 1
+        && !config.runner.umu_path.is_file()
+    {
         return Err(NebulaError::InvalidPath {
             field: "runner.umu_path",
             path: config.runner.umu_path.clone(),
@@ -211,8 +225,10 @@ mod tests {
             GameConfig {
                 name: "Stub Game".into(),
                 gog_id: None,
+                os: GameOs::Windows,
                 exe: script_path,
                 prefix: prefix.clone(),
+                install_dir: None,
                 working_dir: Some(prefix),
                 args: Vec::new(),
                 env: BTreeMap::new(),
@@ -222,6 +238,7 @@ mod tests {
             runner: RunnerConfig {
                 umu_path: PathBuf::from("/bin/sh"),
                 proton_path: "GE-Proton".into(),
+                install_root: PathBuf::from("/tmp"),
                 env: BTreeMap::new(),
             },
             games,
@@ -251,13 +268,16 @@ mod tests {
         let runner = RunnerConfig {
             umu_path: PathBuf::from("/usr/bin/umu-run"),
             proton_path: "GE-Proton".into(),
+            install_root: PathBuf::from("/games"),
             env: runner_env,
         };
         let game = GameConfig {
             name: "BG3".into(),
             gog_id: Some("1456460669".into()),
+            os: GameOs::Windows,
             exe: PathBuf::from("/games/bg3/bin/bg3_dx11.exe"),
             prefix: PathBuf::from("/games/bg3"),
+            install_dir: None,
             working_dir: None,
             args: vec![],
             env: game_env,
@@ -453,6 +473,56 @@ mod tests {
             term_marker.exists(),
             "child process did not receive SIGTERM before SIGKILL"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_launch_game_linux_native_runs_exe_directly_without_umu_or_prefix() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_test_dir("linux_native");
+        let script = dir.join("run_native.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 5\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut games = BTreeMap::new();
+        games.insert(
+            "native".into(),
+            GameConfig {
+                name: "Native Linux Game".into(),
+                gog_id: None,
+                os: crate::config::GameOs::Linux,
+                exe: script,
+                prefix: dir.join("nonexistent_prefix"),
+                install_dir: Some(dir.clone()),
+                working_dir: Some(dir.clone()),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+            },
+        );
+        let cfg = AppConfig {
+            runner: RunnerConfig {
+                umu_path: PathBuf::from("/nonexistent/umu-run"),
+                proton_path: "GE-Proton".into(),
+                install_root: dir.clone(),
+                env: BTreeMap::new(),
+            },
+            games,
+        };
+        let auth_client = AuthClient::new().unwrap();
+        let code = launch_game(
+            &cfg,
+            "native",
+            &auth_client,
+            &dir.join("unused.json"),
+            LaunchOptions {
+                offline: true,
+                comm_addr: "127.0.0.1:0".parse().unwrap(),
+            },
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

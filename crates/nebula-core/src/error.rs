@@ -48,4 +48,23 @@ pub enum NebulaError {
 
     #[error("TOML serialize failed: {0}")]
     TomlSer(#[from] toml::ser::Error),
+
+    #[error("insufficient disk space: need {required} bytes, only {available} bytes available")]
+    InsufficientSpace { required: u64, available: u64 },
+
+    #[error("build not found: {0}")]
+    BuildNotFound(String),
+
+    #[error("checksum mismatch for {}: expected {expected}, got {actual}", path.display())]
+    ChecksumMismatch {
+        path: PathBuf,
+        expected: String,
+        actual: String,
+    },
+
+    #[error("operation cancelled")]
+    Cancelled,
+
+    #[error("download error: {0}")]
+    Download(String),
 }
