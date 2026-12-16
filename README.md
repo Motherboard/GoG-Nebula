@@ -2,14 +2,15 @@
 
 A minimalist, fast, low-RAM native Linux GOG launcher written in Rust.
 
-GoG-Nebula replaces the heavy Wine/QtWebEngine GOG Galaxy client with a lightweight native binary (~9 MB RAM, sub-second launch) that authenticates with your GOG account, serves the local `127.0.0.1:9977` Galaxy Communication Service protobuf handshake for `Galaxy64.dll` (enabling in-game friends lists and multiplayer lobbies in games like Baldur's Gate 3), and launches games directly via `umu-run` + `GE-Proton`.
+GoG-Nebula replaces the heavy Wine/QtWebEngine GOG Galaxy client with a lightweight native binary (~9 MB RAM, sub-second launch) that authenticates with your GOG account, serves the local `127.0.0.1:9977` Galaxy Communication Service protobuf handshake for `Galaxy64.dll` (enabling in-game friends lists and multiplayer lobbies in games like Baldur's Gate 3), manages your GOG library, and natively installs/delta-updates games via GOG Content System v2.
 
-## Features (Phase 1)
+## Features
 
 - **GOG OAuth2 authentication** with automatic token refresh and atomic `0600` credential storage (`~/.config/gog-nebula/auth.json`).
 - **Native `127.0.0.1:9977` Galaxy Communication Service** implementing GOG's protobuf wire framing (`AuthInfo`, `StartGameSession`, `LibraryInfo`, and `Webbroker` topic subscriptions) with zero Wine `GalaxyCommunication.exe` dependency.
-- **Direct Proton launch via `umu-run`** (bypasses broken third-party launchers such as Larian's launcher), with fail-fast online checks and an `--offline` mode for single-player.
-- **Library-first workspace architecture**: UI-agnostic `nebula-core` crate + thin `nebula-cli` (`gog-nebula`) binary, designed for upcoming library/updater, Slint (`renderer-software`) GUI, and friend-invite features.
+- **Direct Proton & Linux-native launching**: launches Windows games directly via `umu-run` + `GE-Proton` (bypassing third-party launchers such as Larian's launcher) and Linux-native games directly, with fail-fast online checks and an `--offline` mode.
+- **Owned GOG library & update detection**: syncs and caches your owned GOG games locally (`library_cache.json`) and detects available Generation 2 updates against local `nebula-install.json` / `goggame-*.info` metadata.
+- **Native Rust GOG Content System v2 installer & delta updater**: concurrent zlib chunk downloads, MD5 verification, resumable installs, `smallFilesContainer` support, chunk-level delta updates (downloading only changed chunks), and integrity verification (`verify`) — while preserving custom launch overrides and `playTasks` on update.
 
 ## Requirements
 
@@ -40,10 +41,28 @@ gog-nebula login
 # Check login status
 gog-nebula status
 
+# Browse your owned GOG library (cached locally; --refresh syncs from GOG)
+gog-nebula library --refresh
+gog-nebula library --search "Baldur"
+gog-nebula library --installed
+
+# Check for available updates
+gog-nebula updates
+gog-nebula updates bg3
+
+# Install an owned GOG game natively (Windows via GE-Proton by default, or --os linux)
+gog-nebula install <id-or-slug> [--os windows|linux] [--lang en-US] [--dir /path/to/game] [--no-dlcs]
+
+# Delta-update an installed game (preserves custom exe/args/playTasks & untracked mods/saves)
+gog-nebula update bg3
+
+# Verify and repair an installed game against its currently installed build
+gog-nebula verify bg3
+
 # List configured games (auto-creates ~/.config/gog-nebula/config.toml on first run)
 gog-nebula games
 
-# Add a game
+# Add an already-installed game manually
 gog-nebula add \
   --slug bg3 \
   --name "Baldur's Gate 3" \
@@ -69,10 +88,12 @@ Configuration is stored in `$XDG_CONFIG_HOME/gog-nebula/config.toml` (default `~
 [runner]
 umu_path = "/home/user/.local/share/lutris/runtime/umu/umu-run"
 proton_path = "GE-Proton"
+install_root = "/home/user/Games/gog"
 
 [games.bg3]
 name = "Baldur's Gate 3"
 gog_id = "1456460669"
+os = "windows"
 exe = "/path/to/Baldurs Gate 3/bin/bg3_dx11.exe"
 prefix = "/path/to/prefix"
 working_dir = "/path/to/Baldurs Gate 3/bin"
@@ -81,7 +102,7 @@ args = []
 
 ## Workspace Structure
 
-- `crates/nebula-core` — Core library (`auth`, `config`, `comm`, `launcher`, and clean-room GOG protobuf definitions).
+- `crates/nebula-core` — UI-agnostic core library (`auth`, `config`, `comm`, `launcher`, `manifest`, `library`, `downloader`, and clean-room GOG protobuf definitions).
 - `crates/nebula-cli` — Thin CLI frontend (`gog-nebula`).
 
 ## License

@@ -163,3 +163,67 @@ fn test_cli_add_rejects_missing_exe_and_prefix_without_mutating_config() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_library_reads_cache_filters_search_and_installed() {
+    let dir = unique_test_dir("library_cli");
+    let cache_json = r#"{
+        "synced_at": 1700000000,
+        "games": [
+            {
+                "id": 1456460669,
+                "title": "Baldur's Gate 3",
+                "slug": "baldurs_gate_3",
+                "image": null,
+                "works_on": {"Windows": true, "Mac": true, "Linux": false},
+                "dlc_count": 2
+            },
+            {
+                "id": 1207658924,
+                "title": "Hollow Knight",
+                "slug": "hollow_knight",
+                "image": null,
+                "works_on": {"Windows": true, "Mac": true, "Linux": true},
+                "dlc_count": 0
+            }
+        ],
+        "owned_ids": [1456460669, 1207658924]
+    }"#;
+    std::fs::write(dir.join("library_cache.json"), cache_json).unwrap();
+
+    // 1. `library` prints both games and marks BG3 as installed (from default config.toml)
+    let out = cli()
+        .args(["--config-dir", dir.to_str().unwrap(), "library"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Baldur's Gate 3") && stdout.contains("[installed]"), "stdout: {stdout}");
+    assert!(stdout.contains("Hollow Knight"), "stdout: {stdout}");
+
+    // 2. `library --search hollow` prints only Hollow Knight
+    let out = cli()
+        .args([
+            "--config-dir",
+            dir.to_str().unwrap(),
+            "library",
+            "--search",
+            "hollow",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Hollow Knight") && !stdout.contains("Baldur's Gate 3"), "stdout: {stdout}");
+
+    // 3. `library --installed` prints only BG3
+    let out = cli()
+        .args(["--config-dir", dir.to_str().unwrap(), "library", "--installed"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Baldur's Gate 3") && !stdout.contains("Hollow Knight"), "stdout: {stdout}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
