@@ -662,7 +662,7 @@ pub fn plan_delta_cancellable(
                 is_sfc: true,
             });
 
-            let already_valid = match fs::metadata(&abs_path) {
+            let already_valid = match fs::symlink_metadata(&abs_path) {
                 Ok(meta) if meta.is_file() && meta.len() == sfc_ref.size => match spec.md5 {
                     Some(ref expected) => streaming_file_md5(&abs_path)
                         .map(|actual| actual.eq_ignore_ascii_case(expected))
@@ -694,7 +694,7 @@ pub fn plan_delta_cancellable(
             is_sfc: false,
         });
 
-        let existing_meta = fs::metadata(&abs_path).ok().filter(|m| m.is_file());
+        let existing_meta = fs::symlink_metadata(&abs_path).ok().filter(|m| m.is_file());
         if let Some(ref meta) = existing_meta {
             if meta.len() == expected_size {
                 if let Some(ref expected_md5) = spec.md5 {
@@ -972,6 +972,12 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
         let abs = install_dir.join(&file.rel_path);
         if let Some(parent) = abs.parent() {
             fs::create_dir_all(parent)?;
+        }
+        if fs::symlink_metadata(&abs)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            fs::remove_file(&abs)?;
         }
         if !file.is_sfc && file.expected_size == 0 && !abs.exists() {
             File::create(&abs)?;
@@ -2107,7 +2113,6 @@ async fn download_and_extract_mojosetup_installer<F: Future<Output = ()> + Unpin
         let file_tag = sanitize_part_id(&file_item.id);
         let part_name = installer_part_name(&file_item.id, &installer_version_key(installer).0);
         let part_path = install_dir.join(&part_name);
-        fs::create_dir_all(install_dir)?;
         remove_stale_installer_parts(install_dir, &file_tag, &part_name);
 
         let mut existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
@@ -2122,6 +2127,7 @@ async fn download_and_extract_mojosetup_installer<F: Future<Output = ()> + Unpin
             install_dir,
             remaining_installer.saturating_add(expected_size),
         )?;
+        fs::create_dir_all(install_dir)?;
 
         let mut transient_retries = 0usize;
         // One restart from scratch is allowed when a resumed file turns out to be unusable
@@ -2768,9 +2774,9 @@ pub async fn update_game<F: Future<Output = ()>>(
         .await?;
         let (build_key, version_name) = installer_version_key(&base_installer);
 
-        let same_version = local_info.as_ref().is_some_and(|l| {
-            l.version_name.as_deref() == Some(build_key.as_str()) || l.build_id == build_key
-        });
+        let same_version = local_info
+            .as_ref()
+            .is_some_and(|l| installer_matches_local(l, &build_key));
         let same_prefs = prior_record.as_ref().is_some_and(|p| {
             same_install_prefs(p, &effective_lang, effective_include_dlcs, &installed_dlcs)
         });
@@ -2930,7 +2936,11 @@ pub async fn update_game<F: Future<Output = ()>>(
             if !new_set.contains(old_rel.as_str()) {
                 if let Ok(clean) = sanitize_depot_path(&old_rel) {
                     let abs = install_dir.join(clean);
-                    if abs.is_file() && fs::remove_file(&abs).is_ok() {
+                    if fs::symlink_metadata(&abs)
+                        .map(|m| m.is_file() || m.file_type().is_symlink())
+                        .unwrap_or(false)
+                        && fs::remove_file(&abs).is_ok()
+                    {
                         files_removed += 1;
                     }
                 }
@@ -6336,6 +6346,357 @@ mod tests {
             "unexpected error: {err}"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_gen2_update_cleans_obsolete_dangling_symlink_and_replaces_symlink_with_file() {
+        let dir = unique_test_dir("gen2_link_edge");
+        let lib_dir = dir.join("lib");
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        // Previous install had:
+        // - lib/a_target.so (removed in v2)
+        // - lib/z_dangling.so -> a_target.so (removed in v2; sorted after a_target.so so it becomes dangling!)
+        // - lib/keep.bin (kept in v2)
+        // - lib/alias.bin -> keep.bin (replaced by a regular DepotFile in v2!)
+        fs::write(lib_dir.join("a_target.so"), b"OLD-SO").unwrap();
+        std::os::unix::fs::symlink("a_target.so", lib_dir.join("z_dangling.so")).unwrap();
+        fs::write(lib_dir.join("keep.bin"), b"KEEP-ORIGINAL").unwrap();
+        std::os::unix::fs::symlink("keep.bin", lib_dir.join("alias.bin")).unwrap();
+
+        save_install_record_atomic(
+            &dir,
+            &InstallRecord {
+                product_id: "8888".into(),
+                build_id: "B1".into(),
+                version_name: "1.0".into(),
+                os: GameOs::Linux,
+                language: "en-US".into(),
+                source: InstallSource::Gen2,
+                installer_id: None,
+                include_dlcs: true,
+                installed_dlcs: vec![],
+                files: vec![
+                    "lib/a_target.so".into(),
+                    "lib/alias.bin".into(),
+                    "lib/keep.bin".into(),
+                    "lib/z_dangling.so".into(),
+                ],
+                file_md5s: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+        let keep_bytes = b"KEEP-ORIGINAL";
+        let keep_comp = zlib_compress(keep_bytes);
+        let alias_new_bytes = b"ALIAS-IS-NOW-A-REAL-FILE";
+        let alias_comp = zlib_compress(alias_new_bytes);
+        let alias_comp_md5 = md5_hex(&alias_comp);
+
+        let depot_json = serde_json::json!({
+            "version": 2,
+            "depot": {
+                "items": [
+                    {
+                        "type": "DepotFile",
+                        "path": "lib/keep.bin",
+                        "md5": md5_hex(keep_bytes),
+                        "chunks": [{
+                            "md5": md5_hex(keep_bytes),
+                            "size": keep_bytes.len(),
+                            "compressedMd5": md5_hex(&keep_comp),
+                            "compressedSize": keep_comp.len()
+                        }]
+                    },
+                    {
+                        "type": "DepotFile",
+                        "path": "lib/alias.bin",
+                        "md5": md5_hex(alias_new_bytes),
+                        "chunks": [{
+                            "md5": md5_hex(alias_new_bytes),
+                            "size": alias_new_bytes.len(),
+                            "compressedMd5": alias_comp_md5,
+                            "compressedSize": alias_comp.len()
+                        }]
+                    }
+                ]
+            }
+        });
+        let depot_zlib = zlib_compress(depot_json.to_string().as_bytes());
+        let depot_hash = "d1d2d3d4d5d6d7d8d9d0d1d2d3d4d5d6";
+
+        let build_manifest_json = serde_json::json!({
+            "version": 2,
+            "baseProductId": "8888",
+            "installDirectory": "LinkGame",
+            "depots": [{
+                "manifest": depot_hash,
+                "productId": "8888",
+                "languages": ["*"],
+                "osBitness": ["64"]
+            }]
+        });
+        let build_zlib = zlib_compress(build_manifest_json.to_string().as_bytes());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let base_clone = base_url.clone();
+        let depot_zlib_arc = Arc::new(depot_zlib);
+        let build_zlib_arc = Arc::new(build_zlib);
+        let alias_comp_arc = Arc::new(alias_comp);
+        let alias_comp_md5_clone = alias_comp_md5.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let base_clone = base_clone.clone();
+                let depot_zlib_arc = depot_zlib_arc.clone();
+                let build_zlib_arc = build_zlib_arc.clone();
+                let alias_comp_arc = alias_comp_arc.clone();
+                let alias_comp_md5_clone = alias_comp_md5_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let line = req.lines().next().unwrap_or("");
+                    if line.contains("/products/8888/os/linux/builds") {
+                        let body = serde_json::json!({
+                            "items": [{
+                                "build_id": "B2",
+                                "product_id": "8888",
+                                "os": "linux",
+                                "version_name": "2.0",
+                                "public": true,
+                                "generation": 2,
+                                "link": format!("{base_clone}/build/B2")
+                            }]
+                        })
+                        .to_string();
+                        write_http(&mut stream, "200 OK", body.as_bytes()).await;
+                    } else if line.contains("/build/B2") {
+                        write_http(&mut stream, "200 OK", &build_zlib_arc).await;
+                    } else if line.contains(depot_hash) {
+                        write_http(&mut stream, "200 OK", &depot_zlib_arc).await;
+                    } else if line.contains("/products/8888/secure_link") {
+                        let body = serde_json::json!({
+                            "urls": [{
+                                "url_format": "{base_url}/{path}",
+                                "parameters": {"base_url": format!("{base_clone}/cdn"), "path": ""},
+                                "priority": 1,
+                                "supports_generation": [2]
+                            }]
+                        })
+                        .to_string();
+                        write_http(&mut stream, "200 OK", body.as_bytes()).await;
+                    } else if line.contains(&alias_comp_md5_clone) {
+                        write_http(&mut stream, "200 OK", &alias_comp_arc).await;
+                    } else {
+                        write_http(&mut stream, "404 Not Found", b"not found").await;
+                    }
+                });
+            }
+        });
+
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.add_game(
+            "linkgame".into(),
+            GameConfig {
+                name: "LinkGame".into(),
+                gog_id: Some("8888".into()),
+                os: GameOs::Linux,
+                exe: lib_dir.join("keep.bin"),
+                prefix: PathBuf::new(),
+                install_dir: Some(dir.clone()),
+                working_dir: None,
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+        );
+        let lib_client =
+            LibraryClient::with_base_urls(base_url.clone(), base_url.clone(), base_url).unwrap();
+        let owned: HashSet<u64> = [8888].into_iter().collect();
+
+        let summary = update_game(
+            &cfg,
+            "linkgame",
+            &lib_client,
+            &owned,
+            &mock_tokens(),
+            None,
+            UpdateOptions {
+                lang: None,
+                include_dlcs: None,
+                concurrency: ConcurrencyMode::Fixed(1),
+            },
+            None,
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+
+        // 1. Both obsolete file AND obsolete dangling symlink must be removed
+        assert!(
+            fs::symlink_metadata(lib_dir.join("a_target.so")).is_err(),
+            "obsolete regular file should be removed"
+        );
+        assert!(
+            fs::symlink_metadata(lib_dir.join("z_dangling.so")).is_err(),
+            "obsolete dangling DepotLink symlink should be removed"
+        );
+        assert_eq!(summary.files_removed, 2);
+
+        // 2. Replaced symlink must now be a regular file, and its old target must be untouched
+        let alias_meta = fs::symlink_metadata(lib_dir.join("alias.bin")).unwrap();
+        assert!(
+            !alias_meta.file_type().is_symlink() && alias_meta.is_file(),
+            "alias.bin should be a regular file, not a symlink"
+        );
+        assert_eq!(fs::read(lib_dir.join("alias.bin")).unwrap(), alias_new_bytes);
+        assert_eq!(
+            fs::read(lib_dir.join("keep.bin")).unwrap(),
+            keep_bytes,
+            "updating alias.bin must not overwrite old symlink target keep.bin"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_mojosetup_insufficient_space_does_not_create_empty_install_dir() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let base_clone = base_url.clone();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let body = format!(r#"{{"downlink":"{base_clone}/cdn/huge.sh"}}"#);
+                write_http(&mut stream, "200 OK", body.as_bytes()).await;
+            }
+        });
+
+        let root = unique_test_dir("mojo_nospace");
+        let install_dir = root.join("never_created");
+        let lib_client =
+            LibraryClient::with_base_urls(base_url.clone(), base_url.clone(), base_url.clone())
+                .unwrap()
+                .with_api_base_url(base_url.clone());
+        let installer = ProductInstaller {
+            id: "inst_huge".into(),
+            name: "Huge".into(),
+            os: "linux".into(),
+            language: "en".into(),
+            version: Some("1.0.0".into()),
+            total_size: u64::MAX / 2,
+            files: vec![crate::library::ProductInstallerFile {
+                id: "en3installer0".into(),
+                size: u64::MAX / 2,
+                downlink: format!("{base_url}/downlink/huge"),
+            }],
+        };
+
+        let mut tokens = mock_tokens();
+        let mut cancel = Box::pin(std::future::pending::<()>());
+        let err = download_and_extract_mojosetup_installer(
+            &lib_client,
+            &installer,
+            &install_dir,
+            &mut tokens,
+            None,
+            &None,
+            &mut cancel,
+        )
+        .await
+        .err()
+        .expect("expected InsufficientSpace error");
+        assert!(
+            matches!(err, NebulaError::InsufficientSpace { .. }),
+            "expected InsufficientSpace, got {err:?}"
+        );
+        assert!(
+            !install_dir.exists(),
+            "install_dir must not be created when preflight space check fails"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_mojosetup_update_skips_redownload_when_only_gog_suffix_differs() {
+        let srv = spawn_mock_mojosetup_server(
+            "9112",
+            MockMojoOffer {
+                version: "1.0.0 (gog-2)".into(),
+                file_id: "en3installer0".into(),
+                sh: Arc::new(mojo_v("v1")),
+                with_checksum: true,
+                truncate_next_full_download_at: None,
+                hide_size: false,
+            },
+        )
+        .await;
+
+        let dir = unique_test_dir("mojo_upd_suffix");
+        fs::write(dir.join("start.sh"), b"#!/bin/sh\n").unwrap();
+        save_install_record_atomic(
+            &dir,
+            &InstallRecord {
+                product_id: "9112".into(),
+                build_id: "1.0.0".into(),
+                version_name: "1.0.0".into(),
+                os: GameOs::Linux,
+                language: "en-US".into(),
+                source: InstallSource::MojoSetup,
+                installer_id: Some("installer_linux_en".into()),
+                include_dlcs: true,
+                installed_dlcs: vec![],
+                files: vec!["start.sh".into()],
+                file_md5s: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.add_game(
+            "suffixgame".into(),
+            GameConfig {
+                name: "Suffix Game".into(),
+                gog_id: Some("9112".into()),
+                os: GameOs::Linux,
+                exe: dir.join("start.sh"),
+                prefix: PathBuf::new(),
+                install_dir: Some(dir.clone()),
+                working_dir: None,
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+        );
+        let owned: HashSet<u64> = [9112].into_iter().collect();
+
+        let summary = update_game(
+            &cfg,
+            "suffixgame",
+            &srv.lib_client(),
+            &owned,
+            &mock_tokens(),
+            None,
+            UpdateOptions::default(),
+            None,
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(summary.bytes_downloaded, 0);
+        assert_eq!(
+            srv.installer_requests.load(Ordering::SeqCst),
+            0,
+            "update_game should treat 1.0.0 vs 1.0.0 (gog-2) as up to date"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

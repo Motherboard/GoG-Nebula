@@ -294,26 +294,41 @@ pub fn installer_version_key(inst: &ProductInstaller) -> (String, String) {
     }
 }
 
-/// Normalize a Gen 1 installer version for comparison: GOG's API often decorates versions
-/// with a ` (gog-N)` style suffix that local `gameinfo` files do not carry.
-fn normalize_installer_version(raw: &str) -> String {
+/// Strip a trailing parenthesized revision suffix (e.g. ` (gog-2)`) if present.
+fn strip_version_paren_suffix(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
-    let base = match trimmed.rfind(" (") {
-        Some(idx) if trimmed.ends_with(')') => &trimmed[..idx],
-        _ => trimmed,
-    };
-    base.trim().to_ascii_lowercase()
+    match trimmed.rfind(" (") {
+        Some(idx) if trimmed.ends_with(')') => Some(trimmed[..idx].trim()),
+        _ => None,
+    }
+}
+
+/// Compare two Gen 1 installer versions: GOG's API often decorates versions with a ` (gog-N)`
+/// suffix that local `gameinfo` files do not carry, so strip it when only one side has one.
+/// When both sides carry a parenthesized revision (e.g. `(gog-1)` vs `(gog-2)`), require an
+/// exact match so packaging revisions are still detected as updates.
+fn installer_versions_match(local: &str, remote: &str) -> bool {
+    let l = local.trim();
+    let r = remote.trim();
+    if l.eq_ignore_ascii_case(r) {
+        return true;
+    }
+    match (strip_version_paren_suffix(l), strip_version_paren_suffix(r)) {
+        (Some(_), Some(_)) => false,
+        (Some(l_base), None) => l_base.eq_ignore_ascii_case(r),
+        (None, Some(r_base)) => l.eq_ignore_ascii_case(r_base),
+        (None, None) => false,
+    }
 }
 
 /// Whether a locally installed Gen 1 build corresponds to the installer identified by
 /// `installer_key` (as returned by [`installer_version_key`]).
 pub fn installer_matches_local(local: &LocalBuildInfo, installer_key: &str) -> bool {
-    let wanted = normalize_installer_version(installer_key);
     local
         .version_name
         .as_deref()
-        .is_some_and(|v| normalize_installer_version(v) == wanted)
-        || normalize_installer_version(&local.build_id) == wanted
+        .is_some_and(|v| installer_versions_match(v, installer_key))
+        || installer_versions_match(&local.build_id, installer_key)
 }
 
 #[derive(Deserialize)]
@@ -983,5 +998,39 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_installer_matches_local_detects_gog_packaging_revisions() {
+        let local_with_suffix = LocalBuildInfo {
+            build_id: "1.0.0 (gog-1)".into(),
+            version_name: Some("1.0.0 (gog-1)".into()),
+            source: crate::manifest::InstallSource::MojoSetup,
+            language: Some("en-US".into()),
+            include_dlcs: Some(true),
+            installed_dlcs: Some(vec![]),
+        };
+        assert!(installer_matches_local(&local_with_suffix, "1.0.0 (gog-1)"));
+        assert!(
+            !installer_matches_local(&local_with_suffix, "1.0.0 (gog-2)"),
+            "two different GOG packaging revisions must not compare equal"
+        );
+
+        let local_gameinfo_no_suffix = LocalBuildInfo {
+            build_id: "50123".into(),
+            version_name: Some("1.0.0".into()),
+            source: crate::manifest::InstallSource::MojoSetup,
+            language: Some("en-US".into()),
+            include_dlcs: None,
+            installed_dlcs: None,
+        };
+        assert!(installer_matches_local(
+            &local_gameinfo_no_suffix,
+            "1.0.0 (gog-2)"
+        ));
+        assert!(!installer_matches_local(
+            &local_gameinfo_no_suffix,
+            "1.1.0 (gog-2)"
+        ));
     }
 }
