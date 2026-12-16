@@ -1,0 +1,611 @@
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use flate2::read::ZlibDecoder;
+use md5::{Digest, Md5};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::config::GameOs;
+use crate::error::NebulaError;
+
+pub const INSTALL_RECORD_FILE: &str = "nebula-install.json";
+
+static MANIFEST_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BuildsResponse {
+    #[serde(default)]
+    pub items: Vec<BuildItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildItem {
+    pub build_id: String,
+    pub product_id: String,
+    pub os: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub version_name: String,
+    #[serde(default)]
+    pub public: bool,
+    #[serde(default)]
+    pub date_published: String,
+    pub generation: u32,
+    pub link: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildManifest {
+    pub version: u32,
+    pub base_product_id: String,
+    #[serde(default)]
+    pub build_id: Option<String>,
+    #[serde(default)]
+    pub install_directory: String,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub products: Vec<ManifestProduct>,
+    #[serde(default)]
+    pub depots: Vec<DepotRef>,
+    #[serde(default)]
+    pub offline_depot: Option<OfflineDepotRef>,
+    #[serde(default)]
+    pub small_files_container: Option<SmallFilesContainer>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManifestProduct {
+    pub name: String,
+    pub product_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DepotRef {
+    pub manifest: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub compressed_size: u64,
+    pub product_id: String,
+    #[serde(default)]
+    pub languages: Vec<String>,
+    #[serde(default)]
+    pub os_bitness: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineDepotRef {
+    pub manifest: String,
+    #[serde(default)]
+    pub product_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmallFilesContainer {
+    #[serde(default)]
+    pub chunks: Vec<DepotChunk>,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub compressed_size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DepotManifestEnvelope {
+    #[serde(default)]
+    pub version: u32,
+    pub depot: DepotBody,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DepotBody {
+    #[serde(default)]
+    pub items: Vec<DepotItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum DepotItem {
+    #[serde(rename = "DepotFile", rename_all = "camelCase")]
+    DepotFile {
+        path: String,
+        #[serde(default)]
+        chunks: Vec<DepotChunk>,
+        #[serde(default)]
+        flags: Vec<String>,
+        #[serde(default)]
+        md5: Option<String>,
+        #[serde(default)]
+        sha256: Option<String>,
+        #[serde(default)]
+        sfc_ref: Option<SfcRef>,
+    },
+    #[serde(rename = "DepotDirectory")]
+    DepotDirectory { path: String },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DepotChunk {
+    pub md5: String,
+    pub size: u64,
+    pub compressed_md5: String,
+    pub compressed_size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SfcRef {
+    pub offset: u64,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstallRecord {
+    pub product_id: String,
+    pub build_id: String,
+    pub version_name: String,
+    pub os: GameOs,
+    pub language: String,
+    #[serde(default)]
+    pub installed_dlcs: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalBuildInfo {
+    pub build_id: String,
+    pub language: Option<String>,
+    pub installed_dlcs: Option<Vec<String>>,
+}
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub fn md5_hex(bytes: &[u8]) -> String {
+    let mut hasher = Md5::new();
+    hasher.update(bytes);
+    hex_encode(&hasher.finalize())
+}
+
+pub fn decompress_zlib_json<T: DeserializeOwned>(compressed: &[u8]) -> Result<T, NebulaError> {
+    if compressed.first() == Some(&b'{') || compressed.first() == Some(&b'[') {
+        return Ok(serde_json::from_slice(compressed)?);
+    }
+    let mut decoder = ZlibDecoder::new(compressed);
+    let mut raw = Vec::new();
+    decoder
+        .read_to_end(&mut raw)
+        .map_err(|e| NebulaError::Download(format!("failed to zlib-decompress manifest: {e}")))?;
+    Ok(serde_json::from_slice(&raw)?)
+}
+
+pub fn sanitize_depot_path(raw: &str) -> Result<PathBuf, NebulaError> {
+    if raw.contains('\0') {
+        return Err(NebulaError::Protocol("depot path contains null byte".into()));
+    }
+    let normalized = raw.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return Err(NebulaError::Protocol(format!(
+            "depot path must be relative: {raw}"
+        )));
+    }
+
+    let mut clean = PathBuf::new();
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                let s = part.to_string_lossy();
+                if s.contains(':') {
+                    return Err(NebulaError::Protocol(format!(
+                        "depot path contains invalid drive/colon prefix: {raw}"
+                    )));
+                }
+                clean.push(part);
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(NebulaError::Protocol(format!(
+                    "depot path escapes install directory: {raw}"
+                )));
+            }
+        }
+    }
+
+    if clean.as_os_str().is_empty() {
+        return Err(NebulaError::Protocol("depot path is empty".into()));
+    }
+    Ok(clean)
+}
+
+pub fn meta_url(base_cdn: &str, manifest_hash: &str) -> Result<String, NebulaError> {
+    if manifest_hash.len() < 4 || !manifest_hash.is_ascii() {
+        return Err(NebulaError::Download(format!(
+            "invalid manifest hash: {manifest_hash}"
+        )));
+    }
+    let base = base_cdn.trim_end_matches('/');
+    Ok(format!(
+        "{base}/content-system/v2/meta/{}/{}/{}",
+        &manifest_hash[0..2],
+        &manifest_hash[2..4],
+        manifest_hash
+    ))
+}
+
+fn write_json_atomic(path: &Path, content: &str) -> Result<(), NebulaError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| NebulaError::Config("target JSON path has no parent directory".into()))?;
+    std::fs::create_dir_all(parent)?;
+    let seq = MANIFEST_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("record.json");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    {
+        let mut f = std::fs::File::create(&tmp_path)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+pub fn load_install_record(install_dir: &Path) -> Result<Option<InstallRecord>, NebulaError> {
+    let path = install_dir.join(INSTALL_RECORD_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => Ok(Some(serde_json::from_str(&raw)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(NebulaError::Io(e)),
+    }
+}
+
+pub fn save_install_record_atomic(
+    install_dir: &Path,
+    record: &InstallRecord,
+) -> Result<(), NebulaError> {
+    let path = install_dir.join(INSTALL_RECORD_FILE);
+    let serialized = serde_json::to_string_pretty(record)?;
+    write_json_atomic(&path, &serialized)
+}
+
+pub fn read_local_build_info(
+    install_dir: &Path,
+    gog_id: &str,
+) -> Result<Option<LocalBuildInfo>, NebulaError> {
+    if let Some(record) = load_install_record(install_dir)? {
+        return Ok(Some(LocalBuildInfo {
+            build_id: record.build_id,
+            language: Some(record.language),
+            installed_dlcs: Some(record.installed_dlcs),
+        }));
+    }
+
+    let info_path = install_dir.join(format!("goggame-{gog_id}.info"));
+    let raw = match std::fs::read_to_string(&info_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(NebulaError::Io(e)),
+    };
+    let val: serde_json::Value = serde_json::from_str(&raw)?;
+    let Some(build_id) = val.get("buildId").and_then(|v| v.as_str()) else {
+        return Ok(None);
+    };
+    let language = val
+        .get("languages")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|v| v.as_str())
+        .map(String::from);
+
+    Ok(Some(LocalBuildInfo {
+        build_id: build_id.to_string(),
+        language,
+        installed_dlcs: None,
+    }))
+}
+
+pub fn update_goggame_info_build_id(
+    install_dir: &Path,
+    gog_id: &str,
+    new_build_id: &str,
+) -> Result<bool, NebulaError> {
+    let info_path = install_dir.join(format!("goggame-{gog_id}.info"));
+    let raw = match std::fs::read_to_string(&info_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(NebulaError::Io(e)),
+    };
+    let mut val: serde_json::Value = serde_json::from_str(&raw)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "buildId".to_string(),
+            serde_json::Value::String(new_build_id.to_string()),
+        );
+    }
+    let serialized = serde_json::to_string_pretty(&val)?;
+    write_json_atomic(&info_path, &serialized)?;
+    Ok(true)
+}
+
+pub fn select_depots<'a>(
+    manifest: &'a BuildManifest,
+    owned_ids: &HashSet<u64>,
+    language: &str,
+    include_dlcs: bool,
+) -> Vec<&'a DepotRef> {
+    let lang_matches = |depot: &DepotRef| -> bool {
+        depot.languages.is_empty()
+            || depot
+                .languages
+                .iter()
+                .any(|l| l == "*" || l.eq_ignore_ascii_case(language))
+    };
+
+    let product_allowed = |product_id: &str| -> bool {
+        if product_id == manifest.base_product_id {
+            return true;
+        }
+        if !include_dlcs {
+            return false;
+        }
+        product_id
+            .parse::<u64>()
+            .map(|id| owned_ids.contains(&id))
+            .unwrap_or(false)
+    };
+
+    let mut has_64bit: HashMap<&str, bool> = HashMap::new();
+    for depot in &manifest.depots {
+        if product_allowed(&depot.product_id) && lang_matches(depot) {
+            if depot.os_bitness.iter().any(|b| b == "64") {
+                has_64bit.insert(depot.product_id.as_str(), true);
+            }
+        }
+    }
+
+    manifest
+        .depots
+        .iter()
+        .filter(|depot| {
+            if !product_allowed(&depot.product_id) || !lang_matches(depot) {
+                return false;
+            }
+            if has_64bit.get(depot.product_id.as_str()).copied().unwrap_or(false) {
+                depot.os_bitness.is_empty() || depot.os_bitness.iter().any(|b| b == "64")
+            } else {
+                true
+            }
+        })
+        .collect()
+}
+
+pub fn detect_primary_executable(
+    install_dir: &Path,
+    gog_id: &str,
+    depot_files: &[(&PathBuf, &[String])],
+) -> Option<(PathBuf, Option<PathBuf>)> {
+    // 1. Prefer primary FileTask from goggame-<gog_id>.info if present
+    let info_path = install_dir.join(format!("goggame-{gog_id}.info"));
+    if let Ok(raw) = std::fs::read_to_string(&info_path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(tasks) = val.get("playTasks").and_then(|v| v.as_array()) {
+                let chosen = tasks
+                    .iter()
+                    .find(|t| {
+                        t.get("type").and_then(|v| v.as_str()) == Some("FileTask")
+                            && t.get("isPrimary").and_then(|v| v.as_bool()) == Some(true)
+                    })
+                    .or_else(|| {
+                        tasks.iter().find(|t| {
+                            t.get("type").and_then(|v| v.as_str()) == Some("FileTask")
+                                && t.get("category").and_then(|v| v.as_str()) == Some("game")
+                        })
+                    });
+                if let Some(task) = chosen {
+                    if let Some(raw_path) = task.get("path").and_then(|v| v.as_str()) {
+                        if let Ok(rel) = sanitize_depot_path(raw_path) {
+                            let wd = task
+                                .get("workingDir")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .and_then(|w| sanitize_depot_path(w).ok())
+                                .map(|w| install_dir.join(w));
+                            return Some((install_dir.join(rel), wd));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: first depot file with "executable" flag (skipping unins*.exe)
+    let is_uninstaller = |p: &Path| -> bool {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_ascii_lowercase().starts_with("unins"))
+            .unwrap_or(false)
+    };
+    if let Some((rel, _)) = depot_files
+        .iter()
+        .find(|(p, flags)| !is_uninstaller(p) && flags.iter().any(|f| f == "executable"))
+    {
+        return Some((install_dir.join(rel), None));
+    }
+
+    // 3. Fallback: first .exe or .sh
+    if let Some((rel, _)) = depot_files.iter().find(|(p, _)| {
+        !is_uninstaller(p)
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("sh"))
+                .unwrap_or(false)
+    }) {
+        return Some((install_dir.join(rel), None));
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_test_dir(prefix: &str) -> PathBuf {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "gog_nebula_manifest_{prefix}_{}_{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn zlib_bytes(raw: &[u8]) -> Vec<u8> {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(raw).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn test_sanitize_depot_path_normalizes_and_rejects_traversal() {
+        assert_eq!(
+            sanitize_depot_path(r"bin\bg3_dx11.exe").unwrap(),
+            PathBuf::from("bin/bg3_dx11.exe")
+        );
+        assert_eq!(
+            sanitize_depot_path("./Data/Gustav.pak").unwrap(),
+            PathBuf::from("Data/Gustav.pak")
+        );
+        assert!(sanitize_depot_path("").is_err());
+        assert!(sanitize_depot_path("../evil.exe").is_err());
+        assert!(sanitize_depot_path("bin/../../evil").is_err());
+        assert!(sanitize_depot_path("/etc/passwd").is_err());
+        assert!(sanitize_depot_path(r"C:\Windows\cmd.exe").is_err());
+    }
+
+    #[test]
+    fn test_parse_zlib_build_and_depot_manifests_and_select_depots() {
+        let build_json = br#"{
+            "version": 2,
+            "baseProductId": "1456460669",
+            "buildId": "60271740596998219",
+            "installDirectory": "Baldurs Gate 3",
+            "products": [
+                {"name": "BG3", "productId": "1456460669"},
+                {"name": "Owned DLC", "productId": "1157299235"},
+                {"name": "Unowned DLC", "productId": "999999"}
+            ],
+            "depots": [
+                {"manifest": "aaaa1111", "size": 100, "compressedSize": 50, "productId": "1456460669", "languages": ["en-US", "fr-FR"], "osBitness": ["64"]},
+                {"manifest": "aaaa3232", "size": 90, "compressedSize": 45, "productId": "1456460669", "languages": ["en-US"], "osBitness": ["32"]},
+                {"manifest": "bbbb2222", "size": 20, "compressedSize": 10, "productId": "1456460669", "languages": ["fr-FR"], "osBitness": ["64"]},
+                {"manifest": "cccc3333", "size": 30, "compressedSize": 15, "productId": "1157299235", "languages": ["*"], "osBitness": ["64"]},
+                {"manifest": "dddd4444", "size": 40, "compressedSize": 20, "productId": "999999", "languages": ["en-US"], "osBitness": ["64"]}
+            ]
+        }"#;
+        let build: BuildManifest = decompress_zlib_json(&zlib_bytes(build_json)).unwrap();
+        assert_eq!(build.base_product_id, "1456460669");
+
+        let mut owned = HashSet::new();
+        owned.insert(1456460669);
+        owned.insert(1157299235);
+
+        let selected = select_depots(&build, &owned, "en-US", true);
+        let hashes: Vec<&str> = selected.iter().map(|d| d.manifest.as_str()).collect();
+        assert_eq!(hashes, vec!["aaaa1111", "cccc3333"]);
+
+        let base_only = select_depots(&build, &owned, "en-US", false);
+        let base_hashes: Vec<&str> = base_only.iter().map(|d| d.manifest.as_str()).collect();
+        assert_eq!(base_hashes, vec!["aaaa1111"]);
+
+        let depot_json = br#"{
+            "version": 2,
+            "depot": {
+                "items": [
+                    {"type": "DepotDirectory", "path": "bin"},
+                    {"type": "DepotFile", "path": "bin\\bg3_dx11.exe", "flags": ["executable"], "chunks": [{"md5": "abc", "size": 10, "compressedMd5": "def", "compressedSize": 5}]},
+                    {"type": "DepotFile", "path": "tiny.txt", "md5": "123", "sfcRef": {"offset": 0, "size": 4}}
+                ]
+            }
+        }"#;
+        let dep: DepotManifestEnvelope = decompress_zlib_json(&zlib_bytes(depot_json)).unwrap();
+        assert_eq!(dep.depot.items.len(), 3);
+    }
+
+    #[test]
+    fn test_local_build_info_and_goggame_info_update_preserves_play_tasks() {
+        let dir = unique_test_dir("local_build");
+        let info_path = dir.join("goggame-1456460669.info");
+        std::fs::write(
+            &info_path,
+            r#"{
+                "buildId": "60271740596998219",
+                "gameId": "1456460669",
+                "languages": ["en-US"],
+                "playTasks": [
+                    {"category": "game", "isPrimary": true, "path": "bin/bg3_dx11.exe", "workingDir": "bin", "type": "FileTask"}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let info = read_local_build_info(&dir, "1456460669").unwrap().unwrap();
+        assert_eq!(info.build_id, "60271740596998219");
+        assert_eq!(info.language.as_deref(), Some("en-US"));
+
+        assert!(update_goggame_info_build_id(&dir, "1456460669", "60300000000000000").unwrap());
+        let updated: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&info_path).unwrap()).unwrap();
+        assert_eq!(updated["buildId"], "60300000000000000");
+        assert_eq!(updated["playTasks"][0]["path"], "bin/bg3_dx11.exe");
+
+        // nebula-install.json takes precedence over goggame-*.info
+        save_install_record_atomic(
+            &dir,
+            &InstallRecord {
+                product_id: "1456460669".into(),
+                build_id: "603999".into(),
+                version_name: "Patch9".into(),
+                os: GameOs::Windows,
+                language: "en-US".into(),
+                installed_dlcs: vec!["1157299235".into()],
+                files: vec!["bin/bg3_dx11.exe".into()],
+            },
+        )
+        .unwrap();
+        let preferred = read_local_build_info(&dir, "1456460669").unwrap().unwrap();
+        assert_eq!(preferred.build_id, "603999");
+        assert_eq!(preferred.installed_dlcs, Some(vec!["1157299235".into()]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
