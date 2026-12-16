@@ -298,3 +298,36 @@ fn test_cli_add_preserves_existing_env_and_metadata_on_update() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_updates_returns_nonzero_when_update_check_fails() {
+    let dir = unique_test_dir("updates_fail");
+    let exe = dir.join("game.exe");
+    std::fs::write(&exe, b"stub").unwrap();
+    let cfg_path = dir.join("config.toml");
+    let mut cfg = nebula_core::config::AppConfig::default_for_host();
+    cfg.games.clear();
+    cfg.add_game(
+        "nogog".into(),
+        nebula_core::config::GameConfig {
+            name: "No GOG ID".into(),
+            gog_id: None,
+            os: nebula_core::config::GameOs::Windows,
+            exe,
+            prefix: dir.clone(),
+            install_dir: Some(dir.clone()),
+            working_dir: None,
+            args: vec![],
+            env: std::collections::BTreeMap::new(),
+        },
+    );
+    cfg.save_atomic(&cfg_path).unwrap();
+
+    // Explicit `updates nogog` fails because game has no gog_id -> must exit non-zero
+    let out = cli()
+        .args(["--config-dir", dir.to_str().unwrap(), "updates", "nogog"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "expected non-zero exit when update check fails");
+    let _ = std::fs::remove_dir_all(&dir);
+}

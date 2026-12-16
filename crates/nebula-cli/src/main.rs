@@ -16,7 +16,7 @@ use nebula_core::config::{
 };
 use nebula_core::downloader::{
     install_game, update_game, verify_game, ConcurrencyMode, DownloadOptions, DownloadPhase,
-    DownloadProgress,
+    DownloadProgress, UpdateOptions,
 };
 use nebula_core::error::NebulaError;
 use nebula_core::launcher::{launch_game, LaunchOptions};
@@ -141,12 +141,15 @@ enum Commands {
     Update {
         /// Game slug from config.toml (e.g. `bg3`)
         game: String,
-        /// Game language code (e.g. en-US)
-        #[arg(long, default_value = "en-US")]
-        lang: String,
-        /// Update base game only without owned DLCs
+        /// Override game language code (defaults to installed language or en-US)
         #[arg(long)]
+        lang: Option<String>,
+        /// Update base game only without owned DLCs (overrides stored preference)
+        #[arg(long, conflicts_with = "with_dlcs")]
         no_dlcs: bool,
+        /// Include owned DLCs during update (overrides stored preference)
+        #[arg(long, conflicts_with = "no_dlcs")]
+        with_dlcs: bool,
         /// Fixed concurrent chunk worker count (defaults to adaptive 2..=16 auto-scaling)
         #[arg(long)]
         concurrency: Option<usize>,
@@ -378,6 +381,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                 return Ok(0);
             }
 
+            let mut had_error = false;
             for slug in slugs {
                 let g = cfg.get_game(&slug)?;
                 match lib_client.check_update(g).await {
@@ -406,10 +410,11 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                     }
                     Err(e) => {
                         eprintln!("{slug}\tupdate check failed: {e}");
+                        had_error = true;
                     }
                 }
             }
-            Ok(0)
+            Ok(if had_error { 1 } else { 0 })
         }
         Commands::Install {
             game,
@@ -472,6 +477,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             game,
             lang,
             no_dlcs,
+            with_dlcs,
             concurrency,
         } => {
             let cfg = AppConfig::load_or_init(&cfg_path)?;
@@ -480,17 +486,22 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             let lib_client = LibraryClient::new()?;
             let cache = load_or_sync_library(&auth_path, &cache_path, false).await?;
             let owned_ids = cache.owned_id_set();
-            let target_os = cfg.get_game(&game)?.os;
 
             let (tx, rx) = watch::channel(DownloadProgress::default());
             let printer = spawn_progress_printer(rx);
-            let options = DownloadOptions {
+            let include_dlcs = if no_dlcs {
+                Some(false)
+            } else if with_dlcs {
+                Some(true)
+            } else {
+                None
+            };
+            let options = UpdateOptions {
                 lang,
-                include_dlcs: !no_dlcs,
+                include_dlcs,
                 concurrency: concurrency
                     .map(ConcurrencyMode::Fixed)
                     .unwrap_or_default(),
-                os: target_os,
             };
 
             let res = update_game(

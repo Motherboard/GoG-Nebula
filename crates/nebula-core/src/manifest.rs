@@ -151,6 +151,10 @@ pub struct SfcRef {
     pub size: u64,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallRecord {
     pub product_id: String,
@@ -158,6 +162,8 @@ pub struct InstallRecord {
     pub version_name: String,
     pub os: GameOs,
     pub language: String,
+    #[serde(default = "default_true")]
+    pub include_dlcs: bool,
     #[serde(default)]
     pub installed_dlcs: Vec<String>,
     #[serde(default)]
@@ -168,6 +174,7 @@ pub struct InstallRecord {
 pub struct LocalBuildInfo {
     pub build_id: String,
     pub language: Option<String>,
+    pub include_dlcs: Option<bool>,
     pub installed_dlcs: Option<Vec<String>>,
 }
 
@@ -299,6 +306,7 @@ pub fn read_local_build_info(
         return Ok(Some(LocalBuildInfo {
             build_id: record.build_id,
             language: Some(record.language),
+            include_dlcs: Some(record.include_dlcs),
             installed_dlcs: Some(record.installed_dlcs),
         }));
     }
@@ -323,6 +331,7 @@ pub fn read_local_build_info(
     Ok(Some(LocalBuildInfo {
         build_id: build_id.to_string(),
         language,
+        include_dlcs: None,
         installed_dlcs: None,
     }))
 }
@@ -598,6 +607,7 @@ mod tests {
                 version_name: "Patch9".into(),
                 os: GameOs::Windows,
                 language: "en-US".into(),
+                include_dlcs: true,
                 installed_dlcs: vec!["1157299235".into()],
                 files: vec!["bin/bg3_dx11.exe".into()],
             },

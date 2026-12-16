@@ -6,7 +6,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -231,6 +231,13 @@ impl Default for DownloadOptions {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct UpdateOptions {
+    pub lang: Option<String>,
+    pub include_dlcs: Option<bool>,
+    pub concurrency: ConcurrencyMode,
+}
+
 #[derive(Debug, Clone)]
 pub struct PlannedFile {
     pub rel_path: PathBuf,
@@ -355,7 +362,9 @@ pub struct SecureLinkCache {
     content_base_url: String,
     access_token: Arc<Mutex<String>>,
     refresher: Option<TokenRefresher>,
-    cache: Arc<Mutex<HashMap<String, SecureLinkEntry>>>,
+    cache: Arc<Mutex<HashMap<String, (u64, SecureLinkEntry)>>>,
+    refresh_lock: Arc<Mutex<()>>,
+    next_gen: Arc<AtomicU64>,
 }
 
 impl SecureLinkCache {
@@ -366,6 +375,8 @@ impl SecureLinkCache {
             access_token: Arc::new(Mutex::new(access_token)),
             refresher: None,
             cache: Arc::new(Mutex::new(HashMap::new())),
+            refresh_lock: Arc::new(Mutex::new(())),
+            next_gen: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -387,6 +398,8 @@ impl SecureLinkCache {
                 auth_path,
             }),
             cache: Arc::new(Mutex::new(HashMap::new())),
+            refresh_lock: Arc::new(Mutex::new(())),
+            next_gen: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -395,23 +408,51 @@ impl SecureLinkCache {
         product_id: &str,
         compressed_md5: &str,
     ) -> Result<String, NebulaError> {
+        let (_, url) = self.chunk_url_with_gen(product_id, compressed_md5).await?;
+        Ok(url)
+    }
+
+    pub async fn chunk_url_with_gen(
+        &self,
+        product_id: &str,
+        compressed_md5: &str,
+    ) -> Result<(u64, String), NebulaError> {
         {
             let guard = self.cache.lock().await;
-            if let Some(entry) = guard.get(product_id) {
-                return entry.format_chunk_url(compressed_md5);
+            if let Some((gen, entry)) = guard.get(product_id) {
+                return Ok((*gen, entry.format_chunk_url(compressed_md5)?));
+            }
+        }
+
+        // Serialize concurrent refreshes so a thundering herd of workers only fetches once
+        let _refresh_guard = self.refresh_lock.lock().await;
+        {
+            let guard = self.cache.lock().await;
+            if let Some((gen, entry)) = guard.get(product_id) {
+                return Ok((*gen, entry.format_chunk_url(compressed_md5)?));
             }
         }
 
         let entry = self.fetch_entry(product_id).await?;
+        let gen = self.next_gen.fetch_add(1, Ordering::SeqCst);
         let url = entry.format_chunk_url(compressed_md5)?;
         let mut guard = self.cache.lock().await;
-        guard.insert(product_id.to_string(), entry);
-        Ok(url)
+        guard.insert(product_id.to_string(), (gen, entry));
+        Ok((gen, url))
     }
 
     pub async fn invalidate(&self, product_id: &str) {
         let mut guard = self.cache.lock().await;
         guard.remove(product_id);
+    }
+
+    pub async fn invalidate_if_generation(&self, product_id: &str, stale_gen: u64) {
+        let mut guard = self.cache.lock().await;
+        if let Some((current_gen, _)) = guard.get(product_id) {
+            if *current_gen == stale_gen {
+                guard.remove(product_id);
+            }
+        }
     }
 
     async fn current_bearer(&self, force_refresh: bool) -> Result<String, NebulaError> {
@@ -531,10 +572,22 @@ pub fn plan_delta(
     install_dir: &Path,
     depots: &[(String, DepotManifestEnvelope)],
 ) -> Result<DeltaPlan, NebulaError> {
+    let never_cancel = AtomicBool::new(false);
+    plan_delta_cancellable(install_dir, depots, &never_cancel)
+}
+
+pub fn plan_delta_cancellable(
+    install_dir: &Path,
+    depots: &[(String, DepotManifestEnvelope)],
+    cancel_flag: &AtomicBool,
+) -> Result<DeltaPlan, NebulaError> {
     let mut directories = BTreeSet::new();
     let mut file_specs: BTreeMap<PathBuf, FileSpec> = BTreeMap::new();
 
     for (product_id, depot_env) in depots {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(NebulaError::Cancelled);
+        }
         for item in &depot_env.depot.items {
             match item {
                 DepotItem::DepotDirectory { path } => {
@@ -575,6 +628,9 @@ pub fn plan_delta(
     let mut tracked_relative_paths = Vec::with_capacity(file_specs.len());
 
     for (rel_path, spec) in file_specs {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(NebulaError::Cancelled);
+        }
         tracked_relative_paths.push(rel_path.to_string_lossy().into_owned());
         let abs_path = install_dir.join(&rel_path);
 
@@ -640,6 +696,9 @@ pub fn plan_delta(
 
         let mut offset = 0u64;
         for chunk in spec.chunks {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err(NebulaError::Cancelled);
+            }
             let chunk_end = offset.saturating_add(chunk.size);
             let reused = if let Some(ref mut f) = existing_file {
                 if chunk_end <= existing_len {
@@ -681,7 +740,8 @@ pub fn plan_delta(
 }
 
 pub fn check_available_space(target_dir: &Path, required_bytes: u64) -> Result<(), NebulaError> {
-    let mut probe = target_dir;
+    let abs_target = std::path::absolute(target_dir)?;
+    let mut probe = abs_target.as_path();
     while !probe.exists() {
         match probe.parent() {
             Some(p) if !p.as_os_str().is_empty() => probe = p,
@@ -722,8 +782,8 @@ async fn download_and_decompress_chunk(
 
     loop {
         attempt += 1;
-        let url = secure_links
-            .chunk_url(product_id, &chunk.compressed_md5)
+        let (gen, url) = secure_links
+            .chunk_url_with_gen(product_id, &chunk.compressed_md5)
             .await?;
         let resp_res = http.get(&url).send().await;
 
@@ -749,7 +809,7 @@ async fn download_and_decompress_chunk(
                 status = status.as_u16(),
                 "CDN secure_link expired; refreshing"
             );
-            secure_links.invalidate(product_id).await;
+            secure_links.invalidate_if_generation(product_id, gen).await;
             refreshed_after_auth_err = true;
             attempt = attempt.saturating_sub(1);
             continue;
@@ -1165,19 +1225,34 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
         }
     }
 
-    // Truncate regular files to exact target size and apply executable permissions
-    for file in &plan.files {
-        if file.is_sfc {
-            continue;
-        }
-        let abs = install_dir.join(&file.rel_path);
-        if abs.exists() {
-            let f = OpenOptions::new().write(true).open(&abs)?;
-            f.set_len(file.expected_size)?;
-            if file.flags.iter().any(|fl| fl == "executable") {
-                fs::set_permissions(&abs, fs::Permissions::from_mode(0o755))?;
+    // Truncate modified regular files to exact target size and ensure executable permissions
+    // without touching intact read-only (0444) files or blocking Tokio async worker threads.
+    {
+        let install_dir_owned = install_dir.to_path_buf();
+        let files_owned = plan.files.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
+            for file in &files_owned {
+                if file.is_sfc {
+                    continue;
+                }
+                let abs = install_dir_owned.join(&file.rel_path);
+                let Ok(meta) = fs::metadata(&abs) else {
+                    continue;
+                };
+                if meta.len() != file.expected_size {
+                    let f = OpenOptions::new().write(true).open(&abs)?;
+                    f.set_len(file.expected_size)?;
+                }
+                if file.flags.iter().any(|fl| fl == "executable")
+                    && (meta.permissions().mode() & 0o111) != 0o111
+                {
+                    fs::set_permissions(&abs, fs::Permissions::from_mode(0o755))?;
+                }
             }
-        }
+            Ok(())
+        })
+        .await
+        .map_err(|e| NebulaError::Download(format!("post-download finalize task failed: {e}")))??;
     }
 
     // Extract needed smallFilesContainer files without holding all FDs open (avoids EMFILE)
@@ -1197,16 +1272,26 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
 
         let mut needed = plan.sfc_files_needed.clone();
         needed.sort_by_key(|sf| sf.sfc_ref.offset);
-        for sf in &needed {
-            let abs = install_dir.join(&sf.rel_path);
-            if let Some(parent) = abs.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            if sf.sfc_ref.size == 0 {
-                File::create(&abs)?;
-            }
+        let needed = Arc::new(needed);
+        {
+            let install_dir_owned = install_dir.to_path_buf();
+            let needed_prep = needed.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
+                for sf in needed_prep.iter() {
+                    let abs = install_dir_owned.join(&sf.rel_path);
+                    if let Some(parent) = abs.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    if sf.sfc_ref.size == 0 {
+                        File::create(&abs)?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| NebulaError::Download(format!("SFC directory prep failed: {e}")))??;
         }
-        let mut created = vec![false; needed.len()];
+        let created = Arc::new(std::sync::Mutex::new(vec![false; needed.len()]));
 
         let mut stream_offset = 0u64;
         for chunk in &container.chunks {
@@ -1226,31 +1311,40 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
             let chunk_start = stream_offset;
             let chunk_end = stream_offset.saturating_add(raw.len() as u64);
 
-            for (idx, sf) in needed.iter().enumerate() {
-                let file_start = sf.sfc_ref.offset;
-                let file_end = file_start.saturating_add(sf.sfc_ref.size);
-                if file_start >= chunk_end {
-                    break;
+            let install_dir_owned = install_dir.to_path_buf();
+            let needed_chunk = needed.clone();
+            let created_chunk = created.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
+                let mut created_guard = created_chunk.lock().unwrap();
+                for (idx, sf) in needed_chunk.iter().enumerate() {
+                    let file_start = sf.sfc_ref.offset;
+                    let file_end = file_start.saturating_add(sf.sfc_ref.size);
+                    if file_start >= chunk_end {
+                        break;
+                    }
+                    let overlap_start = chunk_start.max(file_start);
+                    let overlap_end = chunk_end.min(file_end);
+                    if overlap_start < overlap_end {
+                        let src_start = (overlap_start - chunk_start) as usize;
+                        let src_end = (overlap_end - chunk_start) as usize;
+                        let abs = install_dir_owned.join(&sf.rel_path);
+                        let file = if !created_guard[idx] {
+                            created_guard[idx] = true;
+                            OpenOptions::new()
+                                .write(true)
+                                .create(true)
+                                .truncate(true)
+                                .open(&abs)?
+                        } else {
+                            OpenOptions::new().write(true).open(&abs)?
+                        };
+                        file.write_all_at(&raw[src_start..src_end], overlap_start - file_start)?;
+                    }
                 }
-                let overlap_start = chunk_start.max(file_start);
-                let overlap_end = chunk_end.min(file_end);
-                if overlap_start < overlap_end {
-                    let src_start = (overlap_start - chunk_start) as usize;
-                    let src_end = (overlap_end - chunk_start) as usize;
-                    let abs = install_dir.join(&sf.rel_path);
-                    let file = if !created[idx] {
-                        created[idx] = true;
-                        OpenOptions::new()
-                            .write(true)
-                            .create(true)
-                            .truncate(true)
-                            .open(&abs)?
-                    } else {
-                        OpenOptions::new().write(true).open(&abs)?
-                    };
-                    file.write_all_at(&raw[src_start..src_end], overlap_start - file_start)?;
-                }
-            }
+                Ok(())
+            })
+            .await
+            .map_err(|e| NebulaError::Download(format!("SFC write task failed: {e}")))??;
 
             stream_offset = chunk_end;
             let dl = downloaded_bytes.fetch_add(chunk.compressed_size, Ordering::Relaxed)
@@ -1259,22 +1353,29 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
             emit(DownloadPhase::ExtractingSmallFiles, dl, done, 1);
         }
 
-        for sf in &needed {
-            let abs = install_dir.join(&sf.rel_path);
-            if let Some(ref expected) = sf.expected_md5 {
-                let actual = streaming_file_md5(&abs)?;
-                if !actual.eq_ignore_ascii_case(expected) {
-                    return Err(NebulaError::ChecksumMismatch {
-                        path: sf.rel_path.clone(),
-                        expected: expected.clone(),
-                        actual,
-                    });
+        let install_dir_owned = install_dir.to_path_buf();
+        let needed_verify = needed.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
+            for sf in needed_verify.iter() {
+                let abs = install_dir_owned.join(&sf.rel_path);
+                if let Some(ref expected) = sf.expected_md5 {
+                    let actual = streaming_file_md5(&abs)?;
+                    if !actual.eq_ignore_ascii_case(expected) {
+                        return Err(NebulaError::ChecksumMismatch {
+                            path: sf.rel_path.clone(),
+                            expected: expected.clone(),
+                            actual,
+                        });
+                    }
+                }
+                if sf.flags.iter().any(|fl| fl == "executable") {
+                    fs::set_permissions(&abs, fs::Permissions::from_mode(0o755))?;
                 }
             }
-            if sf.flags.iter().any(|fl| fl == "executable") {
-                fs::set_permissions(&abs, fs::Permissions::from_mode(0o755))?;
-            }
-        }
+            Ok(())
+        })
+        .await
+        .map_err(|e| NebulaError::Download(format!("SFC verify task failed: {e}")))??;
     }
 
     let final_progress = DownloadProgress {
@@ -1287,9 +1388,6 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
         files_total: plan.files.len(),
         active_concurrency: active_concurrency.load(Ordering::Relaxed),
     };
-    if let Some(ref tx) = progress_tx {
-        let _ = tx.send(final_progress.clone());
-    }
     Ok(final_progress)
 }
 
@@ -1389,6 +1487,31 @@ fn make_secure_link_cache(
     }
 }
 
+async fn plan_delta_async<F: Future<Output = ()> + Unpin>(
+    install_dir: &Path,
+    depots: Vec<(String, DepotManifestEnvelope)>,
+    cancel: &mut F,
+) -> Result<DeltaPlan, NebulaError> {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let flag_clone = cancel_flag.clone();
+    let dir_owned = install_dir.to_path_buf();
+    let mut handle = tokio::task::spawn_blocking(move || {
+        plan_delta_cancellable(&dir_owned, &depots, &flag_clone)
+    });
+
+    tokio::select! {
+        biased;
+        _ = cancel => {
+            cancel_flag.store(true, Ordering::Relaxed);
+            let _ = handle.await;
+            Err(NebulaError::Cancelled)
+        }
+        res = &mut handle => {
+            res.map_err(|e| NebulaError::Download(format!("delta planning task failed: {e}")))?
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn install_game<F: Future<Output = ()>>(
     config: &mut AppConfig,
@@ -1403,6 +1526,7 @@ pub async fn install_game<F: Future<Output = ()>>(
     progress_tx: Option<watch::Sender<DownloadProgress>>,
     cancel: F,
 ) -> Result<InstallSummary, NebulaError> {
+    tokio::pin!(cancel);
     let owned = cache
         .resolve_game(id_or_slug)
         .ok_or_else(|| NebulaError::GameNotFound(id_or_slug.to_string()))?;
@@ -1434,19 +1558,22 @@ pub async fn install_game<F: Future<Output = ()>>(
         GameOs::Windows => {
             let folder_name = sanitize_depot_path(&build_manifest.install_directory)
                 .unwrap_or_else(|_| PathBuf::from(&owned.slug));
-            fs::create_dir_all(&container)?;
             (
                 container.join("drive_c").join("Games").join(folder_name),
-                container,
+                container.clone(),
             )
         }
-        GameOs::Linux => (container, PathBuf::new()),
+        GameOs::Linux => (container.clone(), PathBuf::new()),
     };
 
     emit_phase(&progress_tx, DownloadPhase::PlanningDelta);
-    let plan = plan_delta(&install_dir, &depots)?;
+    let plan = plan_delta_async(&install_dir, depots, &mut cancel).await?;
     let space_needed = plan.total_installed_bytes.saturating_sub(plan.bytes_reused);
     check_available_space(&install_dir, space_needed)?;
+
+    if options.os == GameOs::Windows {
+        fs::create_dir_all(&container)?;
+    }
 
     let secure_links = make_secure_link_cache(library_client, tokens, auth_refresher);
     let sfc_arg = build_manifest
@@ -1473,6 +1600,7 @@ pub async fn install_game<F: Future<Output = ()>>(
         version_name: latest.version_name.clone(),
         os: options.os,
         language: options.lang.clone(),
+        include_dlcs: options.include_dlcs,
         installed_dlcs,
         files: plan.tracked_relative_paths.clone(),
     };
@@ -1540,21 +1668,38 @@ pub async fn update_game<F: Future<Output = ()>>(
     owned_ids: &HashSet<u64>,
     tokens: &AuthTokens,
     auth_refresher: Option<(&AuthClient, Option<&Path>)>,
-    options: DownloadOptions,
+    options: UpdateOptions,
     progress_tx: Option<watch::Sender<DownloadProgress>>,
     cancel: F,
 ) -> Result<InstallSummary, NebulaError> {
+    tokio::pin!(cancel);
     let game = config.get_game(slug)?;
     let gog_id = game.gog_id.as_deref().ok_or_else(|| {
         NebulaError::Config(format!("game `{slug}` has no `gog_id` configured"))
     })?;
     let install_dir = game.resolve_install_dir().ok_or_else(|| {
-        NebulaError::Config(format!(
-            "cannot determine install directory for game `{slug}`"
-        ))
+        NebulaError::InvalidPath {
+            field: "install_dir",
+            path: game.exe.clone(),
+        }
     })?;
+    if !install_dir.is_dir() {
+        return Err(NebulaError::InvalidPath {
+            field: "install_dir",
+            path: install_dir,
+        });
+    }
 
     let prior_record = load_install_record(&install_dir)?;
+    let local_info = read_local_build_info(&install_dir, gog_id)?;
+    let effective_lang = options
+        .lang
+        .or_else(|| local_info.as_ref().and_then(|l| l.language.clone()))
+        .unwrap_or_else(|| "en-US".to_string());
+    let effective_include_dlcs = options
+        .include_dlcs
+        .or_else(|| local_info.as_ref().and_then(|l| l.include_dlcs))
+        .unwrap_or(true);
 
     emit_phase(&progress_tx, DownloadPhase::FetchingManifest);
     let builds = library_client.fetch_builds(gog_id, game.os).await?;
@@ -1570,13 +1715,13 @@ pub async fn update_game<F: Future<Output = ()>>(
         library_client,
         &build_manifest,
         owned_ids,
-        &options.lang,
-        options.include_dlcs,
+        &effective_lang,
+        effective_include_dlcs,
     )
     .await?;
 
     emit_phase(&progress_tx, DownloadPhase::PlanningDelta);
-    let mut plan = plan_delta(&install_dir, &depots)?;
+    let mut plan = plan_delta_async(&install_dir, depots, &mut cancel).await?;
     preserve_existing_goggame_info(&install_dir, gog_id, &mut plan);
     let space_needed = plan.total_installed_bytes.saturating_sub(plan.bytes_reused);
     check_available_space(&install_dir, space_needed)?;
@@ -1624,7 +1769,8 @@ pub async fn update_game<F: Future<Output = ()>>(
         build_id: latest.build_id.clone(),
         version_name: latest.version_name.clone(),
         os: game.os,
-        language: options.lang.clone(),
+        language: effective_lang,
+        include_dlcs: effective_include_dlcs,
         installed_dlcs,
         files: plan.tracked_relative_paths.clone(),
     };
@@ -1657,15 +1803,23 @@ pub async fn verify_game<F: Future<Output = ()>>(
     progress_tx: Option<watch::Sender<DownloadProgress>>,
     cancel: F,
 ) -> Result<InstallSummary, NebulaError> {
+    tokio::pin!(cancel);
     let game = config.get_game(slug)?;
     let gog_id = game.gog_id.as_deref().ok_or_else(|| {
         NebulaError::Config(format!("game `{slug}` has no `gog_id` configured"))
     })?;
     let install_dir = game.resolve_install_dir().ok_or_else(|| {
-        NebulaError::Config(format!(
-            "cannot determine install directory for game `{slug}`"
-        ))
+        NebulaError::InvalidPath {
+            field: "install_dir",
+            path: game.exe.clone(),
+        }
     })?;
+    if !install_dir.is_dir() {
+        return Err(NebulaError::InvalidPath {
+            field: "install_dir",
+            path: install_dir,
+        });
+    }
 
     let local = read_local_build_info(&install_dir, gog_id)?.ok_or_else(|| {
         NebulaError::BuildNotFound(format!(
@@ -1689,8 +1843,16 @@ pub async fn verify_game<F: Future<Output = ()>>(
         .fetch_build_manifest(&target_build.link)
         .await?;
     let lang = local.language.unwrap_or_else(|| "en-US".to_string());
-    let (verify_ids, include_dlcs) = match local.installed_dlcs {
-        Some(dlcs) => {
+    let include_dlcs = local.include_dlcs.unwrap_or(true);
+    let verify_ids = match (include_dlcs, local.installed_dlcs) {
+        (false, _) => {
+            let mut set = HashSet::new();
+            if let Ok(base_id) = gog_id.parse::<u64>() {
+                set.insert(base_id);
+            }
+            set
+        }
+        (true, Some(dlcs)) => {
             let mut set = HashSet::new();
             if let Ok(base_id) = gog_id.parse::<u64>() {
                 set.insert(base_id);
@@ -1700,9 +1862,9 @@ pub async fn verify_game<F: Future<Output = ()>>(
                     set.insert(id);
                 }
             }
-            (set, !dlcs.is_empty())
+            set
         }
-        None => (owned_ids.clone(), true),
+        (true, None) => owned_ids.clone(),
     };
 
     let (depots, _) = fetch_selected_depots(
@@ -1715,7 +1877,7 @@ pub async fn verify_game<F: Future<Output = ()>>(
     .await?;
 
     emit_phase(&progress_tx, DownloadPhase::PlanningDelta);
-    let mut plan = plan_delta(&install_dir, &depots)?;
+    let mut plan = plan_delta_async(&install_dir, depots, &mut cancel).await?;
     preserve_existing_goggame_info(&install_dir, gog_id, &mut plan);
     let space_needed = plan.total_installed_bytes.saturating_sub(plan.bytes_reused);
     check_available_space(&install_dir, space_needed)?;
@@ -2690,6 +2852,7 @@ mod tests {
                 version_name: "Patch8".into(),
                 os: GameOs::Windows,
                 language: "en-US".into(),
+                include_dlcs: true,
                 installed_dlcs: vec![],
                 files: vec!["bin/bg3_dx11.exe".into(), "old_obsolete.dat".into()],
             },
@@ -2727,7 +2890,7 @@ mod tests {
             &owned,
             &mock_tokens(),
             None,
-            DownloadOptions::default(),
+            UpdateOptions::default(),
             None,
             std::future::pending(),
         )
@@ -2855,6 +3018,7 @@ mod tests {
                 version_name: "1.0".into(),
                 os: GameOs::Windows,
                 language: "en-US".into(),
+                include_dlcs: true,
                 installed_dlcs: vec![],
                 files: vec!["game.bin".into()],
             },
@@ -2908,6 +3072,7 @@ mod tests {
                 version_name: "0.1".into(),
                 os: GameOs::Windows,
                 language: "en-US".into(),
+                include_dlcs: true,
                 installed_dlcs: vec![],
                 files: vec!["game.bin".into()],
             },
@@ -3235,6 +3400,266 @@ mod tests {
         .unwrap();
         assert_eq!(prog.chunks_completed, 8);
         assert_eq!(fs::read(dir.join("adaptive.bin")).unwrap(), expected);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_secure_link_cache_deduplicates_concurrent_403_refreshes() {
+        let (base, sl_calls, _) = spawn_mock_cdn(HashMap::new(), true).await;
+        let http = reqwest::Client::new();
+        let sl = Arc::new(SecureLinkCache::new(http, base, "tok".into()));
+
+        // Initial fetch (call 1) -> gen 1 with expired_tok
+        let (gen1, url1) = sl.chunk_url_with_gen("100", "abcdef012345").await.unwrap();
+        assert!(url1.contains("expired_tok"));
+        assert_eq!(sl_calls.load(Ordering::SeqCst), 1);
+
+        // 6 workers simultaneously hit 403 on gen1 and invalidate + re-fetch
+        let mut set = JoinSet::new();
+        for _ in 0..6 {
+            let sl = sl.clone();
+            set.spawn(async move {
+                sl.invalidate_if_generation("100", gen1).await;
+                sl.chunk_url_with_gen("100", "abcdef012345").await.unwrap()
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            let (gen2, url2) = res.unwrap();
+            assert!(gen2 > gen1);
+            assert!(url2.contains("fresh_tok"));
+        }
+        // Only ONE refresh should have occurred across all 6 concurrent workers
+        assert_eq!(sl_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_delta_execute_succeeds_with_readonly_0444_intact_file() {
+        let raw = b"intact-readonly-file-bytes";
+        let (chunk, _) = make_chunk(raw);
+        let dir = unique_test_dir("ro_0444");
+        let file_path = dir.join("readonly.dat");
+        fs::write(&file_path, raw).unwrap();
+        fs::set_permissions(&file_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let depot = DepotManifestEnvelope {
+            version: 2,
+            depot: DepotBody {
+                items: vec![DepotItem::DepotFile {
+                    path: "readonly.dat".into(),
+                    chunks: vec![chunk],
+                    flags: vec![],
+                    md5: Some(md5_hex(raw)),
+                    sha256: None,
+                    sfc_ref: None,
+                }],
+            },
+        };
+        let plan = plan_delta(&dir, &[("100".into(), depot)]).unwrap();
+        assert!(plan.chunks_to_download.is_empty());
+
+        let http = reqwest::Client::new();
+        let sl = SecureLinkCache::new(http.clone(), "http://127.0.0.1:1".into(), "tok".into());
+        let res = execute_delta_plan(
+            &dir,
+            &plan,
+            None,
+            &sl,
+            &http,
+            ConcurrencyMode::Fixed(2),
+            None,
+            std::future::pending(),
+        )
+        .await;
+        // Restore writable bit before cleanup
+        let _ = fs::set_permissions(&file_path, fs::Permissions::from_mode(0o644));
+        let _ = fs::remove_dir_all(&dir);
+        res.expect("intact 0444 file should not fail with EACCES");
+    }
+
+    #[test]
+    fn test_plan_delta_cancellable_stops_when_flag_set() {
+        let raw = b"cancel-me";
+        let (chunk, _) = make_chunk(raw);
+        let dir = unique_test_dir("plan_cancel");
+        let depot = DepotManifestEnvelope {
+            version: 2,
+            depot: DepotBody {
+                items: vec![DepotItem::DepotFile {
+                    path: "a.bin".into(),
+                    chunks: vec![chunk],
+                    flags: vec![],
+                    md5: Some(md5_hex(raw)),
+                    sha256: None,
+                    sfc_ref: None,
+                }],
+            },
+        };
+        let flag = std::sync::atomic::AtomicBool::new(true);
+        let err = plan_delta_cancellable(&dir, &[("100".into(), depot)], &flag).unwrap_err();
+        assert!(matches!(err, NebulaError::Cancelled));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_update_preserves_prior_language_and_no_dlcs_and_rejects_missing_dir() {
+        let fr_raw = b"french-pack-v2";
+        let en_raw = b"english-pack-v2";
+        let dlc_raw = b"dlc-pack-v2";
+        let (c_fr, c_fr_comp) = make_chunk(fr_raw);
+        let (c_en, c_en_comp) = make_chunk(en_raw);
+        let (c_dlc, c_dlc_comp) = make_chunk(dlc_raw);
+
+        let d_fr = "f1110000000000000000000000000001";
+        let d_en = "e2220000000000000000000000000002";
+        let d_dlc = "d3330000000000000000000000000003";
+
+        let depot_fr = serde_json::json!({"version":2,"depot":{"items":[{"type":"DepotFile","path":"fr.dat","flags":[],"md5":md5_hex(fr_raw),"chunks":[c_fr]}]}});
+        let depot_en = serde_json::json!({"version":2,"depot":{"items":[{"type":"DepotFile","path":"en.dat","flags":[],"md5":md5_hex(en_raw),"chunks":[c_en]}]}});
+        let depot_dlc = serde_json::json!({"version":2,"depot":{"items":[{"type":"DepotFile","path":"dlc.dat","flags":[],"md5":md5_hex(dlc_raw),"chunks":[c_dlc]}]}});
+        let manifest = serde_json::json!({
+            "version": 2,
+            "baseProductId": "8001",
+            "buildId": "200",
+            "installDirectory": "LangGame",
+            "products": [
+                {"name": "LangGame", "productId": "8001"},
+                {"name": "DLC1", "productId": "8002"}
+            ],
+            "depots": [
+                {"manifest": d_fr, "size": fr_raw.len(), "compressedSize": c_fr_comp.len(), "productId": "8001", "languages": ["fr-FR"], "osBitness": ["64"]},
+                {"manifest": d_en, "size": en_raw.len(), "compressedSize": c_en_comp.len(), "productId": "8001", "languages": ["en-US"], "osBitness": ["64"]},
+                {"manifest": d_dlc, "size": dlc_raw.len(), "compressedSize": c_dlc_comp.len(), "productId": "8002", "languages": ["*"], "osBitness": ["64"]}
+            ]
+        });
+
+        let mut routes = HashMap::new();
+        routes.insert("/meta/b200".into(), zlib_compress(manifest.to_string().as_bytes()));
+        routes.insert(format!("/content-system/v2/meta/f1/11/{d_fr}"), zlib_compress(depot_fr.to_string().as_bytes()));
+        routes.insert(format!("/content-system/v2/meta/e2/22/{d_en}"), zlib_compress(depot_en.to_string().as_bytes()));
+        routes.insert(format!("/content-system/v2/meta/d3/33/{d_dlc}"), zlib_compress(depot_dlc.to_string().as_bytes()));
+        routes.insert(format!("/store/8001/{}/{}/{}", &c_fr.compressed_md5[0..2], &c_fr.compressed_md5[2..4], c_fr.compressed_md5), c_fr_comp);
+        routes.insert(format!("/store/8001/{}/{}/{}", &c_en.compressed_md5[0..2], &c_en.compressed_md5[2..4], c_en.compressed_md5), c_en_comp);
+        routes.insert(format!("/store/8001/{}/{}/{}", &c_dlc.compressed_md5[0..2], &c_dlc.compressed_md5[2..4], c_dlc.compressed_md5), c_dlc_comp);
+
+        let content_srv = spawn_full_mock_gog_server(routes.clone(), "8001").await;
+        routes.insert(
+            "/products/8001/os/windows/builds?generation=2".into(),
+            serde_json::json!({"items":[{"build_id":"200","product_id":"8001","os":"windows","branch":null,"version_name":"2.0","public":true,"date_published":"2026-12-16","generation":2,"link":format!("{content_srv}/meta/b200")}]}).to_string().into_bytes(),
+        );
+        let server_base = spawn_full_mock_gog_server(routes, "8001").await;
+
+        let dir = unique_test_dir("lang_preserve");
+        fs::write(dir.join("fr.dat"), b"old-french").unwrap();
+        save_install_record_atomic(
+            &dir,
+            &InstallRecord {
+                product_id: "8001".into(),
+                build_id: "100".into(),
+                version_name: "1.0".into(),
+                os: GameOs::Windows,
+                language: "fr-FR".into(),
+                include_dlcs: false,
+                installed_dlcs: vec![],
+                files: vec!["fr.dat".into()],
+            },
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig::default_for_host();
+        cfg.add_game(
+            "lang".into(),
+            GameConfig {
+                name: "LangGame".into(),
+                gog_id: Some("8001".into()),
+                os: GameOs::Windows,
+                exe: dir.join("fr.dat"),
+                prefix: dir.clone(),
+                install_dir: Some(dir.clone()),
+                working_dir: None,
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+        );
+        cfg.add_game(
+            "missing_install".into(),
+            GameConfig {
+                name: "Missing".into(),
+                gog_id: Some("8001".into()),
+                os: GameOs::Windows,
+                exe: dir.join("does_not_exist/bin/game.exe"),
+                prefix: dir.join("does_not_exist"),
+                install_dir: Some(dir.join("does_not_exist")),
+                working_dir: None,
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+        );
+
+        let lib_client =
+            LibraryClient::with_base_urls(server_base.clone(), server_base.clone(), server_base)
+                .unwrap();
+        let mut owned = HashSet::new();
+        owned.insert(8001);
+        owned.insert(8002);
+
+        // Missing install_dir is rejected cleanly
+        let err = update_game(
+            &cfg,
+            "missing_install",
+            &lib_client,
+            &owned,
+            &mock_tokens(),
+            None,
+            UpdateOptions::default(),
+            None,
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, NebulaError::InvalidPath { field: "install_dir", .. }));
+
+        // Track progress phases to verify Completed is NEVER emitted before Finalizing
+        let (tx, mut rx) = watch::channel(DownloadProgress::default());
+        let phase_log = Arc::new(Mutex::new(Vec::new()));
+        let phase_log_clone = phase_log.clone();
+        let watcher = tokio::spawn(async move {
+            while rx.changed().await.is_ok() {
+                let p = rx.borrow().phase;
+                phase_log_clone.lock().unwrap().push(p);
+            }
+        });
+
+        update_game(
+            &cfg,
+            "lang",
+            &lib_client,
+            &owned,
+            &mock_tokens(),
+            None,
+            UpdateOptions::default(),
+            Some(tx),
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+        let _ = watcher.await;
+
+        assert_eq!(fs::read(dir.join("fr.dat")).unwrap(), fr_raw);
+        assert!(!dir.join("en.dat").exists(), "should NOT switch to en-US");
+        assert!(!dir.join("dlc.dat").exists(), "should NOT install DLCs when prior include_dlcs=false");
+        let rec = load_install_record(&dir).unwrap().unwrap();
+        assert_eq!(rec.language, "fr-FR");
+        assert!(!rec.include_dlcs);
+
+        // Verify no Finalizing emitted after Completed
+        let phases = phase_log.lock().unwrap().clone();
+        if let Some(first_done) = phases.iter().position(|p| *p == DownloadPhase::Completed) {
+            assert!(
+                !phases[first_done + 1..].contains(&DownloadPhase::Finalizing),
+                "saw Finalizing after Completed: {phases:?}"
+            );
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

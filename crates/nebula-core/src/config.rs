@@ -81,7 +81,10 @@ impl GameConfig {
             }
             cursor = dir.parent();
         }
-        self.exe.parent().map(Path::to_path_buf)
+        self.exe
+            .parent()
+            .filter(|p| p.is_dir())
+            .map(Path::to_path_buf)
     }
 }
 
@@ -465,6 +468,25 @@ prefix = "{}"
             cfg.resolve_install_container("witcher3", None),
             cfg.runner.install_root.join("witcher3")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_install_dir_returns_none_for_nonexistent_placeholder_exe() {
+        let dir = unique_test_dir("placeholder");
+        let missing_exe = dir.join("nonexistent_game/bin/bg3_dx11.exe");
+        let game = GameConfig {
+            name: "Placeholder".into(),
+            gog_id: Some("1456460669".into()),
+            os: GameOs::Windows,
+            exe: missing_exe,
+            prefix: dir.join("nonexistent_game"),
+            install_dir: None,
+            working_dir: None,
+            args: vec![],
+            env: BTreeMap::new(),
+        };
+        assert_eq!(game.resolve_install_dir(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
