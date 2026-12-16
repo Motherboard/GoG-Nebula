@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod comm;
 pub mod config;
+pub mod downloader;
 pub mod error;
 pub mod launcher;
 pub mod library;
