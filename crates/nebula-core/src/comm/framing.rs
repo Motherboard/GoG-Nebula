@@ -134,7 +134,10 @@ mod tests {
         assert_eq!(buf.len(), 2 + hdr_len + 4);
 
         let mut cursor = std::io::Cursor::new(buf);
-        let decoded = read_frame(&mut cursor).await.unwrap().expect("expected frame");
+        let decoded = read_frame(&mut cursor)
+            .await
+            .unwrap()
+            .expect("expected frame");
         assert_eq!(decoded.header.rseq, Some(42));
         assert_eq!(decoded.header.code, Some(pb::ResponseStatus::Ok as i32));
         assert_eq!(decoded.payload, b"ping");

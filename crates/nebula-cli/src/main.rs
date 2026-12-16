@@ -415,7 +415,10 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                     working_dir: resolved_working_dir,
                     // Keep previously configured args unless new ones were passed
                     args: if args.is_empty() {
-                        existing.as_ref().map(|g| g.args.clone()).unwrap_or_default()
+                        existing
+                            .as_ref()
+                            .map(|g| g.args.clone())
+                            .unwrap_or_default()
                     } else {
                         args
                     },
@@ -445,15 +448,8 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                 offline,
                 ..LaunchOptions::default()
             };
-            let code = launch_game(
-                &cfg,
-                &game,
-                &client,
-                &auth_path,
-                options,
-                shutdown_signal(),
-            )
-            .await?;
+            let code =
+                launch_game(&cfg, &game, &client, &auth_path, options, shutdown_signal()).await?;
             Ok(code)
         }
         Commands::Daemon { port } => {
@@ -502,7 +498,10 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                 }
                 let os_label = os_tags.join("/");
                 let marker = if is_inst { " [installed]" } else { "" };
-                println!("{}\t{}\t{}\t[{}]{}", g.id, g.slug, g.title, os_label, marker);
+                println!(
+                    "{}\t{}\t{}\t[{}]{}",
+                    g.id, g.slug, g.title, os_label, marker
+                );
                 shown += 1;
             }
             if shown == 0 {
@@ -604,9 +603,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             let options = DownloadOptions {
                 lang,
                 include_dlcs: !no_dlcs,
-                concurrency: concurrency
-                    .map(ConcurrencyMode::Fixed)
-                    .unwrap_or_default(),
+                concurrency: concurrency.map(ConcurrencyMode::Fixed).unwrap_or_default(),
                 os: os.into(),
             };
 
@@ -668,9 +665,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             let options = UpdateOptions {
                 lang,
                 include_dlcs,
-                concurrency: concurrency
-                    .map(ConcurrencyMode::Fixed)
-                    .unwrap_or_default(),
+                concurrency: concurrency.map(ConcurrencyMode::Fixed).unwrap_or_default(),
             };
 
             let res = update_game(
@@ -717,9 +712,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                 &owned_ids,
                 &tokens,
                 Some((&auth_client, Some(auth_path.as_path()))),
-                concurrency
-                    .map(ConcurrencyMode::Fixed)
-                    .unwrap_or_default(),
+                concurrency.map(ConcurrencyMode::Fixed).unwrap_or_default(),
                 Some(tx),
                 shutdown_signal(),
             )
@@ -765,7 +758,9 @@ async fn load_or_sync_library(
     Ok(cache)
 }
 
-fn spawn_progress_printer(mut rx: watch::Receiver<DownloadProgress>) -> tokio::task::JoinHandle<()> {
+fn spawn_progress_printer(
+    mut rx: watch::Receiver<DownloadProgress>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut printed_line = false;
         while rx.changed().await.is_ok() {

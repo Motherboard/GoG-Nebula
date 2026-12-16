@@ -505,7 +505,10 @@ impl SecureLinkCache {
                 .map_err(|e| NebulaError::Http(e.without_url()))?;
             let status = resp.status();
             if status.as_u16() == 401 && !refreshed_oauth && self.refresher.is_some() {
-                debug!(product_id, "secure_link returned 401; refreshing OAuth token");
+                debug!(
+                    product_id,
+                    "secure_link returned 401; refreshing OAuth token"
+                );
                 refreshed_oauth = true;
                 continue;
             }
@@ -857,7 +860,11 @@ async fn download_and_decompress_chunk(
                 } else {
                     Duration::from_millis(250 * attempt as u64)
                 };
-                warn!(attempt, status = status.as_u16(), "CDN transient status; retrying chunk");
+                warn!(
+                    attempt,
+                    status = status.as_u16(),
+                    "CDN transient status; retrying chunk"
+                );
                 if !wait.is_zero() {
                     tokio::time::sleep(wait).await;
                 }
@@ -1121,17 +1128,20 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
 
                     let abs_path = install_dir.join(&planned.rel_path);
                     let offset = planned.offset;
-                    let write_res = tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
-                        let file = OpenOptions::new()
-                            .write(true)
-                            .create(true)
-                            .truncate(false)
-                            .open(&abs_path)?;
-                        file.write_all_at(&raw, offset)?;
-                        Ok(())
-                    })
-                    .await
-                    .map_err(|e| NebulaError::Download(format!("chunk write task failed: {e}")))?;
+                    let write_res =
+                        tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
+                            let file = OpenOptions::new()
+                                .write(true)
+                                .create(true)
+                                .truncate(false)
+                                .open(&abs_path)?;
+                            file.write_all_at(&raw, offset)?;
+                            Ok(())
+                        })
+                        .await
+                        .map_err(|e| {
+                            NebulaError::Download(format!("chunk write task failed: {e}"))
+                        })?;
 
                     if let Err(e) = write_res {
                         let _ = stop_tx.send(true);
@@ -1743,17 +1753,20 @@ fn extract_mojosetup_archive_cancellable(
     cancel_flag: &AtomicBool,
 ) -> Result<MojoSetupExtractResult, NebulaError> {
     let file = File::open(archive_path)?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| {
-        NebulaError::Download(format!("failed to open MojoSetup ZIP archive: {e}"))
-    })?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| NebulaError::Download(format!("failed to open MojoSetup ZIP archive: {e}")))?;
 
     // Pass 1: detect x86_64 presence and sum uncompressed size for preflight space check
     let mut has_x86_64 = false;
     for i in 0..archive.len() {
-        let entry = archive.by_index(i).map_err(|e| {
-            NebulaError::Download(format!("failed reading ZIP entry {i}: {e}"))
-        })?;
-        if entry.name().trim_start_matches("./").starts_with("data/x86_64/") {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| NebulaError::Download(format!("failed reading ZIP entry {i}: {e}")))?;
+        if entry
+            .name()
+            .trim_start_matches("./")
+            .starts_with("data/x86_64/")
+        {
             has_x86_64 = true;
             break;
         }
@@ -1764,9 +1777,9 @@ fn extract_mojosetup_archive_cancellable(
         if cancel_flag.load(Ordering::Relaxed) {
             return Err(NebulaError::Cancelled);
         }
-        let entry = archive.by_index(i).map_err(|e| {
-            NebulaError::Download(format!("failed reading ZIP entry {i}: {e}"))
-        })?;
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| NebulaError::Download(format!("failed reading ZIP entry {i}: {e}")))?;
         if strip_mojosetup_prefix(entry.name(), has_x86_64).is_some() {
             total_extracted_bytes = total_extracted_bytes.saturating_add(entry.size());
         }
@@ -1784,9 +1797,9 @@ fn extract_mojosetup_archive_cancellable(
         if cancel_flag.load(Ordering::Relaxed) {
             return Err(NebulaError::Cancelled);
         }
-        let mut entry = archive.by_index(i).map_err(|e| {
-            NebulaError::Download(format!("failed reading ZIP entry {i}: {e}"))
-        })?;
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| NebulaError::Download(format!("failed reading ZIP entry {i}: {e}")))?;
         let Some(stripped) = strip_mojosetup_prefix(entry.name(), has_x86_64) else {
             continue;
         };
@@ -1814,10 +1827,7 @@ fn extract_mojosetup_archive_cancellable(
 
         if is_symlink {
             let mut target_bytes = Vec::new();
-            entry
-                .by_ref()
-                .take(4096)
-                .read_to_end(&mut target_bytes)?;
+            entry.by_ref().take(4096).read_to_end(&mut target_bytes)?;
             let target = String::from_utf8(target_bytes).map_err(|_| {
                 NebulaError::Protocol(format!("non-UTF8 symlink target for `{rel_str}`"))
             })?;
@@ -1980,9 +1990,7 @@ async fn collect_mojosetup_installers(
     let base_installer = select_linux_installer(&base_dl.installers, lang)
         .cloned()
         .ok_or_else(|| {
-            NebulaError::BuildNotFound(format!(
-                "no Linux installer found for product {product_id}"
-            ))
+            NebulaError::BuildNotFound(format!("no Linux installer found for product {product_id}"))
         })?;
 
     let mut dlc_installers = Vec::new();
@@ -2036,10 +2044,13 @@ fn remove_stale_installer_parts(install_dir: &Path, file_tag: &str, keep_name: &
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let is_same_file = name == legacy
-            || (name.starts_with(&versioned_prefix) && name.ends_with(".sh.part"));
+        let is_same_file =
+            name == legacy || (name.starts_with(&versioned_prefix) && name.ends_with(".sh.part"));
         if is_same_file && name != keep_name {
-            debug!(stale = name, "removing partial installer download of another version");
+            debug!(
+                stale = name,
+                "removing partial installer download of another version"
+            );
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -2098,7 +2109,9 @@ async fn download_and_extract_mojosetup_installer<F: Future<Output = ()> + Unpin
         };
 
         let checksum_info = match resolved.checksum.as_deref() {
-            Some(url) if !url.is_empty() => library_client.fetch_checksum_xml(url).await.ok().flatten(),
+            Some(url) if !url.is_empty() => {
+                library_client.fetch_checksum_xml(url).await.ok().flatten()
+            }
             _ => None,
         };
         let expected_size = checksum_info
@@ -2117,7 +2130,11 @@ async fn download_and_extract_mojosetup_installer<F: Future<Output = ()> + Unpin
 
         let mut existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
         if expected_size > 0 && existing_len > expected_size {
-            warn!(existing_len, expected_size, "partial installer download is larger than the installer; discarding it");
+            warn!(
+                existing_len,
+                expected_size,
+                "partial installer download is larger than the installer; discarding it"
+            );
             let _ = fs::remove_file(&part_path);
             existing_len = 0;
         }
@@ -2153,7 +2170,11 @@ async fn download_and_extract_mojosetup_installer<F: Future<Output = ()> + Unpin
                     Err(e) => {
                         if transient_retries < MAX_INSTALLER_TRANSIENT_RETRIES {
                             transient_retries += 1;
-                            warn!(transient_retries, "MojoSetup installer request failed; retrying: {}", e.without_url());
+                            warn!(
+                                transient_retries,
+                                "MojoSetup installer request failed; retrying: {}",
+                                e.without_url()
+                            );
                             installer_retry_backoff(transient_retries, cancel).await?;
                             continue;
                         }
@@ -2167,7 +2188,10 @@ async fn download_and_extract_mojosetup_installer<F: Future<Output = ()> + Unpin
                     file_reused = current_len;
                 } else if status.as_u16() == 416 && current_len > 0 && !clean_restart_used {
                     // Leftover cannot be resumed (e.g. installer size unknown): start over
-                    warn!(current_len, "installer Range request not satisfiable; restarting download");
+                    warn!(
+                        current_len,
+                        "installer Range request not satisfiable; restarting download"
+                    );
                     let _ = fs::remove_file(&part_path);
                     clean_restart_used = true;
                     file_reused = 0;
@@ -2175,7 +2199,11 @@ async fn download_and_extract_mojosetup_installer<F: Future<Output = ()> + Unpin
                 } else if status.is_server_error() || status.as_u16() == 429 {
                     if transient_retries < MAX_INSTALLER_TRANSIENT_RETRIES {
                         transient_retries += 1;
-                        warn!(transient_retries, status = status.as_u16(), "MojoSetup installer download got a transient HTTP status; retrying");
+                        warn!(
+                            transient_retries,
+                            status = status.as_u16(),
+                            "MojoSetup installer download got a transient HTTP status; retrying"
+                        );
                         installer_retry_backoff(transient_retries, cancel).await?;
                         continue;
                     }
@@ -2243,7 +2271,11 @@ async fn download_and_extract_mojosetup_installer<F: Future<Output = ()> + Unpin
                         // Keep what we have on disk and resume it with a Range request
                         if transient_retries < MAX_INSTALLER_TRANSIENT_RETRIES {
                             transient_retries += 1;
-                            warn!(transient_retries, "MojoSetup installer stream interrupted; resuming: {}", e.without_url());
+                            warn!(
+                                transient_retries,
+                                "MojoSetup installer stream interrupted; resuming: {}",
+                                e.without_url()
+                            );
                             installer_retry_backoff(transient_retries, cancel).await?;
                             continue;
                         }
@@ -2265,9 +2297,7 @@ async fn download_and_extract_mojosetup_installer<F: Future<Output = ()> + Unpin
                 if !actual_md5.eq_ignore_ascii_case(exp_md5) {
                     let _ = fs::remove_file(&part_path);
                     if resumed && !clean_restart_used {
-                        warn!(
-                            "resumed MojoSetup installer MD5 mismatch; retrying clean download"
-                        );
+                        warn!("resumed MojoSetup installer MD5 mismatch; retrying clean download");
                         clean_restart_used = true;
                         file_reused = 0;
                         continue;
@@ -2384,7 +2414,11 @@ fn existing_launch_overrides(
             let same_product = g.gog_id.as_deref() == Some(product_id);
             (
                 g.env.clone(),
-                if same_product { g.args.clone() } else { Vec::new() },
+                if same_product {
+                    g.args.clone()
+                } else {
+                    Vec::new()
+                },
             )
         }
         None => (BTreeMap::new(), Vec::new()),
@@ -2486,33 +2520,25 @@ pub async fn install_game<F: Future<Output = ()>>(
         };
         save_install_record_atomic(&install_dir, &record)?;
 
-        let rel_paths: Vec<PathBuf> = extracted
-            .tracked_files
-            .iter()
-            .map(PathBuf::from)
-            .collect();
+        let rel_paths: Vec<PathBuf> = extracted.tracked_files.iter().map(PathBuf::from).collect();
         let empty_flags: Vec<String> = Vec::new();
         let file_refs: Vec<(&PathBuf, &[String])> = rel_paths
             .iter()
             .map(|p| (p, empty_flags.as_slice()))
             .collect();
-        let (exe, working_dir) = detect_primary_executable_for_os(
-            &install_dir,
-            &product_id,
-            GameOs::Linux,
-            &file_refs,
-        )
-        .or_else(|| {
-            rel_paths
-                .first()
-                .map(|p| (install_dir.join(p), Some(install_dir.clone())))
-        })
-        .ok_or_else(|| {
-            NebulaError::Download(format!(
-                "MojoSetup installer for `{}` contained no extractable files",
-                owned.title
-            ))
-        })?;
+        let (exe, working_dir) =
+            detect_primary_executable_for_os(&install_dir, &product_id, GameOs::Linux, &file_refs)
+                .or_else(|| {
+                    rel_paths
+                        .first()
+                        .map(|p| (install_dir.join(p), Some(install_dir.clone())))
+                })
+                .ok_or_else(|| {
+                    NebulaError::Download(format!(
+                        "MojoSetup installer for `{}` contained no extractable files",
+                        owned.title
+                    ))
+                })?;
 
         let (existing_env, existing_args) =
             existing_launch_overrides(config, &owned.slug, &product_id);
@@ -2641,8 +2667,7 @@ pub async fn install_game<F: Future<Output = ()>>(
                 ))
             })?;
 
-    let (existing_env, existing_args) =
-        existing_launch_overrides(config, &owned.slug, &product_id);
+    let (existing_env, existing_args) = existing_launch_overrides(config, &owned.slug, &product_id);
     config.add_game(
         owned.slug.clone(),
         GameConfig {
@@ -2727,9 +2752,10 @@ pub async fn update_game<F: Future<Output = ()>>(
 ) -> Result<InstallSummary, NebulaError> {
     tokio::pin!(cancel);
     let game = config.get_game(slug)?;
-    let gog_id = game.gog_id.as_deref().ok_or_else(|| {
-        NebulaError::Config(format!("game `{slug}` has no `gog_id` configured"))
-    })?;
+    let gog_id = game
+        .gog_id
+        .as_deref()
+        .ok_or_else(|| NebulaError::Config(format!("game `{slug}` has no `gog_id` configured")))?;
     let install_dir = game
         .resolve_install_dir()
         .ok_or_else(|| unresolved_install_dir_error(slug, game))?;
@@ -2833,11 +2859,8 @@ pub async fn update_game<F: Future<Output = ()>>(
         emit_phase(&progress_tx, DownloadPhase::Finalizing);
         let mut files_removed = 0usize;
         if let Some(prev) = prior_record {
-            let new_set: HashSet<&str> = extracted
-                .tracked_files
-                .iter()
-                .map(String::as_str)
-                .collect();
+            let new_set: HashSet<&str> =
+                extracted.tracked_files.iter().map(String::as_str).collect();
             for old_rel in prev.files {
                 if !new_set.contains(old_rel.as_str()) {
                     if let Ok(clean) = sanitize_depot_path(&old_rel) {
@@ -2992,9 +3015,10 @@ pub async fn verify_game<F: Future<Output = ()>>(
 ) -> Result<InstallSummary, NebulaError> {
     tokio::pin!(cancel);
     let game = config.get_game(slug)?;
-    let gog_id = game.gog_id.as_deref().ok_or_else(|| {
-        NebulaError::Config(format!("game `{slug}` has no `gog_id` configured"))
-    })?;
+    let gog_id = game
+        .gog_id
+        .as_deref()
+        .ok_or_else(|| NebulaError::Config(format!("game `{slug}` has no `gog_id` configured")))?;
     let install_dir = game
         .resolve_install_dir()
         .ok_or_else(|| unresolved_install_dir_error(slug, game))?;
@@ -3044,7 +3068,10 @@ pub async fn verify_game<F: Future<Output = ()>>(
         ensure_product_owned(slug, gog_id, owned_ids, context)?;
         emit_phase(&progress_tx, DownloadPhase::FetchingManifest);
         let mut live_tokens = tokens.clone();
-        let lang = local.language.clone().unwrap_or_else(|| "en-US".to_string());
+        let lang = local
+            .language
+            .clone()
+            .unwrap_or_else(|| "en-US".to_string());
         let include_dlcs = local.include_dlcs.unwrap_or(true);
         let verify_ids = match (include_dlcs, local.installed_dlcs.clone()) {
             (false, _) => {
@@ -3543,7 +3570,10 @@ mod tests {
         let mut map = HashMap::new();
         map.insert(good_chunk.compressed_md5.clone(), good_comp);
         // Serve wrong compressed bytes for bad_chunk
-        map.insert(bad_chunk.compressed_md5.clone(), zlib_compress(b"corrupt!!"));
+        map.insert(
+            bad_chunk.compressed_md5.clone(),
+            zlib_compress(b"corrupt!!"),
+        );
 
         let (base, sl_calls, _) = spawn_mock_cdn(map, true).await;
         let dir = unique_test_dir("refresh_corrupt");
@@ -3653,9 +3683,18 @@ mod tests {
         let sl = SecureLinkCache::new(http.clone(), base, "bearer_tok".into());
 
         // Already-resolved cancel future returns Cancelled immediately
-        let err = execute_delta_plan(&dir, &plan, None, &sl, &http, ConcurrencyMode::Fixed(2), None, async {})
-            .await
-            .unwrap_err();
+        let err = execute_delta_plan(
+            &dir,
+            &plan,
+            None,
+            &sl,
+            &http,
+            ConcurrencyMode::Fixed(2),
+            None,
+            async {},
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, NebulaError::Cancelled));
 
         // Resume downloads ONLY chunk 2 (1 request)
@@ -4040,8 +4079,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_update_preserves_custom_exe_playtasks_and_untracked_files_while_cleaning_obsolete()
-    {
+    async fn test_update_preserves_custom_exe_playtasks_and_untracked_files_while_cleaning_obsolete(
+    ) {
         let new_exe_raw = b"MZ-bg3-patch9";
         let new_dat_raw = b"new-content-file";
         let offline_info_raw = br#"{"buildId":"200","gameId":"1456460669","playTasks":[{"type":"FileTask","isPrimary":true,"path":"Launcher/LariLauncher.exe"}]}"#;
@@ -4240,7 +4279,10 @@ mod tests {
         assert_eq!(summary.build_id, "200");
         assert_eq!(summary.files_removed, 1);
         assert!(!dir.join("old_obsolete.dat").exists());
-        assert_eq!(fs::read(dir.join("Data/Mods/my_mod.pak")).unwrap(), b"user-mod-keep");
+        assert_eq!(
+            fs::read(dir.join("Data/Mods/my_mod.pak")).unwrap(),
+            b"user-mod-keep"
+        );
         assert_eq!(fs::read(&exe_path).unwrap(), new_exe_raw);
         assert_eq!(fs::read(dir.join("new_file.dat")).unwrap(), new_dat_raw);
 
@@ -4501,9 +4543,18 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(fs::read_to_string(dir.join("assets/f_0000.txt")).unwrap(), "tiny-file-0000");
-        assert_eq!(fs::read_to_string(dir.join("assets/f_0750.txt")).unwrap(), "tiny-file-0750");
-        assert_eq!(fs::read_to_string(dir.join("assets/f_1499.txt")).unwrap(), "tiny-file-1499");
+        assert_eq!(
+            fs::read_to_string(dir.join("assets/f_0000.txt")).unwrap(),
+            "tiny-file-0000"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("assets/f_0750.txt")).unwrap(),
+            "tiny-file-0750"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("assets/f_1499.txt")).unwrap(),
+            "tiny-file-1499"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4539,9 +4590,18 @@ mod tests {
         let http = reqwest::Client::new();
         let sl = SecureLinkCache::new(http.clone(), base, "tok".into());
 
-        let err = execute_delta_plan(&dir, &plan, None, &sl, &http, ConcurrencyMode::Fixed(2), None, std::future::pending())
-            .await
-            .unwrap_err();
+        let err = execute_delta_plan(
+            &dir,
+            &plan,
+            None,
+            &sl,
+            &http,
+            ConcurrencyMode::Fixed(2),
+            None,
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, NebulaError::Download(_)));
         let calls = chunk_calls.load(Ordering::SeqCst);
         assert!(
@@ -4596,7 +4656,8 @@ mod tests {
 
         let dir = unique_test_dir("sl_oauth_refresh");
         let auth_path = dir.join("auth.json");
-        let auth_client = crate::auth::AuthClient::with_base_urls(base.clone(), base.clone()).unwrap();
+        let auth_client =
+            crate::auth::AuthClient::with_base_urls(base.clone(), base.clone()).unwrap();
         let stale_tokens = AuthTokens {
             user_id: "46988776515139971".into(),
             username: "cantfind".into(),
@@ -4879,13 +4940,49 @@ mod tests {
         });
 
         let mut routes = HashMap::new();
-        routes.insert("/meta/b200".into(), zlib_compress(manifest.to_string().as_bytes()));
-        routes.insert(format!("/content-system/v2/meta/f1/11/{d_fr}"), zlib_compress(depot_fr.to_string().as_bytes()));
-        routes.insert(format!("/content-system/v2/meta/e2/22/{d_en}"), zlib_compress(depot_en.to_string().as_bytes()));
-        routes.insert(format!("/content-system/v2/meta/d3/33/{d_dlc}"), zlib_compress(depot_dlc.to_string().as_bytes()));
-        routes.insert(format!("/store/8001/{}/{}/{}", &c_fr.compressed_md5[0..2], &c_fr.compressed_md5[2..4], c_fr.compressed_md5), c_fr_comp);
-        routes.insert(format!("/store/8001/{}/{}/{}", &c_en.compressed_md5[0..2], &c_en.compressed_md5[2..4], c_en.compressed_md5), c_en_comp);
-        routes.insert(format!("/store/8001/{}/{}/{}", &c_dlc.compressed_md5[0..2], &c_dlc.compressed_md5[2..4], c_dlc.compressed_md5), c_dlc_comp);
+        routes.insert(
+            "/meta/b200".into(),
+            zlib_compress(manifest.to_string().as_bytes()),
+        );
+        routes.insert(
+            format!("/content-system/v2/meta/f1/11/{d_fr}"),
+            zlib_compress(depot_fr.to_string().as_bytes()),
+        );
+        routes.insert(
+            format!("/content-system/v2/meta/e2/22/{d_en}"),
+            zlib_compress(depot_en.to_string().as_bytes()),
+        );
+        routes.insert(
+            format!("/content-system/v2/meta/d3/33/{d_dlc}"),
+            zlib_compress(depot_dlc.to_string().as_bytes()),
+        );
+        routes.insert(
+            format!(
+                "/store/8001/{}/{}/{}",
+                &c_fr.compressed_md5[0..2],
+                &c_fr.compressed_md5[2..4],
+                c_fr.compressed_md5
+            ),
+            c_fr_comp,
+        );
+        routes.insert(
+            format!(
+                "/store/8001/{}/{}/{}",
+                &c_en.compressed_md5[0..2],
+                &c_en.compressed_md5[2..4],
+                c_en.compressed_md5
+            ),
+            c_en_comp,
+        );
+        routes.insert(
+            format!(
+                "/store/8001/{}/{}/{}",
+                &c_dlc.compressed_md5[0..2],
+                &c_dlc.compressed_md5[2..4],
+                c_dlc.compressed_md5
+            ),
+            c_dlc_comp,
+        );
 
         let content_srv = spawn_full_mock_gog_server(routes.clone(), "8001").await;
         routes.insert(
@@ -4965,7 +5062,13 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err, NebulaError::InvalidPath { field: "install_dir", .. }));
+        assert!(matches!(
+            err,
+            NebulaError::InvalidPath {
+                field: "install_dir",
+                ..
+            }
+        ));
 
         // Track progress phases to verify Completed is NEVER emitted before Finalizing
         let (tx, mut rx) = watch::channel(DownloadProgress::default());
@@ -4995,7 +5098,10 @@ mod tests {
 
         assert_eq!(fs::read(dir.join("fr.dat")).unwrap(), fr_raw);
         assert!(!dir.join("en.dat").exists(), "should NOT switch to en-US");
-        assert!(!dir.join("dlc.dat").exists(), "should NOT install DLCs when prior include_dlcs=false");
+        assert!(
+            !dir.join("dlc.dat").exists(),
+            "should NOT install DLCs when prior include_dlcs=false"
+        );
         let rec = load_install_record(&dir).unwrap().unwrap();
         assert_eq!(rec.language, "fr-FR");
         assert!(!rec.include_dlcs);
@@ -5040,7 +5146,11 @@ mod tests {
     async fn test_mojosetup_linux_install_resume_symlinks_verify_and_update() {
         let v1_sh = Arc::new(build_fake_mojosetup_sh(&[
             ("meta/gtk-2.0/ignored.txt", b"ignore-me", 0o100644),
-            ("data/noarch/start.sh", b"#!/bin/sh\nexec ./game/bin\n", 0o100755),
+            (
+                "data/noarch/start.sh",
+                b"#!/bin/sh\nexec ./game/bin\n",
+                0o100755,
+            ),
             (
                 "data/noarch/gameinfo",
                 b"Linux Quest\n1.0.0\n1000\nen-US\n9001\n",
@@ -5055,7 +5165,11 @@ mod tests {
         let v1_md5 = md5_hex(&v1_sh);
 
         let v2_sh = Arc::new(build_fake_mojosetup_sh(&[
-            ("data/noarch/start.sh", b"#!/bin/sh\nexec ./game/bin --v2\n", 0o100755),
+            (
+                "data/noarch/start.sh",
+                b"#!/bin/sh\nexec ./game/bin --v2\n",
+                0o100755,
+            ),
             (
                 "data/noarch/gameinfo",
                 b"Linux Quest\n2.0.0\n2000\nen-US\n9001\n",
@@ -5214,13 +5328,10 @@ mod tests {
         let cfg_path = root.join("config.toml");
         let mut cfg = AppConfig::default_for_host();
         cfg.games.clear();
-        let lib_client = LibraryClient::with_base_urls(
-            base_url.clone(),
-            base_url.clone(),
-            base_url.clone(),
-        )
-        .unwrap()
-        .with_api_base_url(base_url);
+        let lib_client =
+            LibraryClient::with_base_urls(base_url.clone(), base_url.clone(), base_url.clone())
+                .unwrap()
+                .with_api_base_url(base_url);
         let cache = LibraryCache {
             synced_at: 1,
             games: vec![crate::library::OwnedGame {
@@ -5260,12 +5371,21 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(range_hits.load(Ordering::SeqCst), 1, "expected HTTP Range resume");
+        assert_eq!(
+            range_hits.load(Ordering::SeqCst),
+            1,
+            "expected HTTP Range resume"
+        );
         assert_eq!(summary.version_name, "1.0.0");
         assert_eq!(summary.exe, install_dir.join("start.sh"));
-        assert!(!install_dir.join(".installer-en3installer0.v1_0_0.sh.part").exists());
+        assert!(!install_dir
+            .join(".installer-en3installer0.v1_0_0.sh.part")
+            .exists());
         assert!(!install_dir.join("meta/gtk-2.0/ignored.txt").exists());
-        assert_eq!(fs::read(install_dir.join("game/bin")).unwrap(), b"ELF-64-V1");
+        assert_eq!(
+            fs::read(install_dir.join("game/bin")).unwrap(),
+            b"ELF-64-V1"
+        );
         assert_ne!(
             fs::metadata(install_dir.join("start.sh"))
                 .unwrap()
@@ -5318,7 +5438,10 @@ mod tests {
         .await
         .unwrap();
         assert!(ver_fix.bytes_downloaded > 0);
-        assert_eq!(fs::read(install_dir.join("game/bin")).unwrap(), b"ELF-64-V1");
+        assert_eq!(
+            fs::read(install_dir.join("game/bin")).unwrap(),
+            b"ELF-64-V1"
+        );
 
         // 4. Update v1 -> v2: removes obsolete file, preserves untracked save
         fs::write(install_dir.join("user_save.sav"), b"MY-SAVE").unwrap();
@@ -5339,8 +5462,14 @@ mod tests {
         assert_eq!(upd.version_name, "2.0.0");
         assert_eq!(upd.files_removed, 1);
         assert!(!install_dir.join("old_asset.dat").exists());
-        assert_eq!(fs::read(install_dir.join("new_asset.dat")).unwrap(), b"fresh-v2");
-        assert_eq!(fs::read(install_dir.join("user_save.sav")).unwrap(), b"MY-SAVE");
+        assert_eq!(
+            fs::read(install_dir.join("new_asset.dat")).unwrap(),
+            b"fresh-v2"
+        );
+        assert_eq!(
+            fs::read(install_dir.join("user_save.sav")).unwrap(),
+            b"MY-SAVE"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -5655,7 +5784,10 @@ mod tests {
             "error should point at `update`: {err}"
         );
         let rec = load_install_record(&install_dir).unwrap().unwrap();
-        assert_eq!(rec.build_id, "1.0.0", "install record must not claim the new version");
+        assert_eq!(
+            rec.build_id, "1.0.0",
+            "install record must not claim the new version"
+        );
         assert_eq!(fs::read(install_dir.join("game.bin")).unwrap(), b"CORRUPT");
         let _ = fs::remove_dir_all(&root);
     }
@@ -5675,7 +5807,11 @@ mod tests {
         )
         .await;
         let dir = unique_test_dir("gen1_suffix");
-        fs::write(dir.join("gameinfo"), "Mock Linux Game\n2.6.6.0\n91496\nen-US\n9102\n").unwrap();
+        fs::write(
+            dir.join("gameinfo"),
+            "Mock Linux Game\n2.6.6.0\n91496\nen-US\n9102\n",
+        )
+        .unwrap();
         fs::write(dir.join("start.sh"), "#!/bin/sh\n").unwrap();
         let game = GameConfig {
             name: "Mock Linux Game".into(),
@@ -5754,7 +5890,10 @@ mod tests {
             srv.range_requests.lock().unwrap().is_empty(),
             "must not resume another version's partial download"
         );
-        assert!(!stale.exists(), "stale partial download should be cleaned up");
+        assert!(
+            !stale.exists(),
+            "stale partial download should be cleaned up"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -5810,7 +5949,11 @@ mod tests {
         fs::create_dir_all(&install_dir).unwrap();
         let mut junk = mojo_v("OLD");
         junk.resize(sh.len() + 64, b'X');
-        fs::write(install_dir.join(installer_part_name("en3installer0", "1.0.0")), &junk).unwrap();
+        fs::write(
+            install_dir.join(installer_part_name("en3installer0", "1.0.0")),
+            &junk,
+        )
+        .unwrap();
 
         install_mock_linux_game(&srv, 9105, &install_dir)
             .await
@@ -5841,7 +5984,11 @@ mod tests {
         // A leftover at least as long as the installer makes the Range request unsatisfiable
         let mut leftover = mojo_v("OLD");
         leftover.resize(sh.len() + 8, b'X');
-        fs::write(install_dir.join(installer_part_name("en3installer0", "1.0.0")), &leftover).unwrap();
+        fs::write(
+            install_dir.join(installer_part_name("en3installer0", "1.0.0")),
+            &leftover,
+        )
+        .unwrap();
 
         install_mock_linux_game(&srv, 9106, &install_dir)
             .await
@@ -5870,18 +6017,31 @@ mod tests {
         fs::create_dir_all(&install_dir).unwrap();
         // Same length prefix, wrong bytes: resume succeeds but the MD5 check fails
         let bad_prefix = vec![b'Z'; sh.len() / 2];
-        fs::write(install_dir.join(installer_part_name("en3installer0", "1.0.0")), &bad_prefix).unwrap();
+        fs::write(
+            install_dir.join(installer_part_name("en3installer0", "1.0.0")),
+            &bad_prefix,
+        )
+        .unwrap();
 
         let summary = install_mock_linux_game(&srv, 9107, &install_dir)
             .await
             .expect("bad resume should fall back to a clean download");
         assert_eq!(fs::read(install_dir.join("game.bin")).unwrap(), b"ELF-v1");
-        assert_eq!(summary.bytes_reused, 0, "discarded bytes must not count as reused");
-        assert_eq!(summary.bytes_downloaded, (sh.len() - sh.len() / 2 + sh.len()) as u64);
+        assert_eq!(
+            summary.bytes_reused, 0,
+            "discarded bytes must not count as reused"
+        );
+        assert_eq!(
+            summary.bytes_downloaded,
+            (sh.len() - sh.len() / 2 + sh.len()) as u64
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
-    async fn run_offline_plan(dir: &Path, depot_json: serde_json::Value) -> Result<DeltaPlan, NebulaError> {
+    async fn run_offline_plan(
+        dir: &Path,
+        depot_json: serde_json::Value,
+    ) -> Result<DeltaPlan, NebulaError> {
         let depot: DepotManifestEnvelope = serde_json::from_value(depot_json).unwrap();
         let plan = plan_delta(dir, &[("100".into(), depot)])?;
         let http = reqwest::Client::new();
@@ -5922,8 +6082,12 @@ mod tests {
             fs::read_link(dir.join("bin/libfoo.so")).unwrap(),
             PathBuf::from("../lib/libfoo.so.1")
         );
-        assert!(plan.tracked_relative_paths.contains(&"lib/libfoo.so".to_string()));
-        assert!(plan.tracked_relative_paths.contains(&"bin/libfoo.so".to_string()));
+        assert!(plan
+            .tracked_relative_paths
+            .contains(&"lib/libfoo.so".to_string()));
+        assert!(plan
+            .tracked_relative_paths
+            .contains(&"bin/libfoo.so".to_string()));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -5994,7 +6158,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(cfg.get_game("mock_game").unwrap().args, vec!["--windowed".to_string()]);
+        assert_eq!(
+            cfg.get_game("mock_game").unwrap().args,
+            vec!["--windowed".to_string()]
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -6015,7 +6182,11 @@ mod tests {
     #[tokio::test]
     async fn test_verify_without_install_record_does_not_claim_corruption_when_unowned() {
         let dir = unique_test_dir("verify_no_record");
-        fs::write(dir.join("gameinfo"), "Mock Linux Game\n1.0.0\n100\nen-US\n9109\n").unwrap();
+        fs::write(
+            dir.join("gameinfo"),
+            "Mock Linux Game\n1.0.0\n100\nen-US\n9109\n",
+        )
+        .unwrap();
         fs::write(dir.join("start.sh"), "#!/bin/sh\n").unwrap();
         let mut cfg = AppConfig::default_for_host();
         cfg.games.clear();
@@ -6057,7 +6228,10 @@ mod tests {
             !msg.contains("found missing/corrupt files"),
             "no hashes were checked, so the error must not claim corruption: {msg}"
         );
-        assert!(msg.contains("not owned"), "error should still explain ownership: {msg}");
+        assert!(
+            msg.contains("not owned"),
+            "error should still explain ownership: {msg}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -6076,9 +6250,19 @@ mod tests {
             files: vec![],
             file_md5s: BTreeMap::new(),
         };
-        assert!(same_install_prefs(&prior, "en-US", true, &["10".into(), "20".into()]));
+        assert!(same_install_prefs(
+            &prior,
+            "en-US",
+            true,
+            &["10".into(), "20".into()]
+        ));
         assert!(!same_install_prefs(&prior, "en-US", true, &["10".into()]));
-        assert!(!same_install_prefs(&prior, "fr-FR", true, &["10".into(), "20".into()]));
+        assert!(!same_install_prefs(
+            &prior,
+            "fr-FR",
+            true,
+            &["10".into(), "20".into()]
+        ));
     }
 
     #[test]
@@ -6178,7 +6362,9 @@ mod tests {
                     let n = stream.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let line = req.lines().next().unwrap_or("");
-                    let (status, body): (u16, Vec<u8>) = if line.contains("/products/7777/os/windows/builds") {
+                    let (status, body): (u16, Vec<u8>) = if line
+                        .contains("/products/7777/os/windows/builds")
+                    {
                         (
                             200,
                             format!(
@@ -6262,7 +6448,8 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            err.to_string().contains("not owned by the current GOG account"),
+            err.to_string()
+                .contains("not owned by the current GOG account"),
             "unexpected error: {err}"
         );
 
@@ -6299,7 +6486,8 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            err.to_string().contains("not owned by the current GOG account"),
+            err.to_string()
+                .contains("not owned by the current GOG account"),
             "unexpected error: {err}"
         );
         assert_eq!(
@@ -6342,7 +6530,8 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            err.to_string().contains("not owned by the current GOG account"),
+            err.to_string()
+                .contains("not owned by the current GOG account"),
             "unexpected error: {err}"
         );
 
@@ -6555,7 +6744,10 @@ mod tests {
             !alias_meta.file_type().is_symlink() && alias_meta.is_file(),
             "alias.bin should be a regular file, not a symlink"
         );
-        assert_eq!(fs::read(lib_dir.join("alias.bin")).unwrap(), alias_new_bytes);
+        assert_eq!(
+            fs::read(lib_dir.join("alias.bin")).unwrap(),
+            alias_new_bytes
+        );
         assert_eq!(
             fs::read(lib_dir.join("keep.bin")).unwrap(),
             keep_bytes,
