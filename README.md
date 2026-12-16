@@ -80,6 +80,15 @@ gog-nebula play bg3 --offline
 gog-nebula daemon --port 9977
 ```
 
+### Finding a Game's `--gog-id`
+
+`gog-nebula add` does not auto-detect GOG product IDs (e.g. `1456460669` above is Baldur's Gate 3's numeric GOG product ID). When registering an existing install manually, you can find its ID via:
+
+- `gog-nebula library --search "<title>"` — prints `<id>  <slug>  <title>` directly from your GOG account.
+- The game's install directory — GOG installs include a `goggame-<id>.info` file (also containing `"gameId"` inside the JSON).
+
+`--gog-id` is optional if you only use `gog-nebula play`, but it is required for `updates`, `update`, `verify`, and for `library --installed` to recognize the game. Games installed via `gog-nebula install` have `gog_id` populated in `config.toml` automatically.
+
 ## Configuration
 
 Configuration is stored in `$XDG_CONFIG_HOME/gog-nebula/config.toml` (default `~/.config/gog-nebula/config.toml`):
