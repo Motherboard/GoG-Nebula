@@ -165,10 +165,8 @@ async fn handle_auth_info_request(
                     }
                     *guard = refreshed;
                 }
-                Err(NebulaError::AuthHttp {
-                    status: 401 | 403, ..
-                }) => {
-                    warn!("Galaxy token refresh unauthorized");
+                Err(ref e) if is_oauth_unauthorized(e) => {
+                    warn!("Galaxy token refresh unauthorized: {e}");
                     return error_frame(
                         req_hdr,
                         pb::ResponseStatus::Unauthorized,
@@ -239,10 +237,8 @@ async fn handle_auth_info_request(
                 payload: body,
             }
         }
-        Err(NebulaError::AuthHttp {
-            status: 401 | 403, ..
-        }) => {
-            warn!(client_id, "GOG rejected game token exchange (401/403)");
+        Err(ref e) if is_oauth_unauthorized(e) => {
+            warn!(client_id, "GOG rejected game token exchange: {e}");
             error_frame(
                 req_hdr,
                 pb::ResponseStatus::Unauthorized,
@@ -307,6 +303,22 @@ fn handle_webbroker(frame: Frame, state: &HandlerState, conn: &mut ConnectionSta
                 format!("webbroker message type {} not implemented", req_hdr.r#type),
             )
         }
+    }
+}
+
+fn is_oauth_unauthorized(err: &NebulaError) -> bool {
+    match err {
+        NebulaError::AuthHttp {
+            status: 401 | 403, ..
+        } => true,
+        NebulaError::AuthHttp {
+            status: 400,
+            message,
+        } => matches!(
+            message.as_str(),
+            "invalid_grant" | "invalid_client" | "unauthorized_client" | "access_denied" | "Bad Request"
+        ),
+        _ => false,
     }
 }
 

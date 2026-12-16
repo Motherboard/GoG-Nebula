@@ -5,7 +5,9 @@ use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use prost::Message;
 use tokio::net::{TcpListener, TcpStream};
@@ -20,6 +22,7 @@ use crate::error::NebulaError;
 use crate::proto::{pb, webbroker};
 
 pub const DEFAULT_COMM_ADDR: &str = "127.0.0.1:9977";
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommEvent {
@@ -44,6 +47,7 @@ pub struct CommServer {
     listener: TcpListener,
     local_addr: SocketAddr,
     state: Arc<HandlerState>,
+    tracked_connections: Arc<AtomicUsize>,
 }
 
 impl fmt::Debug for CommServer {
@@ -81,6 +85,7 @@ impl CommServer {
             listener,
             local_addr,
             state,
+            tracked_connections: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -90,6 +95,10 @@ impl CommServer {
 
     pub fn event_sender(&self) -> broadcast::Sender<CommEvent> {
         self.state.events.clone()
+    }
+
+    pub fn tracked_connections(&self) -> Arc<AtomicUsize> {
+        self.tracked_connections.clone()
     }
 
     pub async fn run_until<F: Future<Output = ()>>(self, shutdown: F) -> Result<(), NebulaError> {
@@ -104,23 +113,40 @@ impl CommServer {
                     let _ = shutdown_tx.send(true);
                     break;
                 }
+                Some(res) = connections.join_next(), if !connections.is_empty() => {
+                    self.tracked_connections.fetch_sub(1, Ordering::Relaxed);
+                    if let Err(e) = res {
+                        warn!("Galaxy comm connection task failed: {e}");
+                    }
+                }
                 accept_res = self.listener.accept() => {
                     match accept_res {
                         Ok((stream, peer)) => {
                             debug!(%peer, "accepted Galaxy comm client");
                             let state = self.state.clone();
                             let rx = shutdown_rx.clone();
+                            self.tracked_connections.fetch_add(1, Ordering::Relaxed);
                             connections.spawn(handle_connection(stream, peer, state, rx));
                         }
                         Err(e) => {
                             warn!("TCP accept error on Galaxy comm listener: {e}");
+                            tokio::select! {
+                                _ = &mut shutdown => {
+                                    debug!(local_addr = %self.local_addr, "shutting down Galaxy communication service");
+                                    let _ = shutdown_tx.send(true);
+                                    break;
+                                }
+                                _ = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
+                            }
                         }
                     }
                 }
             }
         }
 
-        while connections.join_next().await.is_some() {}
+        while connections.join_next().await.is_some() {
+            self.tracked_connections.fetch_sub(1, Ordering::Relaxed);
+        }
         Ok(())
     }
 }
@@ -465,6 +491,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_auth_info_request_maps_oauth_400_invalid_grant_to_unauthorized() {
+        let mock_base = spawn_mock_token_server(
+            400,
+            r#"{"error":"invalid_grant","error_description":"Invalid refresh token"}"#.into(),
+        )
+        .await;
+
+        // Case 1: HTTP 400 invalid_grant during game token exchange
+        let auth_client = AuthClient::with_base_urls(mock_base.clone(), mock_base.clone()).unwrap();
+        let server = CommServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            auth_client,
+            sample_tokens(),
+            None,
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        let (tx, rx) = oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            server
+                .run_until(async {
+                    let _ = rx.await;
+                })
+                .await
+        });
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let auth_req = comm_service::AuthInfoRequest {
+            client_id: Some("52906781386098560".into()),
+            client_secret: Some("sec".into()),
+            platform_type: Some(comm_service::PlatformType::Galaxy as i32),
+            steam_ticket: None,
+            game_pid: Some(101),
+            openid: Some(false),
+        }
+        .encode_to_vec();
+        write_frame(&mut stream, &req_header(1, 3, 10, auth_req.len()), &auth_req)
+            .await
+            .unwrap();
+        let resp = read_frame(&mut stream).await.unwrap().unwrap();
+        assert_eq!(
+            resp.header.code,
+            Some(pb::ResponseStatus::Unauthorized as i32),
+            "expected Unauthorized for 400 invalid_grant on game token exchange"
+        );
+        drop(stream);
+        let _ = tx.send(());
+        handle.await.unwrap().unwrap();
+
+        // Case 2: HTTP 400 invalid_grant during lazy Galaxy token refresh
+        let mut expired = sample_tokens();
+        expired.expires_at = current_unix_secs().saturating_sub(10);
+        let auth_client = AuthClient::with_base_urls(mock_base.clone(), mock_base).unwrap();
+        let server = CommServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            auth_client,
+            expired,
+            None,
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        let (tx, rx) = oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            server
+                .run_until(async {
+                    let _ = rx.await;
+                })
+                .await
+        });
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        write_frame(&mut stream, &req_header(1, 3, 11, auth_req.len()), &auth_req)
+            .await
+            .unwrap();
+        let resp = read_frame(&mut stream).await.unwrap().unwrap();
+        assert_eq!(
+            resp.header.code,
+            Some(pb::ResponseStatus::Unauthorized as i32),
+            "expected Unauthorized for 400 invalid_grant on Galaxy token refresh"
+        );
+        drop(stream);
+        let _ = tx.send(());
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn test_comm_server_bind_fails_fast_when_port_in_use() {
         let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = occupied.local_addr().unwrap();
@@ -533,6 +647,52 @@ mod tests {
         assert_eq!(resp.header.rseq, Some(77));
 
         drop(stream);
+        let _ = tx.send(());
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_comm_server_reaps_finished_connections_before_shutdown() {
+        let server = CommServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            AuthClient::new().unwrap(),
+            sample_tokens(),
+            None,
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        let tracked = server.tracked_connections();
+        let (tx, rx) = oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            server
+                .run_until(async {
+                    let _ = rx.await;
+                })
+                .await
+        });
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        write_frame(&mut stream, &req_header(1, 1, 1, 0), &[])
+            .await
+            .unwrap();
+        let _ = read_frame(&mut stream).await.unwrap().unwrap();
+        assert_eq!(tracked.load(Ordering::Relaxed), 1);
+
+        // Disconnect client while server stays running
+        drop(stream);
+        for _ in 0..50 {
+            if tracked.load(Ordering::Relaxed) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            tracked.load(Ordering::Relaxed),
+            0,
+            "finished connection task was not reaped before shutdown"
+        );
+
         let _ = tx.send(());
         handle.await.unwrap().unwrap();
     }

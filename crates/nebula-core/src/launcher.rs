@@ -53,16 +53,22 @@ pub fn build_launch_env(runner: &RunnerConfig, game: &GameConfig) -> BTreeMap<St
 }
 
 pub fn build_launch_command(runner: &RunnerConfig, game: &GameConfig) -> Command {
+    let resolved_exe = if game.exe.is_relative() {
+        std::path::absolute(&game.exe).unwrap_or_else(|_| game.exe.clone())
+    } else {
+        game.exe.clone()
+    };
+
     let mut cmd = match game.os {
         GameOs::Windows => {
             let mut c = Command::new(&runner.umu_path);
-            c.arg(&game.exe);
+            c.arg(&resolved_exe);
             c.args(&game.args);
             c.envs(build_launch_env(runner, game));
             c
         }
         GameOs::Linux => {
-            let mut c = Command::new(&game.exe);
+            let mut c = Command::new(&resolved_exe);
             c.args(&game.args);
             c.envs(&game.env);
             c
@@ -72,7 +78,7 @@ pub fn build_launch_command(runner: &RunnerConfig, game: &GameConfig) -> Command
 
     if let Some(ref workdir) = game.working_dir {
         cmd.current_dir(workdir);
-    } else if let Some(parent) = game.exe.parent() {
+    } else if let Some(parent) = resolved_exe.parent() {
         if !parent.as_os_str().is_empty() {
             cmd.current_dir(parent);
         }
@@ -524,5 +530,57 @@ mod tests {
         .unwrap();
         assert_eq!(code, 5);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_build_launch_command_absolutizes_relative_exe_when_shifting_cwd() {
+        let runner = RunnerConfig {
+            umu_path: PathBuf::from("/usr/bin/umu-run"),
+            proton_path: "GE-Proton".into(),
+            install_root: PathBuf::from("/games"),
+            env: BTreeMap::new(),
+        };
+
+        let win_game = GameConfig {
+            name: "RelWin".into(),
+            gog_id: None,
+            os: GameOs::Windows,
+            exe: PathBuf::from("bin/game.exe"),
+            prefix: PathBuf::from("/games/prefix"),
+            install_dir: None,
+            working_dir: None,
+            args: vec![],
+            env: BTreeMap::new(),
+        };
+        let win_cmd = build_launch_command(&runner, &win_game);
+        let win_std = win_cmd.as_std();
+        let exe_arg = Path::new(win_std.get_args().next().expect("exe arg"));
+        assert!(
+            exe_arg.is_absolute(),
+            "expected absolute exe arg when shifting cwd, got: {}",
+            exe_arg.display()
+        );
+        assert_eq!(win_std.get_current_dir(), exe_arg.parent());
+
+        let linux_game = GameConfig {
+            name: "RelLinux".into(),
+            gog_id: None,
+            os: GameOs::Linux,
+            exe: PathBuf::from("bin/start.sh"),
+            prefix: PathBuf::new(),
+            install_dir: None,
+            working_dir: None,
+            args: vec![],
+            env: BTreeMap::new(),
+        };
+        let linux_cmd = build_launch_command(&runner, &linux_game);
+        let linux_std = linux_cmd.as_std();
+        let prog = Path::new(linux_std.get_program());
+        assert!(
+            prog.is_absolute(),
+            "expected absolute program path when shifting cwd, got: {}",
+            prog.display()
+        );
+        assert_eq!(linux_std.get_current_dir(), prog.parent());
     }
 }

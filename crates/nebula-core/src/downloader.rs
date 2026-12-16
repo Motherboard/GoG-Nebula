@@ -803,7 +803,11 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
                     let abs_path = install_dir.join(&planned.rel_path);
                     let offset = planned.offset;
                     let write_res = tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
-                        let file = OpenOptions::new().write(true).create(true).open(&abs_path)?;
+                        let file = OpenOptions::new()
+                            .write(true)
+                            .create(true)
+                            .truncate(false)
+                            .open(&abs_path)?;
                         file.write_all_at(&raw, offset)?;
                         Ok(())
                     })

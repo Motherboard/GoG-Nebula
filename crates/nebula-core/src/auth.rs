@@ -86,6 +86,11 @@ struct GogUserProfile {
     username: String,
 }
 
+#[derive(Deserialize)]
+struct OAuthErrorBody {
+    error: Option<String>,
+}
+
 pub fn authorization_url() -> String {
     let mut url = Url::parse("https://auth.gog.com/auth").expect("valid static auth URL");
     url.query_pairs_mut()
@@ -104,8 +109,21 @@ pub fn extract_auth_code(input: &str) -> Result<String, NebulaError> {
         ));
     }
 
-    if trimmed.contains("://") {
-        let url = Url::parse(trimmed)
+    let url_candidate = if trimmed.contains("://") {
+        Some(trimmed.to_string())
+    } else if trimmed.contains('?') || trimmed.contains('/') {
+        let normalized = trimmed.trim_start_matches('/');
+        if normalized.starts_with('?') {
+            Some(format!("https://embed.gog.com/on_login_success{normalized}"))
+        } else {
+            Some(format!("https://{normalized}"))
+        }
+    } else {
+        None
+    };
+
+    if let Some(candidate) = url_candidate {
+        let url = Url::parse(&candidate)
             .map_err(|e| NebulaError::InvalidAuthCode(format!("malformed redirect URL: {e}")))?;
         let code = url
             .query_pairs()
@@ -133,7 +151,12 @@ pub fn load_tokens(path: &Path) -> Result<AuthTokens, NebulaError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(NebulaError::NotLoggedIn),
         Err(e) => return Err(NebulaError::Io(e)),
     };
-    let tokens: AuthTokens = serde_json::from_str(&raw)?;
+    let tokens: AuthTokens = serde_json::from_str(&raw).map_err(|e| {
+        NebulaError::Auth(format!(
+            "corrupt auth file {}: {e} — run `gog-nebula login` to re-authenticate",
+            path.display()
+        ))
+    })?;
     Ok(tokens)
 }
 
@@ -218,11 +241,13 @@ impl AuthClient {
             .append_pair("redirect_uri", GALAXY_REDIRECT_URI)
             .append_pair("code", code);
 
-        let payload: GogTokenPayload = self.get_json_sanitized(url).await?;
+        let payload: GogTokenPayload = self.get_json_sanitized(url, None).await?;
         let user_id = payload
             .user_id
             .ok_or_else(|| NebulaError::Auth("GOG token response missing user_id".into()))?;
-        let username = self.fetch_username(&user_id).await?;
+        let username = self
+            .fetch_username(&user_id, &payload.access_token)
+            .await?;
         let expires_at = current_unix_secs().saturating_add(payload.expires_in);
 
         Ok(AuthTokens {
@@ -247,7 +272,7 @@ impl AuthClient {
             .append_pair("without_new_session", "1")
             .append_pair("refresh_token", &tokens.refresh_token);
 
-        let payload: GogTokenPayload = self.get_json_sanitized(url).await?;
+        let payload: GogTokenPayload = self.get_json_sanitized(url, None).await?;
         let user_id = payload.user_id.unwrap_or_else(|| tokens.user_id.clone());
         let expires_at = current_unix_secs().saturating_add(payload.expires_in);
 
@@ -290,32 +315,47 @@ impl AuthClient {
                 q.append_pair("scope", "openid");
             }
         }
-        self.get_json_sanitized(url).await
+        self.get_json_sanitized(url, None).await
     }
 
-    async fn fetch_username(&self, user_id: &str) -> Result<String, NebulaError> {
+    async fn fetch_username(
+        &self,
+        user_id: &str,
+        access_token: &str,
+    ) -> Result<String, NebulaError> {
         let url = Url::parse(&format!("{}/users/{user_id}", self.users_base_url))
             .map_err(|e| NebulaError::Auth(format!("invalid users base URL: {e}")))?;
-        let profile: GogUserProfile = self.get_json_sanitized(url).await?;
+        let profile: GogUserProfile = self.get_json_sanitized(url, Some(access_token)).await?;
         Ok(profile.username)
     }
 
     async fn get_json_sanitized<T: for<'de> Deserialize<'de>>(
         &self,
         url: Url,
+        bearer_token: Option<&str>,
     ) -> Result<T, NebulaError> {
-        let resp = self
-            .client
-            .get(url)
+        let mut req = self.client.get(url);
+        if let Some(token) = bearer_token {
+            req = req.bearer_auth(token);
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| NebulaError::Http(e.without_url()))?;
         let status = resp.status();
         if !status.is_success() {
             let reason = status.canonical_reason().unwrap_or("request failed");
+            let message = resp
+                .json::<OAuthErrorBody>()
+                .await
+                .ok()
+                .and_then(|body| body.error)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| reason.to_string());
             return Err(NebulaError::AuthHttp {
                 status: status.as_u16(),
-                message: reason.to_string(),
+                message,
             });
         }
         let parsed = resp
@@ -405,6 +445,88 @@ mod tests {
             extract_auth_code("https://embed.gog.com/on_login_success?origin=client&error=cancelled"),
             Err(NebulaError::InvalidAuthCode(_))
         ));
+    }
+
+    #[test]
+    fn test_extract_auth_code_handles_schemeless_urls() {
+        assert_eq!(
+            extract_auth_code("embed.gog.com/on_login_success?origin=client&code=NO_SCHEME_42")
+                .unwrap(),
+            "NO_SCHEME_42"
+        );
+        assert_eq!(
+            extract_auth_code("?origin=client&code=QUERY_ONLY_7").unwrap(),
+            "QUERY_ONLY_7"
+        );
+        assert!(matches!(
+            extract_auth_code("embed.gog.com/on_login_success?origin=client&error=cancelled"),
+            Err(NebulaError::InvalidAuthCode(_))
+        ));
+    }
+
+    #[test]
+    fn test_load_tokens_corrupt_json_suggests_relogin() {
+        let dir = unique_test_dir("auth_corrupt");
+        let path = dir.join("auth.json");
+        std::fs::write(&path, "{ not valid json").unwrap();
+        let err = load_tokens(&path).unwrap_err();
+        assert!(
+            matches!(err, NebulaError::Auth(_)),
+            "expected NebulaError::Auth, got: {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("gog-nebula login"), "error message: {msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_exchange_code_sends_bearer_auth_when_fetching_username() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_headers = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_clone = captured_headers.clone();
+
+        tokio::spawn(async move {
+            let responses = [
+                (
+                    200,
+                    r#"{"access_token":"secret_acc_tok","refresh_token":"ref1","expires_in":3600,"user_id":"46988776515139971"}"#,
+                ),
+                (
+                    200,
+                    r#"{"id":"46988776515139971","username":"private_user"}"#,
+                ),
+            ];
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                captured_clone.lock().unwrap().push(req);
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let client = AuthClient::with_base_urls(base.clone(), base).unwrap();
+        let tokens = client.exchange_code("CODE_PRIVATE").await.unwrap();
+        assert_eq!(tokens.username, "private_user");
+
+        let reqs = captured_headers.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let user_req_lower = reqs[1].to_ascii_lowercase();
+        assert!(
+            user_req_lower.contains("authorization: bearer secret_acc_tok"),
+            "expected Bearer header on users request, got:\n{}",
+            reqs[1]
+        );
     }
 
     #[test]

@@ -379,10 +379,11 @@ pub fn select_depots<'a>(
 
     let mut has_64bit: HashMap<&str, bool> = HashMap::new();
     for depot in &manifest.depots {
-        if product_allowed(&depot.product_id) && lang_matches(depot) {
-            if depot.os_bitness.iter().any(|b| b == "64") {
-                has_64bit.insert(depot.product_id.as_str(), true);
-            }
+        if product_allowed(&depot.product_id)
+            && lang_matches(depot)
+            && depot.os_bitness.iter().any(|b| b == "64")
+        {
+            has_64bit.insert(depot.product_id.as_str(), true);
         }
     }
 
