@@ -408,3 +408,81 @@ fn test_cli_add_autodetects_from_exe_and_from_dir() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_add_stores_relative_paths_as_absolute() {
+    let dir = unique_test_dir("add_relative");
+    let game = dir.join("game");
+    std::fs::create_dir_all(game.join("bin")).unwrap();
+    std::fs::create_dir_all(game.join("pfx")).unwrap();
+    std::fs::write(game.join("bin/game.exe"), b"stub").unwrap();
+
+    // Run from inside the game folder with relative paths
+    let out = cli()
+        .current_dir(&game)
+        .args([
+            "--config-dir",
+            dir.to_str().unwrap(),
+            "add",
+            "--slug",
+            "rel",
+            "--name",
+            "Relative",
+            "--exe",
+            "bin/game.exe",
+            "--prefix",
+            "pfx",
+            "--working-dir",
+            "bin",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    let cfg = nebula_core::config::AppConfig::load_or_init(&dir.join("config.toml")).unwrap();
+    let g = cfg.get_game("rel").unwrap();
+    assert_eq!(g.exe, game.join("bin/game.exe"));
+    assert_eq!(g.prefix, game.join("pfx"));
+    assert_eq!(g.working_dir.as_deref(), Some(game.join("bin").as_path()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cli_add_keeps_existing_args_when_no_arg_flag_is_given() {
+    let dir = unique_test_dir("add_args");
+    let exe = dir.join("game.exe");
+    std::fs::write(&exe, b"stub").unwrap();
+    let base_args = [
+        "--config-dir",
+        dir.to_str().unwrap(),
+        "add",
+        "--slug",
+        "argy",
+        "--name",
+        "Args",
+        "--exe",
+        exe.to_str().unwrap(),
+        "--prefix",
+        dir.to_str().unwrap(),
+    ];
+
+    let out = cli()
+        .args(base_args)
+        .args(["--arg=--skip-launcher", "--arg=-dx11"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    // Re-run `add` for the same slug without --arg
+    let out = cli().args(base_args).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    let cfg = nebula_core::config::AppConfig::load_or_init(&dir.join("config.toml")).unwrap();
+    assert_eq!(
+        cfg.get_game("argy").unwrap().args,
+        vec!["--skip-launcher".to_string(), "-dx11".to_string()]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

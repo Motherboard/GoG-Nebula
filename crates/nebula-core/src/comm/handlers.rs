@@ -316,7 +316,7 @@ fn is_oauth_unauthorized(err: &NebulaError) -> bool {
             message,
         } => matches!(
             message.as_str(),
-            "invalid_grant" | "invalid_client" | "unauthorized_client" | "access_denied" | "Bad Request"
+            "invalid_grant" | "invalid_client" | "unauthorized_client" | "access_denied"
         ),
         _ => false,
     }
@@ -327,5 +327,23 @@ fn error_frame(req_hdr: &pb::Header, status: pb::ResponseStatus, description: St
     Frame {
         header,
         payload: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_only_real_oauth_errors_count_as_unauthorized() {
+        let http = |status: u16, message: &str| NebulaError::AuthHttp {
+            status,
+            message: message.into(),
+        };
+        assert!(is_oauth_unauthorized(&http(401, "Unauthorized")));
+        assert!(is_oauth_unauthorized(&http(400, "invalid_grant")));
+        // A 400 without a recognizable OAuth error body is a bad request, not bad credentials
+        assert!(!is_oauth_unauthorized(&http(400, "Bad Request")));
+        assert!(!is_oauth_unauthorized(&http(400, "invalid_request")));
     }
 }

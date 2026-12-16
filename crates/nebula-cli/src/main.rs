@@ -300,8 +300,11 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             };
 
             let exe_was_explicit = exe.is_some();
+            // Store paths given on the command line as absolute: `play` may run from any cwd
+            let prefix = prefix.map(absolutize);
+            let working_dir = working_dir.map(absolutize);
             let resolved_exe = match exe {
-                Some(e) => e,
+                Some(e) => absolutize(e),
                 None => detected
                     .as_ref()
                     .and_then(|d| d.primary_exe.clone())
@@ -386,13 +389,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                 .or_else(|| detected.as_ref().and_then(|d| d.gog_id.clone()));
 
             let resolved_install_dir = dir
-                .map(|d| {
-                    if d.is_relative() {
-                        std::path::absolute(&d).unwrap_or(d)
-                    } else {
-                        d
-                    }
-                })
+                .map(absolutize)
                 .or_else(|| existing.as_ref().and_then(|g| g.install_dir.clone()))
                 .or_else(|| detected.as_ref().map(|d| d.install_dir.clone()));
 
@@ -416,7 +413,12 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                     prefix: resolved_prefix,
                     install_dir: resolved_install_dir,
                     working_dir: resolved_working_dir,
-                    args,
+                    // Keep previously configured args unless new ones were passed
+                    args: if args.is_empty() {
+                        existing.as_ref().map(|g| g.args.clone()).unwrap_or_default()
+                    } else {
+                        args
+                    },
                     env: existing.map(|g| g.env).unwrap_or_default(),
                 },
             );
@@ -734,6 +736,14 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             );
             Ok(0)
         }
+    }
+}
+
+fn absolutize(path: PathBuf) -> PathBuf {
+    if path.is_relative() {
+        std::path::absolute(&path).unwrap_or(path)
+    } else {
+        path
     }
 }
 

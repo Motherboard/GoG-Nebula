@@ -11,7 +11,7 @@ use crate::config::{GameConfig, GameOs};
 use crate::error::NebulaError;
 use crate::manifest::{
     decompress_zlib_json, meta_url, read_local_build_info, BuildItem, BuildManifest,
-    BuildsResponse, DepotManifestEnvelope,
+    BuildsResponse, DepotManifestEnvelope, LocalBuildInfo,
 };
 
 const DEFAULT_EMBED_BASE_URL: &str = "https://embed.gog.com";
@@ -294,6 +294,28 @@ pub fn installer_version_key(inst: &ProductInstaller) -> (String, String) {
     }
 }
 
+/// Normalize a Gen 1 installer version for comparison: GOG's API often decorates versions
+/// with a ` (gog-N)` style suffix that local `gameinfo` files do not carry.
+fn normalize_installer_version(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let base = match trimmed.rfind(" (") {
+        Some(idx) if trimmed.ends_with(')') => &trimmed[..idx],
+        _ => trimmed,
+    };
+    base.trim().to_ascii_lowercase()
+}
+
+/// Whether a locally installed Gen 1 build corresponds to the installer identified by
+/// `installer_key` (as returned by [`installer_version_key`]).
+pub fn installer_matches_local(local: &LocalBuildInfo, installer_key: &str) -> bool {
+    let wanted = normalize_installer_version(installer_key);
+    local
+        .version_name
+        .as_deref()
+        .is_some_and(|v| normalize_installer_version(v) == wanted)
+        || normalize_installer_version(&local.build_id) == wanted
+}
+
 #[derive(Deserialize)]
 struct ProductExpandedResponse {
     #[serde(default)]
@@ -564,7 +586,7 @@ impl LibraryClient {
             return match local_info {
                 Some(local) => {
                     let installed_ver = local.version_name.as_deref().unwrap_or(&local.build_id);
-                    if installed_ver == latest_key || local.build_id == latest_key {
+                    if installer_matches_local(&local, &latest_key) {
                         Ok(UpdateCheckStatus::UpToDate {
                             build_id: latest_key,
                             version_name: latest_version,

@@ -9,6 +9,11 @@ use crate::error::NebulaError;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// How many directory levels above a game's executable to search for GOG install markers
+/// (`nebula-install.json`, `gameinfo`, `goggame-*.info`). Shared with exe-based auto-detection
+/// so `add --exe` and `update`/`verify` agree on the install root.
+pub const INSTALL_DIR_SEARCH_DEPTH: usize = 5;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GameOs {
@@ -61,12 +66,17 @@ pub struct GameConfig {
 }
 
 impl GameConfig {
+    /// Resolve the game's install root: the explicit `install_dir`, or the nearest ancestor of
+    /// `exe` (up to [`INSTALL_DIR_SEARCH_DEPTH`] levels) that holds GOG install markers.
+    ///
+    /// Returns `None` when no marker is found rather than guessing the exe's own directory:
+    /// update/verify would otherwise download a full copy of the game into that directory.
     pub fn resolve_install_dir(&self) -> Option<PathBuf> {
         if let Some(ref dir) = self.install_dir {
             return Some(dir.clone());
         }
         let mut cursor = self.exe.parent();
-        for _ in 0..3 {
+        for _ in 0..INSTALL_DIR_SEARCH_DEPTH {
             let Some(dir) = cursor else { break };
             if dir.join("nebula-install.json").is_file() {
                 return Some(dir.to_path_buf());
@@ -84,10 +94,7 @@ impl GameConfig {
             }
             cursor = dir.parent();
         }
-        self.exe
-            .parent()
-            .filter(|p| p.is_dir())
-            .map(Path::to_path_buf)
+        None
     }
 }
 
@@ -490,6 +497,39 @@ prefix = "{}"
             env: BTreeMap::new(),
         };
         assert_eq!(game.resolve_install_dir(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_install_dir_finds_deep_exe_root_and_never_guesses_exe_dir() {
+        let dir = unique_test_dir("deep_exe");
+        let game_root = dir.join("UE Game");
+        let bin_dir = game_root.join("Game/Binaries/Win64");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let exe = bin_dir.join("Game-Win64-Shipping.exe");
+        std::fs::write(&exe, b"stub").unwrap();
+        let mut game = GameConfig {
+            name: "UE".into(),
+            gog_id: Some("4242".into()),
+            os: GameOs::Windows,
+            exe,
+            prefix: dir.clone(),
+            install_dir: None,
+            working_dir: None,
+            args: vec![],
+            env: BTreeMap::new(),
+        };
+
+        // No markers anywhere: must not fall back to the exe's own directory
+        assert_eq!(game.resolve_install_dir(), None);
+
+        // Marker four levels above the exe (root/Game/Binaries/Win64/exe) is found
+        std::fs::write(game_root.join("goggame-4242.info"), "{}").unwrap();
+        assert_eq!(game.resolve_install_dir(), Some(game_root.clone()));
+
+        // Explicit install_dir always wins
+        game.install_dir = Some(dir.clone());
+        assert_eq!(game.resolve_install_dir(), Some(dir.clone()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

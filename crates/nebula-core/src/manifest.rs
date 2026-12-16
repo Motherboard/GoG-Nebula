@@ -132,6 +132,9 @@ pub enum DepotItem {
     },
     #[serde(rename = "DepotDirectory")]
     DepotDirectory { path: String },
+    /// A symbolic link (used by Gen 2 Linux depots, e.g. `libfoo.so -> libfoo.so.1`).
+    #[serde(rename = "DepotLink")]
+    DepotLink { path: String, target: String },
     #[serde(other)]
     Other,
 }
@@ -217,14 +220,16 @@ pub fn read_gameinfo(install_dir: &Path) -> Option<ParsedGameInfo> {
         .copied()
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+    let is_numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    // Older 4-line files have no language line: title, version, build, product id
     let language = lines
         .get(3)
         .copied()
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !is_numeric(s))
         .map(ToString::to_string);
     let product_id = lines
         .iter()
-        .skip(4)
+        .skip(3)
         .copied()
         .find(|line| !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()))
         .map(ToString::to_string);
@@ -750,7 +755,7 @@ pub fn detect_gog_install_from_exe(exe: &Path) -> Option<DetectedGogInstall> {
         exe.to_path_buf()
     };
     let mut cur = abs_exe.parent()?;
-    for _ in 0..5 {
+    for _ in 0..crate::config::INSTALL_DIR_SEARCH_DEPTH {
         if cur.parent().is_none() {
             break;
         }
@@ -1107,6 +1112,16 @@ mod tests {
         assert_eq!(detected.os, Some(GameOs::Linux));
         assert_eq!(detected.primary_exe.as_deref(), Some(start_sh.as_path()));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_read_gameinfo_four_line_file_has_product_id_and_no_language() {
+        let dir = unique_test_dir("gameinfo4");
+        std::fs::write(dir.join("gameinfo"), "Old Linux Game\n1.2.3\n456\n1207658930\n").unwrap();
+        let gi = read_gameinfo(&dir).unwrap();
+        assert_eq!(gi.product_id.as_deref(), Some("1207658930"));
+        assert_eq!(gi.language, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
