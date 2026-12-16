@@ -3,6 +3,7 @@ pub mod comm;
 pub mod config;
 pub mod error;
 pub mod launcher;
+pub mod library;
 pub mod manifest;
 
 pub mod proto {
