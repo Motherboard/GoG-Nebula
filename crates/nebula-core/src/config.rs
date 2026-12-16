@@ -9,10 +9,38 @@ use crate::error::NebulaError;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// How many directory levels above a game's executable to search for GOG install markers
+/// (`nebula-install.json`, `gameinfo`, `goggame-*.info`). Shared with exe-based auto-detection
+/// so `add --exe` and `update`/`verify` agree on the install root.
+pub const INSTALL_DIR_SEARCH_DEPTH: usize = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GameOs {
+    #[default]
+    Windows,
+    Linux,
+}
+
+impl GameOs {
+    pub fn as_gog_os(&self) -> &'static str {
+        match self {
+            GameOs::Windows => "windows",
+            GameOs::Linux => "linux",
+        }
+    }
+}
+
+pub fn default_install_root() -> PathBuf {
+    home_dir().join("Games").join("gog")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunnerConfig {
     pub umu_path: PathBuf,
     pub proton_path: String,
+    #[serde(default = "default_install_root")]
+    pub install_root: PathBuf,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
 }
@@ -22,14 +50,67 @@ pub struct GameConfig {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gog_id: Option<String>,
+    #[serde(default)]
+    pub os: GameOs,
     pub exe: PathBuf,
+    #[serde(default)]
     pub prefix: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<PathBuf>,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+}
+
+impl GameConfig {
+    /// Resolve the game's install root: the explicit `install_dir`, or the nearest ancestor of
+    /// `exe` (up to [`INSTALL_DIR_SEARCH_DEPTH`] levels) that holds GOG install markers.
+    ///
+    /// Returns `None` when no marker is found rather than guessing the exe's own directory:
+    /// update/verify would otherwise download a full copy of the game into that directory.
+    pub fn resolve_install_dir(&self) -> Option<PathBuf> {
+        if let Some(ref dir) = self.install_dir {
+            return Some(dir.clone());
+        }
+        let mut cursor = self.exe.parent();
+        for _ in 0..INSTALL_DIR_SEARCH_DEPTH {
+            let Some(dir) = cursor else { break };
+            if dir.join("nebula-install.json").is_file() {
+                return Some(dir.to_path_buf());
+            }
+            if dir.join("gameinfo").is_file() {
+                return Some(dir.to_path_buf());
+            }
+            if let Some(ref gog_id) = self.gog_id {
+                if dir.join(format!("goggame-{gog_id}.info")).is_file() {
+                    return Some(dir.to_path_buf());
+                }
+            }
+            if has_any_goggame_info(dir) {
+                return Some(dir.to_path_buf());
+            }
+            cursor = dir.parent();
+        }
+        None
+    }
+}
+
+fn has_any_goggame_info(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if let Some(s) = name.to_str() {
+            if s.starts_with("goggame-") && s.ends_with(".info") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +137,10 @@ pub fn auth_file_path(config_dir: &Path) -> PathBuf {
     config_dir.join("auth.json")
 }
 
+pub fn library_cache_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("library_cache.json")
+}
+
 fn home_dir() -> PathBuf {
     std::env::var("HOME")
         .map(PathBuf::from)
@@ -75,8 +160,10 @@ impl AppConfig {
             GameConfig {
                 name: "Baldur's Gate 3".to_string(),
                 gog_id: Some("1456460669".to_string()),
+                os: GameOs::Windows,
                 exe: bg3_bin_dir.join("bg3_dx11.exe"),
                 prefix: bg3_prefix,
+                install_dir: None,
                 working_dir: Some(bg3_bin_dir),
                 args: Vec::new(),
                 env: BTreeMap::new(),
@@ -87,6 +174,7 @@ impl AppConfig {
             runner: RunnerConfig {
                 umu_path: home.join(".local/share/lutris/runtime/umu/umu-run"),
                 proton_path: "GE-Proton".to_string(),
+                install_root: default_install_root(),
                 env: BTreeMap::new(),
             },
             games,
@@ -137,6 +225,13 @@ impl AppConfig {
         self.games.insert(slug, game);
     }
 
+    pub fn resolve_install_container(&self, slug: &str, dir_override: Option<&Path>) -> PathBuf {
+        match dir_override {
+            Some(dir) => dir.to_path_buf(),
+            None => self.runner.install_root.join(slug),
+        }
+    }
+
     pub fn validate_game(&self, slug: &str) -> Result<&GameConfig, NebulaError> {
         let game = self.get_game(slug)?;
         if !game.exe.is_file() {
@@ -145,11 +240,19 @@ impl AppConfig {
                 path: game.exe.clone(),
             });
         }
-        if !game.prefix.is_dir() {
+        if game.os == GameOs::Windows && !game.prefix.is_dir() {
             return Err(NebulaError::InvalidPath {
                 field: "prefix",
                 path: game.prefix.clone(),
             });
+        }
+        if let Some(ref working_dir) = game.working_dir {
+            if !working_dir.is_dir() {
+                return Err(NebulaError::InvalidPath {
+                    field: "working_dir",
+                    path: working_dir.clone(),
+                });
+            }
         }
         Ok(game)
     }
@@ -199,8 +302,10 @@ mod tests {
             GameConfig {
                 name: "The Witcher 3".into(),
                 gog_id: Some("1207664643".into()),
+                os: GameOs::Windows,
                 exe: dir.join("witcher3.exe"),
                 prefix: dir.clone(),
+                install_dir: None,
                 working_dir: None,
                 args: vec!["--skip-launcher".into()],
                 env: BTreeMap::new(),
@@ -233,8 +338,10 @@ mod tests {
             GameConfig {
                 name: "Broken".into(),
                 gog_id: None,
+                os: GameOs::Windows,
                 exe: fake_exe,
                 prefix: dir.clone(),
+                install_dir: None,
                 working_dir: None,
                 args: vec![],
                 env: BTreeMap::new(),
@@ -252,8 +359,10 @@ mod tests {
             GameConfig {
                 name: "Broken Prefix".into(),
                 gog_id: None,
+                os: GameOs::Windows,
                 exe: real_exe.clone(),
                 prefix: fake_prefix,
+                install_dir: None,
                 working_dir: None,
                 args: vec![],
                 env: BTreeMap::new(),
@@ -272,14 +381,183 @@ mod tests {
             GameConfig {
                 name: "Valid".into(),
                 gog_id: None,
+                os: GameOs::Windows,
                 exe: real_exe,
                 prefix: dir.clone(),
+                install_dir: None,
                 working_dir: None,
                 args: vec![],
                 env: BTreeMap::new(),
             },
         );
         assert!(cfg.validate_game("valid").is_ok());
+
+        // Missing or non-directory working_dir must be rejected
+        cfg.add_game(
+            "missing_wd".into(),
+            GameConfig {
+                name: "Missing WD".into(),
+                gog_id: None,
+                os: GameOs::Windows,
+                exe: dir.join("game.exe"),
+                prefix: dir.clone(),
+                install_dir: None,
+                working_dir: Some(dir.join("no_such_workdir")),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+        );
+        assert!(matches!(
+            cfg.validate_game("missing_wd"),
+            Err(NebulaError::InvalidPath {
+                field: "working_dir",
+                ..
+            })
+        ));
+
+        cfg.add_game(
+            "file_wd".into(),
+            GameConfig {
+                name: "File WD".into(),
+                gog_id: None,
+                os: GameOs::Windows,
+                exe: dir.join("game.exe"),
+                prefix: dir.clone(),
+                install_dir: None,
+                working_dir: Some(dir.join("game.exe")),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+        );
+        assert!(matches!(
+            cfg.validate_game("file_wd"),
+            Err(NebulaError::InvalidPath {
+                field: "working_dir",
+                ..
+            })
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_phase1_config_toml_deserializes_with_defaults_and_resolves_install_dir() {
+        let dir = unique_test_dir("cfg_p2");
+        let game_root = dir.join("Baldurs Gate 3");
+        let bin_dir = game_root.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(game_root.join("goggame-1456460669.info"), "{}").unwrap();
+        let exe = bin_dir.join("bg3_dx11.exe");
+        std::fs::write(&exe, b"stub").unwrap();
+
+        let phase1_toml = format!(
+            r#"
+[runner]
+umu_path = "/usr/bin/umu-run"
+proton_path = "GE-Proton"
+
+[games.bg3]
+name = "Baldur's Gate 3"
+gog_id = "1456460669"
+exe = "{}"
+prefix = "{}"
+"#,
+            exe.display(),
+            dir.display()
+        );
+        let cfg: AppConfig = toml::from_str(&phase1_toml).unwrap();
+        assert!(cfg.runner.install_root.ends_with("Games/gog"));
+        let bg3 = cfg.get_game("bg3").unwrap();
+        assert_eq!(bg3.os, GameOs::Windows);
+        assert_eq!(bg3.resolve_install_dir(), Some(game_root));
+        assert_eq!(
+            cfg.resolve_install_container("witcher3", Some(Path::new("/mnt/ssd/w3"))),
+            PathBuf::from("/mnt/ssd/w3")
+        );
+        assert_eq!(
+            cfg.resolve_install_container("witcher3", None),
+            cfg.runner.install_root.join("witcher3")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_install_dir_returns_none_for_nonexistent_placeholder_exe() {
+        let dir = unique_test_dir("placeholder");
+        let missing_exe = dir.join("nonexistent_game/bin/bg3_dx11.exe");
+        let game = GameConfig {
+            name: "Placeholder".into(),
+            gog_id: Some("1456460669".into()),
+            os: GameOs::Windows,
+            exe: missing_exe,
+            prefix: dir.join("nonexistent_game"),
+            install_dir: None,
+            working_dir: None,
+            args: vec![],
+            env: BTreeMap::new(),
+        };
+        assert_eq!(game.resolve_install_dir(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_install_dir_finds_deep_exe_root_and_never_guesses_exe_dir() {
+        let dir = unique_test_dir("deep_exe");
+        let game_root = dir.join("UE Game");
+        let bin_dir = game_root.join("Game/Binaries/Win64");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let exe = bin_dir.join("Game-Win64-Shipping.exe");
+        std::fs::write(&exe, b"stub").unwrap();
+        let mut game = GameConfig {
+            name: "UE".into(),
+            gog_id: Some("4242".into()),
+            os: GameOs::Windows,
+            exe,
+            prefix: dir.clone(),
+            install_dir: None,
+            working_dir: None,
+            args: vec![],
+            env: BTreeMap::new(),
+        };
+
+        // No markers anywhere: must not fall back to the exe's own directory
+        assert_eq!(game.resolve_install_dir(), None);
+
+        // Marker four levels above the exe (root/Game/Binaries/Win64/exe) is found
+        std::fs::write(game_root.join("goggame-4242.info"), "{}").unwrap();
+        assert_eq!(game.resolve_install_dir(), Some(game_root.clone()));
+
+        // Explicit install_dir always wins
+        game.install_dir = Some(dir.clone());
+        assert_eq!(game.resolve_install_dir(), Some(dir.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_install_dir_finds_linux_gameinfo_root() {
+        let dir = unique_test_dir("linux_gameinfo");
+        let game_root = dir.join("bg2ee");
+        let bin_dir = game_root.join("game");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(
+            game_root.join("gameinfo"),
+            "Baldur's Gate II: Enhanced Edition\n2.7.3.0\n91496\nen-US\n1207666373\n",
+        )
+        .unwrap();
+        let exe = bin_dir.join("BaldursGateII");
+        std::fs::write(&exe, b"elf").unwrap();
+        let game = GameConfig {
+            name: "BG2EE".into(),
+            gog_id: Some("1207666373".into()),
+            os: GameOs::Linux,
+            exe,
+            prefix: PathBuf::new(),
+            install_dir: None,
+            working_dir: None,
+            args: vec![],
+            env: BTreeMap::new(),
+        };
+        assert_eq!(game.resolve_install_dir(), Some(game_root));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -5,7 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+flate2 = "1"
 libc = "0.2"
+md-5 = "0.10"
 prost = "0.13"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde = { version = "1", features = ["derive"] }
@@ -15,6 +17,7 @@ tokio = { version = "1", features = ["net", "io-util", "process", "signal", "syn
 toml = "0.8"
 tracing = "0.1"
 url = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
 prost-build = "0.13"

@@ -1,22 +1,49 @@
-use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use nebula_core::auth::{
     authorization_url, current_unix_secs, extract_auth_code, load_tokens, save_tokens_atomic,
     AuthClient,
 };
 use nebula_core::comm::CommServer;
 use nebula_core::config::{
-    auth_file_path, config_file_path, default_config_dir, AppConfig, GameConfig,
+    auth_file_path, config_file_path, default_config_dir, library_cache_path, AppConfig,
+    GameConfig, GameOs,
+};
+use nebula_core::downloader::{
+    install_game, update_game, verify_game, ConcurrencyMode, DownloadOptions, DownloadPhase,
+    DownloadProgress, UpdateOptions,
 };
 use nebula_core::error::NebulaError;
 use nebula_core::launcher::{launch_game, LaunchOptions};
+use nebula_core::library::{
+    load_library_cache, save_library_cache_atomic, LibraryClient, UpdateCheckStatus,
+};
+use nebula_core::manifest::{
+    detect_gog_install_from_exe, detect_gog_install_in_dir, detect_wine_prefix, slugify_game_name,
+};
+use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliOs {
+    Windows,
+    Linux,
+}
+
+impl From<CliOs> for GameOs {
+    fn from(value: CliOs) -> Self {
+        match value {
+            CliOs::Windows => GameOs::Windows,
+            CliOs::Linux => GameOs::Linux,
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -45,20 +72,33 @@ enum Commands {
     Status,
     /// List configured games
     Games,
-    /// Add or update a game in config.toml
+    /// Add or update a game in config.toml (auto-detects GOG metadata from --exe or --dir)
     Add {
+        /// Game slug in config.toml (auto-derived from game name if omitted)
         #[arg(long)]
-        slug: String,
+        slug: Option<String>,
+        /// Display name (auto-detected from goggame-*.info if omitted)
         #[arg(long)]
-        name: String,
+        name: Option<String>,
+        /// Path to the game executable (auto-detected from --dir if omitted)
+        #[arg(long, required_unless_present = "dir")]
+        exe: Option<PathBuf>,
+        /// Game install directory (auto-detects exe, gog_id, name, and prefix)
+        #[arg(long, required_unless_present = "exe")]
+        dir: Option<PathBuf>,
+        /// Wine/Proton prefix directory (auto-detected from drive_c path for Windows games)
         #[arg(long)]
-        exe: PathBuf,
-        #[arg(long)]
-        prefix: PathBuf,
+        prefix: Option<PathBuf>,
+        /// Target OS (auto-detected from metadata or executable if omitted)
+        #[arg(long, value_enum)]
+        os: Option<CliOs>,
+        /// GOG product ID (auto-detected from goggame-*.info / nebula-install.json if omitted)
         #[arg(long)]
         gog_id: Option<String>,
+        /// Optional working directory when launching the game
         #[arg(long)]
         working_dir: Option<PathBuf>,
+        /// Extra command-line arguments passed to the executable (repeatable)
         #[arg(long = "arg")]
         args: Vec<String>,
     },
@@ -75,6 +115,68 @@ enum Commands {
         /// Local TCP port to listen on
         #[arg(long, default_value_t = 9977)]
         port: u16,
+    },
+    /// List owned GOG games (cached locally; pass --refresh to sync from GOG)
+    Library {
+        /// Force a fresh sync from your GOG account
+        #[arg(long)]
+        refresh: bool,
+        /// Filter games by title, slug, or GOG product ID
+        #[arg(long)]
+        search: Option<String>,
+        /// Show only games that are configured/installed locally
+        #[arg(long)]
+        installed: bool,
+    },
+    /// Check for available updates for one or all configured GOG games
+    Updates {
+        /// Optional game slug (checks all configured games with a gog_id if omitted)
+        game: Option<String>,
+    },
+    /// Download and install an owned GOG game via Content System v2
+    Install {
+        /// GOG product ID or slug (from `gog-nebula library`)
+        game: String,
+        /// Target OS build (defaults to windows via GE-Proton)
+        #[arg(long, value_enum, default_value_t = CliOs::Windows)]
+        os: CliOs,
+        /// Game language code (e.g. en-US)
+        #[arg(long, default_value = "en-US")]
+        lang: String,
+        /// Override per-game container/prefix root directory
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Install base game only without owned DLCs
+        #[arg(long)]
+        no_dlcs: bool,
+        /// Fixed concurrent chunk worker count (defaults to adaptive 2..=16 auto-scaling)
+        #[arg(long)]
+        concurrency: Option<usize>,
+    },
+    /// Delta-update an installed GOG game to the latest Gen 2 build
+    Update {
+        /// Game slug from config.toml (e.g. `bg3`)
+        game: String,
+        /// Override game language code (defaults to installed language or en-US)
+        #[arg(long)]
+        lang: Option<String>,
+        /// Update base game only without owned DLCs (overrides stored preference)
+        #[arg(long, conflicts_with = "with_dlcs")]
+        no_dlcs: bool,
+        /// Include owned DLCs during update (overrides stored preference)
+        #[arg(long, conflicts_with = "no_dlcs")]
+        with_dlcs: bool,
+        /// Fixed concurrent chunk worker count (defaults to adaptive 2..=16 auto-scaling)
+        #[arg(long)]
+        concurrency: Option<usize>,
+    },
+    /// Verify and repair an installed game against its currently installed build_id
+    Verify {
+        /// Game slug from config.toml (e.g. `bg3`)
+        game: String,
+        /// Fixed concurrent chunk worker count (defaults to adaptive 2..=16 auto-scaling)
+        #[arg(long)]
+        concurrency: Option<usize>,
     },
 }
 
@@ -105,6 +207,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
     let config_dir = cli.config_dir.unwrap_or_else(default_config_dir);
     let cfg_path = config_file_path(&config_dir);
     let auth_path = auth_file_path(&config_dir);
+    let cache_path = library_cache_path(&config_dir);
 
     match cli.command {
         Commands::Login { code } => {
@@ -142,7 +245,10 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                     } else {
                         "valid"
                     };
-                    println!("Account:    {} (user_id: {})", tokens.username, tokens.user_id);
+                    println!(
+                        "Account:    {} (user_id: {})",
+                        tokens.username, tokens.user_id
+                    );
                     println!("Token:      {validity}");
                 }
                 Err(NebulaError::NotLoggedIn) => {
@@ -158,9 +264,11 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                 println!("No games configured in {}", cfg_path.display());
             } else {
                 for (slug, game) in &cfg.games {
-                    println!("{slug}\t{}", game.name);
+                    println!("{slug}\t{} ({})", game.name, game.os.as_gog_os());
                     println!("  exe:    {}", game.exe.display());
-                    println!("  prefix: {}", game.prefix.display());
+                    if game.os == GameOs::Windows {
+                        println!("  prefix: {}", game.prefix.display());
+                    }
                 }
             }
             Ok(0)
@@ -169,27 +277,165 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             slug,
             name,
             exe,
+            dir,
             prefix,
+            os,
             gog_id,
             working_dir,
             args,
         } => {
+            if let Some(ref d) = dir {
+                if !d.is_dir() {
+                    return Err(NebulaError::InvalidPath {
+                        field: "dir",
+                        path: d.clone(),
+                    });
+                }
+            }
+
+            let detected = match (&dir, &exe) {
+                (Some(d), _) => detect_gog_install_in_dir(d),
+                (None, Some(e)) => detect_gog_install_from_exe(e),
+                (None, None) => None,
+            };
+
+            let exe_was_explicit = exe.is_some();
+            // Store paths given on the command line as absolute: `play` may run from any cwd
+            let prefix = prefix.map(absolutize);
+            let working_dir = working_dir.map(absolutize);
+            let resolved_exe = match exe {
+                Some(e) => absolutize(e),
+                None => detected
+                    .as_ref()
+                    .and_then(|d| d.primary_exe.clone())
+                    .ok_or_else(|| {
+                        NebulaError::Config(
+                            "could not auto-detect primary executable from --dir; pass --exe explicitly"
+                                .into(),
+                        )
+                    })?,
+            };
+
             let mut cfg = AppConfig::load_or_init(&cfg_path)?;
+            let existing_by_slug = slug.as_ref().and_then(|s| cfg.games.get(s).cloned());
+
+            let resolved_name = name
+                .or_else(|| existing_by_slug.as_ref().map(|g| g.name.clone()))
+                .or_else(|| detected.as_ref().and_then(|d| d.name.clone()))
+                .ok_or_else(|| {
+                    NebulaError::Config(
+                        "--name is required when game metadata cannot be auto-detected".into(),
+                    )
+                })?;
+
+            let resolved_slug = match slug {
+                Some(s) => s,
+                None => {
+                    let s = slugify_game_name(&resolved_name);
+                    if s.is_empty() {
+                        return Err(NebulaError::Config(
+                            "could not derive slug from game name; pass --slug explicitly".into(),
+                        ));
+                    }
+                    s
+                }
+            };
+            let existing = existing_by_slug.or_else(|| cfg.games.get(&resolved_slug).cloned());
+
+            let detected_prefix = detect_wine_prefix(&resolved_exe)
+                .or_else(|| dir.as_deref().and_then(detect_wine_prefix));
+
+            let resolved_os = os
+                .map(GameOs::from)
+                .or_else(|| existing.as_ref().map(|g| g.os))
+                .or_else(|| detected.as_ref().and_then(|d| d.os))
+                .unwrap_or_else(|| {
+                    let looks_windows = prefix.is_some()
+                        || detected_prefix.is_some()
+                        || resolved_exe
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("exe"))
+                            .unwrap_or(false);
+                    if looks_windows {
+                        GameOs::Windows
+                    } else {
+                        GameOs::Linux
+                    }
+                });
+
+            let resolved_prefix = match resolved_os {
+                GameOs::Windows => prefix
+                    .or_else(|| {
+                        existing
+                            .as_ref()
+                            .filter(|g| !g.prefix.as_os_str().is_empty())
+                            .map(|g| g.prefix.clone())
+                    })
+                    .or(detected_prefix)
+                    .ok_or_else(|| {
+                        NebulaError::Config(
+                            "--prefix is required for Windows games outside a Wine drive_c directory"
+                                .into(),
+                        )
+                    })?,
+                GameOs::Linux => prefix
+                    .or_else(|| existing.as_ref().map(|g| g.prefix.clone()))
+                    .unwrap_or_default(),
+            };
+
+            let resolved_gog_id = gog_id
+                .or_else(|| existing.as_ref().and_then(|g| g.gog_id.clone()))
+                .or_else(|| detected.as_ref().and_then(|d| d.gog_id.clone()));
+
+            let resolved_install_dir = dir
+                .map(absolutize)
+                .or_else(|| existing.as_ref().and_then(|g| g.install_dir.clone()))
+                .or_else(|| detected.as_ref().map(|d| d.install_dir.clone()));
+
+            let resolved_working_dir = working_dir
+                .or_else(|| existing.as_ref().and_then(|g| g.working_dir.clone()))
+                .or_else(|| {
+                    if exe_was_explicit {
+                        None
+                    } else {
+                        detected.as_ref().and_then(|d| d.working_dir.clone())
+                    }
+                });
+
             cfg.add_game(
-                slug.clone(),
+                resolved_slug.clone(),
                 GameConfig {
-                    name,
-                    gog_id,
-                    exe,
-                    prefix,
-                    working_dir,
-                    args,
-                    env: BTreeMap::new(),
+                    name: resolved_name.clone(),
+                    gog_id: resolved_gog_id.clone(),
+                    os: resolved_os,
+                    exe: resolved_exe,
+                    prefix: resolved_prefix,
+                    install_dir: resolved_install_dir,
+                    working_dir: resolved_working_dir,
+                    // Keep previously configured args unless new ones were passed
+                    args: if args.is_empty() {
+                        existing.as_ref().map(|g| g.args.clone()).unwrap_or_default()
+                    } else {
+                        args
+                    },
+                    env: existing.map(|g| g.env).unwrap_or_default(),
                 },
             );
-            cfg.validate_game(&slug)?;
+            cfg.validate_game(&resolved_slug)?;
             cfg.save_atomic(&cfg_path)?;
-            println!("Saved game `{slug}` to {}", cfg_path.display());
+            match resolved_gog_id {
+                Some(id) => println!(
+                    "Saved game `{resolved_slug}` ({resolved_name}, {}, gog_id: {id}) to {}",
+                    resolved_os.as_gog_os(),
+                    cfg_path.display()
+                ),
+                None => println!(
+                    "Saved game `{resolved_slug}` ({resolved_name}, {}) to {}",
+                    resolved_os.as_gog_os(),
+                    cfg_path.display()
+                ),
+            }
             Ok(0)
         }
         Commands::Play { game, offline } => {
@@ -222,6 +468,350 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             server.run_until(shutdown_signal()).await?;
             Ok(0)
         }
+        Commands::Library {
+            refresh,
+            search,
+            installed,
+        } => {
+            let cfg = AppConfig::load_or_init(&cfg_path)?;
+            let cache = load_or_sync_library(&auth_path, &cache_path, refresh).await?;
+
+            let installed_ids: HashSet<String> = cfg
+                .games
+                .values()
+                .filter_map(|g| g.gog_id.clone())
+                .collect();
+
+            let matched = match search.as_deref() {
+                Some(q) => cache.search(q),
+                None => cache.games.iter().collect(),
+            };
+
+            let mut shown = 0usize;
+            for g in matched {
+                let is_inst = installed_ids.contains(&g.id.to_string());
+                if installed && !is_inst {
+                    continue;
+                }
+                let mut os_tags = Vec::new();
+                if g.works_on.windows {
+                    os_tags.push("win");
+                }
+                if g.works_on.linux {
+                    os_tags.push("linux");
+                }
+                let os_label = os_tags.join("/");
+                let marker = if is_inst { " [installed]" } else { "" };
+                println!("{}\t{}\t{}\t[{}]{}", g.id, g.slug, g.title, os_label, marker);
+                shown += 1;
+            }
+            if shown == 0 {
+                println!("No matching games found.");
+            }
+            Ok(0)
+        }
+        Commands::Updates { game } => {
+            let cfg = AppConfig::load_or_init(&cfg_path)?;
+            let lib_client = LibraryClient::new()?;
+            let slugs: Vec<String> = match game {
+                Some(s) => {
+                    let _ = cfg.get_game(&s)?;
+                    vec![s]
+                }
+                None => cfg
+                    .games
+                    .iter()
+                    .filter(|(_, g)| g.gog_id.is_some())
+                    .map(|(s, _)| s.clone())
+                    .collect(),
+            };
+
+            if slugs.is_empty() {
+                println!("No configured games with a `gog_id` to check.");
+                return Ok(0);
+            }
+
+            let has_linux = slugs
+                .iter()
+                .any(|s| cfg.games.get(s).is_some_and(|g| g.os == GameOs::Linux));
+            let linux_token = if has_linux {
+                match AuthClient::new() {
+                    Ok(auth_client) => auth_client
+                        .ensure_fresh_tokens(&auth_path)
+                        .await
+                        .ok()
+                        .map(|t| t.access_token),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+
+            let mut had_error = false;
+            for slug in slugs {
+                let g = cfg.get_game(&slug)?;
+                match lib_client
+                    .check_update_with_token(g, linux_token.as_deref())
+                    .await
+                {
+                    Ok(UpdateCheckStatus::UpToDate {
+                        build_id,
+                        version_name,
+                    }) => {
+                        println!("{slug}\tup to date (build {build_id}, {version_name})");
+                    }
+                    Ok(UpdateCheckStatus::UpdateAvailable {
+                        installed_build_id,
+                        latest_build_id,
+                        latest_version_name,
+                    }) => {
+                        println!(
+                            "{slug}\tUPDATE AVAILABLE: {installed_build_id} -> {latest_build_id} ({latest_version_name})"
+                        );
+                    }
+                    Ok(UpdateCheckStatus::UnknownLocalBuild {
+                        latest_build_id,
+                        latest_version_name,
+                    }) => {
+                        println!(
+                            "{slug}\tunknown local build (latest: {latest_build_id}, {latest_version_name})"
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("{slug}\tupdate check failed: {e}");
+                        had_error = true;
+                    }
+                }
+            }
+            Ok(if had_error { 1 } else { 0 })
+        }
+        Commands::Install {
+            game,
+            os,
+            lang,
+            dir,
+            no_dlcs,
+            concurrency,
+        } => {
+            let mut cfg = AppConfig::load_or_init(&cfg_path)?;
+            let auth_client = AuthClient::new()?;
+            let tokens = auth_client.ensure_fresh_tokens(&auth_path).await?;
+            let lib_client = LibraryClient::new()?;
+            let cache = load_or_sync_library(&auth_path, &cache_path, false).await?;
+
+            let (tx, rx) = watch::channel(DownloadProgress::default());
+            let printer = spawn_progress_printer(rx);
+            let options = DownloadOptions {
+                lang,
+                include_dlcs: !no_dlcs,
+                concurrency: concurrency
+                    .map(ConcurrencyMode::Fixed)
+                    .unwrap_or_default(),
+                os: os.into(),
+            };
+
+            let res = install_game(
+                &mut cfg,
+                &cfg_path,
+                &lib_client,
+                &cache,
+                &tokens,
+                Some((&auth_client, Some(auth_path.as_path()))),
+                &game,
+                dir.as_deref(),
+                options,
+                Some(tx),
+                shutdown_signal(),
+            )
+            .await;
+            let _ = printer.await;
+            let summary = res?;
+
+            println!(
+                "Installed `{}` ({}, build {}) into {}",
+                summary.slug,
+                summary.version_name,
+                summary.build_id,
+                summary.install_dir.display()
+            );
+            println!(
+                "  exe: {} (downloaded {}, reused {})",
+                summary.exe.display(),
+                format_bytes(summary.bytes_downloaded),
+                format_bytes(summary.bytes_reused)
+            );
+            Ok(0)
+        }
+        Commands::Update {
+            game,
+            lang,
+            no_dlcs,
+            with_dlcs,
+            concurrency,
+        } => {
+            let cfg = AppConfig::load_or_init(&cfg_path)?;
+            let auth_client = AuthClient::new()?;
+            let tokens = auth_client.ensure_fresh_tokens(&auth_path).await?;
+            let lib_client = LibraryClient::new()?;
+            let cache = load_or_sync_library(&auth_path, &cache_path, false).await?;
+            let owned_ids = cache.owned_id_set();
+
+            let (tx, rx) = watch::channel(DownloadProgress::default());
+            let printer = spawn_progress_printer(rx);
+            let include_dlcs = if no_dlcs {
+                Some(false)
+            } else if with_dlcs {
+                Some(true)
+            } else {
+                None
+            };
+            let options = UpdateOptions {
+                lang,
+                include_dlcs,
+                concurrency: concurrency
+                    .map(ConcurrencyMode::Fixed)
+                    .unwrap_or_default(),
+            };
+
+            let res = update_game(
+                &cfg,
+                &game,
+                &lib_client,
+                &owned_ids,
+                &tokens,
+                Some((&auth_client, Some(auth_path.as_path()))),
+                options,
+                Some(tx),
+                shutdown_signal(),
+            )
+            .await;
+            let _ = printer.await;
+            let summary = res?;
+
+            println!(
+                "Updated `{}` to build {} ({}) — downloaded {}, reused {}, removed {} obsolete files",
+                summary.slug,
+                summary.build_id,
+                summary.version_name,
+                format_bytes(summary.bytes_downloaded),
+                format_bytes(summary.bytes_reused),
+                summary.files_removed
+            );
+            Ok(0)
+        }
+        Commands::Verify { game, concurrency } => {
+            let cfg = AppConfig::load_or_init(&cfg_path)?;
+            let auth_client = AuthClient::new()?;
+            let tokens = auth_client.ensure_fresh_tokens(&auth_path).await?;
+            let lib_client = LibraryClient::new()?;
+            let cache = load_or_sync_library(&auth_path, &cache_path, false).await?;
+            let owned_ids = cache.owned_id_set();
+
+            let (tx, rx) = watch::channel(DownloadProgress::default());
+            let printer = spawn_progress_printer(rx);
+
+            let res = verify_game(
+                &cfg,
+                &game,
+                &lib_client,
+                &owned_ids,
+                &tokens,
+                Some((&auth_client, Some(auth_path.as_path()))),
+                concurrency
+                    .map(ConcurrencyMode::Fixed)
+                    .unwrap_or_default(),
+                Some(tx),
+                shutdown_signal(),
+            )
+            .await;
+            let _ = printer.await;
+            let summary = res?;
+
+            println!(
+                "Verified `{}` (build {}) — repaired {}, verified {}",
+                summary.slug,
+                summary.build_id,
+                format_bytes(summary.bytes_downloaded),
+                format_bytes(summary.bytes_reused)
+            );
+            Ok(0)
+        }
+    }
+}
+
+fn absolutize(path: PathBuf) -> PathBuf {
+    if path.is_relative() {
+        std::path::absolute(&path).unwrap_or(path)
+    } else {
+        path
+    }
+}
+
+async fn load_or_sync_library(
+    auth_path: &std::path::Path,
+    cache_path: &std::path::Path,
+    force_refresh: bool,
+) -> Result<nebula_core::library::LibraryCache, NebulaError> {
+    if !force_refresh {
+        if let Some(cached) = load_library_cache(cache_path)? {
+            return Ok(cached);
+        }
+    }
+    let auth_client = AuthClient::new()?;
+    let tokens = auth_client.ensure_fresh_tokens(auth_path).await?;
+    let lib_client = LibraryClient::new()?;
+    let cache = lib_client.sync_library(&tokens.access_token).await?;
+    save_library_cache_atomic(cache_path, &cache)?;
+    Ok(cache)
+}
+
+fn spawn_progress_printer(mut rx: watch::Receiver<DownloadProgress>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut printed_line = false;
+        while rx.changed().await.is_ok() {
+            let p = rx.borrow().clone();
+            let label = match p.phase {
+                DownloadPhase::FetchingManifest => "Fetching manifests...".to_string(),
+                DownloadPhase::PlanningDelta => "Planning delta...".to_string(),
+                DownloadPhase::Downloading => format!(
+                    "Downloading: {}/{} ({}/{} chunks, {} workers, reused {})",
+                    format_bytes(p.bytes_downloaded),
+                    format_bytes(p.bytes_to_download),
+                    p.chunks_completed,
+                    p.chunks_total,
+                    p.active_concurrency,
+                    format_bytes(p.bytes_reused)
+                ),
+                DownloadPhase::ExtractingSmallFiles => format!(
+                    "Extracting small files ({}/{} chunks)...",
+                    p.chunks_completed, p.chunks_total
+                ),
+                DownloadPhase::Finalizing => "Finalizing metadata...".to_string(),
+                DownloadPhase::Completed => "Done.".to_string(),
+            };
+            eprint!("\r\x1b[2K{label}");
+            let _ = io::stderr().flush();
+            printed_line = true;
+        }
+        if printed_line {
+            eprintln!();
+        }
+    })
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
     }
 }
 

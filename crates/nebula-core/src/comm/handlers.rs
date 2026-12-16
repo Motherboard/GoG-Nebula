@@ -165,10 +165,8 @@ async fn handle_auth_info_request(
                     }
                     *guard = refreshed;
                 }
-                Err(NebulaError::AuthHttp {
-                    status: 401 | 403, ..
-                }) => {
-                    warn!("Galaxy token refresh unauthorized");
+                Err(ref e) if is_oauth_unauthorized(e) => {
+                    warn!("Galaxy token refresh unauthorized: {e}");
                     return error_frame(
                         req_hdr,
                         pb::ResponseStatus::Unauthorized,
@@ -239,10 +237,8 @@ async fn handle_auth_info_request(
                 payload: body,
             }
         }
-        Err(NebulaError::AuthHttp {
-            status: 401 | 403, ..
-        }) => {
-            warn!(client_id, "GOG rejected game token exchange (401/403)");
+        Err(ref e) if is_oauth_unauthorized(e) => {
+            warn!(client_id, "GOG rejected game token exchange: {e}");
             error_frame(
                 req_hdr,
                 pb::ResponseStatus::Unauthorized,
@@ -310,10 +306,44 @@ fn handle_webbroker(frame: Frame, state: &HandlerState, conn: &mut ConnectionSta
     }
 }
 
+fn is_oauth_unauthorized(err: &NebulaError) -> bool {
+    match err {
+        NebulaError::AuthHttp {
+            status: 401 | 403, ..
+        } => true,
+        NebulaError::AuthHttp {
+            status: 400,
+            message,
+        } => matches!(
+            message.as_str(),
+            "invalid_grant" | "invalid_client" | "unauthorized_client" | "access_denied"
+        ),
+        _ => false,
+    }
+}
+
 fn error_frame(req_hdr: &pb::Header, status: pb::ResponseStatus, description: String) -> Frame {
     let header = response_header(req_hdr, 0, 0, Some(status), Some(description));
     Frame {
         header,
         payload: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_only_real_oauth_errors_count_as_unauthorized() {
+        let http = |status: u16, message: &str| NebulaError::AuthHttp {
+            status,
+            message: message.into(),
+        };
+        assert!(is_oauth_unauthorized(&http(401, "Unauthorized")));
+        assert!(is_oauth_unauthorized(&http(400, "invalid_grant")));
+        // A 400 without a recognizable OAuth error body is a bad request, not bad credentials
+        assert!(!is_oauth_unauthorized(&http(400, "Bad Request")));
+        assert!(!is_oauth_unauthorized(&http(400, "invalid_request")));
     }
 }
