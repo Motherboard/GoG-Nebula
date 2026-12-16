@@ -10,11 +10,14 @@ mod test_support;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use tokio::sync::watch;
 
 use crate::config::GameOs;
+use crate::error::NebulaError;
+use crate::manifest::InstallRecord;
 
 pub use adaptive::AdaptiveConcurrency;
 pub use delta::{
@@ -121,6 +124,36 @@ pub struct InstallSummary {
     pub files_removed: usize,
 }
 
+pub(super) struct InstallOutcome {
+    pub(super) record: InstallRecord,
+    pub(super) install_dir: PathBuf,
+    pub(super) exe: PathBuf,
+    pub(super) working_dir: Option<PathBuf>,
+    pub(super) bytes_downloaded: u64,
+    pub(super) bytes_reused: u64,
+}
+
+pub(super) enum UpdateOutcome {
+    UpToDate {
+        build_id: String,
+        version_name: String,
+    },
+    Updated {
+        record: InstallRecord,
+        bytes_downloaded: u64,
+        bytes_reused: u64,
+        files_removed: usize,
+    },
+}
+
+pub(super) struct VerifyOutcome {
+    pub(super) build_id: String,
+    pub(super) version_name: String,
+    pub(super) record: Option<InstallRecord>,
+    pub(super) bytes_downloaded: u64,
+    pub(super) bytes_reused: u64,
+}
+
 pub(super) fn emit_phase(
     progress_tx: &Option<watch::Sender<DownloadProgress>>,
     phase: DownloadPhase,
@@ -129,5 +162,43 @@ pub(super) fn emit_phase(
         let mut p = tx.borrow().clone();
         p.phase = phase;
         let _ = tx.send(p);
+    }
+}
+
+pub(super) fn ensure_product_owned(
+    slug: &str,
+    gog_id: &str,
+    owned_ids: &HashSet<u64>,
+    context: &str,
+) -> Result<(), NebulaError> {
+    let product_id = gog_id.trim().parse::<u64>().map_err(|_| {
+        NebulaError::Config(format!(
+            "game `{slug}` has an invalid gog_id `{gog_id}` (expected a numeric GOG product ID)"
+        ))
+    })?;
+    if !owned_ids.contains(&product_id) {
+        return Err(NebulaError::Config(format!(
+            "game `{slug}` (product {gog_id}) is not owned by the current GOG account ({context}) — run `gog-nebula library --refresh` if you recently purchased it"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn test_ownership_check_rejects_non_numeric_gog_id() {
+        let owned: HashSet<u64> = [1u64].into_iter().collect();
+        assert!(ensure_product_owned("g", "1", &owned, "ctx").is_ok());
+        assert!(ensure_product_owned("g", "2", &owned, "ctx").is_err());
+        assert!(
+            matches!(
+                ensure_product_owned("g", "not-a-number", &owned, "ctx"),
+                Err(NebulaError::Config(_))
+            ),
+            "a non-numeric gog_id must be rejected, not treated as owned"
+        );
     }
 }
