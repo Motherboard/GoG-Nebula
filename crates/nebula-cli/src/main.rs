@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -175,18 +174,23 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             args,
         } => {
             let mut cfg = AppConfig::load_or_init(&cfg_path)?;
+            let existing = cfg.games.get(&slug).cloned();
             cfg.add_game(
                 slug.clone(),
                 GameConfig {
                     name,
-                    gog_id,
-                    os: nebula_core::config::GameOs::Windows,
+                    gog_id: gog_id.or_else(|| existing.as_ref().and_then(|g| g.gog_id.clone())),
+                    os: existing
+                        .as_ref()
+                        .map(|g| g.os)
+                        .unwrap_or(nebula_core::config::GameOs::Windows),
                     exe,
                     prefix,
-                    install_dir: None,
-                    working_dir,
+                    install_dir: existing.as_ref().and_then(|g| g.install_dir.clone()),
+                    working_dir: working_dir
+                        .or_else(|| existing.as_ref().and_then(|g| g.working_dir.clone())),
                     args,
-                    env: BTreeMap::new(),
+                    env: existing.map(|g| g.env).unwrap_or_default(),
                 },
             );
             cfg.validate_game(&slug)?;

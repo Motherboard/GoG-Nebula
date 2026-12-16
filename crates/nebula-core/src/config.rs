@@ -233,6 +233,14 @@ impl AppConfig {
                 path: game.prefix.clone(),
             });
         }
+        if let Some(ref working_dir) = game.working_dir {
+            if !working_dir.is_dir() {
+                return Err(NebulaError::InvalidPath {
+                    field: "working_dir",
+                    path: working_dir.clone(),
+                });
+            }
+        }
         Ok(game)
     }
 }
@@ -370,6 +378,52 @@ mod tests {
             },
         );
         assert!(cfg.validate_game("valid").is_ok());
+
+        // Missing or non-directory working_dir must be rejected
+        cfg.add_game(
+            "missing_wd".into(),
+            GameConfig {
+                name: "Missing WD".into(),
+                gog_id: None,
+                os: GameOs::Windows,
+                exe: dir.join("game.exe"),
+                prefix: dir.clone(),
+                install_dir: None,
+                working_dir: Some(dir.join("no_such_workdir")),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+        );
+        assert!(matches!(
+            cfg.validate_game("missing_wd"),
+            Err(NebulaError::InvalidPath {
+                field: "working_dir",
+                ..
+            })
+        ));
+
+        cfg.add_game(
+            "file_wd".into(),
+            GameConfig {
+                name: "File WD".into(),
+                gog_id: None,
+                os: GameOs::Windows,
+                exe: dir.join("game.exe"),
+                prefix: dir.clone(),
+                install_dir: None,
+                working_dir: Some(dir.join("game.exe")),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+        );
+        assert!(matches!(
+            cfg.validate_game("file_wd"),
+            Err(NebulaError::InvalidPath {
+                field: "working_dir",
+                ..
+            })
+        ));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

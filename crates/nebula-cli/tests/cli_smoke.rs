@@ -163,3 +163,74 @@ fn test_cli_add_rejects_missing_exe_and_prefix_without_mutating_config() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_add_preserves_existing_env_and_metadata_on_update() {
+    let dir = unique_test_dir("add_preserve");
+    let exe1 = dir.join("game1.exe");
+    let exe2 = dir.join("game2.exe");
+    std::fs::write(&exe1, b"stub1").unwrap();
+    std::fs::write(&exe2, b"stub2").unwrap();
+
+    let out = cli()
+        .args([
+            "--config-dir",
+            dir.to_str().unwrap(),
+            "add",
+            "--slug",
+            "stub",
+            "--name",
+            "Stub One",
+            "--exe",
+            exe1.to_str().unwrap(),
+            "--prefix",
+            dir.to_str().unwrap(),
+            "--gog-id",
+            "12345",
+            "--working-dir",
+            dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    // Customize env, os, and install_dir directly in config.toml
+    let cfg_path = dir.join("config.toml");
+    let mut cfg = nebula_core::config::AppConfig::load_or_init(&cfg_path).unwrap();
+    let g = cfg.games.get_mut("stub").unwrap();
+    g.env.insert("MANGOHUD".into(), "1".into());
+    g.os = nebula_core::config::GameOs::Linux;
+    g.install_dir = Some(dir.clone());
+    cfg.save_atomic(&cfg_path).unwrap();
+
+    // Update existing slug via `gog-nebula add` without passing --gog-id or --working-dir
+    let out = cli()
+        .args([
+            "--config-dir",
+            dir.to_str().unwrap(),
+            "add",
+            "--slug",
+            "stub",
+            "--name",
+            "Stub Two",
+            "--exe",
+            exe2.to_str().unwrap(),
+            "--prefix",
+            dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    let reloaded = nebula_core::config::AppConfig::load_or_init(&cfg_path).unwrap();
+    let updated = reloaded.get_game("stub").unwrap();
+    assert_eq!(updated.name, "Stub Two");
+    assert_eq!(updated.exe, exe2);
+    assert_eq!(updated.env.get("MANGOHUD").map(String::as_str), Some("1"));
+    assert_eq!(updated.gog_id.as_deref(), Some("12345"));
+    assert_eq!(updated.os, nebula_core::config::GameOs::Linux);
+    assert_eq!(updated.install_dir.as_deref(), Some(dir.as_path()));
+    assert_eq!(updated.working_dir.as_deref(), Some(dir.as_path()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
