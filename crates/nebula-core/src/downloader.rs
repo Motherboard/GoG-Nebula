@@ -2412,6 +2412,22 @@ pub async fn install_game<F: Future<Output = ()>>(
     })
 }
 
+fn ensure_product_owned(
+    slug: &str,
+    gog_id: &str,
+    owned_ids: &HashSet<u64>,
+    context: &str,
+) -> Result<(), NebulaError> {
+    if let Ok(product_id) = gog_id.parse::<u64>() {
+        if !owned_ids.contains(&product_id) {
+            return Err(NebulaError::Config(format!(
+                "game `{slug}` (product {gog_id}) is not owned by the current GOG account ({context}) — run `gog-nebula library --refresh` if you recently purchased it"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn update_game<F: Future<Output = ()>>(
     config: &AppConfig,
@@ -2441,6 +2457,7 @@ pub async fn update_game<F: Future<Output = ()>>(
             path: install_dir,
         });
     }
+    ensure_product_owned(slug, gog_id, owned_ids, "cannot update")?;
 
     let prior_record = load_install_record(&install_dir)?;
     let local_info = read_local_build_info(&install_dir, gog_id)?;
@@ -2736,6 +2753,12 @@ pub async fn verify_game<F: Future<Output = ()>>(
         }
 
         // Corruption/missing file detected (or no stored file_md5s): re-download & re-extract installer to repair
+        ensure_product_owned(
+            slug,
+            gog_id,
+            owned_ids,
+            "local verification found missing/corrupt files that cannot be repaired without ownership",
+        )?;
         emit_phase(&progress_tx, DownloadPhase::FetchingManifest);
         let mut live_tokens = tokens.clone();
         let lang = local.language.unwrap_or_else(|| "en-US".to_string());
@@ -2892,6 +2915,14 @@ pub async fn verify_game<F: Future<Output = ()>>(
     emit_phase(&progress_tx, DownloadPhase::PlanningDelta);
     let mut plan = plan_delta_async(&install_dir, depots, &mut cancel).await?;
     preserve_existing_goggame_info(&install_dir, gog_id, &mut plan);
+    if !plan.chunks_to_download.is_empty() || !plan.sfc_files_needed.is_empty() {
+        ensure_product_owned(
+            slug,
+            gog_id,
+            owned_ids,
+            "local verification found missing/corrupt files that cannot be repaired without ownership",
+        )?;
+    }
     let space_needed = plan.total_installed_bytes.saturating_sub(plan.bytes_reused);
     check_available_space(&install_dir, space_needed)?;
 
@@ -5071,6 +5102,218 @@ mod tests {
             .err()
             .expect("must reject absolute symlink");
         assert!(matches!(err, NebulaError::Protocol(_)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_ownership_check_blocks_unowned_update_and_repair_while_allowing_intact_verify() {
+        let raw = b"intact-payload-bytes".to_vec();
+        let raw_md5 = md5_hex(&raw);
+        let raw_comp = zlib_compress(&raw);
+        let raw_comp_md5 = md5_hex(&raw_comp);
+
+        let depot_json = format!(
+            r#"{{"depot":{{"items":[{{"type":"DepotFile","path":"game.bin","flags":[],"chunks":[{{"md5":"{raw_md5}","size":{},"compressedMd5":"{raw_comp_md5}","compressedSize":{}}}]}}]}}}}"#,
+            raw.len(),
+            raw_comp.len()
+        );
+        let depot_hash = "d100aabbccddeeff0011223344556677";
+        let bm_json = format!(
+            r#"{{"version":2,"baseProductId":"7777","installDirectory":"UnownedGame","depots":[{{"productId":"7777","languages":["*"],"manifest":"{depot_hash}","size":{}}}]}}"#,
+            raw.len()
+        );
+
+        let secure_link_hits = Arc::new(AtomicUsize::new(0));
+        let sl_clone = secure_link_hits.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_base = format!("http://{addr}");
+        let server_base_clone = server_base.clone();
+        let depot_zlib = zlib_compress(depot_json.as_bytes());
+        let bm_zlib = zlib_compress(bm_json.as_bytes());
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let sb = server_base_clone.clone();
+                let dz = depot_zlib.clone();
+                let bz = bm_zlib.clone();
+                let sl_hits = sl_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let line = req.lines().next().unwrap_or("");
+                    let (status, body): (u16, Vec<u8>) = if line.contains("/products/7777/os/windows/builds") {
+                        (
+                            200,
+                            format!(
+                                r#"{{"items":[{{"build_id":"100","product_id":"7777","os":"windows","version_name":"1.0","generation":2,"link":"{sb}/bm100"}}]}}"#
+                            )
+                            .into_bytes(),
+                        )
+                    } else if line.contains("/bm100") {
+                        (200, bz)
+                    } else if line.contains(depot_hash) {
+                        (200, dz)
+                    } else if line.contains("/secure_link") {
+                        sl_hits.fetch_add(1, Ordering::SeqCst);
+                        (403, b"Forbidden".to_vec())
+                    } else {
+                        (404, Vec::new())
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                });
+            }
+        });
+
+        let dir = unique_test_dir("unowned_checks");
+        let file_path = dir.join("game.bin");
+        fs::write(&file_path, &raw).unwrap();
+        save_install_record_atomic(
+            &dir,
+            &InstallRecord {
+                product_id: "7777".into(),
+                build_id: "100".into(),
+                version_name: "1.0".into(),
+                os: GameOs::Windows,
+                language: "en-US".into(),
+                source: InstallSource::Gen2,
+                installer_id: None,
+                include_dlcs: true,
+                installed_dlcs: vec![],
+                files: vec!["game.bin".into()],
+                file_md5s: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig::default_for_host();
+        cfg.add_game(
+            "unowned".into(),
+            GameConfig {
+                name: "UnownedGame".into(),
+                gog_id: Some("7777".into()),
+                os: GameOs::Windows,
+                exe: file_path.clone(),
+                prefix: dir.clone(),
+                install_dir: Some(dir.clone()),
+                working_dir: None,
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+        );
+        let lib_client =
+            LibraryClient::with_base_urls(server_base.clone(), server_base.clone(), server_base)
+                .unwrap();
+        let empty_owned = HashSet::new();
+
+        // 1. update_game fails immediately with clear ownership error
+        let err = update_game(
+            &cfg,
+            "unowned",
+            &lib_client,
+            &empty_owned,
+            &mock_tokens(),
+            None,
+            UpdateOptions::default(),
+            None,
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("not owned by the current GOG account"),
+            "unexpected error: {err}"
+        );
+
+        // 2. verify_game on intact unowned install succeeds via local hashing (0 bytes downloaded)
+        let ok = verify_game(
+            &cfg,
+            "unowned",
+            &lib_client,
+            &empty_owned,
+            &mock_tokens(),
+            None,
+            ConcurrencyMode::Fixed(2),
+            None,
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok.bytes_downloaded, 0);
+        assert_eq!(ok.bytes_reused, raw.len() as u64);
+
+        // 3. Corrupt file -> verify_game fails before hitting secure_link with clear ownership error
+        fs::write(&file_path, b"corrupted-local-file").unwrap();
+        let err = verify_game(
+            &cfg,
+            "unowned",
+            &lib_client,
+            &empty_owned,
+            &mock_tokens(),
+            None,
+            ConcurrencyMode::Fixed(2),
+            None,
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("not owned by the current GOG account"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            secure_link_hits.load(Ordering::SeqCst),
+            0,
+            "must not hit secure_link for unowned repair"
+        );
+
+        // 4. MojoSetup corrupted unowned install also fails with clear ownership error
+        let mut md5s = BTreeMap::new();
+        md5s.insert("game.bin".into(), raw_md5);
+        save_install_record_atomic(
+            &dir,
+            &InstallRecord {
+                product_id: "7777".into(),
+                build_id: "1.0".into(),
+                version_name: "1.0".into(),
+                os: GameOs::Linux,
+                language: "en-US".into(),
+                source: InstallSource::MojoSetup,
+                installer_id: Some("inst".into()),
+                include_dlcs: true,
+                installed_dlcs: vec![],
+                files: vec!["game.bin".into()],
+                file_md5s: md5s,
+            },
+        )
+        .unwrap();
+        let err = verify_game(
+            &cfg,
+            "unowned",
+            &lib_client,
+            &empty_owned,
+            &mock_tokens(),
+            None,
+            ConcurrencyMode::Fixed(2),
+            None,
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("not owned by the current GOG account"),
+            "unexpected error: {err}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
