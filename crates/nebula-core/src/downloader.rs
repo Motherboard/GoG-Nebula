@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -13,11 +13,11 @@ use std::time::Duration;
 use flate2::read::ZlibDecoder;
 use md5::{Digest, Md5};
 use serde::Deserialize;
-use tokio::sync::{watch, Mutex, Semaphore};
+use tokio::sync::{watch, Mutex};
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
-use crate::auth::AuthTokens;
+use crate::auth::{current_unix_secs, save_tokens_atomic, AuthClient, AuthTokens};
 use crate::config::{AppConfig, GameConfig, GameOs};
 use crate::error::NebulaError;
 use crate::library::{LibraryCache, LibraryClient};
@@ -195,10 +195,18 @@ fn json_val_to_string(v: &serde_json::Value) -> Option<String> {
 }
 
 #[derive(Clone)]
+struct TokenRefresher {
+    auth_client: AuthClient,
+    tokens: Arc<Mutex<AuthTokens>>,
+    auth_path: Option<PathBuf>,
+}
+
+#[derive(Clone)]
 pub struct SecureLinkCache {
     http: reqwest::Client,
     content_base_url: String,
-    access_token: String,
+    access_token: Arc<Mutex<String>>,
+    refresher: Option<TokenRefresher>,
     cache: Arc<Mutex<HashMap<String, SecureLinkEntry>>>,
 }
 
@@ -207,7 +215,29 @@ impl SecureLinkCache {
         Self {
             http,
             content_base_url: content_base_url.trim_end_matches('/').to_string(),
-            access_token,
+            access_token: Arc::new(Mutex::new(access_token)),
+            refresher: None,
+            cache: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn with_auth_refresh(
+        http: reqwest::Client,
+        content_base_url: String,
+        auth_client: AuthClient,
+        tokens: AuthTokens,
+        auth_path: Option<PathBuf>,
+    ) -> Self {
+        let initial_token = tokens.access_token.clone();
+        Self {
+            http,
+            content_base_url: content_base_url.trim_end_matches('/').to_string(),
+            access_token: Arc::new(Mutex::new(initial_token)),
+            refresher: Some(TokenRefresher {
+                auth_client,
+                tokens: Arc::new(Mutex::new(tokens)),
+                auth_path,
+            }),
             cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -236,49 +266,80 @@ impl SecureLinkCache {
         guard.remove(product_id);
     }
 
+    async fn current_bearer(&self, force_refresh: bool) -> Result<String, NebulaError> {
+        if let Some(ref refresher) = self.refresher {
+            let mut guard = refresher.tokens.lock().await;
+            if force_refresh || guard.is_expired_or_near(current_unix_secs()) {
+                debug!("refreshing GOG OAuth access token for secure_link");
+                let refreshed = refresher.auth_client.refresh_galaxy_token(&guard).await?;
+                if let Some(ref path) = refresher.auth_path {
+                    if let Err(e) = save_tokens_atomic(path, &refreshed) {
+                        warn!("failed to persist refreshed auth tokens: {e}");
+                    }
+                }
+                let new_access = refreshed.access_token.clone();
+                *guard = refreshed;
+                *self.access_token.lock().await = new_access.clone();
+                return Ok(new_access);
+            }
+            return Ok(guard.access_token.clone());
+        }
+        Ok(self.access_token.lock().await.clone())
+    }
+
     async fn fetch_entry(&self, product_id: &str) -> Result<SecureLinkEntry, NebulaError> {
         let url = format!(
             "{}/products/{product_id}/secure_link?_version=2&generation=2&path=/",
             self.content_base_url
         );
-        let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(&self.access_token)
-            .send()
-            .await
-            .map_err(|e| NebulaError::Http(e.without_url()))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let reason = status.canonical_reason().unwrap_or("request failed");
-            return Err(NebulaError::AuthHttp {
-                status: status.as_u16(),
-                message: format!("secure_link for product {product_id}: {reason}"),
+        let mut refreshed_oauth = false;
+
+        loop {
+            let bearer = self.current_bearer(refreshed_oauth).await?;
+            let resp = self
+                .http
+                .get(&url)
+                .bearer_auth(&bearer)
+                .send()
+                .await
+                .map_err(|e| NebulaError::Http(e.without_url()))?;
+            let status = resp.status();
+            if status.as_u16() == 401 && !refreshed_oauth && self.refresher.is_some() {
+                debug!(product_id, "secure_link returned 401; refreshing OAuth token");
+                refreshed_oauth = true;
+                continue;
+            }
+            if !status.is_success() {
+                let reason = status.canonical_reason().unwrap_or("request failed");
+                return Err(NebulaError::AuthHttp {
+                    status: status.as_u16(),
+                    message: format!("secure_link for product {product_id}: {reason}"),
+                });
+            }
+            let body: SecureLinkResponse = resp
+                .json()
+                .await
+                .map_err(|e| NebulaError::Http(e.without_url()))?;
+
+            let gen2: Vec<SecureLinkEntry> = body
+                .urls
+                .into_iter()
+                .filter(|u| u.supports_generation.is_empty() || u.supports_generation.contains(&2))
+                .collect();
+
+            let primary = gen2
+                .iter()
+                .filter(|u| !u.fallback_only)
+                .max_by_key(|u| u.priority)
+                .cloned()
+                .or_else(|| gen2.into_iter().max_by_key(|u| u.priority));
+
+            return primary.ok_or_else(|| {
+                NebulaError::Download(format!(
+                    "no Gen 2 secure_link endpoint returned for product {product_id}"
+                ))
             });
         }
-        let body: SecureLinkResponse = resp
-            .json()
-            .await
-            .map_err(|e| NebulaError::Http(e.without_url()))?;
-
-        let gen2: Vec<SecureLinkEntry> = body
-            .urls
-            .into_iter()
-            .filter(|u| u.supports_generation.is_empty() || u.supports_generation.contains(&2))
-            .collect();
-
-        let primary = gen2
-            .iter()
-            .filter(|u| !u.fallback_only)
-            .max_by_key(|u| u.priority)
-            .cloned()
-            .or_else(|| gen2.into_iter().max_by_key(|u| u.priority));
-
-        primary.ok_or_else(|| {
-            NebulaError::Download(format!(
-                "no Gen 2 secure_link endpoint returned for product {product_id}"
-            ))
-        })
     }
 }
 
@@ -685,92 +746,135 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
 
     let downloaded_bytes = Arc::new(AtomicU64::new(0));
     let completed_chunks = Arc::new(AtomicUsize::new(0));
-    let sem = Arc::new(Semaphore::new(concurrency.max(1)));
-    let mut join_set: JoinSet<Result<(), NebulaError>> = JoinSet::new();
 
-    for planned in &plan.chunks_to_download {
-        let permit = tokio::select! {
-            biased;
-            _ = &mut cancel => {
-                join_set.abort_all();
-                return Err(NebulaError::Cancelled);
-            }
-            p = sem.clone().acquire_owned() => {
-                p.map_err(|_| NebulaError::Cancelled)?
-            }
-        };
+    if !plan.chunks_to_download.is_empty() {
+        let chunks = Arc::new(plan.chunks_to_download.clone());
+        let next_idx = Arc::new(AtomicUsize::new(0));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let worker_count = concurrency.max(1).min(chunks.len());
+        let mut join_set: JoinSet<Result<(), NebulaError>> = JoinSet::new();
 
-        let http = http.clone();
-        let secure_links = secure_links.clone();
-        let install_dir = install_dir.to_path_buf();
-        let planned = planned.clone();
-        let downloaded_bytes = downloaded_bytes.clone();
-        let completed_chunks = completed_chunks.clone();
-        let progress_tx = progress_tx.clone();
-        let bytes_reused = plan.bytes_reused;
-        let files_total = plan.files.len();
+        for _ in 0..worker_count {
+            let chunks = chunks.clone();
+            let next_idx = next_idx.clone();
+            let stop_tx = stop_tx.clone();
+            let mut stop_rx = stop_rx.clone();
+            let http = http.clone();
+            let secure_links = secure_links.clone();
+            let install_dir = install_dir.to_path_buf();
+            let downloaded_bytes = downloaded_bytes.clone();
+            let completed_chunks = completed_chunks.clone();
+            let progress_tx = progress_tx.clone();
+            let bytes_reused = plan.bytes_reused;
+            let files_total = plan.files.len();
 
-        join_set.spawn(async move {
-            let _permit = permit;
-            let raw = download_and_decompress_chunk(
-                &http,
-                &secure_links,
-                &planned.product_id,
-                &planned.chunk,
-                &planned.rel_path,
-            )
-            .await?;
+            join_set.spawn(async move {
+                loop {
+                    if *stop_rx.borrow() {
+                        return Ok(());
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some(planned) = chunks.get(idx) else {
+                        return Ok(());
+                    };
 
-            let abs_path = install_dir.join(&planned.rel_path);
-            let offset = planned.offset;
-            tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
-                let file = OpenOptions::new().write(true).create(true).open(&abs_path)?;
-                file.write_all_at(&raw, offset)?;
-                Ok(())
-            })
-            .await
-            .map_err(|e| NebulaError::Download(format!("chunk write task failed: {e}")))??;
+                    let raw = tokio::select! {
+                        biased;
+                        _ = stop_rx.changed() => return Ok(()),
+                        res = download_and_decompress_chunk(
+                            &http,
+                            &secure_links,
+                            &planned.product_id,
+                            &planned.chunk,
+                            &planned.rel_path,
+                        ) => match res {
+                            Ok(bytes) => bytes,
+                            Err(e) => {
+                                let _ = stop_tx.send(true);
+                                return Err(e);
+                            }
+                        }
+                    };
 
-            let dl = downloaded_bytes
-                .fetch_add(planned.chunk.compressed_size, Ordering::Relaxed)
-                + planned.chunk.compressed_size;
-            let done = completed_chunks.fetch_add(1, Ordering::Relaxed) + 1;
-            if let Some(ref tx) = progress_tx {
-                let _ = tx.send(DownloadProgress {
-                    phase: DownloadPhase::Downloading,
-                    bytes_downloaded: dl,
-                    bytes_to_download: total_bytes_to_download,
-                    bytes_reused,
-                    chunks_completed: done,
-                    chunks_total: total_chunks,
-                    files_total,
-                });
-            }
-            Ok(())
-        });
-    }
+                    if *stop_rx.borrow() {
+                        return Ok(());
+                    }
 
-    while !join_set.is_empty() {
-        let next = tokio::select! {
-            biased;
-            _ = &mut cancel => {
-                join_set.abort_all();
-                return Err(NebulaError::Cancelled);
-            }
-            res = join_set.join_next() => res,
-        };
-        if let Some(res) = next {
-            match res {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    join_set.abort_all();
-                    return Err(e);
+                    let abs_path = install_dir.join(&planned.rel_path);
+                    let offset = planned.offset;
+                    let write_res = tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
+                        let file = OpenOptions::new().write(true).create(true).open(&abs_path)?;
+                        file.write_all_at(&raw, offset)?;
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| NebulaError::Download(format!("chunk write task failed: {e}")))?;
+
+                    if let Err(e) = write_res {
+                        let _ = stop_tx.send(true);
+                        return Err(e);
+                    }
+
+                    let dl = downloaded_bytes
+                        .fetch_add(planned.chunk.compressed_size, Ordering::Relaxed)
+                        + planned.chunk.compressed_size;
+                    let done = completed_chunks.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Some(ref tx) = progress_tx {
+                        let _ = tx.send(DownloadProgress {
+                            phase: DownloadPhase::Downloading,
+                            bytes_downloaded: dl,
+                            bytes_to_download: total_bytes_to_download,
+                            bytes_reused,
+                            chunks_completed: done,
+                            chunks_total: total_chunks,
+                            files_total,
+                        });
+                    }
                 }
-                Err(e) => {
+            });
+        }
+
+        let mut first_err: Option<NebulaError> = None;
+        let mut cancelled = false;
+
+        while !join_set.is_empty() {
+            tokio::select! {
+                biased;
+                _ = &mut cancel, if !cancelled => {
+                    cancelled = true;
+                    let _ = stop_tx.send(true);
                     join_set.abort_all();
-                    return Err(NebulaError::Download(format!("worker panicked: {e}")));
+                }
+                res = join_set.join_next() => {
+                    if let Some(res) = res {
+                        match res {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                                let _ = stop_tx.send(true);
+                                join_set.abort_all();
+                            }
+                            Err(e) if !e.is_cancelled() => {
+                                if first_err.is_none() {
+                                    first_err = Some(NebulaError::Download(format!("worker panicked: {e}")));
+                                }
+                                let _ = stop_tx.send(true);
+                                join_set.abort_all();
+                            }
+                            Err(_) => {}
+                        }
+                    }
                 }
             }
+        }
+
+        if cancelled {
+            return Err(NebulaError::Cancelled);
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
     }
 
@@ -789,7 +893,7 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
         }
     }
 
-    // Extract needed smallFilesContainer files by streaming SFC chunks one at a time
+    // Extract needed smallFilesContainer files without holding all FDs open (avoids EMFILE)
     if !plan.sfc_files_needed.is_empty() {
         let Some((sfc_product_id, container)) = sfc else {
             return Err(NebulaError::Download(
@@ -803,15 +907,18 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
             completed_chunks.load(Ordering::Relaxed),
         );
 
-        let mut writers: Vec<(PlannedSfcFile, File)> = Vec::with_capacity(plan.sfc_files_needed.len());
-        for sf in &plan.sfc_files_needed {
+        let mut needed = plan.sfc_files_needed.clone();
+        needed.sort_by_key(|sf| sf.sfc_ref.offset);
+        for sf in &needed {
             let abs = install_dir.join(&sf.rel_path);
             if let Some(parent) = abs.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let f = File::create(&abs)?;
-            writers.push((sf.clone(), f));
+            if sf.sfc_ref.size == 0 {
+                File::create(&abs)?;
+            }
         }
+        let mut created = vec![false; needed.len()];
 
         let mut stream_offset = 0u64;
         for chunk in &container.chunks {
@@ -830,15 +937,29 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
             let chunk_start = stream_offset;
             let chunk_end = stream_offset.saturating_add(raw.len() as u64);
 
-            for (sf, file) in &mut writers {
+            for (idx, sf) in needed.iter().enumerate() {
                 let file_start = sf.sfc_ref.offset;
                 let file_end = file_start.saturating_add(sf.sfc_ref.size);
+                if file_start >= chunk_end {
+                    break;
+                }
                 let overlap_start = chunk_start.max(file_start);
                 let overlap_end = chunk_end.min(file_end);
                 if overlap_start < overlap_end {
                     let src_start = (overlap_start - chunk_start) as usize;
                     let src_end = (overlap_end - chunk_start) as usize;
-                    file.write_all(&raw[src_start..src_end])?;
+                    let abs = install_dir.join(&sf.rel_path);
+                    let file = if !created[idx] {
+                        created[idx] = true;
+                        OpenOptions::new()
+                            .write(true)
+                            .create(true)
+                            .truncate(true)
+                            .open(&abs)?
+                    } else {
+                        OpenOptions::new().write(true).open(&abs)?
+                    };
+                    file.write_all_at(&raw[src_start..src_end], overlap_start - file_start)?;
                 }
             }
 
@@ -849,9 +970,7 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
             emit(DownloadPhase::ExtractingSmallFiles, dl, done);
         }
 
-        drop(writers);
-
-        for sf in &plan.sfc_files_needed {
+        for sf in &needed {
             let abs = install_dir.join(&sf.rel_path);
             if let Some(ref expected) = sf.expected_md5 {
                 let actual = streaming_file_md5(&abs)?;
@@ -937,6 +1056,49 @@ fn emit_phase(progress_tx: &Option<watch::Sender<DownloadProgress>>, phase: Down
     }
 }
 
+/// Prevent `offlineDepot` from overwriting an existing customized `goggame-<id>.info`
+/// (e.g., custom `playTasks` launching `bin/bg3_dx11.exe` directly) during update/verify,
+/// while keeping it in `tracked_relative_paths` so obsolete-file cleanup never removes it.
+fn preserve_existing_goggame_info(install_dir: &Path, gog_id: &str, plan: &mut DeltaPlan) {
+    let info_rel = PathBuf::from(format!("goggame-{gog_id}.info"));
+    if !install_dir.join(&info_rel).is_file() {
+        return;
+    }
+    let mut skipped_comp_bytes = 0u64;
+    plan.chunks_to_download.retain(|c| {
+        if c.rel_path == info_rel {
+            skipped_comp_bytes = skipped_comp_bytes.saturating_add(c.chunk.compressed_size);
+            false
+        } else {
+            true
+        }
+    });
+    plan.bytes_to_download = plan.bytes_to_download.saturating_sub(skipped_comp_bytes);
+    plan.sfc_files_needed.retain(|sf| sf.rel_path != info_rel);
+    plan.files.retain(|f| f.rel_path != info_rel);
+}
+
+fn make_secure_link_cache(
+    library_client: &LibraryClient,
+    tokens: &AuthTokens,
+    auth_refresher: Option<(&AuthClient, Option<&Path>)>,
+) -> SecureLinkCache {
+    match auth_refresher {
+        Some((auth_client, auth_path)) => SecureLinkCache::with_auth_refresh(
+            library_client.http_client().clone(),
+            library_client.content_base_url().to_string(),
+            auth_client.clone(),
+            tokens.clone(),
+            auth_path.map(Path::to_path_buf),
+        ),
+        None => SecureLinkCache::new(
+            library_client.http_client().clone(),
+            library_client.content_base_url().to_string(),
+            tokens.access_token.clone(),
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn install_game<F: Future<Output = ()>>(
     config: &mut AppConfig,
@@ -944,6 +1106,7 @@ pub async fn install_game<F: Future<Output = ()>>(
     library_client: &LibraryClient,
     cache: &LibraryCache,
     tokens: &AuthTokens,
+    auth_refresher: Option<(&AuthClient, Option<&Path>)>,
     id_or_slug: &str,
     dir_override: Option<&Path>,
     options: DownloadOptions,
@@ -995,11 +1158,7 @@ pub async fn install_game<F: Future<Output = ()>>(
     let space_needed = plan.total_installed_bytes.saturating_sub(plan.bytes_reused);
     check_available_space(&install_dir, space_needed)?;
 
-    let secure_links = SecureLinkCache::new(
-        library_client.http_client().clone(),
-        library_client.content_base_url().to_string(),
-        tokens.access_token.clone(),
-    );
+    let secure_links = make_secure_link_cache(library_client, tokens, auth_refresher);
     let sfc_arg = build_manifest
         .small_files_container
         .as_ref()
@@ -1090,6 +1249,7 @@ pub async fn update_game<F: Future<Output = ()>>(
     library_client: &LibraryClient,
     owned_ids: &HashSet<u64>,
     tokens: &AuthTokens,
+    auth_refresher: Option<(&AuthClient, Option<&Path>)>,
     options: DownloadOptions,
     progress_tx: Option<watch::Sender<DownloadProgress>>,
     cancel: F,
@@ -1126,15 +1286,12 @@ pub async fn update_game<F: Future<Output = ()>>(
     .await?;
 
     emit_phase(&progress_tx, DownloadPhase::PlanningDelta);
-    let plan = plan_delta(&install_dir, &depots)?;
+    let mut plan = plan_delta(&install_dir, &depots)?;
+    preserve_existing_goggame_info(&install_dir, gog_id, &mut plan);
     let space_needed = plan.total_installed_bytes.saturating_sub(plan.bytes_reused);
     check_available_space(&install_dir, space_needed)?;
 
-    let secure_links = SecureLinkCache::new(
-        library_client.http_client().clone(),
-        library_client.content_base_url().to_string(),
-        tokens.access_token.clone(),
-    );
+    let secure_links = make_secure_link_cache(library_client, tokens, auth_refresher);
     let sfc_arg = build_manifest
         .small_files_container
         .as_ref()
@@ -1205,6 +1362,7 @@ pub async fn verify_game<F: Future<Output = ()>>(
     library_client: &LibraryClient,
     owned_ids: &HashSet<u64>,
     tokens: &AuthTokens,
+    auth_refresher: Option<(&AuthClient, Option<&Path>)>,
     concurrency: usize,
     progress_tx: Option<watch::Sender<DownloadProgress>>,
     cancel: F,
@@ -1267,15 +1425,12 @@ pub async fn verify_game<F: Future<Output = ()>>(
     .await?;
 
     emit_phase(&progress_tx, DownloadPhase::PlanningDelta);
-    let plan = plan_delta(&install_dir, &depots)?;
+    let mut plan = plan_delta(&install_dir, &depots)?;
+    preserve_existing_goggame_info(&install_dir, gog_id, &mut plan);
     let space_needed = plan.total_installed_bytes.saturating_sub(plan.bytes_reused);
     check_available_space(&install_dir, space_needed)?;
 
-    let secure_links = SecureLinkCache::new(
-        library_client.http_client().clone(),
-        library_client.content_base_url().to_string(),
-        tokens.access_token.clone(),
-    );
+    let secure_links = make_secure_link_cache(library_client, tokens, auth_refresher);
     let sfc_arg = build_manifest
         .small_files_container
         .as_ref()
@@ -2045,6 +2200,7 @@ mod tests {
             &lib_client,
             &cache,
             &mock_tokens(),
+            None,
             "demo_game",
             Some(&win_container),
             DownloadOptions {
@@ -2075,6 +2231,7 @@ mod tests {
             &lib_client,
             &cache,
             &mock_tokens(),
+            None,
             "5001",
             Some(&lin_container),
             DownloadOptions {
@@ -2098,9 +2255,12 @@ mod tests {
     {
         let new_exe_raw = b"MZ-bg3-patch9";
         let new_dat_raw = b"new-content-file";
+        let offline_info_raw = br#"{"buildId":"200","gameId":"1456460669","playTasks":[{"type":"FileTask","isPrimary":true,"path":"Launcher/LariLauncher.exe"}]}"#;
         let (c_exe, c_exe_comp) = make_chunk(new_exe_raw);
         let (c_dat, c_dat_comp) = make_chunk(new_dat_raw);
+        let (c_off, c_off_comp) = make_chunk(offline_info_raw);
         let depot_hash = "cc330000000000000000000000000003";
+        let offline_depot_hash = "ee550000000000000000000000000005";
 
         let depot = serde_json::json!({
             "version": 2,
@@ -2123,12 +2283,30 @@ mod tests {
                 ]
             }
         });
+        let offline_depot = serde_json::json!({
+            "version": 2,
+            "depot": {
+                "items": [
+                    {
+                        "type": "DepotFile",
+                        "path": "goggame-1456460669.info",
+                        "flags": [],
+                        "md5": md5_hex(offline_info_raw),
+                        "chunks": [c_off]
+                    }
+                ]
+            }
+        });
         let manifest = serde_json::json!({
             "version": 2,
             "baseProductId": "1456460669",
             "buildId": "200",
             "installDirectory": "Baldurs Gate 3",
             "products": [{"name": "BG3", "productId": "1456460669"}],
+            "offlineDepot": {
+                "manifest": offline_depot_hash,
+                "productId": "1456460669"
+            },
             "depots": [{
                 "manifest": depot_hash,
                 "size": new_exe_raw.len() + new_dat_raw.len(),
@@ -2147,6 +2325,19 @@ mod tests {
         base_routes.insert(
             format!("/content-system/v2/meta/cc/33/{depot_hash}"),
             zlib_compress(depot.to_string().as_bytes()),
+        );
+        base_routes.insert(
+            format!("/content-system/v2/meta/ee/55/{offline_depot_hash}"),
+            zlib_compress(offline_depot.to_string().as_bytes()),
+        );
+        base_routes.insert(
+            format!(
+                "/store/1456460669/{}/{}/{}",
+                &c_off.compressed_md5[0..2],
+                &c_off.compressed_md5[2..4],
+                c_off.compressed_md5
+            ),
+            c_off_comp,
         );
         base_routes.insert(
             format!(
@@ -2245,6 +2436,7 @@ mod tests {
             &lib_client,
             &owned,
             &mock_tokens(),
+            None,
             DownloadOptions::default(),
             None,
             std::future::pending(),
@@ -2407,6 +2599,7 @@ mod tests {
             &lib_client,
             &owned,
             &mock_tokens(),
+            None,
             2,
             None,
             std::future::pending(),
@@ -2436,6 +2629,7 @@ mod tests {
             &lib_client,
             &owned,
             &mock_tokens(),
+            None,
             2,
             None,
             std::future::pending(),
@@ -2445,6 +2639,181 @@ mod tests {
         assert!(matches!(err, NebulaError::BuildNotFound(_)));
         assert!(err.to_string().contains("update"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_sfc_extraction_handles_1500_files_without_emfile() {
+        let mut sfc_blob = Vec::new();
+        let mut items = Vec::new();
+        for i in 0..1500usize {
+            let content = format!("tiny-file-{i:04}");
+            let offset = sfc_blob.len() as u64;
+            sfc_blob.extend_from_slice(content.as_bytes());
+            items.push(DepotItem::DepotFile {
+                path: format!("assets/f_{i:04}.txt"),
+                chunks: vec![],
+                flags: vec![],
+                md5: Some(md5_hex(content.as_bytes())),
+                sha256: None,
+                sfc_ref: Some(SfcRef {
+                    offset,
+                    size: content.len() as u64,
+                }),
+            });
+        }
+        // Split across 2 SFC chunks so files straddle chunk boundaries too
+        let mid = sfc_blob.len() / 2;
+        let (c1, c1_comp) = make_chunk(&sfc_blob[..mid]);
+        let (c2, c2_comp) = make_chunk(&sfc_blob[mid..]);
+        let mut map = HashMap::new();
+        map.insert(c1.compressed_md5.clone(), c1_comp);
+        map.insert(c2.compressed_md5.clone(), c2_comp);
+        let (base, _, _) = spawn_mock_cdn(map, false).await;
+
+        let depot = DepotManifestEnvelope {
+            version: 2,
+            depot: DepotBody { items },
+        };
+        let sfc = SmallFilesContainer {
+            chunks: vec![c1, c2],
+            size: sfc_blob.len() as u64,
+            compressed_size: 0,
+        };
+
+        let dir = unique_test_dir("sfc_1500");
+        let plan = plan_delta(&dir, &[("100".into(), depot)]).unwrap();
+        assert_eq!(plan.sfc_files_needed.len(), 1500);
+
+        let http = reqwest::Client::new();
+        let sl = SecureLinkCache::new(http.clone(), base, "bearer_tok".into());
+        execute_delta_plan(
+            &dir,
+            &plan,
+            Some(("100", &sfc)),
+            &sl,
+            &http,
+            2,
+            None,
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(fs::read_to_string(dir.join("assets/f_0000.txt")).unwrap(), "tiny-file-0000");
+        assert_eq!(fs::read_to_string(dir.join("assets/f_0750.txt")).unwrap(), "tiny-file-0750");
+        assert_eq!(fs::read_to_string(dir.join("assets/f_1499.txt")).unwrap(), "tiny-file-1499");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_downloader_fails_fast_on_first_chunk_error() {
+        let mut map = HashMap::new();
+        let mut chunks = Vec::new();
+        // Chunk 0 is intentionally missing from CDN (HTTP 404)
+        let (missing_c, _) = make_chunk(b"missing-chunk-0");
+        chunks.push(missing_c);
+        for i in 1..20u32 {
+            let raw = format!("ok-chunk-{i:02}");
+            let (c, comp) = make_chunk(raw.as_bytes());
+            map.insert(c.compressed_md5.clone(), comp);
+            chunks.push(c);
+        }
+        let (base, _, chunk_calls) = spawn_mock_cdn(map, false).await;
+        let depot = DepotManifestEnvelope {
+            version: 2,
+            depot: DepotBody {
+                items: vec![DepotItem::DepotFile {
+                    path: "many.bin".into(),
+                    chunks,
+                    flags: vec![],
+                    md5: None,
+                    sha256: None,
+                    sfc_ref: None,
+                }],
+            },
+        };
+        let dir = unique_test_dir("failfast_chunks");
+        let plan = plan_delta(&dir, &[("100".into(), depot)]).unwrap();
+        let http = reqwest::Client::new();
+        let sl = SecureLinkCache::new(http.clone(), base, "bearer_tok".into());
+
+        let err = execute_delta_plan(&dir, &plan, None, &sl, &http, 2, None, std::future::pending())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NebulaError::Download(_)));
+        let calls = chunk_calls.load(Ordering::SeqCst);
+        assert!(
+            calls <= 4,
+            "expected fail-fast (<= 4 requests), but downloaded {calls} chunks"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_secure_link_cache_refreshes_expired_oauth_token_on_401() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let base_clone = base.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let req_line = req.lines().next().unwrap_or("");
+
+                if req_line.contains("/token") {
+                    let body = r#"{"access_token":"fresh_oauth_acc","refresh_token":"fresh_oauth_ref","expires_in":3600,"user_id":"46988776515139971"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if req_line.contains("/secure_link") {
+                    if req.contains("Bearer fresh_oauth_acc") {
+                        let body = format!(
+                            r#"{{"product_id":100,"urls":[{{"endpoint_name":"mock","url_format":"{{base_url}}/{{path}}","parameters":{{"base_url":"{base_clone}","path":"store/100"}},"priority":10,"supports_generation":[2],"fallback_only":false}}]}}"#
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else {
+                        let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                }
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let dir = unique_test_dir("sl_oauth_refresh");
+        let auth_path = dir.join("auth.json");
+        let auth_client = crate::auth::AuthClient::with_base_urls(base.clone(), base.clone()).unwrap();
+        let stale_tokens = AuthTokens {
+            user_id: "46988776515139971".into(),
+            username: "cantfind".into(),
+            access_token: "expired_oauth_acc".into(),
+            refresh_token: "old_ref".into(),
+            expires_at: u64::MAX, // force 401 path even when local clock thinks unexpired
+        };
+        let sl = SecureLinkCache::with_auth_refresh(
+            reqwest::Client::new(),
+            base,
+            auth_client,
+            stale_tokens,
+            Some(auth_path.clone()),
+        );
+        let url = sl.chunk_url("100", "abcdef012345").await.unwrap();
+        assert!(url.ends_with("/store/100/ab/cd/abcdef012345"));
+        let persisted = crate::auth::load_tokens(&auth_path).unwrap();
+        assert_eq!(persisted.access_token, "fresh_oauth_acc");
         let _ = fs::remove_dir_all(&dir);
     }
 }

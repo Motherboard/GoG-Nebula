@@ -17,7 +17,8 @@ use crate::manifest::{
 const DEFAULT_EMBED_BASE_URL: &str = "https://embed.gog.com";
 const DEFAULT_CONTENT_BASE_URL: &str = "https://content-system.gog.com";
 const DEFAULT_CDN_BASE_URL: &str = "https://gog-cdn-fastly.gog.com";
-const HTTP_TIMEOUT_SECS: u64 = 30;
+const HTTP_CONNECT_TIMEOUT_SECS: u64 = 15;
+const HTTP_READ_TIMEOUT_SECS: u64 = 30;
 
 static CACHE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -190,7 +191,8 @@ impl LibraryClient {
         cdn_base_url: String,
     ) -> Result<Self, NebulaError> {
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
+            .connect_timeout(Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
+            .read_timeout(Duration::from_secs(HTTP_READ_TIMEOUT_SECS))
             .user_agent(concat!("gog-nebula/", env!("CARGO_PKG_VERSION")))
             .build()?;
         Ok(Self {
