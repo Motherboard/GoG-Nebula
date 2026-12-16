@@ -51,13 +51,13 @@ gog-nebula updates
 gog-nebula updates bg3
 
 # Install an owned GOG game natively (Windows via GE-Proton by default, or --os linux)
-gog-nebula install <id-or-slug> [--os windows|linux] [--lang en-US] [--dir /path/to/game] [--no-dlcs]
+gog-nebula install <id-or-slug> [--os windows|linux] [--lang en-US] [--dir /path/to/game] [--no-dlcs] [--concurrency <N>]
 
-# Delta-update an installed game (preserves custom exe/args/playTasks & untracked mods/saves)
-gog-nebula update bg3
+# Delta-update an installed game (preserves installed language, DLC preference, custom exe/args/playTasks & untracked mods/saves)
+gog-nebula update bg3 [--lang en-US] [--no-dlcs | --with-dlcs] [--concurrency <N>]
 
 # Verify and repair an installed game against its currently installed build
-gog-nebula verify bg3
+gog-nebula verify bg3 [--concurrency <N>]
 
 # List configured games (auto-creates ~/.config/gog-nebula/config.toml on first run)
 gog-nebula games
