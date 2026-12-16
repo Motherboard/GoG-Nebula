@@ -1,0 +1,151 @@
+use std::ffi::CString;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
+
+use crate::error::NebulaError;
+
+pub fn check_available_space(target_dir: &Path, required_bytes: u64) -> Result<(), NebulaError> {
+    let abs_target = std::path::absolute(target_dir)?;
+    let mut probe = abs_target.as_path();
+    while !probe.exists() {
+        match probe.parent() {
+            Some(p) if !p.as_os_str().is_empty() => probe = p,
+            _ => {
+                probe = Path::new("/");
+                break;
+            }
+        }
+    }
+
+    let c_path = CString::new(probe.as_os_str().as_bytes())
+        .map_err(|_| NebulaError::Config("target path contains interior NUL byte".into()))?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return Err(NebulaError::Io(std::io::Error::last_os_error()));
+    }
+    let available = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
+    if available < required_bytes {
+        return Err(NebulaError::InsufficientSpace {
+            required: required_bytes,
+            available,
+        });
+    }
+    Ok(())
+}
+
+/// Ensure every already-existing ancestor of `rel_dir` under `install_dir` resolves (after
+/// following symlinks) to a location inside `canon_root`, the canonicalized install directory.
+/// Components that do not exist yet are fine: they are created as real directories beneath a
+/// verified location. This blocks writes that traverse a symlink created earlier (by the same
+/// archive/depot or by a previous install) which points outside the install directory.
+pub(super) fn ensure_existing_ancestors_within(
+    canon_root: &Path,
+    install_dir: &Path,
+    rel_dir: &Path,
+) -> Result<(), NebulaError> {
+    let mut cur = install_dir.to_path_buf();
+    for comp in rel_dir.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(_) => {
+                let resolved = fs::canonicalize(&cur).map_err(|_| {
+                    NebulaError::Protocol(format!(
+                        "path component {} is a dangling symlink",
+                        cur.display()
+                    ))
+                })?;
+                if !resolved.starts_with(canon_root) {
+                    return Err(NebulaError::Protocol(format!(
+                        "path component {} resolves outside the install directory",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(NebulaError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+/// Create the parent directory of `rel_path` under `install_dir` after verifying that no existing
+/// ancestor escapes the install directory, and return its canonical path.
+pub(super) fn prepare_contained_parent(
+    canon_root: &Path,
+    install_dir: &Path,
+    rel_path: &Path,
+) -> Result<PathBuf, NebulaError> {
+    let rel_parent = rel_path.parent().unwrap_or_else(|| Path::new(""));
+    ensure_existing_ancestors_within(canon_root, install_dir, rel_parent)?;
+    let parent = install_dir.join(rel_parent);
+    fs::create_dir_all(&parent)?;
+    let canon_parent = fs::canonicalize(&parent)?;
+    if !canon_parent.starts_with(canon_root) {
+        return Err(NebulaError::Protocol(format!(
+            "destination directory {} resolves outside the install directory",
+            parent.display()
+        )));
+    }
+    Ok(canon_parent)
+}
+
+/// Validate a relative symlink target against the link's *canonical* parent directory.
+///
+/// `..` components are only accepted as a leading prefix: once a normal component has been seen,
+/// a later `..` would be resolved physically through whatever that component points to, which a
+/// lexical depth count cannot model (e.g. `a/..` where `a` is itself a symlink).
+pub(super) fn validate_relative_symlink_target(
+    canon_root: &Path,
+    canon_parent: &Path,
+    target: &str,
+) -> Result<(), NebulaError> {
+    if target.is_empty() || target.contains('\0') {
+        return Err(NebulaError::Protocol(
+            "symlink target is empty or contains null byte".into(),
+        ));
+    }
+    let target_path = Path::new(target);
+    if target_path.is_absolute() {
+        return Err(NebulaError::Protocol(format!(
+            "symlink target must be relative: {target}"
+        )));
+    }
+    let rel_parent = canon_parent.strip_prefix(canon_root).map_err(|_| {
+        NebulaError::Protocol("symlink destination escapes install directory".into())
+    })?;
+    let mut depth: usize = rel_parent
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .count();
+    let mut seen_normal = false;
+    for comp in target_path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(_) => {
+                seen_normal = true;
+                depth += 1;
+            }
+            Component::ParentDir => {
+                if seen_normal {
+                    return Err(NebulaError::Protocol(format!(
+                        "symlink target may only use `..` as a leading prefix: {target}"
+                    )));
+                }
+                if depth == 0 {
+                    return Err(NebulaError::Protocol(format!(
+                        "symlink target escapes install directory: {target}"
+                    )));
+                }
+                depth -= 1;
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(NebulaError::Protocol(format!(
+                    "symlink target must be relative: {target}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
