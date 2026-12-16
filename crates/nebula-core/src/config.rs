@@ -71,6 +71,9 @@ impl GameConfig {
             if dir.join("nebula-install.json").is_file() {
                 return Some(dir.to_path_buf());
             }
+            if dir.join("gameinfo").is_file() {
+                return Some(dir.to_path_buf());
+            }
             if let Some(ref gog_id) = self.gog_id {
                 if dir.join(format!("goggame-{gog_id}.info")).is_file() {
                     return Some(dir.to_path_buf());
@@ -487,6 +490,34 @@ prefix = "{}"
             env: BTreeMap::new(),
         };
         assert_eq!(game.resolve_install_dir(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_install_dir_finds_linux_gameinfo_root() {
+        let dir = unique_test_dir("linux_gameinfo");
+        let game_root = dir.join("bg2ee");
+        let bin_dir = game_root.join("game");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(
+            game_root.join("gameinfo"),
+            "Baldur's Gate II: Enhanced Edition\n2.7.3.0\n91496\nen-US\n1207666373\n",
+        )
+        .unwrap();
+        let exe = bin_dir.join("BaldursGateII");
+        std::fs::write(&exe, b"elf").unwrap();
+        let game = GameConfig {
+            name: "BG2EE".into(),
+            gog_id: Some("1207666373".into()),
+            os: GameOs::Linux,
+            exe,
+            prefix: PathBuf::new(),
+            install_dir: None,
+            working_dir: None,
+            args: vec![],
+            env: BTreeMap::new(),
+        };
+        assert_eq!(game.resolve_install_dir(), Some(game_root));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

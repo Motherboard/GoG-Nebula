@@ -2,10 +2,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,11 +20,14 @@ use tracing::{debug, warn};
 use crate::auth::{current_unix_secs, save_tokens_atomic, AuthClient, AuthTokens};
 use crate::config::{AppConfig, GameConfig, GameOs};
 use crate::error::NebulaError;
-use crate::library::{LibraryCache, LibraryClient};
+use crate::library::{
+    installer_version_key, select_linux_installer, LibraryCache, LibraryClient, ProductInstaller,
+};
 use crate::manifest::{
-    detect_primary_executable, hex_encode, load_install_record, md5_hex, read_local_build_info,
-    sanitize_depot_path, save_install_record_atomic, select_depots, update_goggame_info_build_id,
-    DepotChunk, DepotItem, DepotManifestEnvelope, InstallRecord, SfcRef, SmallFilesContainer,
+    detect_primary_executable_for_os, hex_encode, load_install_record, md5_hex,
+    read_local_build_info, sanitize_depot_path, save_install_record_atomic, select_depots,
+    update_goggame_info_build_id, DepotChunk, DepotItem, DepotManifestEnvelope, InstallRecord,
+    InstallSource, SfcRef, SmallFilesContainer,
 };
 
 const MAX_CHUNK_RETRIES: usize = 3;
@@ -1512,6 +1515,615 @@ async fn plan_delta_async<F: Future<Output = ()> + Unpin>(
     }
 }
 
+fn sanitize_part_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "installer".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn validate_relative_symlink_target(
+    install_dir: &Path,
+    dest_parent: &Path,
+    target: &str,
+) -> Result<(), NebulaError> {
+    if target.is_empty() || target.contains('\0') {
+        return Err(NebulaError::Protocol(
+            "symlink target is empty or contains null byte".into(),
+        ));
+    }
+    let target_path = Path::new(target);
+    if target_path.is_absolute() {
+        return Err(NebulaError::Protocol(format!(
+            "symlink target must be relative: {target}"
+        )));
+    }
+    let rel_parent = dest_parent.strip_prefix(install_dir).map_err(|_| {
+        NebulaError::Protocol("symlink destination escapes install directory".into())
+    })?;
+    let mut depth: usize = rel_parent
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .count();
+    for comp in target_path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => {
+                if depth == 0 {
+                    return Err(NebulaError::Protocol(format!(
+                        "symlink target escapes install directory: {target}"
+                    )));
+                }
+                depth -= 1;
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(NebulaError::Protocol(format!(
+                    "symlink target must be relative: {target}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn strip_mojosetup_prefix(name: &str, has_x86_64: bool) -> Option<&str> {
+    let normalized = name.trim_start_matches("./");
+    if let Some(rest) = normalized.strip_prefix("data/noarch/") {
+        return (!rest.is_empty()).then_some(rest);
+    }
+    if let Some(rest) = normalized.strip_prefix("data/x86_64/") {
+        return (!rest.is_empty()).then_some(rest);
+    }
+    if !has_x86_64 {
+        if let Some(rest) = normalized.strip_prefix("data/x86/") {
+            return (!rest.is_empty()).then_some(rest);
+        }
+    }
+    None
+}
+
+struct MojoSetupExtractResult {
+    tracked_files: Vec<String>,
+    file_md5s: BTreeMap<String, String>,
+}
+
+fn extract_mojosetup_archive_cancellable(
+    archive_path: &Path,
+    install_dir: &Path,
+    cancel_flag: &AtomicBool,
+) -> Result<MojoSetupExtractResult, NebulaError> {
+    let file = File::open(archive_path)?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| {
+        NebulaError::Download(format!("failed to open MojoSetup ZIP archive: {e}"))
+    })?;
+
+    // Pass 1: detect x86_64 presence and sum uncompressed size for preflight space check
+    let mut has_x86_64 = false;
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).map_err(|e| {
+            NebulaError::Download(format!("failed reading ZIP entry {i}: {e}"))
+        })?;
+        if entry.name().trim_start_matches("./").starts_with("data/x86_64/") {
+            has_x86_64 = true;
+            break;
+        }
+    }
+
+    let mut total_extracted_bytes = 0u64;
+    for i in 0..archive.len() {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(NebulaError::Cancelled);
+        }
+        let entry = archive.by_index(i).map_err(|e| {
+            NebulaError::Download(format!("failed reading ZIP entry {i}: {e}"))
+        })?;
+        if strip_mojosetup_prefix(entry.name(), has_x86_64).is_some() {
+            total_extracted_bytes = total_extracted_bytes.saturating_add(entry.size());
+        }
+    }
+    check_available_space(install_dir, total_extracted_bytes)?;
+
+    // Pass 2: extract entries with path sanitization, symlink validation, Unix modes, and MD5 tracking
+    let mut tracked_files = Vec::new();
+    let mut file_md5s = BTreeMap::new();
+    let mut buf = [0u8; 64 * 1024];
+
+    for i in 0..archive.len() {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(NebulaError::Cancelled);
+        }
+        let mut entry = archive.by_index(i).map_err(|e| {
+            NebulaError::Download(format!("failed reading ZIP entry {i}: {e}"))
+        })?;
+        let Some(stripped) = strip_mojosetup_prefix(entry.name(), has_x86_64) else {
+            continue;
+        };
+        let stripped = stripped.trim_end_matches('/');
+        if stripped.is_empty() {
+            continue;
+        }
+        let clean_rel = sanitize_depot_path(stripped)?;
+        let rel_str = clean_rel.to_string_lossy().into_owned();
+        let dest = install_dir.join(&clean_rel);
+
+        let unix_mode = entry.unix_mode();
+        let file_type = unix_mode.map(|m| m & 0o170000);
+        let is_dir = entry.is_dir() || file_type == Some(0o040000);
+        let is_symlink = entry.is_symlink() || file_type == Some(0o120000);
+
+        if is_dir {
+            fs::create_dir_all(&dest)?;
+            continue;
+        }
+
+        let parent = dest.parent().ok_or_else(|| {
+            NebulaError::Protocol("extracted file path has no parent directory".into())
+        })?;
+        fs::create_dir_all(parent)?;
+
+        if is_symlink {
+            let mut target_bytes = Vec::new();
+            entry
+                .by_ref()
+                .take(4096)
+                .read_to_end(&mut target_bytes)?;
+            let target = String::from_utf8(target_bytes).map_err(|_| {
+                NebulaError::Protocol(format!("non-UTF8 symlink target for `{rel_str}`"))
+            })?;
+            validate_relative_symlink_target(install_dir, parent, &target)?;
+            if fs::symlink_metadata(&dest).is_ok() {
+                let _ = fs::remove_file(&dest);
+            }
+            std::os::unix::fs::symlink(&target, &dest)?;
+            tracked_files.push(rel_str);
+            continue;
+        }
+
+        // Remove stale symlink or read-only file before writing
+        if let Ok(meta) = fs::symlink_metadata(&dest) {
+            if meta.file_type().is_symlink() || (meta.permissions().mode() & 0o200) == 0 {
+                let _ = fs::remove_file(&dest);
+            }
+        }
+
+        let mut out = File::create(&dest)?;
+        let mut hasher = Md5::new();
+        loop {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err(NebulaError::Cancelled);
+            }
+            let n = entry.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+            hasher.update(&buf[..n]);
+        }
+        drop(out);
+
+        let perm_bits = match unix_mode {
+            Some(mode) => (mode & 0o777) | 0o600,
+            None if rel_str == "start.sh" || rel_str.ends_with(".sh") => 0o755,
+            None => 0o644,
+        };
+        let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(perm_bits));
+
+        let digest = hex_encode(&hasher.finalize());
+        file_md5s.insert(rel_str.clone(), digest);
+        tracked_files.push(rel_str);
+    }
+
+    Ok(MojoSetupExtractResult {
+        tracked_files,
+        file_md5s,
+    })
+}
+
+fn hash_file_md5_cancellable(path: &Path, cancel_flag: &AtomicBool) -> Result<String, NebulaError> {
+    let mut f = File::open(path)?;
+    let mut hasher = Md5::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(NebulaError::Cancelled);
+        }
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_encode(&hasher.finalize()))
+}
+
+async fn verify_file_md5_async<F: Future<Output = ()> + Unpin>(
+    path: &Path,
+    cancel: &mut F,
+) -> Result<String, NebulaError> {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let flag_clone = cancel_flag.clone();
+    let path_owned = path.to_path_buf();
+    let mut handle =
+        tokio::task::spawn_blocking(move || hash_file_md5_cancellable(&path_owned, &flag_clone));
+    tokio::select! {
+        biased;
+        _ = cancel => {
+            cancel_flag.store(true, Ordering::Relaxed);
+            let _ = handle.await;
+            Err(NebulaError::Cancelled)
+        }
+        res = &mut handle => {
+            res.map_err(|e| NebulaError::Download(format!("MD5 verification task failed: {e}")))?
+        }
+    }
+}
+
+async fn extract_mojosetup_archive_async<F: Future<Output = ()> + Unpin>(
+    archive_path: &Path,
+    install_dir: &Path,
+    cancel: &mut F,
+) -> Result<MojoSetupExtractResult, NebulaError> {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let flag_clone = cancel_flag.clone();
+    let arch = archive_path.to_path_buf();
+    let dir = install_dir.to_path_buf();
+    let mut handle = tokio::task::spawn_blocking(move || {
+        extract_mojosetup_archive_cancellable(&arch, &dir, &flag_clone)
+    });
+    tokio::select! {
+        biased;
+        _ = cancel => {
+            cancel_flag.store(true, Ordering::Relaxed);
+            let _ = handle.await;
+            Err(NebulaError::Cancelled)
+        }
+        res = &mut handle => {
+            res.map_err(|e| NebulaError::Download(format!("MojoSetup extraction task failed: {e}")))?
+        }
+    }
+}
+
+async fn fetch_product_downloads_with_refresh(
+    library_client: &LibraryClient,
+    product_id: &str,
+    tokens: &mut AuthTokens,
+    auth_refresher: Option<(&AuthClient, Option<&Path>)>,
+) -> Result<crate::library::ProductDownloads, NebulaError> {
+    match library_client
+        .fetch_product_downloads(product_id, &tokens.access_token)
+        .await
+    {
+        Ok(dl) => Ok(dl),
+        Err(NebulaError::AuthHttp { status: 401, .. }) => {
+            let Some((auth_client, auth_path)) = auth_refresher else {
+                return Err(NebulaError::AuthHttp {
+                    status: 401,
+                    message: "Unauthorized".into(),
+                });
+            };
+            let refreshed = auth_client.refresh_galaxy_token(tokens).await?;
+            if let Some(path) = auth_path {
+                let _ = save_tokens_atomic(path, &refreshed);
+            }
+            *tokens = refreshed;
+            library_client
+                .fetch_product_downloads(product_id, &tokens.access_token)
+                .await
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn collect_mojosetup_installers(
+    library_client: &LibraryClient,
+    product_id: &str,
+    owned_ids: &HashSet<u64>,
+    lang: &str,
+    include_dlcs: bool,
+    tokens: &mut AuthTokens,
+    auth_refresher: Option<(&AuthClient, Option<&Path>)>,
+) -> Result<(ProductInstaller, Vec<ProductInstaller>, Vec<String>), NebulaError> {
+    let base_dl =
+        fetch_product_downloads_with_refresh(library_client, product_id, tokens, auth_refresher)
+            .await?;
+    let base_installer = select_linux_installer(&base_dl.installers, lang)
+        .cloned()
+        .ok_or_else(|| {
+            NebulaError::BuildNotFound(format!(
+                "no Linux installer found for product {product_id}"
+            ))
+        })?;
+
+    let mut dlc_installers = Vec::new();
+    let mut installed_dlcs = Vec::new();
+    if include_dlcs {
+        for dlc_id in &base_dl.dlc_ids {
+            if !owned_ids.contains(dlc_id) {
+                continue;
+            }
+            let dlc_str = dlc_id.to_string();
+            if let Ok(dlc_dl) = fetch_product_downloads_with_refresh(
+                library_client,
+                &dlc_str,
+                tokens,
+                auth_refresher,
+            )
+            .await
+            {
+                if let Some(inst) = select_linux_installer(&dlc_dl.installers, lang) {
+                    dlc_installers.push(inst.clone());
+                    installed_dlcs.push(dlc_str);
+                }
+            }
+        }
+    }
+
+    Ok((base_installer, dlc_installers, installed_dlcs))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_and_extract_mojosetup_installer<F: Future<Output = ()> + Unpin>(
+    library_client: &LibraryClient,
+    installer: &ProductInstaller,
+    install_dir: &Path,
+    tokens: &mut AuthTokens,
+    auth_refresher: Option<(&AuthClient, Option<&Path>)>,
+    progress_tx: &Option<watch::Sender<DownloadProgress>>,
+    cancel: &mut F,
+) -> Result<(u64, u64, MojoSetupExtractResult), NebulaError> {
+    let mut total_downloaded = 0u64;
+    let mut total_reused = 0u64;
+    let mut merged_files = Vec::new();
+    let mut merged_md5s = BTreeMap::new();
+
+    for file_item in &installer.files {
+        let resolved = match library_client
+            .resolve_downlink(&file_item.downlink, &tokens.access_token)
+            .await
+        {
+            Ok(r) => r,
+            Err(NebulaError::AuthHttp { status: 401, .. }) => {
+                if let Some((auth_client, auth_path)) = auth_refresher {
+                    let refreshed = auth_client.refresh_galaxy_token(tokens).await?;
+                    if let Some(path) = auth_path {
+                        let _ = save_tokens_atomic(path, &refreshed);
+                    }
+                    *tokens = refreshed;
+                    library_client
+                        .resolve_downlink(&file_item.downlink, &tokens.access_token)
+                        .await?
+                } else {
+                    return Err(NebulaError::AuthHttp {
+                        status: 401,
+                        message: "Unauthorized".into(),
+                    });
+                }
+            }
+            Err(e) => return Err(e),
+        };
+
+        let checksum_info = match resolved.checksum.as_deref() {
+            Some(url) if !url.is_empty() => library_client.fetch_checksum_xml(url).await.ok().flatten(),
+            _ => None,
+        };
+        let expected_size = checksum_info
+            .as_ref()
+            .and_then(|c| c.total_size)
+            .unwrap_or(file_item.size);
+        let expected_md5 = checksum_info.as_ref().map(|c| c.md5.as_str());
+
+        let part_path = install_dir.join(format!(
+            ".installer-{}.sh.part",
+            sanitize_part_id(&file_item.id)
+        ));
+
+        let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        // Reserve ~2x installer size (remaining installer bytes + extracted payload headroom)
+        let remaining_installer = expected_size.saturating_sub(existing_len);
+        check_available_space(
+            install_dir,
+            remaining_installer.saturating_add(expected_size),
+        )?;
+        fs::create_dir_all(install_dir)?;
+
+        let mut attempt = 0u8;
+        loop {
+            attempt += 1;
+            let current_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+            let mut resumed = false;
+
+            if expected_size == 0 || current_len < expected_size {
+                let mut req = library_client.http_client().get(&resolved.downlink);
+                if current_len > 0 {
+                    req = req.header("Range", format!("bytes={current_len}-"));
+                }
+                let mut resp = tokio::select! {
+                    biased;
+                    _ = &mut *cancel => return Err(NebulaError::Cancelled),
+                    r = req.send() => r.map_err(|e| NebulaError::Http(e.without_url()))?,
+                };
+                let status = resp.status();
+
+                if status.as_u16() == 416 && expected_size > 0 && current_len == expected_size {
+                    resumed = true;
+                    total_reused = total_reused.saturating_add(current_len);
+                } else if status.is_success() {
+                    let (mut out, mut offset) = if status.as_u16() == 206 && current_len > 0 {
+                        resumed = true;
+                        total_reused = total_reused.saturating_add(current_len);
+                        let mut f = OpenOptions::new().write(true).open(&part_path)?;
+                        f.seek(SeekFrom::End(0))?;
+                        (f, current_len)
+                    } else {
+                        let f = File::create(&part_path)?;
+                        (f, 0u64)
+                    };
+
+                    let total_expected = resp
+                        .content_length()
+                        .map(|cl| offset.saturating_add(cl))
+                        .unwrap_or(expected_size);
+
+                    loop {
+                        let next_chunk = tokio::select! {
+                            biased;
+                            _ = &mut *cancel => return Err(NebulaError::Cancelled),
+                            c = resp.chunk() => c.map_err(|e| NebulaError::Http(e.without_url()))?,
+                        };
+                        let Some(bytes) = next_chunk else {
+                            break;
+                        };
+                        out.write_all(&bytes)?;
+                        let len = bytes.len() as u64;
+                        offset = offset.saturating_add(len);
+                        total_downloaded = total_downloaded.saturating_add(len);
+
+                        if let Some(tx) = progress_tx {
+                            let _ = tx.send(DownloadProgress {
+                                phase: DownloadPhase::Downloading,
+                                bytes_downloaded: offset,
+                                bytes_to_download: total_expected,
+                                bytes_reused: total_reused,
+                                chunks_completed: 0,
+                                chunks_total: 1,
+                                files_total: installer.files.len(),
+                                active_concurrency: 1,
+                            });
+                        }
+                    }
+                    out.flush()?;
+                } else {
+                    return Err(NebulaError::Download(format!(
+                        "MojoSetup installer download returned HTTP {}",
+                        status.as_u16()
+                    )));
+                }
+            } else {
+                resumed = true;
+                total_reused = total_reused.saturating_add(current_len);
+            }
+
+            if let Some(exp_md5) = expected_md5 {
+                let actual_md5 = verify_file_md5_async(&part_path, cancel).await?;
+                if !actual_md5.eq_ignore_ascii_case(exp_md5) {
+                    let _ = fs::remove_file(&part_path);
+                    if resumed && attempt == 1 {
+                        warn!(
+                            "resumed MojoSetup installer MD5 mismatch; retrying clean download"
+                        );
+                        continue;
+                    }
+                    return Err(NebulaError::ChecksumMismatch {
+                        path: part_path.clone(),
+                        expected: exp_md5.to_string(),
+                        actual: actual_md5,
+                    });
+                }
+            }
+            break;
+        }
+
+        emit_phase(progress_tx, DownloadPhase::ExtractingSmallFiles);
+        let extracted = extract_mojosetup_archive_async(&part_path, install_dir, cancel).await?;
+        let _ = fs::remove_file(&part_path);
+
+        merged_files.extend(extracted.tracked_files);
+        merged_md5s.extend(extracted.file_md5s);
+    }
+
+    let unique_files: Vec<String> = merged_files
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    Ok((
+        total_downloaded,
+        total_reused,
+        MojoSetupExtractResult {
+            tracked_files: unique_files,
+            file_md5s: merged_md5s,
+        },
+    ))
+}
+
+fn verify_mojosetup_files_cancellable(
+    install_dir: &Path,
+    record: &InstallRecord,
+    cancel_flag: &AtomicBool,
+) -> Result<(bool, u64), NebulaError> {
+    if record.file_md5s.is_empty() {
+        return Ok((false, 0));
+    }
+    let mut verified_bytes = 0u64;
+    for rel in &record.files {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(NebulaError::Cancelled);
+        }
+        let clean = sanitize_depot_path(rel)?;
+        let abs = install_dir.join(clean);
+        if fs::symlink_metadata(&abs).is_err() {
+            return Ok((false, verified_bytes));
+        }
+    }
+    for (rel, expected_md5) in &record.file_md5s {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(NebulaError::Cancelled);
+        }
+        let clean = sanitize_depot_path(rel)?;
+        let abs = install_dir.join(clean);
+        let Ok(meta) = fs::metadata(&abs) else {
+            return Ok((false, verified_bytes));
+        };
+        if !meta.is_file() {
+            return Ok((false, verified_bytes));
+        }
+        let actual = hash_file_md5_cancellable(&abs, cancel_flag)?;
+        if !actual.eq_ignore_ascii_case(expected_md5) {
+            return Ok((false, verified_bytes));
+        }
+        verified_bytes = verified_bytes.saturating_add(meta.len());
+    }
+    Ok((true, verified_bytes))
+}
+
+async fn verify_mojosetup_files_async<F: Future<Output = ()> + Unpin>(
+    install_dir: &Path,
+    record: &InstallRecord,
+    cancel: &mut F,
+) -> Result<(bool, u64), NebulaError> {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let flag_clone = cancel_flag.clone();
+    let dir = install_dir.to_path_buf();
+    let rec = record.clone();
+    let mut handle = tokio::task::spawn_blocking(move || {
+        verify_mojosetup_files_cancellable(&dir, &rec, &flag_clone)
+    });
+    tokio::select! {
+        biased;
+        _ = cancel => {
+            cancel_flag.store(true, Ordering::Relaxed);
+            let _ = handle.await;
+            Err(NebulaError::Cancelled)
+        }
+        res = &mut handle => {
+            res.map_err(|e| NebulaError::Download(format!("MojoSetup verify task failed: {e}")))?
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn install_game<F: Future<Output = ()>>(
     config: &mut AppConfig,
@@ -1533,8 +2145,144 @@ pub async fn install_game<F: Future<Output = ()>>(
     let product_id = owned.id.to_string();
 
     emit_phase(&progress_tx, DownloadPhase::FetchingManifest);
-    let builds = library_client.fetch_builds(&product_id, options.os).await?;
-    let latest = LibraryClient::select_latest_public_build(&builds).ok_or_else(|| {
+    let builds = match library_client.fetch_builds(&product_id, options.os).await {
+        Ok(b) => b,
+        Err(_) if options.os == GameOs::Linux => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let latest_opt = LibraryClient::select_latest_public_build(&builds);
+
+    if latest_opt.is_none() && options.os == GameOs::Linux {
+        let mut live_tokens = tokens.clone();
+        let owned_ids = cache.owned_id_set();
+        let (base_installer, dlc_installers, installed_dlcs) = collect_mojosetup_installers(
+            library_client,
+            &product_id,
+            &owned_ids,
+            &options.lang,
+            options.include_dlcs,
+            &mut live_tokens,
+            auth_refresher,
+        )
+        .await?;
+
+        let install_dir = config.resolve_install_container(&owned.slug, dir_override);
+        let (mut bytes_downloaded, mut bytes_reused, mut extracted) =
+            download_and_extract_mojosetup_installer(
+                library_client,
+                &base_installer,
+                &install_dir,
+                &mut live_tokens,
+                auth_refresher,
+                &progress_tx,
+                &mut cancel,
+            )
+            .await?;
+
+        for dlc in &dlc_installers {
+            let (dl, reused, dlc_ext) = download_and_extract_mojosetup_installer(
+                library_client,
+                dlc,
+                &install_dir,
+                &mut live_tokens,
+                auth_refresher,
+                &progress_tx,
+                &mut cancel,
+            )
+            .await?;
+            bytes_downloaded = bytes_downloaded.saturating_add(dl);
+            bytes_reused = bytes_reused.saturating_add(reused);
+            extracted.tracked_files.extend(dlc_ext.tracked_files);
+            extracted.file_md5s.extend(dlc_ext.file_md5s);
+        }
+        extracted.tracked_files = extracted
+            .tracked_files
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        emit_phase(&progress_tx, DownloadPhase::Finalizing);
+        let (build_key, version_name) = installer_version_key(&base_installer);
+        let record = InstallRecord {
+            product_id: product_id.clone(),
+            build_id: build_key.clone(),
+            version_name: version_name.clone(),
+            os: GameOs::Linux,
+            language: options.lang.clone(),
+            source: InstallSource::MojoSetup,
+            installer_id: Some(base_installer.id.clone()),
+            include_dlcs: options.include_dlcs,
+            installed_dlcs,
+            files: extracted.tracked_files.clone(),
+            file_md5s: extracted.file_md5s,
+        };
+        save_install_record_atomic(&install_dir, &record)?;
+
+        let rel_paths: Vec<PathBuf> = extracted
+            .tracked_files
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let empty_flags: Vec<String> = Vec::new();
+        let file_refs: Vec<(&PathBuf, &[String])> = rel_paths
+            .iter()
+            .map(|p| (p, empty_flags.as_slice()))
+            .collect();
+        let (exe, working_dir) = detect_primary_executable_for_os(
+            &install_dir,
+            &product_id,
+            GameOs::Linux,
+            &file_refs,
+        )
+        .or_else(|| {
+            rel_paths
+                .first()
+                .map(|p| (install_dir.join(p), Some(install_dir.clone())))
+        })
+        .ok_or_else(|| {
+            NebulaError::Download(format!(
+                "MojoSetup installer for `{}` contained no extractable files",
+                owned.title
+            ))
+        })?;
+
+        let existing_env = config
+            .games
+            .get(&owned.slug)
+            .map(|g| g.env.clone())
+            .unwrap_or_default();
+        config.add_game(
+            owned.slug.clone(),
+            GameConfig {
+                name: owned.title.clone(),
+                gog_id: Some(product_id),
+                os: GameOs::Linux,
+                exe: exe.clone(),
+                prefix: PathBuf::new(),
+                install_dir: Some(install_dir.clone()),
+                working_dir,
+                args: Vec::new(),
+                env: existing_env,
+            },
+        );
+        config.save_atomic(config_path)?;
+        emit_phase(&progress_tx, DownloadPhase::Completed);
+
+        return Ok(InstallSummary {
+            slug: owned.slug.clone(),
+            name: owned.title.clone(),
+            build_id: build_key,
+            version_name,
+            install_dir,
+            exe,
+            bytes_downloaded,
+            bytes_reused,
+            files_removed: 0,
+        });
+    }
+
+    let latest = latest_opt.ok_or_else(|| {
         NebulaError::BuildNotFound(format!(
             "no public Gen 2 {} build found for `{}` ({product_id})",
             options.os.as_gog_os(),
@@ -1600,9 +2348,12 @@ pub async fn install_game<F: Future<Output = ()>>(
         version_name: latest.version_name.clone(),
         os: options.os,
         language: options.lang.clone(),
+        source: InstallSource::Gen2,
+        installer_id: None,
         include_dlcs: options.include_dlcs,
         installed_dlcs,
         files: plan.tracked_relative_paths.clone(),
+        file_md5s: BTreeMap::new(),
     };
     save_install_record_atomic(&install_dir, &record)?;
     let _ = update_goggame_info_build_id(&install_dir, &product_id, &latest.build_id)?;
@@ -1612,18 +2363,19 @@ pub async fn install_game<F: Future<Output = ()>>(
         .iter()
         .map(|f| (&f.rel_path, f.flags.as_slice()))
         .collect();
-    let (exe, working_dir) = detect_primary_executable(&install_dir, &product_id, &depot_file_refs)
-        .or_else(|| {
-            plan.files
-                .first()
-                .map(|f| (install_dir.join(&f.rel_path), None))
-        })
-        .ok_or_else(|| {
-            NebulaError::Download(format!(
-                "installed build {} contained no files",
-                latest.build_id
-            ))
-        })?;
+    let (exe, working_dir) =
+        detect_primary_executable_for_os(&install_dir, &product_id, options.os, &depot_file_refs)
+            .or_else(|| {
+                plan.files
+                    .first()
+                    .map(|f| (install_dir.join(&f.rel_path), None))
+            })
+            .ok_or_else(|| {
+                NebulaError::Download(format!(
+                    "installed build {} contained no files",
+                    latest.build_id
+                ))
+            })?;
 
     let existing_env = config
         .games
@@ -1702,8 +2454,139 @@ pub async fn update_game<F: Future<Output = ()>>(
         .unwrap_or(true);
 
     emit_phase(&progress_tx, DownloadPhase::FetchingManifest);
-    let builds = library_client.fetch_builds(gog_id, game.os).await?;
-    let latest = LibraryClient::select_latest_public_build(&builds).ok_or_else(|| {
+    let builds = match library_client.fetch_builds(gog_id, game.os).await {
+        Ok(b) => b,
+        Err(_) if game.os == GameOs::Linux => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let latest_opt = LibraryClient::select_latest_public_build(&builds);
+
+    if latest_opt.is_none() && game.os == GameOs::Linux {
+        let mut live_tokens = tokens.clone();
+        let (base_installer, dlc_installers, installed_dlcs) = collect_mojosetup_installers(
+            library_client,
+            gog_id,
+            owned_ids,
+            &effective_lang,
+            effective_include_dlcs,
+            &mut live_tokens,
+            auth_refresher,
+        )
+        .await?;
+        let (build_key, version_name) = installer_version_key(&base_installer);
+
+        let same_version = local_info.as_ref().is_some_and(|l| {
+            l.version_name.as_deref() == Some(build_key.as_str()) || l.build_id == build_key
+        });
+        let same_prefs = prior_record.as_ref().is_some_and(|p| {
+            p.language.eq_ignore_ascii_case(&effective_lang)
+                && p.include_dlcs == effective_include_dlcs
+                && p.installed_dlcs == installed_dlcs
+        });
+        if same_version && same_prefs {
+            emit_phase(&progress_tx, DownloadPhase::Completed);
+            return Ok(InstallSummary {
+                slug: slug.to_string(),
+                name: game.name.clone(),
+                build_id: build_key,
+                version_name,
+                install_dir,
+                exe: game.exe.clone(),
+                bytes_downloaded: 0,
+                bytes_reused: 0,
+                files_removed: 0,
+            });
+        }
+
+        let (mut bytes_downloaded, mut bytes_reused, mut extracted) =
+            download_and_extract_mojosetup_installer(
+                library_client,
+                &base_installer,
+                &install_dir,
+                &mut live_tokens,
+                auth_refresher,
+                &progress_tx,
+                &mut cancel,
+            )
+            .await?;
+
+        for dlc in &dlc_installers {
+            let (dl, reused, dlc_ext) = download_and_extract_mojosetup_installer(
+                library_client,
+                dlc,
+                &install_dir,
+                &mut live_tokens,
+                auth_refresher,
+                &progress_tx,
+                &mut cancel,
+            )
+            .await?;
+            bytes_downloaded = bytes_downloaded.saturating_add(dl);
+            bytes_reused = bytes_reused.saturating_add(reused);
+            extracted.tracked_files.extend(dlc_ext.tracked_files);
+            extracted.file_md5s.extend(dlc_ext.file_md5s);
+        }
+        extracted.tracked_files = extracted
+            .tracked_files
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        emit_phase(&progress_tx, DownloadPhase::Finalizing);
+        let mut files_removed = 0usize;
+        if let Some(prev) = prior_record {
+            let new_set: HashSet<&str> = extracted
+                .tracked_files
+                .iter()
+                .map(String::as_str)
+                .collect();
+            for old_rel in prev.files {
+                if !new_set.contains(old_rel.as_str()) {
+                    if let Ok(clean) = sanitize_depot_path(&old_rel) {
+                        let abs = install_dir.join(clean);
+                        if fs::symlink_metadata(&abs)
+                            .map(|m| m.is_file() || m.file_type().is_symlink())
+                            .unwrap_or(false)
+                            && fs::remove_file(&abs).is_ok()
+                        {
+                            files_removed += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let record = InstallRecord {
+            product_id: gog_id.to_string(),
+            build_id: build_key.clone(),
+            version_name: version_name.clone(),
+            os: GameOs::Linux,
+            language: effective_lang,
+            source: InstallSource::MojoSetup,
+            installer_id: Some(base_installer.id.clone()),
+            include_dlcs: effective_include_dlcs,
+            installed_dlcs,
+            files: extracted.tracked_files,
+            file_md5s: extracted.file_md5s,
+        };
+        save_install_record_atomic(&install_dir, &record)?;
+        emit_phase(&progress_tx, DownloadPhase::Completed);
+
+        return Ok(InstallSummary {
+            slug: slug.to_string(),
+            name: game.name.clone(),
+            build_id: build_key,
+            version_name,
+            install_dir,
+            exe: game.exe.clone(),
+            bytes_downloaded,
+            bytes_reused,
+            files_removed,
+        });
+    }
+
+    let latest = latest_opt.ok_or_else(|| {
         NebulaError::BuildNotFound(format!(
             "no public Gen 2 {} build found for `{slug}` ({gog_id})",
             game.os.as_gog_os()
@@ -1770,9 +2653,12 @@ pub async fn update_game<F: Future<Output = ()>>(
         version_name: latest.version_name.clone(),
         os: game.os,
         language: effective_lang,
+        source: InstallSource::Gen2,
+        installer_id: None,
         include_dlcs: effective_include_dlcs,
         installed_dlcs,
         files: plan.tracked_relative_paths.clone(),
+        file_md5s: BTreeMap::new(),
     };
     save_install_record_atomic(&install_dir, &record)?;
     let _ = update_goggame_info_build_id(&install_dir, gog_id, &latest.build_id)?;
@@ -1821,11 +2707,138 @@ pub async fn verify_game<F: Future<Output = ()>>(
         });
     }
 
+    let prior_record = load_install_record(&install_dir)?;
     let local = read_local_build_info(&install_dir, gog_id)?.ok_or_else(|| {
         NebulaError::BuildNotFound(format!(
             "cannot detect installed build_id for `{slug}` — run `gog-nebula update {slug}`"
         ))
     })?;
+
+    if local.source == InstallSource::MojoSetup {
+        emit_phase(&progress_tx, DownloadPhase::PlanningDelta);
+        if let Some(ref rec) = prior_record {
+            let (intact, verified_bytes) =
+                verify_mojosetup_files_async(&install_dir, rec, &mut cancel).await?;
+            if intact {
+                emit_phase(&progress_tx, DownloadPhase::Completed);
+                return Ok(InstallSummary {
+                    slug: slug.to_string(),
+                    name: game.name.clone(),
+                    build_id: rec.build_id.clone(),
+                    version_name: rec.version_name.clone(),
+                    install_dir,
+                    exe: game.exe.clone(),
+                    bytes_downloaded: 0,
+                    bytes_reused: verified_bytes,
+                    files_removed: 0,
+                });
+            }
+        }
+
+        // Corruption/missing file detected (or no stored file_md5s): re-download & re-extract installer to repair
+        emit_phase(&progress_tx, DownloadPhase::FetchingManifest);
+        let mut live_tokens = tokens.clone();
+        let lang = local.language.unwrap_or_else(|| "en-US".to_string());
+        let include_dlcs = local.include_dlcs.unwrap_or(true);
+        let verify_ids = match (include_dlcs, local.installed_dlcs) {
+            (false, _) => {
+                let mut set = HashSet::new();
+                if let Ok(base_id) = gog_id.parse::<u64>() {
+                    set.insert(base_id);
+                }
+                set
+            }
+            (true, Some(dlcs)) => {
+                let mut set = HashSet::new();
+                if let Ok(base_id) = gog_id.parse::<u64>() {
+                    set.insert(base_id);
+                }
+                for dlc in &dlcs {
+                    if let Ok(id) = dlc.parse::<u64>() {
+                        set.insert(id);
+                    }
+                }
+                set
+            }
+            (true, None) => owned_ids.clone(),
+        };
+
+        let (base_installer, dlc_installers, installed_dlcs) = collect_mojosetup_installers(
+            library_client,
+            gog_id,
+            &verify_ids,
+            &lang,
+            include_dlcs,
+            &mut live_tokens,
+            auth_refresher,
+        )
+        .await?;
+
+        let (mut bytes_downloaded, mut bytes_reused, mut extracted) =
+            download_and_extract_mojosetup_installer(
+                library_client,
+                &base_installer,
+                &install_dir,
+                &mut live_tokens,
+                auth_refresher,
+                &progress_tx,
+                &mut cancel,
+            )
+            .await?;
+
+        for dlc in &dlc_installers {
+            let (dl, reused, dlc_ext) = download_and_extract_mojosetup_installer(
+                library_client,
+                dlc,
+                &install_dir,
+                &mut live_tokens,
+                auth_refresher,
+                &progress_tx,
+                &mut cancel,
+            )
+            .await?;
+            bytes_downloaded = bytes_downloaded.saturating_add(dl);
+            bytes_reused = bytes_reused.saturating_add(reused);
+            extracted.tracked_files.extend(dlc_ext.tracked_files);
+            extracted.file_md5s.extend(dlc_ext.file_md5s);
+        }
+        extracted.tracked_files = extracted
+            .tracked_files
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        emit_phase(&progress_tx, DownloadPhase::Finalizing);
+        let (build_key, version_name) = installer_version_key(&base_installer);
+        let record = InstallRecord {
+            product_id: gog_id.to_string(),
+            build_id: build_key.clone(),
+            version_name: version_name.clone(),
+            os: GameOs::Linux,
+            language: lang,
+            source: InstallSource::MojoSetup,
+            installer_id: Some(base_installer.id.clone()),
+            include_dlcs,
+            installed_dlcs,
+            files: extracted.tracked_files,
+            file_md5s: extracted.file_md5s,
+        };
+        save_install_record_atomic(&install_dir, &record)?;
+        emit_phase(&progress_tx, DownloadPhase::Completed);
+
+        return Ok(InstallSummary {
+            slug: slug.to_string(),
+            name: game.name.clone(),
+            build_id: build_key,
+            version_name,
+            install_dir,
+            exe: game.exe.clone(),
+            bytes_downloaded,
+            bytes_reused,
+            files_removed: 0,
+        });
+    }
 
     emit_phase(&progress_tx, DownloadPhase::FetchingManifest);
     let builds = library_client.fetch_builds(gog_id, game.os).await?;
@@ -2852,9 +3865,12 @@ mod tests {
                 version_name: "Patch8".into(),
                 os: GameOs::Windows,
                 language: "en-US".into(),
+                source: InstallSource::Gen2,
+                installer_id: None,
                 include_dlcs: true,
                 installed_dlcs: vec![],
                 files: vec!["bin/bg3_dx11.exe".into(), "old_obsolete.dat".into()],
+                file_md5s: BTreeMap::new(),
             },
         )
         .unwrap();
@@ -3018,9 +4034,12 @@ mod tests {
                 version_name: "1.0".into(),
                 os: GameOs::Windows,
                 language: "en-US".into(),
+                source: InstallSource::Gen2,
+                installer_id: None,
                 include_dlcs: true,
                 installed_dlcs: vec![],
                 files: vec!["game.bin".into()],
+                file_md5s: BTreeMap::new(),
             },
         )
         .unwrap();
@@ -3072,9 +4091,12 @@ mod tests {
                 version_name: "0.1".into(),
                 os: GameOs::Windows,
                 language: "en-US".into(),
+                source: InstallSource::Gen2,
+                installer_id: None,
                 include_dlcs: true,
                 installed_dlcs: vec![],
                 files: vec!["game.bin".into()],
+                file_md5s: BTreeMap::new(),
             },
         )
         .unwrap();
@@ -3558,9 +4580,12 @@ mod tests {
                 version_name: "1.0".into(),
                 os: GameOs::Windows,
                 language: "fr-FR".into(),
+                source: InstallSource::Gen2,
+                installer_id: None,
                 include_dlcs: false,
                 installed_dlcs: vec![],
                 files: vec!["fr.dat".into()],
+                file_md5s: BTreeMap::new(),
             },
         )
         .unwrap();
@@ -3659,6 +4684,393 @@ mod tests {
                 "saw Finalizing after Completed: {phases:?}"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn build_fake_mojosetup_sh(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+        let mut buf = b"#!/bin/sh\n# Makeself 2.1.5 preamble header\nexit 0\n".to_vec();
+        buf.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0x00, 0x11, 0x22, 0x33]);
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            for (name, data, unix_mode) in entries {
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated)
+                    .unix_permissions(*unix_mode & 0o777);
+                if (*unix_mode & 0o170000) == 0o120000 {
+                    let target = std::str::from_utf8(data).unwrap();
+                    writer.add_symlink(*name, target, opts).unwrap();
+                } else {
+                    writer.start_file(*name, opts).unwrap();
+                    writer.write_all(data).unwrap();
+                }
+            }
+            writer.finish().unwrap();
+        }
+        buf.extend_from_slice(&cursor.into_inner());
+        buf
+    }
+
+    #[tokio::test]
+    async fn test_mojosetup_linux_install_resume_symlinks_verify_and_update() {
+        let v1_sh = Arc::new(build_fake_mojosetup_sh(&[
+            ("meta/gtk-2.0/ignored.txt", b"ignore-me", 0o100644),
+            ("data/noarch/start.sh", b"#!/bin/sh\nexec ./game/bin\n", 0o100755),
+            (
+                "data/noarch/gameinfo",
+                b"Linux Quest\n1.0.0\n1000\nen-US\n9001\n",
+                0o100644,
+            ),
+            ("data/noarch/old_asset.dat", b"obsolete-v1", 0o100644),
+            ("data/noarch/lib/libfoo.so.1", b"ELF-LIB-V1", 0o100644),
+            ("data/noarch/lib/libfoo.so", b"libfoo.so.1", 0o120777),
+            ("data/x86_64/game/bin", b"ELF-64-V1", 0o100755),
+            ("data/x86/game/bin", b"ELF-32-SHOULD-SKIP", 0o100755),
+        ]));
+        let v1_md5 = md5_hex(&v1_sh);
+
+        let v2_sh = Arc::new(build_fake_mojosetup_sh(&[
+            ("data/noarch/start.sh", b"#!/bin/sh\nexec ./game/bin --v2\n", 0o100755),
+            (
+                "data/noarch/gameinfo",
+                b"Linux Quest\n2.0.0\n2000\nen-US\n9001\n",
+                0o100644,
+            ),
+            ("data/noarch/new_asset.dat", b"fresh-v2", 0o100644),
+            ("data/noarch/lib/libfoo.so.1", b"ELF-LIB-V2", 0o100644),
+            ("data/noarch/lib/libfoo.so", b"libfoo.so.1", 0o120777),
+            ("data/x86_64/game/bin", b"ELF-64-V2", 0o100755),
+        ]));
+        let v2_md5 = md5_hex(&v2_sh);
+
+        let version_flag = Arc::new(AtomicUsize::new(1));
+        let range_hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let base_clone = base_url.clone();
+        let v1_c = v1_sh.clone();
+        let v2_c = v2_sh.clone();
+        let v1_md5_c = v1_md5.clone();
+        let v2_md5_c = v2_md5.clone();
+        let ver_c = version_flag.clone();
+        let range_c = range_hits.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let base_url = base_clone.clone();
+                let v1 = v1_c.clone();
+                let v2 = v2_c.clone();
+                let v1_md5 = v1_md5_c.clone();
+                let v2_md5 = v2_md5_c.clone();
+                let ver = ver_c.clone();
+                let range_hits = range_c.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = vec![0u8; 8192];
+                    let n = stream.read(&mut req_buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]).into_owned();
+                    let line = req.lines().next().unwrap_or("");
+                    let cur_ver = ver.load(Ordering::SeqCst);
+
+                    if line.contains("/products/9001/os/linux/builds") {
+                        let body = br#"{"items":[]}"#;
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    } else if line.contains("/products/9001?expand=downloads") {
+                        let (v_str, size) = if cur_ver == 1 {
+                            ("1.0.0", v1.len())
+                        } else {
+                            ("2.0.0", v2.len())
+                        };
+                        let body = format!(
+                            r#"{{
+                                "downloads": {{
+                                    "installers": [{{
+                                        "id": "installer_linux_en",
+                                        "name": "Linux Quest",
+                                        "os": "linux",
+                                        "language": "en",
+                                        "version": "{v_str}",
+                                        "total_size": {size},
+                                        "files": [{{
+                                            "id": "en3installer0",
+                                            "size": {size},
+                                            "downlink": "{base_url}/downlink/9001"
+                                        }}]
+                                    }}]
+                                }},
+                                "dlcs": []
+                            }}"#
+                        );
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(body.as_bytes()).await;
+                    } else if line.contains("/downlink/9001") {
+                        let body = format!(
+                            r#"{{"downlink":"{base_url}/cdn/game.sh","checksum":"{base_url}/cdn/game.xml"}}"#
+                        );
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(body.as_bytes()).await;
+                    } else if line.contains("/cdn/game.xml") {
+                        let (md5, size) = if cur_ver == 1 {
+                            (v1_md5.as_str(), v1.len())
+                        } else {
+                            (v2_md5.as_str(), v2.len())
+                        };
+                        let body = format!(
+                            r#"<file name="game.sh" available="1" md5="{md5}" total_size="{size}"></file>"#
+                        );
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(body.as_bytes()).await;
+                    } else if line.contains("/cdn/game.sh") {
+                        let data: &[u8] = if cur_ver == 1 { &v1 } else { &v2 };
+                        let range_start = req.lines().find_map(|l| {
+                            let lower = l.to_ascii_lowercase();
+                            lower
+                                .strip_prefix("range: bytes=")
+                                .and_then(|r| r.split('-').next())
+                                .and_then(|s| s.trim().parse::<usize>().ok())
+                        });
+                        if let Some(start) = range_start {
+                            range_hits.fetch_add(1, Ordering::SeqCst);
+                            let slice = &data[start.min(data.len())..];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                slice.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes()).await;
+                            let _ = stream.write_all(slice).await;
+                        } else {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes()).await;
+                            let _ = stream.write_all(data).await;
+                        }
+                    } else {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let root = unique_test_dir("mojosetup_e2e");
+        let install_dir = root.join("linux_quest");
+        fs::create_dir_all(&install_dir).unwrap();
+        // Seed first 64 bytes of .part to exercise HTTP Range resume
+        fs::write(
+            install_dir.join(".installer-en3installer0.sh.part"),
+            &v1_sh[..64],
+        )
+        .unwrap();
+
+        let cfg_path = root.join("config.toml");
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        let lib_client = LibraryClient::with_base_urls(
+            base_url.clone(),
+            base_url.clone(),
+            base_url.clone(),
+        )
+        .unwrap()
+        .with_api_base_url(base_url);
+        let cache = LibraryCache {
+            synced_at: 1,
+            games: vec![crate::library::OwnedGame {
+                id: 9001,
+                title: "Linux Quest".into(),
+                slug: "linux_quest".into(),
+                image: None,
+                works_on: crate::library::WorksOn {
+                    windows: false,
+                    mac: false,
+                    linux: true,
+                },
+                dlc_count: 0,
+            }],
+            owned_ids: vec![9001],
+        };
+
+        // 1. Install v1 (with Range resume)
+        let summary = install_game(
+            &mut cfg,
+            &cfg_path,
+            &lib_client,
+            &cache,
+            &mock_tokens(),
+            None,
+            "9001",
+            Some(&install_dir),
+            DownloadOptions {
+                os: GameOs::Linux,
+                lang: "en-US".into(),
+                include_dlcs: true,
+                concurrency: ConcurrencyMode::Fixed(2),
+            },
+            None,
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(range_hits.load(Ordering::SeqCst), 1, "expected HTTP Range resume");
+        assert_eq!(summary.version_name, "1.0.0");
+        assert_eq!(summary.exe, install_dir.join("start.sh"));
+        assert!(!install_dir.join(".installer-en3installer0.sh.part").exists());
+        assert!(!install_dir.join("meta/gtk-2.0/ignored.txt").exists());
+        assert_eq!(fs::read(install_dir.join("game/bin")).unwrap(), b"ELF-64-V1");
+        assert_ne!(
+            fs::metadata(install_dir.join("start.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0
+        );
+        let link_meta = fs::symlink_metadata(install_dir.join("lib/libfoo.so")).unwrap();
+        assert!(link_meta.file_type().is_symlink());
+        assert_eq!(
+            fs::read_link(install_dir.join("lib/libfoo.so")).unwrap(),
+            PathBuf::from("libfoo.so.1")
+        );
+        let rec = load_install_record(&install_dir).unwrap().unwrap();
+        assert_eq!(rec.source, InstallSource::MojoSetup);
+        assert!(rec.file_md5s.contains_key("game/bin"));
+
+        // 2. Verify intact install -> 0 bytes downloaded
+        let owned_set = cache.owned_id_set();
+        let ver_ok = verify_game(
+            &cfg,
+            "linux_quest",
+            &lib_client,
+            &owned_set,
+            &mock_tokens(),
+            None,
+            ConcurrencyMode::Fixed(2),
+            None,
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ver_ok.bytes_downloaded, 0);
+        assert!(ver_ok.bytes_reused > 0);
+
+        // 3. Corrupt game/bin -> verify re-downloads and repairs it
+        fs::write(install_dir.join("game/bin"), b"CORRUPTED").unwrap();
+        let ver_fix = verify_game(
+            &cfg,
+            "linux_quest",
+            &lib_client,
+            &owned_set,
+            &mock_tokens(),
+            None,
+            ConcurrencyMode::Fixed(2),
+            None,
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+        assert!(ver_fix.bytes_downloaded > 0);
+        assert_eq!(fs::read(install_dir.join("game/bin")).unwrap(), b"ELF-64-V1");
+
+        // 4. Update v1 -> v2: removes obsolete file, preserves untracked save
+        fs::write(install_dir.join("user_save.sav"), b"MY-SAVE").unwrap();
+        version_flag.store(2, Ordering::SeqCst);
+        let upd = update_game(
+            &cfg,
+            "linux_quest",
+            &lib_client,
+            &owned_set,
+            &mock_tokens(),
+            None,
+            UpdateOptions::default(),
+            None,
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(upd.version_name, "2.0.0");
+        assert_eq!(upd.files_removed, 1);
+        assert!(!install_dir.join("old_asset.dat").exists());
+        assert_eq!(fs::read(install_dir.join("new_asset.dat")).unwrap(), b"fresh-v2");
+        assert_eq!(fs::read(install_dir.join("user_save.sav")).unwrap(), b"MY-SAVE");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_mojosetup_extractor_rejects_zip_slip_and_escaping_symlinks() {
+        let dir = unique_test_dir("mojosetup_sec");
+        let cancel = AtomicBool::new(false);
+
+        // 1. Path traversal entry
+        let bad_path_zip = dir.join("bad_path.sh");
+        fs::write(
+            &bad_path_zip,
+            build_fake_mojosetup_sh(&[("data/noarch/../../evil.txt", b"nope", 0o100644)]),
+        )
+        .unwrap();
+        let out_dir = dir.join("out1");
+        fs::create_dir_all(&out_dir).unwrap();
+        let err = extract_mojosetup_archive_cancellable(&bad_path_zip, &out_dir, &cancel)
+            .err()
+            .expect("must reject path traversal");
+        assert!(matches!(err, NebulaError::Protocol(_)));
+
+        // 2. Escaping relative symlink
+        let bad_link_zip = dir.join("bad_link.sh");
+        fs::write(
+            &bad_link_zip,
+            build_fake_mojosetup_sh(&[(
+                "data/noarch/lib/escape.so",
+                b"../../../etc/passwd",
+                0o120777,
+            )]),
+        )
+        .unwrap();
+        let out_dir2 = dir.join("out2");
+        fs::create_dir_all(&out_dir2).unwrap();
+        let err = extract_mojosetup_archive_cancellable(&bad_link_zip, &out_dir2, &cancel)
+            .err()
+            .expect("must reject escaping symlink");
+        assert!(matches!(err, NebulaError::Protocol(_)));
+
+        // 3. Absolute symlink
+        let abs_link_zip = dir.join("abs_link.sh");
+        fs::write(
+            &abs_link_zip,
+            build_fake_mojosetup_sh(&[("data/noarch/abs.so", b"/etc/passwd", 0o120777)]),
+        )
+        .unwrap();
+        let out_dir3 = dir.join("out3");
+        fs::create_dir_all(&out_dir3).unwrap();
+        let err = extract_mojosetup_archive_cancellable(&abs_link_zip, &out_dir3, &cancel)
+            .err()
+            .expect("must reject absolute symlink");
+        assert!(matches!(err, NebulaError::Protocol(_)));
 
         let _ = fs::remove_dir_all(&dir);
     }

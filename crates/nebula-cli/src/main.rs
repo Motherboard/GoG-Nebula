@@ -383,7 +383,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
 
             let resolved_gog_id = gog_id
                 .or_else(|| existing.as_ref().and_then(|g| g.gog_id.clone()))
-                .or_else(|| detected.as_ref().map(|d| d.gog_id.clone()));
+                .or_else(|| detected.as_ref().and_then(|d| d.gog_id.clone()));
 
             let resolved_install_dir = dir
                 .map(|d| {
@@ -529,10 +529,29 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                 return Ok(0);
             }
 
+            let has_linux = slugs
+                .iter()
+                .any(|s| cfg.games.get(s).is_some_and(|g| g.os == GameOs::Linux));
+            let linux_token = if has_linux {
+                match AuthClient::new() {
+                    Ok(auth_client) => auth_client
+                        .ensure_fresh_tokens(&auth_path)
+                        .await
+                        .ok()
+                        .map(|t| t.access_token),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+
             let mut had_error = false;
             for slug in slugs {
                 let g = cfg.get_game(&slug)?;
-                match lib_client.check_update(g).await {
+                match lib_client
+                    .check_update_with_token(g, linux_token.as_deref())
+                    .await
+                {
                     Ok(UpdateCheckStatus::UpToDate {
                         build_id,
                         version_name,

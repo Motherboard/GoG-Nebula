@@ -9,8 +9,10 @@ GoG-Nebula replaces the heavy Wine/QtWebEngine GOG Galaxy client with a lightwei
 - **GOG OAuth2 authentication** with automatic token refresh and atomic `0600` credential storage (`~/.config/gog-nebula/auth.json`).
 - **Native `127.0.0.1:9977` Galaxy Communication Service** implementing GOG's protobuf wire framing (`AuthInfo`, `StartGameSession`, `LibraryInfo`, and `Webbroker` topic subscriptions) with zero Wine `GalaxyCommunication.exe` dependency.
 - **Direct Proton & Linux-native launching**: launches Windows games directly via `umu-run` + `GE-Proton` (bypassing third-party launchers such as Larian's launcher) and Linux-native games directly, with fail-fast online checks and an `--offline` mode.
-- **Owned GOG library & update detection**: syncs and caches your owned GOG games locally (`library_cache.json`) and detects available Generation 2 updates against local `nebula-install.json` / `goggame-*.info` metadata.
-- **Native Rust GOG Content System v2 installer & delta updater**: adaptive concurrency scaling (throughput-probing auto-scaling `2..=16` workers with AIMD backoff on `429`/`5xx`/timeouts, or manual `--concurrency <N>`), zlib chunk verification, resumable installs, `smallFilesContainer` support, chunk-level delta updates (downloading only changed chunks), and integrity verification (`verify`) — while preserving custom launch overrides and `playTasks` on update.
+- **Owned GOG library & update detection**: syncs and caches your owned GOG games locally (`library_cache.json`) and detects available Generation 2 and Linux Gen 1 (MojoSetup) updates against local `nebula-install.json`, `goggame-*.info`, or Linux `gameinfo` metadata.
+- **Native Rust GOG installer & delta updater**:
+  - **Content System v2 (Windows & Gen 2 Linux)**: adaptive concurrency scaling (throughput-probing auto-scaling `2..=16` workers with AIMD backoff on `429`/`5xx`/timeouts, or manual `--concurrency <N>`), zlib chunk verification, resumable installs, `smallFilesContainer` support, chunk-level delta updates, and integrity verification (`verify`) — while preserving custom launch overrides and `playTasks` on update.
+  - **Native Linux Gen 1 (MojoSetup `.sh`) fallback**: streams `.sh` installers with HTTP `Range` resume and checksum XML MD5 verification, extracts `data/noarch/` + `data/x86_64/` (`data/x86/` fallback) directly via pure-Rust ZIP (preserving Unix mode bits and symlinks without running interactive MojoSetup), prefers root `start.sh`, and supports `updates`, `update`, and MD5-based `verify`.
 
 ## Requirements
 
@@ -86,7 +88,7 @@ gog-nebula daemon --port 9977
 
 ### Auto-Detection & `--gog-id`
 
-When you run `gog-nebula add --dir <game-dir>` or `gog-nebula add --exe <game-exe>`, GoG-Nebula scans the game directory (walking up from `--exe` when needed) for `nebula-install.json` or `goggame-<id>.info` (selecting the base `rootGameId` rather than DLC `.info` files) and inspects any enclosing `drive_c` path to auto-detect `gog_id`, `name`, `slug`, `install_dir`, primary `exe`, and Wine `prefix`. Explicit flags always override detected values.
+When you run `gog-nebula add --dir <game-dir>` or `gog-nebula add --exe <game-exe>`, GoG-Nebula scans the game directory (walking up from `--exe` when needed) for `nebula-install.json`, `goggame-<id>.info` (selecting the base `rootGameId` rather than DLC `.info` files), or Linux `gameinfo` (`start.sh`) and inspects any enclosing `drive_c` path to auto-detect `gog_id`, `name`, `slug`, `install_dir`, `os`, primary `exe`, and Wine `prefix`. Explicit flags always override detected values.
 
 If a game lacks GOG metadata files, you can pass `--gog-id` manually using the numeric ID from `gog-nebula library --search "<title>"`. `--gog-id` is optional for `gog-nebula play`, but required for `updates`, `update`, `verify`, and `library --installed`. Games installed via `gog-nebula install` have `gog_id` populated automatically.
 

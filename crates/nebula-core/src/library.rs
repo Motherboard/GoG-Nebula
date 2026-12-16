@@ -17,6 +17,7 @@ use crate::manifest::{
 const DEFAULT_EMBED_BASE_URL: &str = "https://embed.gog.com";
 const DEFAULT_CONTENT_BASE_URL: &str = "https://content-system.gog.com";
 const DEFAULT_CDN_BASE_URL: &str = "https://gog-cdn-fastly.gog.com";
+const DEFAULT_API_BASE_URL: &str = "https://api.gog.com";
 const HTTP_CONNECT_TIMEOUT_SECS: u64 = 15;
 const HTTP_READ_TIMEOUT_SECS: u64 = 30;
 
@@ -168,12 +169,152 @@ struct UserOwnedGamesResponse {
     owned: Vec<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProductDownloads {
+    pub installers: Vec<ProductInstaller>,
+    pub dlc_ids: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ProductInstaller {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub os: String,
+    #[serde(default)]
+    pub language: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub total_size: u64,
+    #[serde(default)]
+    pub files: Vec<ProductInstallerFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ProductInstallerFile {
+    pub id: String,
+    #[serde(default)]
+    pub size: u64,
+    pub downlink: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ResolvedDownlink {
+    pub downlink: String,
+    #[serde(default)]
+    pub checksum: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChecksumXmlInfo {
+    pub md5: String,
+    pub total_size: Option<u64>,
+}
+
+pub fn parse_checksum_xml(xml: &str) -> Option<ChecksumXmlInfo> {
+    let file_start = xml.find("<file ")?;
+    let rest = &xml[file_start..];
+    let tag_end = rest.find('>')?;
+    let tag = &rest[..tag_end];
+
+    let extract_attr = |attr: &str| -> Option<String> {
+        let needle = format!("{attr}=\"");
+        let start = tag.find(&needle)? + needle.len();
+        let after = &tag[start..];
+        let end = after.find('"')?;
+        Some(after[..end].trim().to_string())
+    };
+
+    let md5 = extract_attr("md5")?.to_ascii_lowercase();
+    if md5.len() != 32 || !md5.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let total_size = extract_attr("total_size").and_then(|s| s.parse::<u64>().ok());
+    Some(ChecksumXmlInfo { md5, total_size })
+}
+
+pub fn select_linux_installer<'a>(
+    installers: &'a [ProductInstaller],
+    lang: &str,
+) -> Option<&'a ProductInstaller> {
+    let linux: Vec<&ProductInstaller> = installers
+        .iter()
+        .filter(|i| i.os.eq_ignore_ascii_case("linux") && !i.files.is_empty())
+        .collect();
+    if linux.is_empty() {
+        return None;
+    }
+
+    let wanted = lang.trim().to_ascii_lowercase();
+    let base_lang = wanted.split(['-', '_']).next().unwrap_or(&wanted);
+
+    // 1. Exact language match (e.g. "pt-br" or "en")
+    if !wanted.is_empty() {
+        if let Some(m) = linux
+            .iter()
+            .copied()
+            .find(|i| i.language.trim().to_ascii_lowercase() == wanted)
+        {
+            return Some(m);
+        }
+        // 2. Base language prefix match (e.g. "en-US" -> "en")
+        if let Some(m) = linux.iter().copied().find(|i| {
+            let il = i.language.trim().to_ascii_lowercase();
+            il == base_lang || il.split(['-', '_']).next() == Some(base_lang)
+        }) {
+            return Some(m);
+        }
+    }
+
+    // 3. Fallback to English, then first available Linux installer
+    linux
+        .iter()
+        .copied()
+        .find(|i| i.language.trim().eq_ignore_ascii_case("en"))
+        .or_else(|| linux.first().copied())
+}
+
+pub fn installer_version_key(inst: &ProductInstaller) -> (String, String) {
+    let ver = inst
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match ver {
+        Some(v) => (v.to_string(), v.to_string()),
+        None => {
+            let id = inst
+                .files
+                .first()
+                .map(|f| f.id.clone())
+                .unwrap_or_else(|| inst.id.clone());
+            (id.clone(), id)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ProductExpandedResponse {
+    #[serde(default)]
+    downloads: Option<ProductDownloadsSection>,
+    #[serde(default)]
+    dlcs: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+struct ProductDownloadsSection {
+    #[serde(default)]
+    installers: Vec<ProductInstaller>,
+}
+
 #[derive(Clone)]
 pub struct LibraryClient {
     client: reqwest::Client,
     embed_base_url: String,
     content_base_url: String,
     cdn_base_url: String,
+    api_base_url: String,
 }
 
 impl LibraryClient {
@@ -200,7 +341,13 @@ impl LibraryClient {
             embed_base_url: embed_base_url.trim_end_matches('/').to_string(),
             content_base_url: content_base_url.trim_end_matches('/').to_string(),
             cdn_base_url: cdn_base_url.trim_end_matches('/').to_string(),
+            api_base_url: DEFAULT_API_BASE_URL.to_string(),
         })
+    }
+
+    pub fn with_api_base_url(mut self, api_base_url: String) -> Self {
+        self.api_base_url = api_base_url.trim_end_matches('/').to_string();
+        self
     }
 
     pub fn content_base_url(&self) -> &str {
@@ -298,41 +445,149 @@ impl LibraryClient {
         decompress_zlib_json(&bytes)
     }
 
+    pub async fn fetch_product_downloads(
+        &self,
+        product_id: &str,
+        access_token: &str,
+    ) -> Result<ProductDownloads, NebulaError> {
+        let url = format!("{}/products/{product_id}?expand=downloads", self.api_base_url);
+        let resp: ProductExpandedResponse = self.get_json_bearer(&url, access_token).await?;
+        let installers = resp
+            .downloads
+            .map(|d| d.installers)
+            .unwrap_or_default();
+
+        // GOG returns `dlcs` as either `[]` or `{"products": [{"id": 123, ...}]}`
+        let mut dlc_ids = Vec::new();
+        if let Some(products) = resp.dlcs.get("products").and_then(|v| v.as_array()) {
+            for p in products {
+                if let Some(id) = p.get("id").and_then(|v| v.as_u64()) {
+                    dlc_ids.push(id);
+                }
+            }
+        } else if let Some(arr) = resp.dlcs.as_array() {
+            for p in arr {
+                if let Some(id) = p.get("id").and_then(|v| v.as_u64()) {
+                    dlc_ids.push(id);
+                }
+            }
+        }
+
+        Ok(ProductDownloads {
+            installers,
+            dlc_ids,
+        })
+    }
+
+    pub async fn resolve_downlink(
+        &self,
+        downlink_url: &str,
+        access_token: &str,
+    ) -> Result<ResolvedDownlink, NebulaError> {
+        self.get_json_bearer(downlink_url, access_token).await
+    }
+
+    pub async fn fetch_checksum_xml(
+        &self,
+        checksum_url: &str,
+    ) -> Result<Option<ChecksumXmlInfo>, NebulaError> {
+        let bytes = self.get_bytes(checksum_url).await?;
+        let text = String::from_utf8_lossy(&bytes);
+        Ok(parse_checksum_xml(&text))
+    }
+
     pub async fn check_update(&self, game: &GameConfig) -> Result<UpdateCheckStatus, NebulaError> {
+        self.check_update_with_token(game, None).await
+    }
+
+    pub async fn check_update_with_token(
+        &self,
+        game: &GameConfig,
+        access_token: Option<&str>,
+    ) -> Result<UpdateCheckStatus, NebulaError> {
         let gog_id = game.gog_id.as_deref().ok_or_else(|| {
             NebulaError::Config(format!(
                 "game `{}` has no `gog_id` configured",
                 game.name
             ))
         })?;
-        let builds = self.fetch_builds(gog_id, game.os).await?;
-        let latest = Self::select_latest_public_build(&builds).ok_or_else(|| {
-            NebulaError::BuildNotFound(format!(
-                "no public Gen 2 {} build found for product {gog_id}",
-                game.os.as_gog_os()
-            ))
-        })?;
-
         let local_info = match game.resolve_install_dir() {
             Some(dir) => read_local_build_info(&dir, gog_id)?,
             None => None,
         };
 
-        match local_info {
-            Some(local) if local.build_id == latest.build_id => Ok(UpdateCheckStatus::UpToDate {
-                build_id: latest.build_id.clone(),
-                version_name: latest.version_name.clone(),
-            }),
-            Some(local) => Ok(UpdateCheckStatus::UpdateAvailable {
-                installed_build_id: local.build_id,
-                latest_build_id: latest.build_id.clone(),
-                latest_version_name: latest.version_name.clone(),
-            }),
-            None => Ok(UpdateCheckStatus::UnknownLocalBuild {
-                latest_build_id: latest.build_id.clone(),
-                latest_version_name: latest.version_name.clone(),
-            }),
+        let builds = match self.fetch_builds(gog_id, game.os).await {
+            Ok(b) => b,
+            Err(_) if game.os == GameOs::Linux => Vec::new(),
+            Err(e) => return Err(e),
+        };
+
+        if let Some(latest) = Self::select_latest_public_build(&builds) {
+            return match local_info {
+                Some(local) if local.build_id == latest.build_id => {
+                    Ok(UpdateCheckStatus::UpToDate {
+                        build_id: latest.build_id.clone(),
+                        version_name: latest.version_name.clone(),
+                    })
+                }
+                Some(local) => Ok(UpdateCheckStatus::UpdateAvailable {
+                    installed_build_id: local.build_id,
+                    latest_build_id: latest.build_id.clone(),
+                    latest_version_name: latest.version_name.clone(),
+                }),
+                None => Ok(UpdateCheckStatus::UnknownLocalBuild {
+                    latest_build_id: latest.build_id.clone(),
+                    latest_version_name: latest.version_name.clone(),
+                }),
+            };
         }
+
+        if game.os == GameOs::Linux {
+            let Some(token) = access_token else {
+                return Err(NebulaError::BuildNotFound(format!(
+                    "no public Gen 2 linux build found for product {gog_id}; sign in (`gog-nebula login`) to check Gen 1 Linux installer updates"
+                )));
+            };
+            let downloads = self.fetch_product_downloads(gog_id, token).await?;
+            let lang = local_info
+                .as_ref()
+                .and_then(|l| l.language.as_deref())
+                .unwrap_or("en-US");
+            let installer =
+                select_linux_installer(&downloads.installers, lang).ok_or_else(|| {
+                    NebulaError::BuildNotFound(format!(
+                        "no Linux installer found for product {gog_id}"
+                    ))
+                })?;
+            let (latest_key, latest_version) = installer_version_key(installer);
+
+            return match local_info {
+                Some(local) => {
+                    let installed_ver = local.version_name.as_deref().unwrap_or(&local.build_id);
+                    if installed_ver == latest_key || local.build_id == latest_key {
+                        Ok(UpdateCheckStatus::UpToDate {
+                            build_id: latest_key,
+                            version_name: latest_version,
+                        })
+                    } else {
+                        Ok(UpdateCheckStatus::UpdateAvailable {
+                            installed_build_id: installed_ver.to_string(),
+                            latest_build_id: latest_key,
+                            latest_version_name: latest_version,
+                        })
+                    }
+                }
+                None => Ok(UpdateCheckStatus::UnknownLocalBuild {
+                    latest_build_id: latest_key,
+                    latest_version_name: latest_version,
+                }),
+            };
+        }
+
+        Err(NebulaError::BuildNotFound(format!(
+            "no public Gen 2 {} build found for product {gog_id}",
+            game.os.as_gog_os()
+        )))
     }
 
     async fn get_json_bearer<T: for<'de> Deserialize<'de>>(
@@ -582,6 +837,126 @@ mod tests {
                 installed_build_id: "60063145568665078".into(),
                 latest_build_id: "60271740596998219".into(),
                 latest_version_name: "Patch8_HotFix11".into(),
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_linux_gen1_product_downloads_checksum_and_update_check_fallback() {
+        let xml = r#"<file name="bg2ee.sh" available="1" md5="911877C9EC3E8A0D76A80A17FA71208D" chunks="1" total_size="12345"></file>"#;
+        let parsed_xml = parse_checksum_xml(xml).expect("checksum parsed");
+        assert_eq!(parsed_xml.md5, "911877c9ec3e8a0d76a80a17fa71208d");
+        assert_eq!(parsed_xml.total_size, Some(12345));
+
+        let (base_url, captured) = spawn_mock_router(vec![
+            (
+                "/products/1207666373/os/linux/builds".into(),
+                200,
+                r#"{"items":[]}"#.into(),
+            ),
+            (
+                "/products/1207666373?expand=downloads".into(),
+                200,
+                r#"{
+                    "downloads": {
+                        "installers": [
+                            {
+                                "id": "installer_linux_fr",
+                                "name": "BG2EE",
+                                "os": "linux",
+                                "language": "fr",
+                                "version": "2.7.3.0",
+                                "total_size": 1000,
+                                "files": [{"id": "fr3installer0", "size": 1000, "downlink": "http://example/dl-fr"}]
+                            },
+                            {
+                                "id": "installer_linux_en",
+                                "name": "BG2EE",
+                                "os": "linux",
+                                "language": "en",
+                                "version": "2.7.3.0",
+                                "total_size": 1000,
+                                "files": [{"id": "en3installer0", "size": 1000, "downlink": "http://example/dl-en"}]
+                            }
+                        ]
+                    },
+                    "dlcs": {
+                        "products": [{"id": 2119788107}]
+                    }
+                }"#
+                .into(),
+            ),
+        ])
+        .await;
+        let _ = captured;
+
+        let client = LibraryClient::with_base_urls(
+            base_url.clone(),
+            base_url.clone(),
+            base_url.clone(),
+        )
+        .unwrap()
+        .with_api_base_url(base_url);
+
+        let dl = client
+            .fetch_product_downloads("1207666373", "tok-lin")
+            .await
+            .unwrap();
+        assert_eq!(dl.dlc_ids, vec![2119788107]);
+        let selected = select_linux_installer(&dl.installers, "en-US").unwrap();
+        assert_eq!(selected.id, "installer_linux_en");
+        let selected_fr = select_linux_installer(&dl.installers, "fr-FR").unwrap();
+        assert_eq!(selected_fr.id, "installer_linux_fr");
+
+        let dir = unique_test_dir("linux_upd");
+        let start_sh = dir.join("start.sh");
+        std::fs::write(&start_sh, b"#!/bin/sh\n").unwrap();
+        let game = GameConfig {
+            name: "BG2EE".into(),
+            gog_id: Some("1207666373".into()),
+            os: GameOs::Linux,
+            exe: start_sh,
+            prefix: PathBuf::new(),
+            install_dir: Some(dir.clone()),
+            working_dir: None,
+            args: vec![],
+            env: BTreeMap::new(),
+        };
+
+        // gameinfo matching 2.7.3.0 -> UpToDate
+        std::fs::write(
+            dir.join("gameinfo"),
+            "Baldur's Gate II\n2.7.3.0\n91496\nen-US\n1207666373\n",
+        )
+        .unwrap();
+        assert_eq!(
+            client
+                .check_update_with_token(&game, Some("tok-lin"))
+                .await
+                .unwrap(),
+            UpdateCheckStatus::UpToDate {
+                build_id: "2.7.3.0".into(),
+                version_name: "2.7.3.0".into(),
+            }
+        );
+
+        // Older gameinfo 2.6.0.0 -> UpdateAvailable
+        std::fs::write(
+            dir.join("gameinfo"),
+            "Baldur's Gate II\n2.6.0.0\n80000\nen-US\n1207666373\n",
+        )
+        .unwrap();
+        assert_eq!(
+            client
+                .check_update_with_token(&game, Some("tok-lin"))
+                .await
+                .unwrap(),
+            UpdateCheckStatus::UpdateAvailable {
+                installed_build_id: "2.6.0.0".into(),
+                latest_build_id: "2.7.3.0".into(),
+                latest_version_name: "2.7.3.0".into(),
             }
         );
 
