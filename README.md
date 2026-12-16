@@ -62,7 +62,11 @@ gog-nebula verify bg3 [--concurrency <N>]
 # List configured games (auto-creates ~/.config/gog-nebula/config.toml on first run)
 gog-nebula games
 
-# Add an already-installed game manually
+# Add an already-installed GOG game (auto-detects name, slug, gog_id, install_dir, exe, and Wine prefix)
+gog-nebula add --dir "/path/to/prefix/drive_c/.../Baldurs Gate 3" [--slug bg3]
+gog-nebula add --exe "/path/to/prefix/drive_c/.../Baldurs Gate 3/bin/bg3_dx11.exe" [--slug bg3]
+
+# Or specify every field explicitly (e.g. non-GOG installs or custom overrides)
 gog-nebula add \
   --slug bg3 \
   --name "Baldur's Gate 3" \
@@ -80,14 +84,11 @@ gog-nebula play bg3 --offline
 gog-nebula daemon --port 9977
 ```
 
-### Finding a Game's `--gog-id`
+### Auto-Detection & `--gog-id`
 
-`gog-nebula add` does not auto-detect GOG product IDs (e.g. `1456460669` above is Baldur's Gate 3's numeric GOG product ID). When registering an existing install manually, you can find its ID via:
+When you run `gog-nebula add --dir <game-dir>` or `gog-nebula add --exe <game-exe>`, GoG-Nebula scans the game directory (walking up from `--exe` when needed) for `nebula-install.json` or `goggame-<id>.info` (selecting the base `rootGameId` rather than DLC `.info` files) and inspects any enclosing `drive_c` path to auto-detect `gog_id`, `name`, `slug`, `install_dir`, primary `exe`, and Wine `prefix`. Explicit flags always override detected values.
 
-- `gog-nebula library --search "<title>"` — prints `<id>  <slug>  <title>` directly from your GOG account.
-- The game's install directory — GOG installs include a `goggame-<id>.info` file (also containing `"gameId"` inside the JSON).
-
-`--gog-id` is optional if you only use `gog-nebula play`, but it is required for `updates`, `update`, `verify`, and for `library --installed` to recognize the game. Games installed via `gog-nebula install` have `gog_id` populated in `config.toml` automatically.
+If a game lacks GOG metadata files, you can pass `--gog-id` manually using the numeric ID from `gog-nebula library --search "<title>"`. `--gog-id` is optional for `gog-nebula play`, but required for `updates`, `update`, `verify`, and `library --installed`. Games installed via `gog-nebula install` have `gog_id` populated automatically.
 
 ## Configuration
 

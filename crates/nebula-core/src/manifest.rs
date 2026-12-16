@@ -479,6 +479,223 @@ pub fn detect_primary_executable(
     None
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedGogInstall {
+    pub gog_id: String,
+    pub name: Option<String>,
+    pub install_dir: PathBuf,
+    pub os: Option<GameOs>,
+    pub primary_exe: Option<PathBuf>,
+    pub working_dir: Option<PathBuf>,
+}
+
+struct ParsedGogInfo {
+    game_id: String,
+    root_game_id: Option<String>,
+    name: Option<String>,
+}
+
+fn parse_goggame_info_file(path: &Path, fallback_id: &str) -> Option<ParsedGogInfo> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let obj = val.as_object()?;
+    let game_id = obj
+        .get("gameId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_id)
+        .to_string();
+    if game_id.is_empty() {
+        return None;
+    }
+    let root_game_id = obj
+        .get("rootGameId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let name = obj
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    Some(ParsedGogInfo {
+        game_id,
+        root_game_id,
+        name,
+    })
+}
+
+fn detect_existing_primary_exe(
+    install_dir: &Path,
+    gog_id: &str,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    match detect_primary_executable(install_dir, gog_id, &[]) {
+        Some((exe, wd)) => (
+            exe.is_file().then_some(exe),
+            wd.filter(|p| p.is_dir()),
+        ),
+        None => (None, None),
+    }
+}
+
+pub fn detect_gog_install_in_dir(dir: &Path) -> Option<DetectedGogInstall> {
+    let abs_dir = if dir.is_relative() {
+        std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf())
+    } else {
+        dir.to_path_buf()
+    };
+    if !abs_dir.is_dir() {
+        return None;
+    }
+
+    // 1. Prefer nebula-install.json if present (has authoritative product_id and os)
+    if let Ok(Some(record)) = load_install_record(&abs_dir) {
+        let gog_id = record.product_id.trim().to_string();
+        if !gog_id.is_empty() {
+            let info_path = abs_dir.join(format!("goggame-{gog_id}.info"));
+            let name = parse_goggame_info_file(&info_path, &gog_id).and_then(|i| i.name);
+            let (primary_exe, working_dir) = detect_existing_primary_exe(&abs_dir, &gog_id);
+            return Some(DetectedGogInstall {
+                gog_id,
+                name,
+                install_dir: abs_dir,
+                os: Some(record.os),
+                primary_exe,
+                working_dir,
+            });
+        }
+    }
+
+    // 2. Scan goggame-<digits>.info files (prefer base game where rootGameId == gameId)
+    let mut info_files: Vec<(String, PathBuf)> = std::fs::read_dir(&abs_dir)
+        .ok()?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let file_name = entry.file_name();
+            let name_str = file_name.to_str()?;
+            let id = name_str.strip_prefix("goggame-")?.strip_suffix(".info")?;
+            if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+                Some((id.to_string(), entry.path()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    info_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let parsed: Vec<ParsedGogInfo> = info_files
+        .iter()
+        .filter_map(|(id, path)| parse_goggame_info_file(path, id))
+        .collect();
+
+    if parsed.is_empty() {
+        return None;
+    }
+
+    let (gog_id, name) = if let Some(root) = parsed
+        .iter()
+        .find(|p| p.root_game_id.as_deref() == Some(p.game_id.as_str()))
+    {
+        (root.game_id.clone(), root.name.clone())
+    } else if let Some(with_root) = parsed.iter().find(|p| p.root_game_id.is_some()) {
+        let root_id = with_root.root_game_id.clone().unwrap();
+        let root_name = parsed
+            .iter()
+            .find(|p| p.game_id == root_id)
+            .and_then(|p| p.name.clone());
+        (root_id, root_name)
+    } else {
+        (parsed[0].game_id.clone(), parsed[0].name.clone())
+    };
+
+    let (primary_exe, working_dir) = detect_existing_primary_exe(&abs_dir, &gog_id);
+    Some(DetectedGogInstall {
+        gog_id,
+        name,
+        install_dir: abs_dir,
+        os: None,
+        primary_exe,
+        working_dir,
+    })
+}
+
+pub fn detect_gog_install_from_exe(exe: &Path) -> Option<DetectedGogInstall> {
+    let abs_exe = if exe.is_relative() {
+        std::path::absolute(exe).unwrap_or_else(|_| exe.to_path_buf())
+    } else {
+        exe.to_path_buf()
+    };
+    let mut cur = abs_exe.parent()?;
+    for _ in 0..5 {
+        if cur.parent().is_none() {
+            break;
+        }
+        if let Some(name) = cur.file_name().and_then(|n| n.to_str()) {
+            let stop = name.eq_ignore_ascii_case("drive_c")
+                || name.eq_ignore_ascii_case("pfx")
+                || name.eq_ignore_ascii_case("program files")
+                || name.eq_ignore_ascii_case("program files (x86)")
+                || name.eq_ignore_ascii_case("gog galaxy")
+                || name.eq_ignore_ascii_case("gog games")
+                || name.eq_ignore_ascii_case("games");
+            if stop {
+                break;
+            }
+        }
+        if let Some(found) = detect_gog_install_in_dir(cur) {
+            return Some(found);
+        }
+        cur = match cur.parent() {
+            Some(parent) => parent,
+            None => break,
+        };
+    }
+    None
+}
+
+pub fn detect_wine_prefix(path: &Path) -> Option<PathBuf> {
+    let abs = if path.is_relative() {
+        std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    for anc in abs.ancestors() {
+        if anc
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case("drive_c"))
+            .unwrap_or(false)
+        {
+            return anc.parent().filter(|p| p.is_dir()).map(Path::to_path_buf);
+        }
+    }
+    None
+}
+
+pub fn slugify_game_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut last_dash = true;
+    for ch in name.chars() {
+        if ch == '\'' || ch == '\u{2019}' {
+            continue;
+        }
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,6 +833,98 @@ mod tests {
         let preferred = read_local_build_info(&dir, "1456460669").unwrap().unwrap();
         assert_eq!(preferred.build_id, "603999");
         assert_eq!(preferred.installed_dlcs, Some(vec!["1157299235".into()]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_detect_gog_install_from_exe_prefers_root_game_over_dlc_and_detects_prefix() {
+        let root = unique_test_dir("detect_gog");
+        let prefix = root.join("bg3-prefix");
+        let install_dir = prefix.join("drive_c/Program Files (x86)/GOG Galaxy/Games/Baldurs Gate 3");
+        let bin_dir = install_dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let exe = bin_dir.join("bg3_dx11.exe");
+        std::fs::write(&exe, b"stub").unwrap();
+
+        // DLC info sorts alphabetically before base game ID (1157299235 < 1456460669)
+        std::fs::write(
+            install_dir.join("goggame-1157299235.info"),
+            r#"{
+                "gameId": "1157299235",
+                "rootGameId": "1456460669",
+                "name": "Digital Deluxe Edition DLC"
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            install_dir.join("goggame-1456460669.info"),
+            r#"{
+                "gameId": "1456460669",
+                "rootGameId": "1456460669",
+                "name": "Baldur's Gate 3",
+                "playTasks": [
+                    {"category": "game", "isPrimary": true, "path": "bin/bg3_dx11.exe", "workingDir": "bin", "type": "FileTask"}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let detected = detect_gog_install_from_exe(&exe).expect("must detect GOG install");
+        assert_eq!(detected.gog_id, "1456460669");
+        assert_eq!(detected.name.as_deref(), Some("Baldur's Gate 3"));
+        assert_eq!(detected.install_dir, install_dir);
+        assert_eq!(detected.primary_exe.as_deref(), Some(exe.as_path()));
+        assert_eq!(detected.working_dir.as_deref(), Some(bin_dir.as_path()));
+
+        assert_eq!(detect_wine_prefix(&exe).as_deref(), Some(prefix.as_path()));
+        assert_eq!(detect_wine_prefix(&root), None);
+        assert_eq!(slugify_game_name("Baldur's Gate 3"), "baldurs-gate-3");
+        assert_eq!(
+            slugify_game_name("Cyberpunk 2077: Phantom Liberty"),
+            "cyberpunk-2077-phantom-liberty"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_detect_gog_install_in_dir_reads_nebula_install_json_os_and_enriches_from_info() {
+        let dir = unique_test_dir("detect_nebula_linux");
+        let exe = dir.join("start.sh");
+        std::fs::write(&exe, b"#!/bin/sh\n").unwrap();
+        save_install_record_atomic(
+            &dir,
+            &InstallRecord {
+                product_id: "1207658924".into(),
+                build_id: "555".into(),
+                version_name: "1.5".into(),
+                os: GameOs::Linux,
+                language: "en-US".into(),
+                include_dlcs: true,
+                installed_dlcs: vec![],
+                files: vec!["start.sh".into()],
+            },
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("goggame-1207658924.info"),
+            r#"{
+                "gameId": "1207658924",
+                "rootGameId": "1207658924",
+                "name": "Hollow Knight",
+                "playTasks": [
+                    {"category": "game", "isPrimary": true, "path": "start.sh", "type": "FileTask"}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let detected = detect_gog_install_in_dir(&dir).expect("must detect install");
+        assert_eq!(detected.gog_id, "1207658924");
+        assert_eq!(detected.name.as_deref(), Some("Hollow Knight"));
+        assert_eq!(detected.os, Some(GameOs::Linux));
+        assert_eq!(detected.primary_exe.as_deref(), Some(exe.as_path()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

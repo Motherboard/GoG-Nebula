@@ -331,3 +331,80 @@ fn test_cli_updates_returns_nonzero_when_update_check_fails() {
     assert!(!out.status.success(), "expected non-zero exit when update check fails");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_add_autodetects_from_exe_and_from_dir() {
+    let dir = unique_test_dir("add_autodetect");
+    let prefix = dir.join("prefix-bg3");
+    let install_dir = prefix.join("drive_c/GOG Games/Baldurs Gate 3");
+    let bin_dir = install_dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let exe = bin_dir.join("bg3_dx11.exe");
+    std::fs::write(&exe, b"stub").unwrap();
+    std::fs::write(
+        install_dir.join("goggame-1456460669.info"),
+        r#"{
+            "gameId": "1456460669",
+            "rootGameId": "1456460669",
+            "name": "Baldur's Gate 3",
+            "playTasks": [
+                {"category": "game", "isPrimary": true, "path": "bin/bg3_dx11.exe", "workingDir": "bin", "type": "FileTask"}
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    // 1. Auto-detect everything from ONLY --exe
+    let out = cli()
+        .args([
+            "--config-dir",
+            dir.to_str().unwrap(),
+            "add",
+            "--exe",
+            exe.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "add --exe failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cfg = nebula_core::config::AppConfig::load_or_init(&dir.join("config.toml")).unwrap();
+    let game = cfg.get_game("baldurs-gate-3").expect("auto-derived slug missing");
+    assert_eq!(game.name, "Baldur's Gate 3");
+    assert_eq!(game.gog_id.as_deref(), Some("1456460669"));
+    assert_eq!(game.os, nebula_core::config::GameOs::Windows);
+    assert_eq!(game.prefix, prefix);
+    assert_eq!(game.install_dir.as_deref(), Some(install_dir.as_path()));
+    assert_eq!(game.exe, exe);
+
+    // 2. Auto-detect everything (including exe & working_dir) from --dir + custom --slug
+    let out = cli()
+        .args([
+            "--config-dir",
+            dir.to_str().unwrap(),
+            "add",
+            "--dir",
+            install_dir.to_str().unwrap(),
+            "--slug",
+            "bg3_auto",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "add --dir failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cfg = nebula_core::config::AppConfig::load_or_init(&dir.join("config.toml")).unwrap();
+    let game = cfg.get_game("bg3_auto").expect("custom slug missing");
+    assert_eq!(game.name, "Baldur's Gate 3");
+    assert_eq!(game.gog_id.as_deref(), Some("1456460669"));
+    assert_eq!(game.exe, exe);
+    assert_eq!(game.working_dir.as_deref(), Some(bin_dir.as_path()));
+    assert_eq!(game.prefix, prefix);
+    assert_eq!(game.install_dir.as_deref(), Some(install_dir.as_path()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
