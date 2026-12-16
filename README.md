@@ -10,7 +10,7 @@ GoG-Nebula replaces the heavy Wine/QtWebEngine GOG Galaxy client with a lightwei
 - **Native `127.0.0.1:9977` Galaxy Communication Service** implementing GOG's protobuf wire framing (`AuthInfo`, `StartGameSession`, `LibraryInfo`, and `Webbroker` topic subscriptions) with zero Wine `GalaxyCommunication.exe` dependency.
 - **Direct Proton & Linux-native launching**: launches Windows games directly via `umu-run` + `GE-Proton` (bypassing third-party launchers such as Larian's launcher) and Linux-native games directly, with fail-fast online checks and an `--offline` mode.
 - **Owned GOG library & update detection**: syncs and caches your owned GOG games locally (`library_cache.json`) and detects available Generation 2 updates against local `nebula-install.json` / `goggame-*.info` metadata.
-- **Native Rust GOG Content System v2 installer & delta updater**: concurrent zlib chunk downloads, MD5 verification, resumable installs, `smallFilesContainer` support, chunk-level delta updates (downloading only changed chunks), and integrity verification (`verify`) — while preserving custom launch overrides and `playTasks` on update.
+- **Native Rust GOG Content System v2 installer & delta updater**: adaptive concurrency scaling (throughput-probing auto-scaling `2..=16` workers with AIMD backoff on `429`/`5xx`/timeouts, or manual `--concurrency <N>`), zlib chunk verification, resumable installs, `smallFilesContainer` support, chunk-level delta updates (downloading only changed chunks), and integrity verification (`verify`) — while preserving custom launch overrides and `playTasks` on update.
 
 ## Requirements
 

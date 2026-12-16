@@ -28,6 +28,7 @@ use crate::manifest::{
 };
 
 const MAX_CHUNK_RETRIES: usize = 3;
+const ADAPTIVE_WINDOW_SECS: u64 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloadPhase {
@@ -39,6 +40,151 @@ pub enum DownloadPhase {
     Completed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConcurrencyMode {
+    Adaptive {
+        min: usize,
+        initial: usize,
+        max: usize,
+    },
+    Fixed(usize),
+}
+
+impl Default for ConcurrencyMode {
+    fn default() -> Self {
+        Self::Adaptive {
+            min: 2,
+            initial: 4,
+            max: 16,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScaleAction {
+    Initial,
+    ScaledUp,
+    ScaledDown,
+    Held,
+}
+
+#[derive(Debug, Clone)]
+pub struct AdaptiveConcurrency {
+    min: usize,
+    max: usize,
+    current: usize,
+    best_bps: f64,
+    prev_bps: Option<f64>,
+    last_action: ScaleAction,
+    cooldown_windows: u8,
+    held_windows: u8,
+}
+
+impl AdaptiveConcurrency {
+    pub fn new(min: usize, initial: usize, max: usize) -> Self {
+        let min = min.max(1);
+        let max = max.max(min);
+        let current = initial.clamp(min, max);
+        Self {
+            min,
+            max,
+            current,
+            best_bps: 0.0,
+            prev_bps: None,
+            last_action: ScaleAction::Initial,
+            cooldown_windows: 0,
+            held_windows: 0,
+        }
+    }
+
+    pub fn current(&self) -> usize {
+        self.current
+    }
+
+    pub fn record_window(
+        &mut self,
+        bytes: u64,
+        elapsed: Duration,
+        transient_errors: usize,
+    ) -> usize {
+        if transient_errors > 0 {
+            self.current = (self.current / 2).max(self.min);
+            self.cooldown_windows = 1;
+            self.held_windows = 0;
+            self.prev_bps = None;
+            self.last_action = ScaleAction::ScaledDown;
+            return self.current;
+        }
+
+        let secs = elapsed.as_secs_f64();
+        if secs <= 0.0 || bytes == 0 {
+            return self.current;
+        }
+        let bps = bytes as f64 / secs;
+
+        if self.cooldown_windows > 0 {
+            self.cooldown_windows -= 1;
+            self.prev_bps = Some(bps);
+            self.best_bps = self.best_bps.max(bps);
+            self.last_action = ScaleAction::Held;
+            return self.current;
+        }
+
+        let step = if self.current < 8 { 2 } else { 1 };
+        match self.prev_bps {
+            None => {
+                self.prev_bps = Some(bps);
+                self.best_bps = self.best_bps.max(bps);
+                if self.current < self.max {
+                    self.current = (self.current + step).min(self.max);
+                    self.last_action = ScaleAction::ScaledUp;
+                } else {
+                    self.last_action = ScaleAction::Held;
+                }
+            }
+            Some(prev) => {
+                if self.last_action == ScaleAction::ScaledUp {
+                    if bps >= prev * 1.10 {
+                        self.prev_bps = Some(bps);
+                        self.best_bps = self.best_bps.max(bps);
+                        if self.current < self.max {
+                            self.current = (self.current + step).min(self.max);
+                            self.last_action = ScaleAction::ScaledUp;
+                        } else {
+                            self.last_action = ScaleAction::Held;
+                        }
+                    } else if bps < prev * 0.90 {
+                        self.current = self.current.saturating_sub(1).max(self.min);
+                        self.cooldown_windows = 1;
+                        self.held_windows = 0;
+                        self.prev_bps = Some(bps);
+                        self.last_action = ScaleAction::ScaledDown;
+                    } else {
+                        self.prev_bps = Some(bps);
+                        self.best_bps = self.best_bps.max(bps);
+                        self.held_windows = 1;
+                        self.last_action = ScaleAction::Held;
+                    }
+                } else {
+                    self.prev_bps = Some(bps);
+                    self.best_bps = self.best_bps.max(bps);
+                    self.held_windows = self.held_windows.saturating_add(1);
+                    // Periodically re-probe +1 after 3 quiet windows in case bandwidth freed up
+                    if self.held_windows >= 3 && self.current < self.max {
+                        self.current = (self.current + 1).min(self.max);
+                        self.held_windows = 0;
+                        self.last_action = ScaleAction::ScaledUp;
+                    } else {
+                        self.last_action = ScaleAction::Held;
+                    }
+                }
+            }
+        }
+
+        self.current
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadProgress {
     pub phase: DownloadPhase,
@@ -48,6 +194,7 @@ pub struct DownloadProgress {
     pub chunks_completed: usize,
     pub chunks_total: usize,
     pub files_total: usize,
+    pub active_concurrency: usize,
 }
 
 impl Default for DownloadProgress {
@@ -60,6 +207,7 @@ impl Default for DownloadProgress {
             chunks_completed: 0,
             chunks_total: 0,
             files_total: 0,
+            active_concurrency: 0,
         }
     }
 }
@@ -68,7 +216,7 @@ impl Default for DownloadProgress {
 pub struct DownloadOptions {
     pub lang: String,
     pub include_dlcs: bool,
-    pub concurrency: usize,
+    pub concurrency: ConcurrencyMode,
     pub os: GameOs,
 }
 
@@ -77,7 +225,7 @@ impl Default for DownloadOptions {
         Self {
             lang: "en-US".to_string(),
             include_dlcs: true,
-            concurrency: 6,
+            concurrency: ConcurrencyMode::default(),
             os: GameOs::Windows,
         }
     }
@@ -567,6 +715,7 @@ async fn download_and_decompress_chunk(
     product_id: &str,
     chunk: &DepotChunk,
     rel_path: &Path,
+    transient_errors: Option<&AtomicUsize>,
 ) -> Result<Vec<u8>, NebulaError> {
     let mut refreshed_after_auth_err = false;
     let mut attempt = 0usize;
@@ -581,6 +730,9 @@ async fn download_and_decompress_chunk(
         let resp = match resp_res {
             Ok(r) => r,
             Err(e) => {
+                if let Some(counter) = transient_errors {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
                 if attempt < MAX_CHUNK_RETRIES {
                     warn!(attempt, "chunk HTTP transport error; retrying");
                     tokio::time::sleep(Duration::from_millis(200 * attempt as u64)).await;
@@ -603,12 +755,35 @@ async fn download_and_decompress_chunk(
             continue;
         }
 
-        if !status.is_success() {
-            if status.is_server_error() && attempt < MAX_CHUNK_RETRIES {
-                warn!(attempt, status = status.as_u16(), "CDN 5xx; retrying chunk");
-                tokio::time::sleep(Duration::from_millis(250 * attempt as u64)).await;
+        if status.as_u16() == 429 || status.is_server_error() {
+            if let Some(counter) = transient_errors {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            if attempt < MAX_CHUNK_RETRIES {
+                let wait = if status.as_u16() == 429 {
+                    resp.headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .map(|s| Duration::from_secs(s.min(5)))
+                        .unwrap_or_else(|| Duration::from_millis(300 * attempt as u64))
+                } else {
+                    Duration::from_millis(250 * attempt as u64)
+                };
+                warn!(attempt, status = status.as_u16(), "CDN transient status; retrying chunk");
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
                 continue;
             }
+            return Err(NebulaError::Download(format!(
+                "CDN returned HTTP {} for chunk {}",
+                status.as_u16(),
+                chunk.compressed_md5
+            )));
+        }
+
+        if !status.is_success() {
             return Err(NebulaError::Download(format!(
                 "CDN returned HTTP {} for chunk {}",
                 status.as_u16(),
@@ -619,6 +794,9 @@ async fn download_and_decompress_chunk(
         let comp_bytes = match resp.bytes().await {
             Ok(b) => b,
             Err(e) => {
+                if let Some(counter) = transient_errors {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
                 if attempt < MAX_CHUNK_RETRIES {
                     tokio::time::sleep(Duration::from_millis(200 * attempt as u64)).await;
                     continue;
@@ -686,7 +864,7 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
     sfc: Option<(&str, &SmallFilesContainer)>,
     secure_links: &SecureLinkCache,
     http: &reqwest::Client,
-    concurrency: usize,
+    concurrency_mode: ConcurrencyMode,
     progress_tx: Option<watch::Sender<DownloadProgress>>,
     cancel: F,
 ) -> Result<DownloadProgress, NebulaError> {
@@ -728,7 +906,21 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
     let total_chunks = plan.chunks_to_download.len() + sfc_chunk_count;
     let total_bytes_to_download = plan.bytes_to_download.saturating_add(sfc_bytes);
 
-    let emit = |phase: DownloadPhase, downloaded: u64, completed: usize| {
+    let (initial_target, max_workers, adaptive_bounds) = match concurrency_mode {
+        ConcurrencyMode::Fixed(n) => {
+            let n = n.max(1);
+            (n, n, None)
+        }
+        ConcurrencyMode::Adaptive { min, initial, max } => {
+            let min = min.max(1);
+            let max = max.max(min);
+            let initial = initial.clamp(min, max);
+            (initial, max, Some((min, initial, max)))
+        }
+    };
+
+    let active_concurrency = Arc::new(AtomicUsize::new(initial_target));
+    let emit = |phase: DownloadPhase, downloaded: u64, completed: usize, active: usize| {
         if let Some(ref tx) = progress_tx {
             let _ = tx.send(DownloadProgress {
                 phase,
@@ -738,11 +930,12 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
                 chunks_completed: completed,
                 chunks_total: total_chunks,
                 files_total: plan.files.len(),
+                active_concurrency: active,
             });
         }
     };
 
-    emit(DownloadPhase::Downloading, 0, 0);
+    emit(DownloadPhase::Downloading, 0, 0, initial_target);
 
     let downloaded_bytes = Arc::new(AtomicU64::new(0));
     let completed_chunks = Arc::new(AtomicUsize::new(0));
@@ -750,31 +943,63 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
     if !plan.chunks_to_download.is_empty() {
         let chunks = Arc::new(plan.chunks_to_download.clone());
         let next_idx = Arc::new(AtomicUsize::new(0));
+        let window_bytes = Arc::new(AtomicU64::new(0));
+        let window_errors = Arc::new(AtomicUsize::new(0));
         let (stop_tx, stop_rx) = watch::channel(false);
-        let worker_count = concurrency.max(1).min(chunks.len());
+        let worker_pool_size = max_workers.min(chunks.len());
+        let initial_clamped = initial_target.min(worker_pool_size).max(1);
+        active_concurrency.store(initial_clamped, Ordering::Relaxed);
+        let (target_tx, target_rx) = watch::channel(initial_clamped);
         let mut join_set: JoinSet<Result<(), NebulaError>> = JoinSet::new();
 
-        for _ in 0..worker_count {
+        for worker_id in 0..worker_pool_size {
             let chunks = chunks.clone();
             let next_idx = next_idx.clone();
+            let window_bytes = window_bytes.clone();
+            let window_errors = window_errors.clone();
             let stop_tx = stop_tx.clone();
             let mut stop_rx = stop_rx.clone();
+            let target_tx_done = target_tx.clone();
+            let mut target_rx = target_rx.clone();
             let http = http.clone();
             let secure_links = secure_links.clone();
             let install_dir = install_dir.to_path_buf();
             let downloaded_bytes = downloaded_bytes.clone();
             let completed_chunks = completed_chunks.clone();
+            let active_concurrency = active_concurrency.clone();
             let progress_tx = progress_tx.clone();
             let bytes_reused = plan.bytes_reused;
             let files_total = plan.files.len();
 
             join_set.spawn(async move {
                 loop {
-                    if *stop_rx.borrow() {
-                        return Ok(());
+                    // Gate worker against current target concurrency without busy-looping
+                    loop {
+                        if *stop_rx.borrow() {
+                            return Ok(());
+                        }
+                        if next_idx.load(Ordering::Relaxed) >= chunks.len() {
+                            let _ = target_tx_done.send(worker_pool_size);
+                            return Ok(());
+                        }
+                        if worker_id < *target_rx.borrow() {
+                            break;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = stop_rx.changed() => return Ok(()),
+                            res = target_rx.changed() => {
+                                if res.is_err() {
+                                    return Ok(());
+                                }
+                            }
+                        }
                     }
+
                     let idx = next_idx.fetch_add(1, Ordering::Relaxed);
                     let Some(planned) = chunks.get(idx) else {
+                        // Wake any sleeping idle workers so they exit immediately
+                        let _ = target_tx_done.send(worker_pool_size);
                         return Ok(());
                     };
 
@@ -787,6 +1012,7 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
                             &planned.product_id,
                             &planned.chunk,
                             &planned.rel_path,
+                            Some(window_errors.as_ref()),
                         ) => match res {
                             Ok(bytes) => bytes,
                             Err(e) => {
@@ -819,6 +1045,7 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
                         return Err(e);
                     }
 
+                    window_bytes.fetch_add(planned.chunk.compressed_size, Ordering::Relaxed);
                     let dl = downloaded_bytes
                         .fetch_add(planned.chunk.compressed_size, Ordering::Relaxed)
                         + planned.chunk.compressed_size;
@@ -832,11 +1059,62 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
                             chunks_completed: done,
                             chunks_total: total_chunks,
                             files_total,
+                            active_concurrency: active_concurrency.load(Ordering::Relaxed),
                         });
                     }
                 }
             });
         }
+
+        // Adaptive concurrency adjuster task (exits automatically when workers finish or stop)
+        let adjuster_handle = adaptive_bounds.map(|(min, initial, max)| {
+            let mut ctrl = AdaptiveConcurrency::new(min, initial.min(worker_pool_size), max.min(worker_pool_size));
+            let mut stop_rx = stop_rx.clone();
+            let target_tx = target_tx.clone();
+            let window_bytes = window_bytes.clone();
+            let window_errors = window_errors.clone();
+            let active_concurrency = active_concurrency.clone();
+            let downloaded_bytes = downloaded_bytes.clone();
+            let completed_chunks = completed_chunks.clone();
+            let progress_tx = progress_tx.clone();
+            let bytes_reused = plan.bytes_reused;
+            let files_total = plan.files.len();
+
+            tokio::spawn(async move {
+                let window = Duration::from_secs(ADAPTIVE_WINDOW_SECS);
+                let mut ticker = tokio::time::interval(window);
+                ticker.tick().await; // skip immediate first tick
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = stop_rx.changed() => break,
+                        _ = ticker.tick() => {
+                            let b = window_bytes.swap(0, Ordering::Relaxed);
+                            let errs = window_errors.swap(0, Ordering::Relaxed);
+                            let prev = ctrl.current();
+                            let next = ctrl.record_window(b, window, errs);
+                            if next != prev {
+                                debug!(prev, next, bytes = b, errors = errs, "adjusted download concurrency");
+                                active_concurrency.store(next, Ordering::Relaxed);
+                                let _ = target_tx.send(next);
+                                if let Some(ref tx) = progress_tx {
+                                    let _ = tx.send(DownloadProgress {
+                                        phase: DownloadPhase::Downloading,
+                                        bytes_downloaded: downloaded_bytes.load(Ordering::Relaxed),
+                                        bytes_to_download: total_bytes_to_download,
+                                        bytes_reused,
+                                        chunks_completed: completed_chunks.load(Ordering::Relaxed),
+                                        chunks_total: total_chunks,
+                                        files_total,
+                                        active_concurrency: next,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+        });
 
         let mut first_err: Option<NebulaError> = None;
         let mut cancelled = false;
@@ -874,6 +1152,11 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
             }
         }
 
+        let _ = stop_tx.send(true);
+        if let Some(h) = adjuster_handle {
+            let _ = h.await;
+        }
+
         if cancelled {
             return Err(NebulaError::Cancelled);
         }
@@ -909,6 +1192,7 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
             DownloadPhase::ExtractingSmallFiles,
             downloaded_bytes.load(Ordering::Relaxed),
             completed_chunks.load(Ordering::Relaxed),
+            1,
         );
 
         let mut needed = plan.sfc_files_needed.clone();
@@ -935,6 +1219,7 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
                     sfc_product_id,
                     chunk,
                     Path::new("smallFilesContainer"),
+                    None,
                 ) => res?,
             };
 
@@ -971,7 +1256,7 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
             let dl = downloaded_bytes.fetch_add(chunk.compressed_size, Ordering::Relaxed)
                 + chunk.compressed_size;
             let done = completed_chunks.fetch_add(1, Ordering::Relaxed) + 1;
-            emit(DownloadPhase::ExtractingSmallFiles, dl, done);
+            emit(DownloadPhase::ExtractingSmallFiles, dl, done, 1);
         }
 
         for sf in &needed {
@@ -1000,6 +1285,7 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
         chunks_completed: completed_chunks.load(Ordering::Relaxed),
         chunks_total: total_chunks,
         files_total: plan.files.len(),
+        active_concurrency: active_concurrency.load(Ordering::Relaxed),
     };
     if let Some(ref tx) = progress_tx {
         let _ = tx.send(final_progress.clone());
@@ -1367,7 +1653,7 @@ pub async fn verify_game<F: Future<Output = ()>>(
     owned_ids: &HashSet<u64>,
     tokens: &AuthTokens,
     auth_refresher: Option<(&AuthClient, Option<&Path>)>,
-    concurrency: usize,
+    concurrency: ConcurrencyMode,
     progress_tx: Option<watch::Sender<DownloadProgress>>,
     cancel: F,
 ) -> Result<InstallSummary, NebulaError> {
@@ -1699,7 +1985,7 @@ mod tests {
             Some(("100", &sfc)),
             &sl,
             &http,
-            4,
+            ConcurrencyMode::Fixed(4),
             None,
             std::future::pending(),
         )
@@ -1737,7 +2023,7 @@ mod tests {
             Some(("100", &sfc)),
             &sl,
             &http,
-            2,
+            ConcurrencyMode::Fixed(2),
             None,
             std::future::pending(),
         )
@@ -1786,7 +2072,7 @@ mod tests {
             None,
             &sl,
             &http,
-            2,
+            ConcurrencyMode::Fixed(2),
             None,
             std::future::pending(),
         )
@@ -1816,7 +2102,7 @@ mod tests {
             None,
             &sl,
             &http,
-            2,
+            ConcurrencyMode::Fixed(2),
             None,
             std::future::pending(),
         )
@@ -1868,7 +2154,7 @@ mod tests {
         let sl = SecureLinkCache::new(http.clone(), base, "bearer_tok".into());
 
         // Already-resolved cancel future returns Cancelled immediately
-        let err = execute_delta_plan(&dir, &plan, None, &sl, &http, 2, None, async {})
+        let err = execute_delta_plan(&dir, &plan, None, &sl, &http, ConcurrencyMode::Fixed(2), None, async {})
             .await
             .unwrap_err();
         assert!(matches!(err, NebulaError::Cancelled));
@@ -1880,7 +2166,7 @@ mod tests {
             None,
             &sl,
             &http,
-            2,
+            ConcurrencyMode::Fixed(2),
             None,
             std::future::pending(),
         )
@@ -2604,7 +2890,7 @@ mod tests {
             &owned,
             &mock_tokens(),
             None,
-            2,
+            ConcurrencyMode::Fixed(2),
             None,
             std::future::pending(),
         )
@@ -2634,7 +2920,7 @@ mod tests {
             &owned,
             &mock_tokens(),
             None,
-            2,
+            ConcurrencyMode::Fixed(2),
             None,
             std::future::pending(),
         )
@@ -2697,7 +2983,7 @@ mod tests {
             Some(("100", &sfc)),
             &sl,
             &http,
-            2,
+            ConcurrencyMode::Fixed(2),
             None,
             std::future::pending(),
         )
@@ -2740,9 +3026,9 @@ mod tests {
         let dir = unique_test_dir("failfast_chunks");
         let plan = plan_delta(&dir, &[("100".into(), depot)]).unwrap();
         let http = reqwest::Client::new();
-        let sl = SecureLinkCache::new(http.clone(), base, "bearer_tok".into());
+        let sl = SecureLinkCache::new(http.clone(), base, "tok".into());
 
-        let err = execute_delta_plan(&dir, &plan, None, &sl, &http, 2, None, std::future::pending())
+        let err = execute_delta_plan(&dir, &plan, None, &sl, &http, ConcurrencyMode::Fixed(2), None, std::future::pending())
             .await
             .unwrap_err();
         assert!(matches!(err, NebulaError::Download(_)));
@@ -2818,6 +3104,137 @@ mod tests {
         assert!(url.ends_with("/store/100/ab/cd/abcdef012345"));
         let persisted = crate::auth::load_tokens(&auth_path).unwrap();
         assert_eq!(persisted.access_token, "fresh_oauth_acc");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_adaptive_concurrency_scales_up_plateaus_and_backs_off_on_errors_or_regression() {
+        let mut ctrl = AdaptiveConcurrency::new(2, 4, 16);
+        assert_eq!(ctrl.current(), 4);
+
+        // First clean window (10 MB/s) probes up (+2 -> 6)
+        assert_eq!(ctrl.record_window(30_000_000, Duration::from_secs(3), 0), 6);
+        // Throughput improved +40% (14 MB/s) -> scales up again (+2 -> 8)
+        assert_eq!(ctrl.record_window(42_000_000, Duration::from_secs(3), 0), 8);
+        // Plateau (+2%, 14.3 MB/s) -> holds at 8
+        assert_eq!(ctrl.record_window(42_900_000, Duration::from_secs(3), 0), 8);
+        // Transient congestion (429 / 5xx) -> halves immediately to 4
+        assert_eq!(ctrl.record_window(20_000_000, Duration::from_secs(3), 1), 4);
+        // Cooldown holds steady before probing again
+        assert_eq!(ctrl.record_window(30_000_000, Duration::from_secs(3), 0), 4);
+
+        // Regression after scale-up steps back down by 1
+        let mut reg = AdaptiveConcurrency::new(2, 4, 16);
+        assert_eq!(reg.record_window(60_000_000, Duration::from_secs(3), 0), 6);
+        // Throughput dropped 25% after scaling up -> step back to 5
+        assert_eq!(reg.record_window(45_000_000, Duration::from_secs(3), 0), 5);
+    }
+
+    #[tokio::test]
+    async fn test_downloader_adaptive_mode_handles_429_retry_and_completes_all_chunks() {
+        let mut expected = Vec::new();
+        let mut chunks = Vec::new();
+        let mut map = HashMap::new();
+        for i in 0..8u32 {
+            let raw = format!("adaptive-chunk-payload-{i:02}");
+            expected.extend_from_slice(raw.as_bytes());
+            let (c, comp) = make_chunk(raw.as_bytes());
+            map.insert(c.compressed_md5.clone(), comp);
+            chunks.push(c);
+        }
+
+        // Mock CDN that returns HTTP 429 on the first 2 chunk requests, then 200 OK
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let base_clone = base.clone();
+        let remaining_429 = Arc::new(AtomicUsize::new(2));
+        let map = Arc::new(map);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let req_path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                if req_path.contains("/secure_link") {
+                    let body = format!(
+                        r#"{{"product_id":100,"urls":[{{"endpoint_name":"mock","url_format":"{{base_url}}/{{path}}","parameters":{{"base_url":"{base_clone}","path":"store/100"}},"priority":10,"supports_generation":[2],"fallback_only":false}}]}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if req_path.starts_with("/store/100/") {
+                    if remaining_429
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+                        .is_ok()
+                    {
+                        let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else {
+                        let hash = req_path.rsplit('/').next().unwrap_or("");
+                        if let Some(bytes) = map.get(hash) {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                bytes.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes()).await;
+                            let _ = stream.write_all(bytes).await;
+                        }
+                    }
+                }
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let depot = DepotManifestEnvelope {
+            version: 2,
+            depot: DepotBody {
+                items: vec![DepotItem::DepotFile {
+                    path: "adaptive.bin".into(),
+                    chunks,
+                    flags: vec![],
+                    md5: Some(md5_hex(&expected)),
+                    sha256: None,
+                    sfc_ref: None,
+                }],
+            },
+        };
+        let dir = unique_test_dir("adaptive_429");
+        let plan = plan_delta(&dir, &[("100".into(), depot)]).unwrap();
+        let http = reqwest::Client::new();
+        let sl = SecureLinkCache::new(http.clone(), base, "tok".into());
+
+        let prog = tokio::time::timeout(
+            Duration::from_secs(1),
+            execute_delta_plan(
+                &dir,
+                &plan,
+                None,
+                &sl,
+                &http,
+                ConcurrencyMode::Adaptive {
+                    min: 2,
+                    initial: 4,
+                    max: 8,
+                },
+                None,
+                std::future::pending(),
+            ),
+        )
+        .await
+        .expect("idle adaptive workers hung after queue drained")
+        .unwrap();
+        assert_eq!(prog.chunks_completed, 8);
+        assert_eq!(fs::read(dir.join("adaptive.bin")).unwrap(), expected);
         let _ = fs::remove_dir_all(&dir);
     }
 }

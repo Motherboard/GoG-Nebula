@@ -15,7 +15,8 @@ use nebula_core::config::{
     GameConfig, GameOs,
 };
 use nebula_core::downloader::{
-    install_game, update_game, verify_game, DownloadOptions, DownloadPhase, DownloadProgress,
+    install_game, update_game, verify_game, ConcurrencyMode, DownloadOptions, DownloadPhase,
+    DownloadProgress,
 };
 use nebula_core::error::NebulaError;
 use nebula_core::launcher::{launch_game, LaunchOptions};
@@ -132,9 +133,9 @@ enum Commands {
         /// Install base game only without owned DLCs
         #[arg(long)]
         no_dlcs: bool,
-        /// Number of concurrent chunk download workers
-        #[arg(long, default_value_t = 6)]
-        concurrency: usize,
+        /// Fixed concurrent chunk worker count (defaults to adaptive 2..=16 auto-scaling)
+        #[arg(long)]
+        concurrency: Option<usize>,
     },
     /// Delta-update an installed GOG game to the latest Gen 2 build
     Update {
@@ -146,17 +147,17 @@ enum Commands {
         /// Update base game only without owned DLCs
         #[arg(long)]
         no_dlcs: bool,
-        /// Number of concurrent chunk download workers
-        #[arg(long, default_value_t = 6)]
-        concurrency: usize,
+        /// Fixed concurrent chunk worker count (defaults to adaptive 2..=16 auto-scaling)
+        #[arg(long)]
+        concurrency: Option<usize>,
     },
     /// Verify and repair an installed game against its currently installed build_id
     Verify {
         /// Game slug from config.toml (e.g. `bg3`)
         game: String,
-        /// Number of concurrent chunk download workers
-        #[arg(long, default_value_t = 6)]
-        concurrency: usize,
+        /// Fixed concurrent chunk worker count (defaults to adaptive 2..=16 auto-scaling)
+        #[arg(long)]
+        concurrency: Option<usize>,
     },
 }
 
@@ -429,7 +430,9 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             let options = DownloadOptions {
                 lang,
                 include_dlcs: !no_dlcs,
-                concurrency,
+                concurrency: concurrency
+                    .map(ConcurrencyMode::Fixed)
+                    .unwrap_or_default(),
                 os: os.into(),
             };
 
@@ -484,7 +487,9 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             let options = DownloadOptions {
                 lang,
                 include_dlcs: !no_dlcs,
-                concurrency,
+                concurrency: concurrency
+                    .map(ConcurrencyMode::Fixed)
+                    .unwrap_or_default(),
                 os: target_os,
             };
 
@@ -532,7 +537,9 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                 &owned_ids,
                 &tokens,
                 Some((&auth_client, Some(auth_path.as_path()))),
-                concurrency,
+                concurrency
+                    .map(ConcurrencyMode::Fixed)
+                    .unwrap_or_default(),
                 Some(tx),
                 shutdown_signal(),
             )
@@ -579,11 +586,12 @@ fn spawn_progress_printer(mut rx: watch::Receiver<DownloadProgress>) -> tokio::t
                 DownloadPhase::FetchingManifest => "Fetching manifests...".to_string(),
                 DownloadPhase::PlanningDelta => "Planning delta...".to_string(),
                 DownloadPhase::Downloading => format!(
-                    "Downloading: {}/{} ({}/{} chunks, reused {})",
+                    "Downloading: {}/{} ({}/{} chunks, {} workers, reused {})",
                     format_bytes(p.bytes_downloaded),
                     format_bytes(p.bytes_to_download),
                     p.chunks_completed,
                     p.chunks_total,
+                    p.active_concurrency,
                     format_bytes(p.bytes_reused)
                 ),
                 DownloadPhase::ExtractingSmallFiles => format!(
