@@ -252,7 +252,7 @@ mod tests {
         fs::create_dir_all(&out_dir).unwrap();
         let result = extract_mojosetup_archive_cancellable(&archive, &out_dir, &cancel).unwrap();
 
-        // zip 2 decoded every unflagged name as CP437, which turned "café" into "cafÃ©".
+        // zip 2 decoded every unflagged name as CP437, which turned "café" into "caf├⌐".
         // zip 9 tries UTF-8 first and falls back to CP437.
         assert_eq!(
             fs::read(out_dir.join("café.txt")).unwrap(),

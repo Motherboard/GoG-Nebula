@@ -6,10 +6,12 @@ use std::sync::OnceLock;
 ///
 /// With reqwest's `rustls` feature, certificates are verified against the
 /// operating system's trust store, and building a client fails outright when
-/// that store is empty. Merging these roots in keeps the client buildable, so
+/// that store is empty. These roots are trusted in addition to the system
+/// store, not only when it is empty: that keeps the client buildable, so
 /// commands that never go online (such as `play --offline`) still start, and
-/// keeps HTTPS working on systems without a CA bundle. The system store is
-/// still used whenever it has certificates.
+/// keeps HTTPS working on systems without a CA bundle. It also means a CA that
+/// an administrator removed from the system store is still trusted here, as it
+/// was before reqwest 0.13, when only these bundled roots were used.
 fn bundled_root_certs() -> &'static [reqwest::Certificate] {
     static ROOTS: OnceLock<Vec<reqwest::Certificate>> = OnceLock::new();
     ROOTS.get_or_init(|| {
