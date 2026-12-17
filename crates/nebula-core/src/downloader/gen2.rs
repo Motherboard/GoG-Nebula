@@ -18,8 +18,8 @@ use super::delta::{execute_delta_plan, plan_delta_async, DeltaPlan};
 use super::fs_safety::check_available_space;
 use super::secure_link::make_secure_link_cache;
 use super::{
-    emit_phase, ensure_product_owned, ConcurrencyMode, DownloadOptions, DownloadPhase,
-    DownloadProgress, InstallOutcome, UpdateOutcome, VerifyOutcome,
+    emit_phase, ensure_product_owned, product_ids_for_local, ConcurrencyMode, DownloadOptions,
+    DownloadPhase, DownloadProgress, InstallOutcome, UpdateOutcome, VerifyOutcome,
 };
 
 async fn fetch_selected_depots(
@@ -306,30 +306,12 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
     let build_manifest = library_client
         .fetch_build_manifest(&target_build.link)
         .await?;
-    let lang = local.language.unwrap_or_else(|| "en-US".to_string());
+    let lang = local
+        .language
+        .clone()
+        .unwrap_or_else(|| "en-US".to_string());
     let include_dlcs = local.include_dlcs.unwrap_or(true);
-    let verify_ids = match (include_dlcs, local.installed_dlcs) {
-        (false, _) => {
-            let mut set = HashSet::new();
-            if let Ok(base_id) = gog_id.parse::<u64>() {
-                set.insert(base_id);
-            }
-            set
-        }
-        (true, Some(dlcs)) => {
-            let mut set = HashSet::new();
-            if let Ok(base_id) = gog_id.parse::<u64>() {
-                set.insert(base_id);
-            }
-            for dlc in &dlcs {
-                if let Ok(id) = dlc.parse::<u64>() {
-                    set.insert(id);
-                }
-            }
-            set
-        }
-        (true, None) => owned_ids.clone(),
-    };
+    let verify_ids = product_ids_for_local(gog_id, &local, owned_ids);
 
     let (depots, _) = fetch_selected_depots(
         library_client,

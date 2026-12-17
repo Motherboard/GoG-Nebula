@@ -18,7 +18,7 @@ use tokio::sync::watch;
 
 use crate::config::GameOs;
 use crate::error::NebulaError;
-use crate::manifest::InstallRecord;
+use crate::manifest::{InstallRecord, LocalBuildInfo};
 
 pub use adaptive::AdaptiveConcurrency;
 pub use delta::{
@@ -183,6 +183,30 @@ pub(super) fn ensure_product_owned(
         )));
     }
     Ok(())
+}
+
+pub(super) fn product_ids_for_local(
+    gog_id: &str,
+    local: &LocalBuildInfo,
+    owned: &HashSet<u64>,
+) -> HashSet<u64> {
+    let include_dlcs = local.include_dlcs.unwrap_or(true);
+    match (include_dlcs, local.installed_dlcs.as_deref()) {
+        (false, _) => gog_id.parse::<u64>().into_iter().collect(),
+        (true, Some(dlcs)) => {
+            let mut set = HashSet::new();
+            if let Ok(base_id) = gog_id.parse::<u64>() {
+                set.insert(base_id);
+            }
+            for dlc in dlcs {
+                if let Ok(id) = dlc.parse::<u64>() {
+                    set.insert(id);
+                }
+            }
+            set
+        }
+        (true, None) => owned.clone(),
+    }
 }
 
 #[cfg(test)]

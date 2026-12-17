@@ -28,8 +28,8 @@ pub(super) use download::installer_part_name;
 use super::blocking::run_blocking_cancellable;
 use super::delta::hash_file_md5;
 use super::{
-    emit_phase, ensure_product_owned, DownloadOptions, DownloadPhase, DownloadProgress,
-    InstallOutcome, UpdateOutcome, VerifyOutcome,
+    emit_phase, ensure_product_owned, product_ids_for_local, DownloadOptions, DownloadPhase,
+    DownloadProgress, InstallOutcome, UpdateOutcome, VerifyOutcome,
 };
 
 pub(super) struct MojoSetupExtractResult {
@@ -460,28 +460,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
         .clone()
         .unwrap_or_else(|| "en-US".to_string());
     let include_dlcs = local.include_dlcs.unwrap_or(true);
-    let verify_ids = match (include_dlcs, local.installed_dlcs.clone()) {
-        (false, _) => {
-            let mut set = HashSet::new();
-            if let Ok(base_id) = gog_id.parse::<u64>() {
-                set.insert(base_id);
-            }
-            set
-        }
-        (true, Some(dlcs)) => {
-            let mut set = HashSet::new();
-            if let Ok(base_id) = gog_id.parse::<u64>() {
-                set.insert(base_id);
-            }
-            for dlc in &dlcs {
-                if let Ok(id) = dlc.parse::<u64>() {
-                    set.insert(id);
-                }
-            }
-            set
-        }
-        (true, None) => owned_ids.clone(),
-    };
+    let verify_ids = product_ids_for_local(gog_id, &local, owned_ids);
 
     let (base_installer, dlc_installers, installed_dlcs) = collect_mojosetup_installers(
         library_client,
