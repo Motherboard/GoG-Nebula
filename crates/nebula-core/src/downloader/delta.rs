@@ -452,24 +452,19 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
         _ = tokio::task::yield_now() => {}
     }
 
-    fs::create_dir_all(install_dir)?;
-    for dir in &plan.directories {
-        fs::create_dir_all(install_dir.join(dir))?;
-    }
-    for file in &plan.files {
-        let abs = install_dir.join(&file.rel_path);
-        if let Some(parent) = abs.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if fs::symlink_metadata(&abs)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false)
-        {
-            fs::remove_file(&abs)?;
-        }
-        if !file.is_sfc && file.expected_size == 0 && !abs.exists() {
-            File::create(&abs)?;
-        }
+    {
+        let install_dir_owned = install_dir.to_path_buf();
+        let directories_owned = plan.directories.clone();
+        let files_owned = plan.files.clone();
+        run_blocking_cancellable(&mut cancel, "install tree prep", move |flag| {
+            prepare_install_tree_cancellable(
+                &install_dir_owned,
+                &directories_owned,
+                &files_owned,
+                flag,
+            )
+        })
+        .await?;
     }
 
     let sfc_chunk_count = if !plan.sfc_files_needed.is_empty() {
@@ -902,6 +897,43 @@ pub(super) async fn plan_delta_async<F: Future<Output = ()> + Unpin>(
     .await
 }
 
+fn prepare_install_tree_cancellable(
+    install_dir: &Path,
+    directories: &[PathBuf],
+    files: &[PlannedFile],
+    cancel_flag: &AtomicBool,
+) -> Result<(), NebulaError> {
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(NebulaError::Cancelled);
+    }
+    fs::create_dir_all(install_dir)?;
+    for dir in directories {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(NebulaError::Cancelled);
+        }
+        fs::create_dir_all(install_dir.join(dir))?;
+    }
+    for file in files {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(NebulaError::Cancelled);
+        }
+        let abs = install_dir.join(&file.rel_path);
+        if let Some(parent) = abs.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if fs::symlink_metadata(&abs)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            fs::remove_file(&abs)?;
+        }
+        if !file.is_sfc && file.expected_size == 0 && !abs.exists() {
+            File::create(&abs)?;
+        }
+    }
+    Ok(())
+}
+
 fn create_depot_links(install_dir: &Path, links: &[PlannedLink]) -> Result<(), NebulaError> {
     fs::create_dir_all(install_dir)?;
     let canon_root = fs::canonicalize(install_dir)?;
@@ -958,6 +990,24 @@ mod tests {
         let flag = std::sync::atomic::AtomicBool::new(true);
         let err = plan_delta_cancellable(&dir, &[("100".into(), depot)], &flag).unwrap_err();
         assert!(matches!(err, NebulaError::Cancelled));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_prepare_install_tree_cancellable_stops_when_flag_set() {
+        let dir = unique_test_dir("prep_cancel");
+        let flag = AtomicBool::new(true);
+        let dirs = vec![PathBuf::from("sub/dir")];
+        let files = vec![PlannedFile {
+            rel_path: PathBuf::from("empty.bin"),
+            expected_size: 0,
+            flags: vec![],
+            is_sfc: false,
+        }];
+        let err = prepare_install_tree_cancellable(&dir, &dirs, &files, &flag).unwrap_err();
+        assert!(matches!(err, NebulaError::Cancelled));
+        assert!(!dir.join("sub/dir").exists());
+        assert!(!dir.join("empty.bin").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

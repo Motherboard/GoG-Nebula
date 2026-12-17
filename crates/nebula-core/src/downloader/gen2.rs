@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+
+use tokio::fs;
 
 use crate::auth::{AuthClient, AuthTokens};
 use crate::config::GameOs;
@@ -90,7 +91,7 @@ async fn run_delta_plan<F: Future<Output = ()> + Unpin>(
     let space_needed = plan.total_installed_bytes.saturating_sub(plan.bytes_reused);
     check_available_space(install_dir, space_needed)?;
     if let Some(dir) = prepare_dir {
-        fs::create_dir_all(dir)?;
+        fs::create_dir_all(dir).await?;
     }
 
     let secure_links = make_secure_link_cache(library_client, tokens, auth_refresher);
