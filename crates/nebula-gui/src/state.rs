@@ -1,0 +1,1109 @@
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+
+use nebula_core::config::{AppConfig, GameConfig, GameOs};
+use nebula_core::downloader::{DownloadPhase, DownloadProgress};
+use nebula_core::library::{LibraryCache, OwnedGame, UpdateCheckStatus, WorksOn};
+use nebula_core::manifest::{slugify_game_name, DetectedGogInstall, LocalBuildInfo};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabKind {
+    Installed,
+    Library,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobKind {
+    Install,
+    Update,
+    Verify,
+}
+
+impl JobKind {
+    pub fn verb(self) -> &'static str {
+        match self {
+            JobKind::Install => "Installing",
+            JobKind::Update => "Updating",
+            JobKind::Verify => "Verifying",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobRef {
+    pub slug: String,
+    pub gog_id: Option<String>,
+    pub kind: JobKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum GameKey {
+    Installed(String),
+    Library(String),
+}
+
+impl GameKey {
+    pub fn encode(&self) -> String {
+        match self {
+            GameKey::Installed(slug) => format!("cfg:{slug}"),
+            GameKey::Library(id) => format!("lib:{id}"),
+        }
+    }
+
+    pub fn decode(raw: &str) -> Option<Self> {
+        if let Some(slug) = raw.strip_prefix("cfg:") {
+            Some(GameKey::Installed(slug.to_string()))
+        } else {
+            raw.strip_prefix("lib:")
+                .map(|id| GameKey::Library(id.to_string()))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameRowView {
+    pub key: GameKey,
+    pub title: String,
+    pub slug: String,
+    pub gog_id: String,
+    pub os_badge: String,
+    pub is_installed: bool,
+    pub is_running: bool,
+    pub has_update: bool,
+    pub status_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionGuards {
+    pub can_play_online: bool,
+    pub can_play_offline: bool,
+    pub can_stop: bool,
+    pub can_update: bool,
+    pub can_verify: bool,
+    pub can_install: bool,
+    pub can_edit_launch_options: bool,
+    pub can_remove: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameDetailView {
+    pub key: GameKey,
+    pub title: String,
+    pub monogram: String,
+    pub slug: String,
+    pub gog_id: String,
+    pub image_prefix: Option<String>,
+    pub is_installed: bool,
+    pub is_running: bool,
+    pub running_online: bool,
+    pub os: GameOs,
+    pub supports_windows: bool,
+    pub supports_linux: bool,
+    pub runner_label: String,
+    pub build_label: String,
+    pub update_label: String,
+    pub has_update: bool,
+    pub install_dir_display: String,
+    pub default_install_dir: String,
+    pub guards: ActionGuards,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobView {
+    pub slug: String,
+    pub gog_id: Option<String>,
+    pub title: String,
+    pub kind: JobKind,
+    pub phase_label: String,
+    pub progress_fraction_milli: i32,
+    pub bytes_label: String,
+    pub speed_label: String,
+    pub eta_label: String,
+    pub concurrency_label: String,
+}
+
+impl JobView {
+    pub fn from_progress(
+        slug: String,
+        gog_id: Option<String>,
+        title: String,
+        kind: JobKind,
+        prog: &DownloadProgress,
+        speed_bps: u64,
+    ) -> Self {
+        let fraction = if prog.bytes_to_download > 0 {
+            ((prog.bytes_downloaded.min(prog.bytes_to_download) as f64
+                / prog.bytes_to_download as f64)
+                * 1000.0)
+                .round() as i32
+        } else if prog.phase == DownloadPhase::Completed {
+            1000
+        } else {
+            0
+        };
+        let remaining = prog.bytes_to_download.saturating_sub(prog.bytes_downloaded);
+        let bytes_label = if prog.bytes_to_download > 0 {
+            if prog.bytes_reused > 0 {
+                format!(
+                    "{} / {} (reused {})",
+                    format_bytes(prog.bytes_downloaded),
+                    format_bytes(prog.bytes_to_download),
+                    format_bytes(prog.bytes_reused)
+                )
+            } else {
+                format!(
+                    "{} / {}",
+                    format_bytes(prog.bytes_downloaded),
+                    format_bytes(prog.bytes_to_download)
+                )
+            }
+        } else if prog.bytes_reused > 0 {
+            format!("Verified {} locally", format_bytes(prog.bytes_reused))
+        } else {
+            String::new()
+        };
+        let concurrency_label = if prog.active_concurrency > 0 {
+            format!("{}w", prog.active_concurrency)
+        } else {
+            String::new()
+        };
+        Self {
+            slug,
+            gog_id,
+            title,
+            kind,
+            phase_label: phase_label(prog.phase).to_string(),
+            progress_fraction_milli: fraction.clamp(0, 1000),
+            bytes_label,
+            speed_label: if speed_bps > 0 {
+                format_speed(speed_bps)
+            } else {
+                String::new()
+            },
+            eta_label: format_eta(remaining, speed_bps),
+            concurrency_label,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AddExistingDraft {
+    pub slug: String,
+    pub name: String,
+    pub gog_id: String,
+    pub os: GameOs,
+    pub dir: String,
+    pub exe: String,
+    pub prefix: String,
+    pub working_dir: String,
+    pub args: String,
+    pub detected_summary: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchOptionsDraft {
+    pub slug: String,
+    pub name: String,
+    pub gog_id: String,
+    pub os: GameOs,
+    pub exe: String,
+    pub prefix: String,
+    pub install_dir: String,
+    pub working_dir: String,
+    pub args: String,
+    pub env: String,
+}
+
+impl LaunchOptionsDraft {
+    pub fn from_game(slug: &str, game: &GameConfig) -> Self {
+        Self {
+            slug: slug.to_string(),
+            name: game.name.clone(),
+            gog_id: game.gog_id.clone().unwrap_or_default(),
+            os: game.os,
+            exe: game.exe.to_string_lossy().into_owned(),
+            prefix: game.prefix.to_string_lossy().into_owned(),
+            install_dir: game
+                .install_dir
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            working_dir: game
+                .working_dir
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            args: format_args_lines(&game.args),
+            env: format_env_lines(&game.env),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunnerSettingsDraft {
+    pub umu_path: String,
+    pub proton_path: String,
+    pub install_root: String,
+    pub env: String,
+}
+
+impl RunnerSettingsDraft {
+    pub fn from_config(cfg: &AppConfig) -> Self {
+        Self {
+            umu_path: cfg.runner.umu_path.to_string_lossy().into_owned(),
+            proton_path: cfg.runner.proton_path.clone(),
+            install_root: cfg.runner.install_root.to_string_lossy().into_owned(),
+            env: format_env_lines(&cfg.runner.env),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthView {
+    pub logged_in: bool,
+    pub username: String,
+    pub user_id: String,
+    pub token_status: String,
+}
+
+impl Default for AuthView {
+    fn default() -> Self {
+        Self {
+            logged_in: false,
+            username: String::new(),
+            user_id: String::new(),
+            token_status: "Not signed in".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BannerMessage {
+    pub is_error: bool,
+    pub text: String,
+}
+
+pub fn default_tab(config: &AppConfig) -> TabKind {
+    let any_existing = config
+        .games
+        .values()
+        .any(|g| g.exe.is_file() || g.resolve_install_dir().is_some_and(|d| d.is_dir()));
+    if any_existing {
+        TabKind::Installed
+    } else {
+        TabKind::Library
+    }
+}
+
+pub fn format_works_on(w: &WorksOn) -> String {
+    let mut parts = Vec::new();
+    if w.windows {
+        parts.push("Win");
+    }
+    if w.linux {
+        parts.push("Linux");
+    }
+    if parts.is_empty() {
+        "Win".to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
+pub fn title_monogram(title: &str) -> String {
+    let initials: String = title
+        .split_whitespace()
+        .filter_map(|w| w.chars().find(|c| c.is_ascii_alphanumeric()))
+        .take(3)
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if initials.is_empty() {
+        "GOG".to_string()
+    } else {
+        initials
+    }
+}
+
+fn job_matches_game(job: &JobRef, slug: Option<&str>, gog_id: Option<&str>) -> bool {
+    if let Some(s) = slug {
+        if job.slug == s {
+            return true;
+        }
+    }
+    if let (Some(j_id), Some(g_id)) = (job.gog_id.as_deref(), gog_id) {
+        if !g_id.is_empty() && j_id == g_id {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn compute_action_guards(
+    slug: Option<&str>,
+    is_installed: bool,
+    running_games: &HashMap<String, bool>,
+    active_job: Option<&JobRef>,
+) -> ActionGuards {
+    let is_this_running = slug.is_some_and(|s| running_games.contains_key(s));
+    let any_online_running = running_games.values().any(|&online| online);
+    let any_job_active = active_job.is_some();
+    let is_this_job = active_job.is_some_and(|j| job_matches_game(j, slug, None));
+
+    ActionGuards {
+        can_play_online: is_installed && !is_this_running && !is_this_job && !any_online_running,
+        can_play_offline: is_installed && !is_this_running && !is_this_job,
+        can_stop: is_this_running,
+        can_update: is_installed && !is_this_running && !any_job_active,
+        can_verify: is_installed && !is_this_running && !any_job_active,
+        can_install: !is_installed && !is_this_running && !any_job_active,
+        can_edit_launch_options: is_installed && !is_this_running && !is_this_job,
+        can_remove: is_installed && !is_this_running && !is_this_job,
+    }
+}
+
+pub fn compute_action_guards_with_id(
+    slug: Option<&str>,
+    gog_id: Option<&str>,
+    is_installed: bool,
+    running_games: &HashMap<String, bool>,
+    active_job: Option<&JobRef>,
+) -> ActionGuards {
+    let is_this_running = slug.is_some_and(|s| running_games.contains_key(s));
+    let any_online_running = running_games.values().any(|&online| online);
+    let any_job_active = active_job.is_some();
+    let is_this_job = active_job.is_some_and(|j| job_matches_game(j, slug, gog_id));
+
+    ActionGuards {
+        can_play_online: is_installed && !is_this_running && !is_this_job && !any_online_running,
+        can_play_offline: is_installed && !is_this_running && !is_this_job,
+        can_stop: is_this_running,
+        can_update: is_installed && !is_this_running && !any_job_active,
+        can_verify: is_installed && !is_this_running && !any_job_active,
+        can_install: !is_installed && !is_this_running && !any_job_active,
+        can_edit_launch_options: is_installed && !is_this_running && !is_this_job,
+        can_remove: is_installed && !is_this_running && !is_this_job,
+    }
+}
+
+fn matches_search(query: &str, title: &str, slug: &str, gog_id: &str) -> bool {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    title.to_ascii_lowercase().contains(&q)
+        || slug.to_ascii_lowercase().contains(&q)
+        || gog_id.to_ascii_lowercase().contains(&q)
+}
+
+fn find_configured_by_gog_id<'a>(
+    config: &'a AppConfig,
+    gog_id: &str,
+) -> Option<(&'a str, &'a GameConfig)> {
+    config
+        .games
+        .iter()
+        .find(|(_, g)| g.gog_id.as_deref() == Some(gog_id))
+        .map(|(s, g)| (s.as_str(), g))
+}
+
+fn find_owned_by_gog_id<'a>(
+    cache: Option<&'a LibraryCache>,
+    gog_id: &str,
+) -> Option<&'a OwnedGame> {
+    let id = gog_id.parse::<u64>().ok()?;
+    cache?.games.iter().find(|g| g.id == id)
+}
+
+pub fn project_rows(
+    tab: TabKind,
+    search: &str,
+    config: &AppConfig,
+    cache: Option<&LibraryCache>,
+    updates: &HashMap<String, UpdateCheckStatus>,
+    running_games: &HashMap<String, bool>,
+    active_job: Option<&JobView>,
+) -> Vec<GameRowView> {
+    let job_ref = active_job.map(|j| JobRef {
+        slug: j.slug.clone(),
+        gog_id: j.gog_id.clone(),
+        kind: j.kind,
+    });
+    let mut rows = Vec::new();
+
+    match tab {
+        TabKind::Installed => {
+            for (slug, game) in &config.games {
+                let gog_id = game.gog_id.clone().unwrap_or_default();
+                if !matches_search(search, &game.name, slug, &gog_id) {
+                    continue;
+                }
+                let is_running = running_games.contains_key(slug);
+                let has_update = matches!(
+                    updates.get(slug),
+                    Some(UpdateCheckStatus::UpdateAvailable { .. })
+                );
+                let job_status = active_job.and_then(|j| {
+                    job_ref
+                        .as_ref()
+                        .filter(|jr| job_matches_game(jr, Some(slug), game.gog_id.as_deref()))
+                        .map(|_| format!("{} {}%", j.kind.verb(), j.progress_fraction_milli / 10))
+                });
+                let status_label = if let Some(js) = job_status {
+                    js
+                } else if is_running {
+                    if running_games.get(slug).copied().unwrap_or(false) {
+                        "Running (Online)".to_string()
+                    } else {
+                        "Running (Offline)".to_string()
+                    }
+                } else if has_update {
+                    "Update available".to_string()
+                } else if matches!(updates.get(slug), Some(UpdateCheckStatus::UpToDate { .. })) {
+                    "Up to date".to_string()
+                } else {
+                    "Installed".to_string()
+                };
+                let os_badge = match game.os {
+                    GameOs::Windows => "Win".to_string(),
+                    GameOs::Linux => "Linux".to_string(),
+                };
+                rows.push(GameRowView {
+                    key: GameKey::Installed(slug.clone()),
+                    title: game.name.clone(),
+                    slug: slug.clone(),
+                    gog_id,
+                    os_badge,
+                    is_installed: true,
+                    is_running,
+                    has_update,
+                    status_label,
+                });
+            }
+        }
+        TabKind::Library => {
+            if let Some(lib) = cache {
+                for owned in &lib.games {
+                    let id_str = owned.id.to_string();
+                    if !matches_search(search, &owned.title, &owned.slug, &id_str) {
+                        continue;
+                    }
+                    let configured = find_configured_by_gog_id(config, &id_str);
+                    let cfg_slug = configured.map(|(s, _)| s);
+                    let is_installed = configured.is_some();
+                    let is_running = cfg_slug.is_some_and(|s| running_games.contains_key(s));
+                    let has_update = cfg_slug.is_some_and(|s| {
+                        matches!(
+                            updates.get(s),
+                            Some(UpdateCheckStatus::UpdateAvailable { .. })
+                        )
+                    });
+                    let job_status = active_job.and_then(|j| {
+                        job_ref
+                            .as_ref()
+                            .filter(|jr| {
+                                job_matches_game(
+                                    jr,
+                                    cfg_slug.or(Some(owned.slug.as_str())),
+                                    Some(&id_str),
+                                )
+                            })
+                            .map(|_| {
+                                format!("{} {}%", j.kind.verb(), j.progress_fraction_milli / 10)
+                            })
+                    });
+                    let status_label = if let Some(js) = job_status {
+                        js
+                    } else if is_running {
+                        "Running".to_string()
+                    } else if has_update {
+                        "Update available".to_string()
+                    } else if is_installed {
+                        "Installed".to_string()
+                    } else {
+                        "Not installed".to_string()
+                    };
+                    let key = match cfg_slug {
+                        Some(s) => GameKey::Installed(s.to_string()),
+                        None => GameKey::Library(id_str.clone()),
+                    };
+                    rows.push(GameRowView {
+                        key,
+                        title: owned.title.clone(),
+                        slug: cfg_slug.unwrap_or(&owned.slug).to_string(),
+                        gog_id: id_str,
+                        os_badge: format_works_on(&owned.works_on),
+                        is_installed,
+                        is_running,
+                        has_update,
+                        status_label,
+                    });
+                }
+            }
+        }
+    }
+
+    rows.sort_by(|a, b| {
+        a.title
+            .to_ascii_lowercase()
+            .cmp(&b.title.to_ascii_lowercase())
+            .then_with(|| a.slug.cmp(&b.slug))
+    });
+    rows
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn project_detail(
+    selected: Option<&GameKey>,
+    config: &AppConfig,
+    cache: Option<&LibraryCache>,
+    local_build: Option<&LocalBuildInfo>,
+    updates: &HashMap<String, UpdateCheckStatus>,
+    running_games: &HashMap<String, bool>,
+    active_job: Option<&JobView>,
+) -> Option<GameDetailView> {
+    let key = selected?;
+    let job_ref = active_job.map(|j| JobRef {
+        slug: j.slug.clone(),
+        gog_id: j.gog_id.clone(),
+        kind: j.kind,
+    });
+
+    match key {
+        GameKey::Installed(slug) => {
+            let game = config.games.get(slug)?;
+            let owned = game
+                .gog_id
+                .as_deref()
+                .and_then(|id| find_owned_by_gog_id(cache, id));
+            let is_running = running_games.contains_key(slug);
+            let running_online = running_games.get(slug).copied().unwrap_or(false);
+            let guards = compute_action_guards_with_id(
+                Some(slug),
+                game.gog_id.as_deref(),
+                true,
+                running_games,
+                job_ref.as_ref(),
+            );
+            let (update_label, has_update) = match updates.get(slug) {
+                Some(UpdateCheckStatus::UpToDate { version_name, .. }) => {
+                    (format!("Up to date ({version_name})"), false)
+                }
+                Some(UpdateCheckStatus::UpdateAvailable {
+                    installed_build_id,
+                    latest_version_name,
+                    ..
+                }) => (
+                    format!("Update available: {installed_build_id} -> {latest_version_name}"),
+                    true,
+                ),
+                Some(UpdateCheckStatus::UnknownLocalBuild {
+                    latest_version_name,
+                    ..
+                }) => (format!("Latest on GOG: {latest_version_name}"), false),
+                None => (String::new(), false),
+            };
+            let build_label = match local_build {
+                Some(lb) => match lb.version_name.as_deref() {
+                    Some(v) if !v.is_empty() && v != lb.build_id => {
+                        format!("Version {v} (build {})", lb.build_id)
+                    }
+                    _ => format!("Build {}", lb.build_id),
+                },
+                None => String::new(),
+            };
+            let runner_label = match game.os {
+                GameOs::Windows => format!("Windows • {}", config.runner.proton_path),
+                GameOs::Linux => "Linux Native".to_string(),
+            };
+            let install_dir_display = game
+                .resolve_install_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| game.exe.to_string_lossy().into_owned());
+
+            Some(GameDetailView {
+                key: key.clone(),
+                title: game.name.clone(),
+                monogram: title_monogram(&game.name),
+                slug: slug.clone(),
+                gog_id: game.gog_id.clone().unwrap_or_default(),
+                image_prefix: owned.and_then(|o| o.image.clone()),
+                is_installed: true,
+                is_running,
+                running_online,
+                os: game.os,
+                supports_windows: owned.map(|o| o.works_on.windows).unwrap_or(true),
+                supports_linux: owned
+                    .map(|o| o.works_on.linux)
+                    .unwrap_or(game.os == GameOs::Linux),
+                runner_label,
+                build_label,
+                update_label,
+                has_update,
+                install_dir_display,
+                default_install_dir: config
+                    .resolve_install_container(slug, None)
+                    .to_string_lossy()
+                    .into_owned(),
+                guards,
+            })
+        }
+        GameKey::Library(id_str) => {
+            let owned = find_owned_by_gog_id(cache, id_str)?;
+            if let Some((slug, _)) = find_configured_by_gog_id(config, id_str) {
+                return project_detail(
+                    Some(&GameKey::Installed(slug.to_string())),
+                    config,
+                    cache,
+                    local_build,
+                    updates,
+                    running_games,
+                    active_job,
+                );
+            }
+            let preferred_os = if owned.works_on.windows || !owned.works_on.linux {
+                GameOs::Windows
+            } else {
+                GameOs::Linux
+            };
+            let guards = compute_action_guards_with_id(
+                Some(&owned.slug),
+                Some(id_str),
+                false,
+                running_games,
+                job_ref.as_ref(),
+            );
+            Some(GameDetailView {
+                key: key.clone(),
+                title: owned.title.clone(),
+                monogram: title_monogram(&owned.title),
+                slug: owned.slug.clone(),
+                gog_id: id_str.clone(),
+                image_prefix: owned.image.clone(),
+                is_installed: false,
+                is_running: false,
+                running_online: false,
+                os: preferred_os,
+                supports_windows: owned.works_on.windows,
+                supports_linux: owned.works_on.linux,
+                runner_label: format_works_on(&owned.works_on),
+                build_label: if owned.dlc_count > 0 {
+                    format!("{} owned DLC(s) available", owned.dlc_count)
+                } else {
+                    "Not installed".to_string()
+                },
+                update_label: String::new(),
+                has_update: false,
+                install_dir_display: String::new(),
+                default_install_dir: config
+                    .resolve_install_container(&owned.slug, None)
+                    .to_string_lossy()
+                    .into_owned(),
+                guards,
+            })
+        }
+    }
+}
+
+pub fn parse_env_lines(text: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut map = BTreeMap::new();
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            return Err(format!(
+                "invalid env line {}: expected KEY=VALUE, got `{line}`",
+                idx + 1
+            ));
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(format!("invalid env line {}: empty variable name", idx + 1));
+        }
+        map.insert(key.to_string(), v.to_string());
+    }
+    Ok(map)
+}
+
+pub fn format_env_lines(env: &BTreeMap<String, String>) -> String {
+    env.iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn parse_args_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+pub fn format_args_lines(args: &[String]) -> String {
+    args.join("\n")
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn format_speed(bps: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    let b = bps as f64;
+    if b >= MIB {
+        format!("{:.1} MiB/s", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB/s", b / KIB)
+    } else {
+        format!("{bps} B/s")
+    }
+}
+
+pub fn format_eta(remaining_bytes: u64, bps: u64) -> String {
+    if bps == 0 || remaining_bytes == 0 {
+        return String::new();
+    }
+    let secs = remaining_bytes / bps;
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}h {m:02}m")
+    } else if m > 0 {
+        format!("{m}m {s:02}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+pub fn phase_label(phase: DownloadPhase) -> &'static str {
+    match phase {
+        DownloadPhase::FetchingManifest => "Fetching manifest",
+        DownloadPhase::PlanningDelta => "Planning delta",
+        DownloadPhase::Downloading => "Downloading",
+        DownloadPhase::ExtractingSmallFiles => "Extracting files",
+        DownloadPhase::Finalizing => "Finalizing",
+        DownloadPhase::Completed => "Completed",
+    }
+}
+
+pub fn draft_from_detected(
+    detected: &DetectedGogInstall,
+    detected_prefix: Option<PathBuf>,
+    fallback_exe: Option<PathBuf>,
+) -> AddExistingDraft {
+    let name = detected.name.clone().unwrap_or_default();
+    let slug = if !name.is_empty() {
+        slugify_game_name(&name)
+    } else {
+        String::new()
+    };
+    let exe_path = detected.primary_exe.clone().or(fallback_exe);
+    let os = detected.os.unwrap_or_else(|| {
+        let looks_win = detected_prefix.is_some()
+            || exe_path
+                .as_ref()
+                .and_then(|p| p.extension())
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+        if looks_win {
+            GameOs::Windows
+        } else {
+            GameOs::Linux
+        }
+    });
+    let gog_id = detected.gog_id.clone().unwrap_or_default();
+    let summary = if !gog_id.is_empty() {
+        format!("Detected GOG #{gog_id} ({})", os.as_gog_os())
+    } else {
+        format!("Detected local install ({})", os.as_gog_os())
+    };
+    AddExistingDraft {
+        slug,
+        name,
+        gog_id,
+        os,
+        dir: detected.install_dir.to_string_lossy().into_owned(),
+        exe: exe_path
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        prefix: detected_prefix
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        working_dir: detected
+            .working_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        args: String::new(),
+        detected_summary: summary,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashMap};
+    use std::path::PathBuf;
+
+    use nebula_core::config::{AppConfig, GameConfig, GameOs};
+    use nebula_core::downloader::DownloadPhase;
+    use nebula_core::library::{LibraryCache, OwnedGame, UpdateCheckStatus, WorksOn};
+    use nebula_core::manifest::DetectedGogInstall;
+
+    use super::*;
+
+    fn sample_game(name: &str, gog_id: Option<&str>, os: GameOs, exe: PathBuf) -> GameConfig {
+        GameConfig {
+            name: name.into(),
+            gog_id: gog_id.map(str::to_string),
+            os,
+            exe,
+            prefix: PathBuf::new(),
+            install_dir: None,
+            working_dir: None,
+            args: vec![],
+            env: BTreeMap::new(),
+        }
+    }
+
+    fn sample_cache() -> LibraryCache {
+        LibraryCache {
+            synced_at: 1000,
+            games: vec![
+                OwnedGame {
+                    id: 1456460669,
+                    title: "Baldur's Gate 3".into(),
+                    slug: "baldurs_gate_iii".into(),
+                    image: Some("//images-1.gog-statics.com/bg3".into()),
+                    works_on: WorksOn {
+                        windows: true,
+                        mac: true,
+                        linux: false,
+                    },
+                    dlc_count: 1,
+                },
+                OwnedGame {
+                    id: 1207666373,
+                    title: "Baldur's Gate II: Enhanced Edition".into(),
+                    slug: "baldurs_gate_2_ee".into(),
+                    image: Some("//images-2.gog-statics.com/bg2".into()),
+                    works_on: WorksOn {
+                        windows: true,
+                        mac: true,
+                        linux: true,
+                    },
+                    dlc_count: 0,
+                },
+            ],
+            owned_ids: vec![1456460669, 1207666373],
+        }
+    }
+
+    #[test]
+    fn test_default_tab_selects_installed_only_when_configured_game_exists_on_disk() {
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        assert_eq!(default_tab(&cfg), TabKind::Library);
+
+        cfg.add_game(
+            "missing".into(),
+            sample_game(
+                "Missing Game",
+                Some("999"),
+                GameOs::Windows,
+                PathBuf::from("/nonexistent/path/game.exe"),
+            ),
+        );
+        assert_eq!(default_tab(&cfg), TabKind::Library);
+
+        let tmp = std::env::temp_dir().join(format!("nebula_gui_tab_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let exe = tmp.join("real.exe");
+        std::fs::write(&exe, b"ok").unwrap();
+        cfg.add_game(
+            "real".into(),
+            sample_game("Real Game", None, GameOs::Linux, exe),
+        );
+        assert_eq!(default_tab(&cfg), TabKind::Installed);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_project_rows_merges_filters_sorts_and_marks_badges() {
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.add_game(
+            "bg3".into(),
+            sample_game(
+                "Baldur's Gate 3",
+                Some("1456460669"),
+                GameOs::Windows,
+                PathBuf::from("/games/bg3.exe"),
+            ),
+        );
+        cfg.add_game(
+            "local".into(),
+            sample_game(
+                "AAA Non-GOG",
+                None,
+                GameOs::Linux,
+                PathBuf::from("/games/local"),
+            ),
+        );
+        let cache = sample_cache();
+        let mut updates = HashMap::new();
+        updates.insert(
+            "bg3".to_string(),
+            UpdateCheckStatus::UpdateAvailable {
+                installed_build_id: "100".into(),
+                latest_build_id: "200".into(),
+                latest_version_name: "Patch9".into(),
+            },
+        );
+        let mut running = HashMap::new();
+        running.insert("local".to_string(), false);
+
+        let inst_rows = project_rows(
+            TabKind::Installed,
+            "",
+            &cfg,
+            Some(&cache),
+            &updates,
+            &running,
+            None,
+        );
+        assert_eq!(inst_rows.len(), 2);
+        assert_eq!(inst_rows[0].title, "AAA Non-GOG");
+        assert!(inst_rows[0].is_running);
+        assert_eq!(inst_rows[1].title, "Baldur's Gate 3");
+        assert!(inst_rows[1].has_update);
+
+        let lib_rows = project_rows(
+            TabKind::Library,
+            "",
+            &cfg,
+            Some(&cache),
+            &updates,
+            &running,
+            None,
+        );
+        assert_eq!(lib_rows.len(), 2);
+        let bg3_lib = lib_rows.iter().find(|r| r.gog_id == "1456460669").unwrap();
+        assert!(bg3_lib.is_installed);
+        assert!(bg3_lib.has_update);
+        let bg2_lib = lib_rows.iter().find(|r| r.gog_id == "1207666373").unwrap();
+        assert!(!bg2_lib.is_installed);
+        assert_eq!(bg2_lib.os_badge, "Win/Linux");
+
+        let search_rows = project_rows(
+            TabKind::Library,
+            "1207666373",
+            &cfg,
+            Some(&cache),
+            &updates,
+            &running,
+            None,
+        );
+        assert_eq!(search_rows.len(), 1);
+        assert_eq!(search_rows[0].title, "Baldur's Gate II: Enhanced Edition");
+    }
+
+    #[test]
+    fn test_bidirectional_action_guards() {
+        let mut running: HashMap<String, bool> = HashMap::new();
+        running.insert("bg3".into(), true);
+
+        let g_running = compute_action_guards(Some("bg3"), true, &running, None);
+        assert!(!g_running.can_play_online);
+        assert!(!g_running.can_play_offline);
+        assert!(g_running.can_stop);
+        assert!(!g_running.can_update);
+        assert!(!g_running.can_verify);
+        assert!(!g_running.can_install);
+        assert!(!g_running.can_edit_launch_options);
+        assert!(!g_running.can_remove);
+
+        let g_other = compute_action_guards(Some("bg2"), true, &running, None);
+        assert!(!g_other.can_play_online);
+        assert!(g_other.can_play_offline);
+        assert!(g_other.can_update);
+        assert!(g_other.can_edit_launch_options);
+
+        let job = JobRef {
+            slug: "bg3".into(),
+            gog_id: Some("1456460669".into()),
+            kind: JobKind::Update,
+        };
+        let empty_running = HashMap::new();
+        let g_busy = compute_action_guards(Some("bg3"), true, &empty_running, Some(&job));
+        assert!(!g_busy.can_play_online);
+        assert!(!g_busy.can_play_offline);
+        assert!(!g_busy.can_update);
+        assert!(!g_busy.can_verify);
+        assert!(!g_busy.can_edit_launch_options);
+        assert!(!g_busy.can_remove);
+
+        let g_other_busy = compute_action_guards(Some("bg2"), true, &empty_running, Some(&job));
+        assert!(g_other_busy.can_play_online);
+        assert!(g_other_busy.can_play_offline);
+        assert!(!g_other_busy.can_update);
+        assert!(!g_other_busy.can_verify);
+        assert!(!g_other_busy.can_install);
+        assert!(g_other_busy.can_edit_launch_options);
+    }
+
+    #[test]
+    fn test_env_and_args_parsing_rejects_malformed_lines() {
+        let env = parse_env_lines("# comment\n\nMANGOHUD=1\nFOO=bar=baz\n").unwrap();
+        assert_eq!(env.get("MANGOHUD").map(String::as_str), Some("1"));
+        assert_eq!(env.get("FOO").map(String::as_str), Some("bar=baz"));
+        assert_eq!(format_env_lines(&env), "FOO=bar=baz\nMANGOHUD=1");
+
+        assert!(parse_env_lines("NO_EQUALS_HERE").is_err());
+        assert!(parse_env_lines("=empty_key").is_err());
+
+        let args = parse_args_lines("--skip-launcher\n  -vulkan  \n\n");
+        assert_eq!(args, vec!["--skip-launcher", "-vulkan"]);
+        assert_eq!(format_args_lines(&args), "--skip-launcher\n-vulkan");
+    }
+
+    #[test]
+    fn test_format_bytes_speed_eta_and_draft_from_detected() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1024 * 1024 * 2), "2.00 MiB");
+        assert_eq!(format_speed(1024 * 1024 * 15), "15.0 MiB/s");
+        assert_eq!(format_eta(1000, 0), "");
+        assert_eq!(format_eta(125 * 1024, 1024), "2m 05s");
+        assert_eq!(phase_label(DownloadPhase::Downloading), "Downloading");
+
+        let detected = DetectedGogInstall {
+            gog_id: Some("1456460669".into()),
+            name: Some("Baldur's Gate 3".into()),
+            install_dir: PathBuf::from("/pfx/drive_c/Games/BG3"),
+            os: Some(GameOs::Windows),
+            primary_exe: Some(PathBuf::from("/pfx/drive_c/Games/BG3/bin/bg3_dx11.exe")),
+            working_dir: Some(PathBuf::from("/pfx/drive_c/Games/BG3/bin")),
+        };
+        let draft = draft_from_detected(&detected, Some(PathBuf::from("/pfx")), None);
+        assert_eq!(draft.slug, "baldurs-gate-3");
+        assert_eq!(draft.name, "Baldur's Gate 3");
+        assert_eq!(draft.gog_id, "1456460669");
+        assert_eq!(draft.prefix, "/pfx");
+        assert_eq!(draft.os, GameOs::Windows);
+    }
+}
