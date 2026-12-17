@@ -459,36 +459,29 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             no_dlcs,
             concurrency,
         } => {
-            let mut cfg = AppConfig::load_or_init(&cfg_path)?;
-            let auth_client = AuthClient::new()?;
-            let tokens = auth_client.ensure_fresh_tokens(&auth_path).await?;
-            let lib_client = LibraryClient::new()?;
-            let cache = load_or_sync_library(&auth_path, &cache_path, false).await?;
-
-            let (tx, rx) = watch::channel(DownloadProgress::default());
-            let printer = spawn_progress_printer(rx);
+            let mut ctx = download_context(&cfg_path, &auth_path, &cache_path).await?;
             let options = DownloadOptions {
                 lang,
                 include_dlcs: !no_dlcs,
-                concurrency: concurrency.map(ConcurrencyMode::Fixed).unwrap_or_default(),
+                concurrency: concurrency_mode(concurrency),
                 os: os.into(),
             };
 
             let res = install_game(
-                &mut cfg,
+                &mut ctx.cfg,
                 &cfg_path,
-                &lib_client,
-                &cache,
-                &tokens,
-                Some((&auth_client, Some(auth_path.as_path()))),
+                &ctx.lib_client,
+                &ctx.cache,
+                &ctx.tokens,
+                Some((&ctx.auth_client, Some(auth_path.as_path()))),
                 &game,
                 dir.as_deref(),
                 options,
-                Some(tx),
+                Some(ctx.progress_tx),
                 shutdown_signal(),
             )
             .await;
-            let _ = printer.await;
+            let _ = ctx.printer.await;
             let summary = res?;
 
             println!(
@@ -513,15 +506,8 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             with_dlcs,
             concurrency,
         } => {
-            let cfg = AppConfig::load_or_init(&cfg_path)?;
-            let auth_client = AuthClient::new()?;
-            let tokens = auth_client.ensure_fresh_tokens(&auth_path).await?;
-            let lib_client = LibraryClient::new()?;
-            let cache = load_or_sync_library(&auth_path, &cache_path, false).await?;
-            let owned_ids = cache.owned_id_set();
-
-            let (tx, rx) = watch::channel(DownloadProgress::default());
-            let printer = spawn_progress_printer(rx);
+            let ctx = download_context(&cfg_path, &auth_path, &cache_path).await?;
+            let owned_ids = ctx.cache.owned_id_set();
             let include_dlcs = if no_dlcs {
                 Some(false)
             } else if with_dlcs {
@@ -532,22 +518,22 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             let options = UpdateOptions {
                 lang,
                 include_dlcs,
-                concurrency: concurrency.map(ConcurrencyMode::Fixed).unwrap_or_default(),
+                concurrency: concurrency_mode(concurrency),
             };
 
             let res = update_game(
-                &cfg,
+                &ctx.cfg,
                 &game,
-                &lib_client,
+                &ctx.lib_client,
                 &owned_ids,
-                &tokens,
-                Some((&auth_client, Some(auth_path.as_path()))),
+                &ctx.tokens,
+                Some((&ctx.auth_client, Some(auth_path.as_path()))),
                 options,
-                Some(tx),
+                Some(ctx.progress_tx),
                 shutdown_signal(),
             )
             .await;
-            let _ = printer.await;
+            let _ = ctx.printer.await;
             let summary = res?;
 
             println!(
@@ -562,29 +548,22 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             Ok(0)
         }
         Commands::Verify { game, concurrency } => {
-            let cfg = AppConfig::load_or_init(&cfg_path)?;
-            let auth_client = AuthClient::new()?;
-            let tokens = auth_client.ensure_fresh_tokens(&auth_path).await?;
-            let lib_client = LibraryClient::new()?;
-            let cache = load_or_sync_library(&auth_path, &cache_path, false).await?;
-            let owned_ids = cache.owned_id_set();
-
-            let (tx, rx) = watch::channel(DownloadProgress::default());
-            let printer = spawn_progress_printer(rx);
+            let ctx = download_context(&cfg_path, &auth_path, &cache_path).await?;
+            let owned_ids = ctx.cache.owned_id_set();
 
             let res = verify_game(
-                &cfg,
+                &ctx.cfg,
                 &game,
-                &lib_client,
+                &ctx.lib_client,
                 &owned_ids,
-                &tokens,
-                Some((&auth_client, Some(auth_path.as_path()))),
-                concurrency.map(ConcurrencyMode::Fixed).unwrap_or_default(),
-                Some(tx),
+                &ctx.tokens,
+                Some((&ctx.auth_client, Some(auth_path.as_path()))),
+                concurrency_mode(concurrency),
+                Some(ctx.progress_tx),
                 shutdown_signal(),
             )
             .await;
-            let _ = printer.await;
+            let _ = ctx.printer.await;
             let summary = res?;
 
             println!(
@@ -597,6 +576,43 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             Ok(0)
         }
     }
+}
+
+struct DownloadContext {
+    cfg: AppConfig,
+    auth_client: AuthClient,
+    tokens: nebula_core::auth::AuthTokens,
+    lib_client: LibraryClient,
+    cache: nebula_core::library::LibraryCache,
+    progress_tx: watch::Sender<DownloadProgress>,
+    printer: tokio::task::JoinHandle<()>,
+}
+
+async fn download_context(
+    cfg_path: &std::path::Path,
+    auth_path: &std::path::Path,
+    cache_path: &std::path::Path,
+) -> Result<DownloadContext, NebulaError> {
+    let cfg = AppConfig::load_or_init(cfg_path)?;
+    let auth_client = AuthClient::new()?;
+    let tokens = auth_client.ensure_fresh_tokens(auth_path).await?;
+    let lib_client = LibraryClient::new()?;
+    let cache = load_or_sync_library(auth_path, cache_path, false).await?;
+    let (progress_tx, rx) = watch::channel(DownloadProgress::default());
+    let printer = spawn_progress_printer(rx);
+    Ok(DownloadContext {
+        cfg,
+        auth_client,
+        tokens,
+        lib_client,
+        cache,
+        progress_tx,
+        printer,
+    })
+}
+
+fn concurrency_mode(concurrency: Option<usize>) -> ConcurrencyMode {
+    concurrency.map(ConcurrencyMode::Fixed).unwrap_or_default()
 }
 
 fn resolve_add_args(
