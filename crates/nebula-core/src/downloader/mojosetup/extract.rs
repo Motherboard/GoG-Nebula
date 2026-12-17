@@ -1,0 +1,309 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::future::Future;
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use md5::{Digest, Md5};
+
+use crate::error::NebulaError;
+use crate::manifest::{hex_encode, sanitize_depot_path};
+
+use super::MojoSetupExtractResult;
+use crate::downloader::fs_safety::{
+    check_available_space, ensure_existing_ancestors_within, prepare_contained_parent,
+    validate_relative_symlink_target,
+};
+
+fn strip_mojosetup_prefix(name: &str, has_x86_64: bool) -> Option<&str> {
+    let normalized = name.trim_start_matches("./");
+    if let Some(rest) = normalized.strip_prefix("data/noarch/") {
+        return (!rest.is_empty()).then_some(rest);
+    }
+    if let Some(rest) = normalized.strip_prefix("data/x86_64/") {
+        return (!rest.is_empty()).then_some(rest);
+    }
+    if !has_x86_64 {
+        if let Some(rest) = normalized.strip_prefix("data/x86/") {
+            return (!rest.is_empty()).then_some(rest);
+        }
+    }
+    None
+}
+
+fn extract_mojosetup_archive_cancellable(
+    archive_path: &Path,
+    install_dir: &Path,
+    cancel_flag: &AtomicBool,
+) -> Result<MojoSetupExtractResult, NebulaError> {
+    let file = File::open(archive_path)?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| NebulaError::Download(format!("failed to open MojoSetup ZIP archive: {e}")))?;
+
+    // Pass 1: detect x86_64 presence and sum uncompressed size for preflight space check
+    let mut has_x86_64 = false;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| NebulaError::Download(format!("failed reading ZIP entry {i}: {e}")))?;
+        if entry
+            .name()
+            .trim_start_matches("./")
+            .starts_with("data/x86_64/")
+        {
+            has_x86_64 = true;
+            break;
+        }
+    }
+
+    let mut total_extracted_bytes = 0u64;
+    for i in 0..archive.len() {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(NebulaError::Cancelled);
+        }
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| NebulaError::Download(format!("failed reading ZIP entry {i}: {e}")))?;
+        if strip_mojosetup_prefix(entry.name(), has_x86_64).is_some() {
+            total_extracted_bytes = total_extracted_bytes.saturating_add(entry.size());
+        }
+    }
+    check_available_space(install_dir, total_extracted_bytes)?;
+    fs::create_dir_all(install_dir)?;
+    let canon_root = fs::canonicalize(install_dir)?;
+
+    // Pass 2: extract entries with path sanitization, symlink validation, Unix modes, and MD5 tracking
+    let mut tracked_files = Vec::new();
+    let mut file_md5s = BTreeMap::new();
+    let mut buf = [0u8; 64 * 1024];
+
+    for i in 0..archive.len() {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(NebulaError::Cancelled);
+        }
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| NebulaError::Download(format!("failed reading ZIP entry {i}: {e}")))?;
+        let Some(stripped) = strip_mojosetup_prefix(entry.name(), has_x86_64) else {
+            continue;
+        };
+        let stripped = stripped.trim_end_matches('/');
+        if stripped.is_empty() {
+            continue;
+        }
+        let clean_rel = sanitize_depot_path(stripped)?;
+        let rel_str = clean_rel.to_string_lossy().into_owned();
+        let dest = install_dir.join(&clean_rel);
+
+        let unix_mode = entry.unix_mode();
+        let file_type = unix_mode.map(|m| m & 0o170000);
+        let is_dir = entry.is_dir() || file_type == Some(0o040000);
+        let is_symlink = entry.is_symlink() || file_type == Some(0o120000);
+
+        if is_dir {
+            // Check the directory itself too: an existing symlink at `dest` must not lead outside.
+            ensure_existing_ancestors_within(&canon_root, install_dir, &clean_rel)?;
+            fs::create_dir_all(&dest)?;
+            continue;
+        }
+
+        let canon_parent = prepare_contained_parent(&canon_root, install_dir, &clean_rel)?;
+
+        if is_symlink {
+            let mut target_bytes = Vec::new();
+            entry.by_ref().take(4096).read_to_end(&mut target_bytes)?;
+            let target = String::from_utf8(target_bytes).map_err(|_| {
+                NebulaError::Protocol(format!("non-UTF8 symlink target for `{rel_str}`"))
+            })?;
+            validate_relative_symlink_target(&canon_root, &canon_parent, &target)?;
+            if fs::symlink_metadata(&dest).is_ok() {
+                let _ = fs::remove_file(&dest);
+            }
+            std::os::unix::fs::symlink(&target, &dest)?;
+            tracked_files.push(rel_str);
+            continue;
+        }
+
+        // Remove stale symlink or read-only file before writing
+        if let Ok(meta) = fs::symlink_metadata(&dest) {
+            if meta.file_type().is_symlink() || (meta.permissions().mode() & 0o200) == 0 {
+                let _ = fs::remove_file(&dest);
+            }
+        }
+
+        let mut out = File::create(&dest)?;
+        let mut hasher = Md5::new();
+        loop {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err(NebulaError::Cancelled);
+            }
+            let n = entry.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+            hasher.update(&buf[..n]);
+        }
+        drop(out);
+
+        let perm_bits = match unix_mode {
+            Some(mode) => (mode & 0o777) | 0o600,
+            None if rel_str == "start.sh" || rel_str.ends_with(".sh") => 0o755,
+            None => 0o644,
+        };
+        let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(perm_bits));
+
+        let digest = hex_encode(&hasher.finalize());
+        file_md5s.insert(rel_str.clone(), digest);
+        tracked_files.push(rel_str);
+    }
+
+    Ok(MojoSetupExtractResult {
+        tracked_files,
+        file_md5s,
+    })
+}
+
+pub(super) async fn extract_mojosetup_archive_async<F: Future<Output = ()> + Unpin>(
+    archive_path: &Path,
+    install_dir: &Path,
+    cancel: &mut F,
+) -> Result<MojoSetupExtractResult, NebulaError> {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let flag_clone = cancel_flag.clone();
+    let arch = archive_path.to_path_buf();
+    let dir = install_dir.to_path_buf();
+    let mut handle = tokio::task::spawn_blocking(move || {
+        extract_mojosetup_archive_cancellable(&arch, &dir, &flag_clone)
+    });
+    tokio::select! {
+        biased;
+        _ = cancel => {
+            cancel_flag.store(true, Ordering::Relaxed);
+            let _ = handle.await;
+            Err(NebulaError::Cancelled)
+        }
+        res = &mut handle => {
+            res.map_err(|e| NebulaError::Download(format!("MojoSetup extraction task failed: {e}")))?
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::downloader::test_support::{build_fake_mojosetup_sh, unique_test_dir};
+
+    #[test]
+    fn test_mojosetup_extractor_rejects_zip_slip_and_escaping_symlinks() {
+        let dir = unique_test_dir("mojosetup_sec");
+        let cancel = AtomicBool::new(false);
+
+        // 1. Path traversal entry
+        let bad_path_zip = dir.join("bad_path.sh");
+        fs::write(
+            &bad_path_zip,
+            build_fake_mojosetup_sh(&[("data/noarch/../../evil.txt", b"nope", 0o100644)]),
+        )
+        .unwrap();
+        let out_dir = dir.join("out1");
+        fs::create_dir_all(&out_dir).unwrap();
+        let err = extract_mojosetup_archive_cancellable(&bad_path_zip, &out_dir, &cancel)
+            .err()
+            .expect("must reject path traversal");
+        assert!(matches!(err, NebulaError::Protocol(_)));
+
+        // 2. Escaping relative symlink
+        let bad_link_zip = dir.join("bad_link.sh");
+        fs::write(
+            &bad_link_zip,
+            build_fake_mojosetup_sh(&[(
+                "data/noarch/lib/escape.so",
+                b"../../../etc/passwd",
+                0o120777,
+            )]),
+        )
+        .unwrap();
+        let out_dir2 = dir.join("out2");
+        fs::create_dir_all(&out_dir2).unwrap();
+        let err = extract_mojosetup_archive_cancellable(&bad_link_zip, &out_dir2, &cancel)
+            .err()
+            .expect("must reject escaping symlink");
+        assert!(matches!(err, NebulaError::Protocol(_)));
+
+        // 3. Absolute symlink
+        let abs_link_zip = dir.join("abs_link.sh");
+        fs::write(
+            &abs_link_zip,
+            build_fake_mojosetup_sh(&[("data/noarch/abs.so", b"/etc/passwd", 0o120777)]),
+        )
+        .unwrap();
+        let out_dir3 = dir.join("out3");
+        fs::create_dir_all(&out_dir3).unwrap();
+        let err = extract_mojosetup_archive_cancellable(&abs_link_zip, &out_dir3, &cancel)
+            .err()
+            .expect("must reject absolute symlink");
+        assert!(matches!(err, NebulaError::Protocol(_)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_mojosetup_extractor_rejects_chained_symlink_escapes() {
+        let dir = unique_test_dir("mojosetup_chain");
+        let cancel = AtomicBool::new(false);
+
+        // Each case: a symlink that is lexically "inside", then one built on it that really
+        // escapes, then a file written through the escaping link.
+        type ArchiveEntry<'a> = (&'a str, &'a [u8], u32);
+        let cases: Vec<(&str, Vec<ArchiveEntry>)> = vec![
+            (
+                "dot_then_parent",
+                vec![
+                    ("data/noarch/a", b".", 0o120777),
+                    ("data/noarch/a/b", b"..", 0o120777),
+                    ("data/noarch/b/evil.txt", b"pwned", 0o100644),
+                ],
+            ),
+            (
+                "parent_then_grandparent",
+                vec![
+                    ("data/noarch/a/b", b"..", 0o120777),
+                    ("data/noarch/a/b/c", b"../..", 0o120777),
+                    ("data/noarch/a/b/c/evil.txt", b"pwned", 0o100644),
+                ],
+            ),
+            (
+                "parent_after_symlinked_component",
+                vec![
+                    ("data/noarch/a", b".", 0o120777),
+                    ("data/noarch/esc", b"a/..", 0o120777),
+                    ("data/noarch/esc/evil.txt", b"pwned", 0o100644),
+                ],
+            ),
+        ];
+
+        for (name, entries) in cases {
+            let case_dir = dir.join(name);
+            let install = case_dir.join("game");
+            fs::create_dir_all(&install).unwrap();
+            let archive = case_dir.join("chain.sh");
+            fs::write(&archive, build_fake_mojosetup_sh(&entries)).unwrap();
+
+            let res = extract_mojosetup_archive_cancellable(&archive, &install, &cancel);
+            assert!(
+                matches!(res, Err(NebulaError::Protocol(_))),
+                "case {name}: chained symlink escape must be rejected"
+            );
+            assert!(
+                !case_dir.join("evil.txt").exists() && !dir.join("evil.txt").exists(),
+                "case {name}: file was written outside the install directory"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,1074 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::future::Future;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use flate2::read::ZlibDecoder;
+use md5::{Digest, Md5};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+use tracing::{debug, warn};
+
+use crate::error::NebulaError;
+use crate::manifest::{
+    hex_encode, md5_hex, sanitize_depot_path, DepotChunk, DepotItem, DepotManifestEnvelope, SfcRef,
+    SmallFilesContainer,
+};
+
+use super::adaptive::{AdaptiveConcurrency, ADAPTIVE_WINDOW_SECS};
+use super::fs_safety::{prepare_contained_parent, validate_relative_symlink_target};
+use super::secure_link::SecureLinkCache;
+use super::{ConcurrencyMode, DownloadPhase, DownloadProgress};
+
+const MAX_CHUNK_RETRIES: usize = 3;
+
+#[derive(Debug, Clone)]
+pub struct PlannedFile {
+    pub rel_path: PathBuf,
+    pub expected_size: u64,
+    pub flags: Vec<String>,
+    pub is_sfc: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlannedChunk {
+    pub product_id: String,
+    pub rel_path: PathBuf,
+    pub offset: u64,
+    pub chunk: DepotChunk,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlannedSfcFile {
+    pub rel_path: PathBuf,
+    pub sfc_ref: SfcRef,
+    pub expected_md5: Option<String>,
+    pub flags: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlannedLink {
+    pub rel_path: PathBuf,
+    pub target: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeltaPlan {
+    pub directories: Vec<PathBuf>,
+    pub files: Vec<PlannedFile>,
+    pub links: Vec<PlannedLink>,
+    pub chunks_to_download: Vec<PlannedChunk>,
+    pub sfc_files_needed: Vec<PlannedSfcFile>,
+    pub bytes_to_download: u64,
+    pub bytes_reused: u64,
+    pub total_installed_bytes: u64,
+    pub tracked_relative_paths: Vec<String>,
+}
+
+struct FileSpec {
+    product_id: String,
+    chunks: Vec<DepotChunk>,
+    flags: Vec<String>,
+    md5: Option<String>,
+    sfc_ref: Option<SfcRef>,
+}
+
+fn streaming_file_md5(path: &Path) -> Result<String, NebulaError> {
+    let mut file = File::open(path)?;
+    let mut hasher = Md5::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_encode(&hasher.finalize()))
+}
+
+fn streaming_range_md5(file: &mut File, offset: u64, len: u64) -> Result<String, NebulaError> {
+    file.seek(SeekFrom::Start(offset))?;
+    let mut hasher = Md5::new();
+    let mut remaining = len;
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(buf.len());
+        file.read_exact(&mut buf[..to_read])?;
+        hasher.update(&buf[..to_read]);
+        remaining -= to_read as u64;
+    }
+    Ok(hex_encode(&hasher.finalize()))
+}
+
+pub fn plan_delta(
+    install_dir: &Path,
+    depots: &[(String, DepotManifestEnvelope)],
+) -> Result<DeltaPlan, NebulaError> {
+    let never_cancel = AtomicBool::new(false);
+    plan_delta_cancellable(install_dir, depots, &never_cancel)
+}
+
+pub fn plan_delta_cancellable(
+    install_dir: &Path,
+    depots: &[(String, DepotManifestEnvelope)],
+    cancel_flag: &AtomicBool,
+) -> Result<DeltaPlan, NebulaError> {
+    let mut directories = BTreeSet::new();
+    let mut file_specs: BTreeMap<PathBuf, FileSpec> = BTreeMap::new();
+    let mut link_specs: BTreeMap<PathBuf, String> = BTreeMap::new();
+
+    for (product_id, depot_env) in depots {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(NebulaError::Cancelled);
+        }
+        for item in &depot_env.depot.items {
+            match item {
+                DepotItem::DepotDirectory { path } => {
+                    let clean = sanitize_depot_path(path)?;
+                    directories.insert(clean);
+                }
+                DepotItem::DepotFile {
+                    path,
+                    chunks,
+                    flags,
+                    md5,
+                    sfc_ref,
+                    ..
+                } => {
+                    let clean = sanitize_depot_path(path)?;
+                    // A later depot's entry for the same path wins, whatever its type
+                    link_specs.remove(&clean);
+                    file_specs.insert(
+                        clean,
+                        FileSpec {
+                            product_id: product_id.clone(),
+                            chunks: chunks.clone(),
+                            flags: flags.clone(),
+                            md5: md5.clone(),
+                            sfc_ref: sfc_ref.clone(),
+                        },
+                    );
+                }
+                DepotItem::DepotLink { path, target } => {
+                    let clean = sanitize_depot_path(path)?;
+                    file_specs.remove(&clean);
+                    link_specs.insert(clean, target.clone());
+                }
+                DepotItem::Other => {}
+            }
+        }
+    }
+
+    let mut files = Vec::with_capacity(file_specs.len());
+    let mut chunks_to_download = Vec::new();
+    let mut sfc_files_needed = Vec::new();
+    let mut bytes_to_download = 0u64;
+    let mut bytes_reused = 0u64;
+    let mut total_installed_bytes = 0u64;
+    let mut tracked_relative_paths = Vec::with_capacity(file_specs.len());
+
+    for (rel_path, spec) in file_specs {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(NebulaError::Cancelled);
+        }
+        tracked_relative_paths.push(rel_path.to_string_lossy().into_owned());
+        let abs_path = install_dir.join(&rel_path);
+
+        if let Some(sfc_ref) = spec.sfc_ref {
+            total_installed_bytes = total_installed_bytes.saturating_add(sfc_ref.size);
+            files.push(PlannedFile {
+                rel_path: rel_path.clone(),
+                expected_size: sfc_ref.size,
+                flags: spec.flags.clone(),
+                is_sfc: true,
+            });
+
+            let already_valid = match fs::symlink_metadata(&abs_path) {
+                Ok(meta) if meta.is_file() && meta.len() == sfc_ref.size => match spec.md5 {
+                    Some(ref expected) => streaming_file_md5(&abs_path)
+                        .map(|actual| actual.eq_ignore_ascii_case(expected))
+                        .unwrap_or(false),
+                    None => true,
+                },
+                _ => false,
+            };
+
+            if already_valid {
+                bytes_reused = bytes_reused.saturating_add(sfc_ref.size);
+            } else {
+                sfc_files_needed.push(PlannedSfcFile {
+                    rel_path,
+                    sfc_ref,
+                    expected_md5: spec.md5,
+                    flags: spec.flags,
+                });
+            }
+            continue;
+        }
+
+        let expected_size: u64 = spec.chunks.iter().map(|c| c.size).sum();
+        total_installed_bytes = total_installed_bytes.saturating_add(expected_size);
+        files.push(PlannedFile {
+            rel_path: rel_path.clone(),
+            expected_size,
+            flags: spec.flags,
+            is_sfc: false,
+        });
+
+        let existing_meta = fs::symlink_metadata(&abs_path).ok().filter(|m| m.is_file());
+        if let Some(ref meta) = existing_meta {
+            if meta.len() == expected_size {
+                if let Some(ref expected_md5) = spec.md5 {
+                    if let Ok(actual) = streaming_file_md5(&abs_path) {
+                        if actual.eq_ignore_ascii_case(expected_md5) {
+                            bytes_reused = bytes_reused.saturating_add(expected_size);
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut existing_file = existing_meta
+            .as_ref()
+            .and_then(|_| File::open(&abs_path).ok());
+        let existing_len = existing_meta.map(|m| m.len()).unwrap_or(0);
+
+        let mut offset = 0u64;
+        for chunk in spec.chunks {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err(NebulaError::Cancelled);
+            }
+            let chunk_end = offset.saturating_add(chunk.size);
+            let reused = if let Some(ref mut f) = existing_file {
+                if chunk_end <= existing_len {
+                    streaming_range_md5(f, offset, chunk.size)
+                        .map(|actual| actual.eq_ignore_ascii_case(&chunk.md5))
+                        .unwrap_or(false)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if reused {
+                bytes_reused = bytes_reused.saturating_add(chunk.size);
+            } else {
+                bytes_to_download = bytes_to_download.saturating_add(chunk.compressed_size);
+                chunks_to_download.push(PlannedChunk {
+                    product_id: spec.product_id.clone(),
+                    rel_path: rel_path.clone(),
+                    offset,
+                    chunk,
+                });
+            }
+            offset = chunk_end;
+        }
+    }
+
+    let mut links = Vec::with_capacity(link_specs.len());
+    for (rel_path, target) in link_specs {
+        tracked_relative_paths.push(rel_path.to_string_lossy().into_owned());
+        links.push(PlannedLink { rel_path, target });
+    }
+    tracked_relative_paths.sort();
+
+    Ok(DeltaPlan {
+        directories: directories.into_iter().collect(),
+        files,
+        links,
+        chunks_to_download,
+        sfc_files_needed,
+        bytes_to_download,
+        bytes_reused,
+        total_installed_bytes,
+        tracked_relative_paths,
+    })
+}
+
+async fn download_and_decompress_chunk(
+    http: &reqwest::Client,
+    secure_links: &SecureLinkCache,
+    product_id: &str,
+    chunk: &DepotChunk,
+    rel_path: &Path,
+    transient_errors: Option<&AtomicUsize>,
+) -> Result<Vec<u8>, NebulaError> {
+    let mut refreshed_after_auth_err = false;
+    let mut attempt = 0usize;
+
+    loop {
+        attempt += 1;
+        let (gen, url) = secure_links
+            .chunk_url_with_gen(product_id, &chunk.compressed_md5)
+            .await?;
+        let resp_res = http.get(&url).send().await;
+
+        let resp = match resp_res {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(counter) = transient_errors {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+                if attempt < MAX_CHUNK_RETRIES {
+                    warn!(attempt, "chunk HTTP transport error; retrying");
+                    tokio::time::sleep(Duration::from_millis(200 * attempt as u64)).await;
+                    continue;
+                }
+                return Err(NebulaError::Http(e.without_url()));
+            }
+        };
+
+        let status = resp.status();
+        if (status.as_u16() == 401 || status.as_u16() == 403) && !refreshed_after_auth_err {
+            debug!(
+                product_id,
+                status = status.as_u16(),
+                "CDN secure_link expired; refreshing"
+            );
+            secure_links.invalidate_if_generation(product_id, gen).await;
+            refreshed_after_auth_err = true;
+            attempt = attempt.saturating_sub(1);
+            continue;
+        }
+
+        if status.as_u16() == 429 || status.is_server_error() {
+            if let Some(counter) = transient_errors {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            if attempt < MAX_CHUNK_RETRIES {
+                let wait = if status.as_u16() == 429 {
+                    resp.headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .map(|s| Duration::from_secs(s.min(5)))
+                        .unwrap_or_else(|| Duration::from_millis(300 * attempt as u64))
+                } else {
+                    Duration::from_millis(250 * attempt as u64)
+                };
+                warn!(
+                    attempt,
+                    status = status.as_u16(),
+                    "CDN transient status; retrying chunk"
+                );
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+                continue;
+            }
+            return Err(NebulaError::Download(format!(
+                "CDN returned HTTP {} for chunk {}",
+                status.as_u16(),
+                chunk.compressed_md5
+            )));
+        }
+
+        if !status.is_success() {
+            return Err(NebulaError::Download(format!(
+                "CDN returned HTTP {} for chunk {}",
+                status.as_u16(),
+                chunk.compressed_md5
+            )));
+        }
+
+        let comp_bytes = match resp.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                if let Some(counter) = transient_errors {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+                if attempt < MAX_CHUNK_RETRIES {
+                    tokio::time::sleep(Duration::from_millis(200 * attempt as u64)).await;
+                    continue;
+                }
+                return Err(NebulaError::Http(e.without_url()));
+            }
+        };
+
+        let actual_comp_md5 = md5_hex(&comp_bytes);
+        if !actual_comp_md5.eq_ignore_ascii_case(&chunk.compressed_md5) {
+            if attempt < MAX_CHUNK_RETRIES {
+                warn!(attempt, "compressed chunk MD5 mismatch; retrying");
+                continue;
+            }
+            return Err(NebulaError::ChecksumMismatch {
+                path: rel_path.to_path_buf(),
+                expected: chunk.compressed_md5.clone(),
+                actual: actual_comp_md5,
+            });
+        }
+
+        let raw_bytes = decompress_chunk_bytes(&comp_bytes, chunk)?;
+        let actual_md5 = md5_hex(&raw_bytes);
+        if !actual_md5.eq_ignore_ascii_case(&chunk.md5) {
+            if attempt < MAX_CHUNK_RETRIES {
+                warn!(attempt, "uncompressed chunk MD5 mismatch; retrying");
+                continue;
+            }
+            return Err(NebulaError::ChecksumMismatch {
+                path: rel_path.to_path_buf(),
+                expected: chunk.md5.clone(),
+                actual: actual_md5,
+            });
+        }
+
+        return Ok(raw_bytes);
+    }
+}
+
+fn decompress_chunk_bytes(comp_bytes: &[u8], chunk: &DepotChunk) -> Result<Vec<u8>, NebulaError> {
+    let mut decoder = ZlibDecoder::new(comp_bytes);
+    let mut out = Vec::with_capacity(chunk.size as usize);
+    match decoder.read_to_end(&mut out) {
+        Ok(_) => Ok(out),
+        Err(e) => {
+            // Some GOG chunks are stored uncompressed when compressed_md5 == md5
+            if chunk.compressed_md5.eq_ignore_ascii_case(&chunk.md5)
+                && comp_bytes.len() as u64 == chunk.size
+            {
+                Ok(comp_bytes.to_vec())
+            } else {
+                Err(NebulaError::Download(format!(
+                    "failed to decompress chunk {}: {e}",
+                    chunk.compressed_md5
+                )))
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_delta_plan<F: Future<Output = ()>>(
+    install_dir: &Path,
+    plan: &DeltaPlan,
+    sfc: Option<(&str, &SmallFilesContainer)>,
+    secure_links: &SecureLinkCache,
+    http: &reqwest::Client,
+    concurrency_mode: ConcurrencyMode,
+    progress_tx: Option<watch::Sender<DownloadProgress>>,
+    cancel: F,
+) -> Result<DownloadProgress, NebulaError> {
+    tokio::pin!(cancel);
+
+    // Check if cancellation is already signalled before doing any I/O
+    tokio::select! {
+        biased;
+        _ = &mut cancel => return Err(NebulaError::Cancelled),
+        _ = tokio::task::yield_now() => {}
+    }
+
+    fs::create_dir_all(install_dir)?;
+    for dir in &plan.directories {
+        fs::create_dir_all(install_dir.join(dir))?;
+    }
+    for file in &plan.files {
+        let abs = install_dir.join(&file.rel_path);
+        if let Some(parent) = abs.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if fs::symlink_metadata(&abs)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            fs::remove_file(&abs)?;
+        }
+        if !file.is_sfc && file.expected_size == 0 && !abs.exists() {
+            File::create(&abs)?;
+        }
+    }
+
+    let sfc_chunk_count = if !plan.sfc_files_needed.is_empty() {
+        sfc.map(|(_, c)| c.chunks.len()).unwrap_or(0)
+    } else {
+        0
+    };
+    let sfc_bytes: u64 = if !plan.sfc_files_needed.is_empty() {
+        sfc.map(|(_, c)| c.chunks.iter().map(|ch| ch.compressed_size).sum())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let total_chunks = plan.chunks_to_download.len() + sfc_chunk_count;
+    let total_bytes_to_download = plan.bytes_to_download.saturating_add(sfc_bytes);
+
+    let (initial_target, max_workers, adaptive_bounds) = match concurrency_mode {
+        ConcurrencyMode::Fixed(n) => {
+            let n = n.max(1);
+            (n, n, None)
+        }
+        ConcurrencyMode::Adaptive { min, initial, max } => {
+            let min = min.max(1);
+            let max = max.max(min);
+            let initial = initial.clamp(min, max);
+            (initial, max, Some((min, initial, max)))
+        }
+    };
+
+    let active_concurrency = Arc::new(AtomicUsize::new(initial_target));
+    let emit = |phase: DownloadPhase, downloaded: u64, completed: usize, active: usize| {
+        if let Some(ref tx) = progress_tx {
+            let _ = tx.send(DownloadProgress {
+                phase,
+                bytes_downloaded: downloaded,
+                bytes_to_download: total_bytes_to_download,
+                bytes_reused: plan.bytes_reused,
+                chunks_completed: completed,
+                chunks_total: total_chunks,
+                files_total: plan.files.len(),
+                active_concurrency: active,
+            });
+        }
+    };
+
+    emit(DownloadPhase::Downloading, 0, 0, initial_target);
+
+    let downloaded_bytes = Arc::new(AtomicU64::new(0));
+    let completed_chunks = Arc::new(AtomicUsize::new(0));
+
+    if !plan.chunks_to_download.is_empty() {
+        let chunks = Arc::new(plan.chunks_to_download.clone());
+        let next_idx = Arc::new(AtomicUsize::new(0));
+        let window_bytes = Arc::new(AtomicU64::new(0));
+        let window_errors = Arc::new(AtomicUsize::new(0));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let worker_pool_size = max_workers.min(chunks.len());
+        let initial_clamped = initial_target.min(worker_pool_size).max(1);
+        active_concurrency.store(initial_clamped, Ordering::Relaxed);
+        let (target_tx, target_rx) = watch::channel(initial_clamped);
+        let mut join_set: JoinSet<Result<(), NebulaError>> = JoinSet::new();
+
+        for worker_id in 0..worker_pool_size {
+            let chunks = chunks.clone();
+            let next_idx = next_idx.clone();
+            let window_bytes = window_bytes.clone();
+            let window_errors = window_errors.clone();
+            let stop_tx = stop_tx.clone();
+            let mut stop_rx = stop_rx.clone();
+            let target_tx_done = target_tx.clone();
+            let mut target_rx = target_rx.clone();
+            let http = http.clone();
+            let secure_links = secure_links.clone();
+            let install_dir = install_dir.to_path_buf();
+            let downloaded_bytes = downloaded_bytes.clone();
+            let completed_chunks = completed_chunks.clone();
+            let active_concurrency = active_concurrency.clone();
+            let progress_tx = progress_tx.clone();
+            let bytes_reused = plan.bytes_reused;
+            let files_total = plan.files.len();
+
+            join_set.spawn(async move {
+                loop {
+                    // Gate worker against current target concurrency without busy-looping
+                    loop {
+                        if *stop_rx.borrow() {
+                            return Ok(());
+                        }
+                        if next_idx.load(Ordering::Relaxed) >= chunks.len() {
+                            let _ = target_tx_done.send(worker_pool_size);
+                            return Ok(());
+                        }
+                        if worker_id < *target_rx.borrow() {
+                            break;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = stop_rx.changed() => return Ok(()),
+                            res = target_rx.changed() => {
+                                if res.is_err() {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some(planned) = chunks.get(idx) else {
+                        // Wake any sleeping idle workers so they exit immediately
+                        let _ = target_tx_done.send(worker_pool_size);
+                        return Ok(());
+                    };
+
+                    let raw = tokio::select! {
+                        biased;
+                        _ = stop_rx.changed() => return Ok(()),
+                        res = download_and_decompress_chunk(
+                            &http,
+                            &secure_links,
+                            &planned.product_id,
+                            &planned.chunk,
+                            &planned.rel_path,
+                            Some(window_errors.as_ref()),
+                        ) => match res {
+                            Ok(bytes) => bytes,
+                            Err(e) => {
+                                let _ = stop_tx.send(true);
+                                return Err(e);
+                            }
+                        }
+                    };
+
+                    if *stop_rx.borrow() {
+                        return Ok(());
+                    }
+
+                    let abs_path = install_dir.join(&planned.rel_path);
+                    let offset = planned.offset;
+                    let write_res =
+                        tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
+                            let file = OpenOptions::new()
+                                .write(true)
+                                .create(true)
+                                .truncate(false)
+                                .open(&abs_path)?;
+                            file.write_all_at(&raw, offset)?;
+                            Ok(())
+                        })
+                        .await
+                        .map_err(|e| {
+                            NebulaError::Download(format!("chunk write task failed: {e}"))
+                        })?;
+
+                    if let Err(e) = write_res {
+                        let _ = stop_tx.send(true);
+                        return Err(e);
+                    }
+
+                    window_bytes.fetch_add(planned.chunk.compressed_size, Ordering::Relaxed);
+                    let dl = downloaded_bytes
+                        .fetch_add(planned.chunk.compressed_size, Ordering::Relaxed)
+                        + planned.chunk.compressed_size;
+                    let done = completed_chunks.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Some(ref tx) = progress_tx {
+                        let _ = tx.send(DownloadProgress {
+                            phase: DownloadPhase::Downloading,
+                            bytes_downloaded: dl,
+                            bytes_to_download: total_bytes_to_download,
+                            bytes_reused,
+                            chunks_completed: done,
+                            chunks_total: total_chunks,
+                            files_total,
+                            active_concurrency: active_concurrency.load(Ordering::Relaxed),
+                        });
+                    }
+                }
+            });
+        }
+
+        // Adaptive concurrency adjuster task (exits automatically when workers finish or stop)
+        let adjuster_handle = adaptive_bounds.map(|(min, initial, max)| {
+            let mut ctrl = AdaptiveConcurrency::new(min, initial.min(worker_pool_size), max.min(worker_pool_size));
+            let mut stop_rx = stop_rx.clone();
+            let target_tx = target_tx.clone();
+            let window_bytes = window_bytes.clone();
+            let window_errors = window_errors.clone();
+            let active_concurrency = active_concurrency.clone();
+            let downloaded_bytes = downloaded_bytes.clone();
+            let completed_chunks = completed_chunks.clone();
+            let progress_tx = progress_tx.clone();
+            let bytes_reused = plan.bytes_reused;
+            let files_total = plan.files.len();
+
+            tokio::spawn(async move {
+                let window = Duration::from_secs(ADAPTIVE_WINDOW_SECS);
+                let mut ticker = tokio::time::interval(window);
+                ticker.tick().await; // skip immediate first tick
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = stop_rx.changed() => break,
+                        _ = ticker.tick() => {
+                            let b = window_bytes.swap(0, Ordering::Relaxed);
+                            let errs = window_errors.swap(0, Ordering::Relaxed);
+                            let prev = ctrl.current();
+                            let next = ctrl.record_window(b, window, errs);
+                            if next != prev {
+                                debug!(prev, next, bytes = b, errors = errs, "adjusted download concurrency");
+                                active_concurrency.store(next, Ordering::Relaxed);
+                                let _ = target_tx.send(next);
+                                if let Some(ref tx) = progress_tx {
+                                    let _ = tx.send(DownloadProgress {
+                                        phase: DownloadPhase::Downloading,
+                                        bytes_downloaded: downloaded_bytes.load(Ordering::Relaxed),
+                                        bytes_to_download: total_bytes_to_download,
+                                        bytes_reused,
+                                        chunks_completed: completed_chunks.load(Ordering::Relaxed),
+                                        chunks_total: total_chunks,
+                                        files_total,
+                                        active_concurrency: next,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+        });
+
+        let mut first_err: Option<NebulaError> = None;
+        let mut cancelled = false;
+
+        while !join_set.is_empty() {
+            tokio::select! {
+                biased;
+                _ = &mut cancel, if !cancelled => {
+                    cancelled = true;
+                    let _ = stop_tx.send(true);
+                    join_set.abort_all();
+                }
+                res = join_set.join_next() => {
+                    if let Some(res) = res {
+                        match res {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                                let _ = stop_tx.send(true);
+                                join_set.abort_all();
+                            }
+                            Err(e) if !e.is_cancelled() => {
+                                if first_err.is_none() {
+                                    first_err = Some(NebulaError::Download(format!("worker panicked: {e}")));
+                                }
+                                let _ = stop_tx.send(true);
+                                join_set.abort_all();
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = stop_tx.send(true);
+        if let Some(h) = adjuster_handle {
+            let _ = h.await;
+        }
+
+        if cancelled {
+            return Err(NebulaError::Cancelled);
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+    }
+
+    // Truncate modified regular files to exact target size and ensure executable permissions
+    // without touching intact read-only (0444) files or blocking Tokio async worker threads.
+    {
+        let install_dir_owned = install_dir.to_path_buf();
+        let files_owned = plan.files.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
+            for file in &files_owned {
+                if file.is_sfc {
+                    continue;
+                }
+                let abs = install_dir_owned.join(&file.rel_path);
+                let Ok(meta) = fs::metadata(&abs) else {
+                    continue;
+                };
+                if meta.len() != file.expected_size {
+                    let f = OpenOptions::new().write(true).open(&abs)?;
+                    f.set_len(file.expected_size)?;
+                }
+                if file.flags.iter().any(|fl| fl == "executable")
+                    && (meta.permissions().mode() & 0o111) != 0o111
+                {
+                    fs::set_permissions(&abs, fs::Permissions::from_mode(0o755))?;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| NebulaError::Download(format!("post-download finalize task failed: {e}")))??;
+    }
+
+    // Extract needed smallFilesContainer files without holding all FDs open (avoids EMFILE)
+    if !plan.sfc_files_needed.is_empty() {
+        let Some((sfc_product_id, container)) = sfc else {
+            return Err(NebulaError::Download(
+                "depot references smallFilesContainer but build manifest has none".into(),
+            ));
+        };
+
+        emit(
+            DownloadPhase::ExtractingSmallFiles,
+            downloaded_bytes.load(Ordering::Relaxed),
+            completed_chunks.load(Ordering::Relaxed),
+            1,
+        );
+
+        let mut needed = plan.sfc_files_needed.clone();
+        needed.sort_by_key(|sf| sf.sfc_ref.offset);
+        let needed = Arc::new(needed);
+        {
+            let install_dir_owned = install_dir.to_path_buf();
+            let needed_prep = needed.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
+                for sf in needed_prep.iter() {
+                    let abs = install_dir_owned.join(&sf.rel_path);
+                    if let Some(parent) = abs.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    if sf.sfc_ref.size == 0 {
+                        File::create(&abs)?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| NebulaError::Download(format!("SFC directory prep failed: {e}")))??;
+        }
+        let created = Arc::new(std::sync::Mutex::new(vec![false; needed.len()]));
+
+        let mut stream_offset = 0u64;
+        for chunk in &container.chunks {
+            let raw = tokio::select! {
+                biased;
+                _ = &mut cancel => return Err(NebulaError::Cancelled),
+                res = download_and_decompress_chunk(
+                    http,
+                    secure_links,
+                    sfc_product_id,
+                    chunk,
+                    Path::new("smallFilesContainer"),
+                    None,
+                ) => res?,
+            };
+
+            let chunk_start = stream_offset;
+            let chunk_end = stream_offset.saturating_add(raw.len() as u64);
+
+            let install_dir_owned = install_dir.to_path_buf();
+            let needed_chunk = needed.clone();
+            let created_chunk = created.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
+                let mut created_guard = created_chunk.lock().unwrap();
+                for (idx, sf) in needed_chunk.iter().enumerate() {
+                    let file_start = sf.sfc_ref.offset;
+                    let file_end = file_start.saturating_add(sf.sfc_ref.size);
+                    if file_start >= chunk_end {
+                        break;
+                    }
+                    let overlap_start = chunk_start.max(file_start);
+                    let overlap_end = chunk_end.min(file_end);
+                    if overlap_start < overlap_end {
+                        let src_start = (overlap_start - chunk_start) as usize;
+                        let src_end = (overlap_end - chunk_start) as usize;
+                        let abs = install_dir_owned.join(&sf.rel_path);
+                        let file = if !created_guard[idx] {
+                            created_guard[idx] = true;
+                            OpenOptions::new()
+                                .write(true)
+                                .create(true)
+                                .truncate(true)
+                                .open(&abs)?
+                        } else {
+                            OpenOptions::new().write(true).open(&abs)?
+                        };
+                        file.write_all_at(&raw[src_start..src_end], overlap_start - file_start)?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| NebulaError::Download(format!("SFC write task failed: {e}")))??;
+
+            stream_offset = chunk_end;
+            let dl = downloaded_bytes.fetch_add(chunk.compressed_size, Ordering::Relaxed)
+                + chunk.compressed_size;
+            let done = completed_chunks.fetch_add(1, Ordering::Relaxed) + 1;
+            emit(DownloadPhase::ExtractingSmallFiles, dl, done, 1);
+        }
+
+        let install_dir_owned = install_dir.to_path_buf();
+        let needed_verify = needed.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
+            for sf in needed_verify.iter() {
+                let abs = install_dir_owned.join(&sf.rel_path);
+                if let Some(ref expected) = sf.expected_md5 {
+                    let actual = streaming_file_md5(&abs)?;
+                    if !actual.eq_ignore_ascii_case(expected) {
+                        return Err(NebulaError::ChecksumMismatch {
+                            path: sf.rel_path.clone(),
+                            expected: expected.clone(),
+                            actual,
+                        });
+                    }
+                }
+                if sf.flags.iter().any(|fl| fl == "executable") {
+                    fs::set_permissions(&abs, fs::Permissions::from_mode(0o755))?;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| NebulaError::Download(format!("SFC verify task failed: {e}")))??;
+    }
+
+    // Create symlinks last, so no file of this plan is ever written through one of them
+    if !plan.links.is_empty() {
+        let install_dir_owned = install_dir.to_path_buf();
+        let links = plan.links.clone();
+        tokio::task::spawn_blocking(move || create_depot_links(&install_dir_owned, &links))
+            .await
+            .map_err(|e| NebulaError::Download(format!("symlink creation task failed: {e}")))??;
+    }
+
+    let final_progress = DownloadProgress {
+        phase: DownloadPhase::Completed,
+        bytes_downloaded: downloaded_bytes.load(Ordering::Relaxed),
+        bytes_to_download: total_bytes_to_download,
+        bytes_reused: plan.bytes_reused,
+        chunks_completed: completed_chunks.load(Ordering::Relaxed),
+        chunks_total: total_chunks,
+        files_total: plan.files.len(),
+        active_concurrency: active_concurrency.load(Ordering::Relaxed),
+    };
+    Ok(final_progress)
+}
+
+pub(super) async fn plan_delta_async<F: Future<Output = ()> + Unpin>(
+    install_dir: &Path,
+    depots: Vec<(String, DepotManifestEnvelope)>,
+    cancel: &mut F,
+) -> Result<DeltaPlan, NebulaError> {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let flag_clone = cancel_flag.clone();
+    let dir_owned = install_dir.to_path_buf();
+    let mut handle = tokio::task::spawn_blocking(move || {
+        plan_delta_cancellable(&dir_owned, &depots, &flag_clone)
+    });
+
+    tokio::select! {
+        biased;
+        _ = cancel => {
+            cancel_flag.store(true, Ordering::Relaxed);
+            let _ = handle.await;
+            Err(NebulaError::Cancelled)
+        }
+        res = &mut handle => {
+            res.map_err(|e| NebulaError::Download(format!("delta planning task failed: {e}")))?
+        }
+    }
+}
+
+fn create_depot_links(install_dir: &Path, links: &[PlannedLink]) -> Result<(), NebulaError> {
+    fs::create_dir_all(install_dir)?;
+    let canon_root = fs::canonicalize(install_dir)?;
+    for link in links {
+        let canon_parent = prepare_contained_parent(&canon_root, install_dir, &link.rel_path)?;
+        validate_relative_symlink_target(&canon_root, &canon_parent, &link.target)?;
+        let dest = install_dir.join(&link.rel_path);
+        match fs::symlink_metadata(&dest) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if fs::read_link(&dest)? == Path::new(&link.target) {
+                    continue;
+                }
+                fs::remove_file(&dest)?;
+            }
+            Ok(meta) if meta.is_dir() => {
+                return Err(NebulaError::Download(format!(
+                    "cannot create symlink {}: a directory exists at that path",
+                    link.rel_path.display()
+                )));
+            }
+            Ok(_) => fs::remove_file(&dest)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(NebulaError::Io(e)),
+        }
+        std::os::unix::fs::symlink(&link.target, &dest)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::downloader::test_support::{make_chunk, run_offline_plan, unique_test_dir};
+    use crate::manifest::{DepotBody, DepotItem};
+
+    #[test]
+    fn test_plan_delta_cancellable_stops_when_flag_set() {
+        let raw = b"cancel-me";
+        let (chunk, _) = make_chunk(raw);
+        let dir = unique_test_dir("plan_cancel");
+        let depot = DepotManifestEnvelope {
+            version: 2,
+            depot: DepotBody {
+                items: vec![DepotItem::DepotFile {
+                    path: "a.bin".into(),
+                    chunks: vec![chunk],
+                    flags: vec![],
+                    md5: Some(md5_hex(raw)),
+                    sha256: None,
+                    sfc_ref: None,
+                }],
+            },
+        };
+        let flag = std::sync::atomic::AtomicBool::new(true);
+        let err = plan_delta_cancellable(&dir, &[("100".into(), depot)], &flag).unwrap_err();
+        assert!(matches!(err, NebulaError::Cancelled));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_gen2_depot_links_are_created_and_tracked() {
+        let dir = unique_test_dir("depot_links");
+        let plan = run_offline_plan(
+            &dir,
+            serde_json::json!({"version": 2, "depot": {"items": [
+                {"type": "DepotFile", "path": "lib/libfoo.so.1", "chunks": []},
+                {"type": "DepotLink", "path": "lib/libfoo.so", "target": "libfoo.so.1"},
+                {"type": "DepotLink", "path": "bin/libfoo.so", "target": "../lib/libfoo.so.1"}
+            ]}}),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            fs::read_link(dir.join("lib/libfoo.so")).unwrap(),
+            PathBuf::from("libfoo.so.1")
+        );
+        assert_eq!(
+            fs::read_link(dir.join("bin/libfoo.so")).unwrap(),
+            PathBuf::from("../lib/libfoo.so.1")
+        );
+        assert!(plan
+            .tracked_relative_paths
+            .contains(&"lib/libfoo.so".to_string()));
+        assert!(plan
+            .tracked_relative_paths
+            .contains(&"bin/libfoo.so".to_string()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_gen2_depot_link_escaping_install_dir_is_rejected() {
+        let root = unique_test_dir("depot_link_escape");
+        let dir = root.join("game");
+        fs::create_dir_all(&dir).unwrap();
+        let res = run_offline_plan(
+            &dir,
+            serde_json::json!({"version": 2, "depot": {"items": [
+                {"type": "DepotLink", "path": "data/up", "target": "../../.."}
+            ]}}),
+        )
+        .await;
+        assert!(
+            matches!(res, Err(NebulaError::Protocol(_))),
+            "escaping DepotLink must be rejected, got {res:?}"
+        );
+        assert!(fs::symlink_metadata(dir.join("data/up")).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+}

@@ -528,9 +528,13 @@ mod tests {
             openid: Some(false),
         }
         .encode_to_vec();
-        write_frame(&mut stream, &req_header(1, 3, 10, auth_req.len()), &auth_req)
-            .await
-            .unwrap();
+        write_frame(
+            &mut stream,
+            &req_header(1, 3, 10, auth_req.len()),
+            &auth_req,
+        )
+        .await
+        .unwrap();
         let resp = read_frame(&mut stream).await.unwrap().unwrap();
         assert_eq!(
             resp.header.code,
@@ -545,14 +549,9 @@ mod tests {
         let mut expired = sample_tokens();
         expired.expires_at = current_unix_secs().saturating_sub(10);
         let auth_client = AuthClient::with_base_urls(mock_base.clone(), mock_base).unwrap();
-        let server = CommServer::bind(
-            "127.0.0.1:0".parse().unwrap(),
-            auth_client,
-            expired,
-            None,
-        )
-        .await
-        .unwrap();
+        let server = CommServer::bind("127.0.0.1:0".parse().unwrap(), auth_client, expired, None)
+            .await
+            .unwrap();
         let addr = server.local_addr();
         let (tx, rx) = oneshot::channel::<()>();
         let handle = tokio::spawn(async move {
@@ -564,9 +563,13 @@ mod tests {
         });
 
         let mut stream = TcpStream::connect(addr).await.unwrap();
-        write_frame(&mut stream, &req_header(1, 3, 11, auth_req.len()), &auth_req)
-            .await
-            .unwrap();
+        write_frame(
+            &mut stream,
+            &req_header(1, 3, 11, auth_req.len()),
+            &auth_req,
+        )
+        .await
+        .unwrap();
         let resp = read_frame(&mut stream).await.unwrap().unwrap();
         assert_eq!(
             resp.header.code,
@@ -634,14 +637,11 @@ mod tests {
         stream.write_all(&raw[3..]).await.unwrap();
         stream.flush().await.unwrap();
 
-        let resp = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            read_frame(&mut stream),
-        )
-        .await
-        .expect("timed out waiting for response")
-        .unwrap()
-        .expect("connection closed unexpectedly due to frame desync");
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(2), read_frame(&mut stream))
+            .await
+            .expect("timed out waiting for response")
+            .unwrap()
+            .expect("connection closed unexpectedly due to frame desync");
         assert_eq!(resp.header.sort, 1);
         assert_eq!(resp.header.r#type, 50);
         assert_eq!(resp.header.rseq, Some(77));

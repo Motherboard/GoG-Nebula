@@ -80,7 +80,9 @@ async fn handle_comm_service(
                     let game_pid = req.game_pid.unwrap_or(0);
                     conn.game_pid = req.game_pid;
                     info!(game_pid, "established game session");
-                    let _ = state.events.send(CommEvent::GameSessionStarted { game_pid });
+                    let _ = state
+                        .events
+                        .send(CommEvent::GameSessionStarted { game_pid });
                     let header = response_header(
                         req_hdr,
                         comm_service::MessageType::StartGameSessionResponse as u32,
@@ -138,7 +140,9 @@ async fn handle_auth_info_request(
         }
     };
 
-    let (Some(client_id), Some(client_secret)) = (req.client_id.as_deref(), req.client_secret.as_deref()) else {
+    let (Some(client_id), Some(client_secret)) =
+        (req.client_id.as_deref(), req.client_secret.as_deref())
+    else {
         return error_frame(
             req_hdr,
             pb::ResponseStatus::BadRequest,
@@ -217,9 +221,7 @@ async fn handle_auth_info_request(
             });
             let body = comm_service::AuthInfoResponse {
                 refresh_token: Some(game_tok.refresh_token),
-                environment_type: Some(
-                    comm_service::EnvironmentType::EnvironmentProduction as i32,
-                ),
+                environment_type: Some(comm_service::EnvironmentType::EnvironmentProduction as i32),
                 user_id: Some(encode_galaxy_user_id(numeric_uid)),
                 user_name: Some(snapshot.username),
                 region: Some(comm_service::Region::WorldWide as i32),
@@ -268,8 +270,8 @@ fn handle_webbroker(frame: Frame, state: &HandlerState, conn: &mut ConnectionSta
                     let _ = state.events.send(CommEvent::TopicSubscribed {
                         topic: topic.clone(),
                     });
-                    let body = webbroker::SubscribeTopicResponse { topic: Some(topic) }
-                        .encode_to_vec();
+                    let body =
+                        webbroker::SubscribeTopicResponse { topic: Some(topic) }.encode_to_vec();
                     let header = response_header(
                         req_hdr,
                         webbroker::MessageType::SubscribeTopicResponse as u32,

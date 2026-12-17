@@ -403,8 +403,7 @@ impl LibraryClient {
                 "{}/account/getFilteredProducts?mediaType=1&page={page}",
                 self.embed_base_url
             );
-            let page_data: FilteredProductsPage =
-                self.get_json_bearer(&url, access_token).await?;
+            let page_data: FilteredProductsPage = self.get_json_bearer(&url, access_token).await?;
             for p in page_data.products {
                 games.push(OwnedGame {
                     id: p.id,
@@ -468,7 +467,10 @@ impl LibraryClient {
             .find(|b| b.branch.is_none() && b.generation == 2)
     }
 
-    pub async fn fetch_build_manifest(&self, build_link: &str) -> Result<BuildManifest, NebulaError> {
+    pub async fn fetch_build_manifest(
+        &self,
+        build_link: &str,
+    ) -> Result<BuildManifest, NebulaError> {
         let bytes = self.get_bytes(build_link).await?;
         decompress_zlib_json(&bytes)
     }
@@ -487,12 +489,12 @@ impl LibraryClient {
         product_id: &str,
         access_token: &str,
     ) -> Result<ProductDownloads, NebulaError> {
-        let url = format!("{}/products/{product_id}?expand=downloads", self.api_base_url);
+        let url = format!(
+            "{}/products/{product_id}?expand=downloads",
+            self.api_base_url
+        );
         let resp: ProductExpandedResponse = self.get_json_bearer(&url, access_token).await?;
-        let installers = resp
-            .downloads
-            .map(|d| d.installers)
-            .unwrap_or_default();
+        let installers = resp.downloads.map(|d| d.installers).unwrap_or_default();
 
         // GOG returns `dlcs` as either `[]` or `{"products": [{"id": 123, ...}]}`
         let mut dlc_ids = Vec::new();
@@ -543,10 +545,7 @@ impl LibraryClient {
         access_token: Option<&str>,
     ) -> Result<UpdateCheckStatus, NebulaError> {
         let gog_id = game.gog_id.as_deref().ok_or_else(|| {
-            NebulaError::Config(format!(
-                "game `{}` has no `gog_id` configured",
-                game.name
-            ))
+            NebulaError::Config(format!("game `{}` has no `gog_id` configured", game.name))
         })?;
         let local_info = match game.resolve_install_dir() {
             Some(dir) => read_local_build_info(&dir, gog_id)?,
@@ -767,8 +766,16 @@ mod tests {
         let owned = r#"{"owned": [1456460669, 1157299235, 1207658924]}"#;
 
         let (base, captured) = spawn_mock_router(vec![
-            ("/account/getFilteredProducts?mediaType=1&page=1".into(), 200, page1.into()),
-            ("/account/getFilteredProducts?mediaType=1&page=2".into(), 200, page2.into()),
+            (
+                "/account/getFilteredProducts?mediaType=1&page=1".into(),
+                200,
+                page1.into(),
+            ),
+            (
+                "/account/getFilteredProducts?mediaType=1&page=2".into(),
+                200,
+                page2.into(),
+            ),
             ("/user/data/games".into(), 200, owned.into()),
         ])
         .await;
@@ -780,7 +787,10 @@ mod tests {
 
         // Verify Bearer header was sent
         let reqs = captured.lock().unwrap().clone();
-        assert!(reqs.iter().all(|r| r.contains("authorization: Bearer SECRET_BEARER") || r.contains("Authorization: Bearer SECRET_BEARER")));
+        assert!(reqs
+            .iter()
+            .all(|r| r.contains("authorization: Bearer SECRET_BEARER")
+                || r.contains("Authorization: Bearer SECRET_BEARER")));
 
         let dir = unique_test_dir("cache");
         let cache_path = dir.join("library_cache.json");
@@ -788,8 +798,14 @@ mod tests {
         let reloaded = load_library_cache(&cache_path).unwrap().unwrap();
         assert_eq!(reloaded.games.len(), 2);
         assert_eq!(reloaded.search("baldur").len(), 1);
-        assert_eq!(reloaded.resolve_game("1456460669").unwrap().slug, "baldurs_gate_3");
-        assert_eq!(reloaded.resolve_game("hollow_knight").unwrap().id, 1207658924);
+        assert_eq!(
+            reloaded.resolve_game("1456460669").unwrap().slug,
+            "baldurs_gate_3"
+        );
+        assert_eq!(
+            reloaded.resolve_game("hollow_knight").unwrap().id,
+            1207658924
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -929,13 +945,10 @@ mod tests {
         .await;
         let _ = captured;
 
-        let client = LibraryClient::with_base_urls(
-            base_url.clone(),
-            base_url.clone(),
-            base_url.clone(),
-        )
-        .unwrap()
-        .with_api_base_url(base_url);
+        let client =
+            LibraryClient::with_base_urls(base_url.clone(), base_url.clone(), base_url.clone())
+                .unwrap()
+                .with_api_base_url(base_url);
 
         let dl = client
             .fetch_product_downloads("1207666373", "tok-lin")

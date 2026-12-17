@@ -114,7 +114,9 @@ pub fn extract_auth_code(input: &str) -> Result<String, NebulaError> {
     } else if trimmed.contains('?') || trimmed.contains('/') {
         let normalized = trimmed.trim_start_matches('/');
         if normalized.starts_with('?') {
-            Some(format!("https://embed.gog.com/on_login_success{normalized}"))
+            Some(format!(
+                "https://embed.gog.com/on_login_success{normalized}"
+            ))
         } else {
             Some(format!("https://{normalized}"))
         }
@@ -131,7 +133,9 @@ pub fn extract_auth_code(input: &str) -> Result<String, NebulaError> {
             .map(|(_, v)| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .ok_or_else(|| {
-                NebulaError::InvalidAuthCode("redirect URL does not contain a `code` parameter".into())
+                NebulaError::InvalidAuthCode(
+                    "redirect URL does not contain a `code` parameter".into(),
+                )
             })?;
         return Ok(code);
     }
@@ -245,9 +249,7 @@ impl AuthClient {
         let user_id = payload
             .user_id
             .ok_or_else(|| NebulaError::Auth("GOG token response missing user_id".into()))?;
-        let username = self
-            .fetch_username(&user_id, &payload.access_token)
-            .await?;
+        let username = self.fetch_username(&user_id, &payload.access_token).await?;
         let expires_at = current_unix_secs().saturating_add(payload.expires_in);
 
         Ok(AuthTokens {
@@ -397,9 +399,7 @@ mod tests {
         }
     }
 
-    async fn spawn_mock_http(
-        responses: Vec<(u16, String)>,
-    ) -> (String, Arc<Mutex<Vec<String>>>) {
+    async fn spawn_mock_http(responses: Vec<(u16, String)>) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let recorded = Arc::new(Mutex::new(Vec::new()));
@@ -442,7 +442,9 @@ mod tests {
             Err(NebulaError::InvalidAuthCode(_))
         ));
         assert!(matches!(
-            extract_auth_code("https://embed.gog.com/on_login_success?origin=client&error=cancelled"),
+            extract_auth_code(
+                "https://embed.gog.com/on_login_success?origin=client&error=cancelled"
+            ),
             Err(NebulaError::InvalidAuthCode(_))
         ));
     }

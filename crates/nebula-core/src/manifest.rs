@@ -209,7 +209,11 @@ pub struct ParsedGameInfo {
 pub fn read_gameinfo(install_dir: &Path) -> Option<ParsedGameInfo> {
     let raw = std::fs::read_to_string(install_dir.join("gameinfo")).ok()?;
     let lines: Vec<&str> = raw.lines().map(str::trim).collect();
-    let title = lines.first().copied().filter(|s| !s.is_empty())?.to_string();
+    let title = lines
+        .first()
+        .copied()
+        .filter(|s| !s.is_empty())?
+        .to_string();
     let version = lines
         .get(1)
         .copied()
@@ -273,7 +277,9 @@ pub fn decompress_zlib_json<T: DeserializeOwned>(compressed: &[u8]) -> Result<T,
 
 pub fn sanitize_depot_path(raw: &str) -> Result<PathBuf, NebulaError> {
     if raw.contains('\0') {
-        return Err(NebulaError::Protocol("depot path contains null byte".into()));
+        return Err(NebulaError::Protocol(
+            "depot path contains null byte".into(),
+        ));
     }
     let normalized = raw.replace('\\', "/");
     if normalized.starts_with('/') {
@@ -488,7 +494,11 @@ pub fn select_depots<'a>(
             if !product_allowed(&depot.product_id) || !lang_matches(depot) {
                 return false;
             }
-            if has_64bit.get(depot.product_id.as_str()).copied().unwrap_or(false) {
+            if has_64bit
+                .get(depot.product_id.as_str())
+                .copied()
+                .unwrap_or(false)
+            {
                 depot.os_bitness.is_empty() || depot.os_bitness.iter().any(|b| b == "64")
             } else {
                 true
@@ -638,10 +648,7 @@ fn detect_existing_primary_exe(
         None => detect_primary_executable(install_dir, gog_id, &[]),
     };
     match found {
-        Some((exe, wd)) => (
-            exe.is_file().then_some(exe),
-            wd.filter(|p| p.is_dir()),
-        ),
+        Some((exe, wd)) => (exe.is_file().then_some(exe), wd.filter(|p| p.is_dir())),
         None => (None, None),
     }
 }
@@ -970,7 +977,8 @@ mod tests {
     fn test_detect_gog_install_from_exe_prefers_root_game_over_dlc_and_detects_prefix() {
         let root = unique_test_dir("detect_gog");
         let prefix = root.join("bg3-prefix");
-        let install_dir = prefix.join("drive_c/Program Files (x86)/GOG Galaxy/Games/Baldurs Gate 3");
+        let install_dir =
+            prefix.join("drive_c/Program Files (x86)/GOG Galaxy/Games/Baldurs Gate 3");
         let bin_dir = install_dir.join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let exe = bin_dir.join("bg3_dx11.exe");
@@ -1118,7 +1126,11 @@ mod tests {
     #[test]
     fn test_read_gameinfo_four_line_file_has_product_id_and_no_language() {
         let dir = unique_test_dir("gameinfo4");
-        std::fs::write(dir.join("gameinfo"), "Old Linux Game\n1.2.3\n456\n1207658930\n").unwrap();
+        std::fs::write(
+            dir.join("gameinfo"),
+            "Old Linux Game\n1.2.3\n456\n1207658930\n",
+        )
+        .unwrap();
         let gi = read_gameinfo(&dir).unwrap();
         assert_eq!(gi.product_id.as_deref(), Some("1207658930"));
         assert_eq!(gi.language, None);

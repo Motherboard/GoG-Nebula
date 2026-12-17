@@ -186,16 +186,16 @@ async fn terminate_child_gracefully(child: &mut tokio::process::Child) {
         {
             return;
         }
-        warn!(pid, "child did not exit after SIGTERM; escalating to SIGKILL");
+        warn!(
+            pid,
+            "child did not exit after SIGTERM; escalating to SIGKILL"
+        );
     }
     let _ = child.kill().await;
     let _ = child.wait().await;
 }
 
-async fn stop_comm(
-    tx: Option<oneshot::Sender<()>>,
-    handle: Option<tokio::task::JoinHandle<()>>,
-) {
+async fn stop_comm(tx: Option<oneshot::Sender<()>>, handle: Option<tokio::task::JoinHandle<()>>) {
     if let Some(tx) = tx {
         let _ = tx.send(());
     }
@@ -290,7 +290,10 @@ mod tests {
         };
 
         let env = build_launch_env(&runner, &game);
-        assert_eq!(env.get("WINEPREFIX").map(String::as_str), Some("/games/bg3"));
+        assert_eq!(
+            env.get("WINEPREFIX").map(String::as_str),
+            Some("/games/bg3")
+        );
         assert_eq!(env.get("PROTONPATH").map(String::as_str), Some("GE-Proton"));
         assert_eq!(env.get("STORE").map(String::as_str), Some("gog"));
         assert_eq!(env.get("GAMEID").map(String::as_str), Some("umu-default"));
@@ -331,7 +334,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_launch_game_online_fails_fast_without_spawning_on_missing_auth_or_port_conflict() {
+    async fn test_launch_game_online_fails_fast_without_spawning_on_missing_auth_or_port_conflict()
+    {
         let dir = unique_test_dir("failfast");
         let marker = dir.join("was_spawned");
         let script = dir.join("stub.sh");

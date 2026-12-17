@@ -29,7 +29,11 @@ fn test_cli_games_add_status_and_offline_play() {
         .args(["--config-dir", dir.to_str().unwrap(), "games"])
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("bg3"), "stdout: {stdout}");
     assert!(stdout.contains("Baldur's Gate 3"), "stdout: {stdout}");
@@ -39,7 +43,11 @@ fn test_cli_games_add_status_and_offline_play() {
         .args(["--config-dir", dir.to_str().unwrap(), "status"])
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("Not logged in"), "stdout: {stdout}");
 
@@ -60,7 +68,11 @@ fn test_cli_games_add_status_and_offline_play() {
         ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // 4. `games` lists both bg3 and stub
     let out = cli()
@@ -69,7 +81,10 @@ fn test_cli_games_add_status_and_offline_play() {
         .unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("bg3") && stdout.contains("stub"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("bg3") && stdout.contains("stub"),
+        "stdout: {stdout}"
+    );
 
     // 5. Switch runner.umu_path to /bin/sh and run `play stub --offline`
     let cfg_path = dir.join("config.toml");
@@ -97,11 +112,20 @@ fn test_cli_games_add_status_and_offline_play() {
         ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // 6. `play unknown_slug` fails with error mentioning unknown_slug
     let out = cli()
-        .args(["--config-dir", dir.to_str().unwrap(), "play", "unknown_slug"])
+        .args([
+            "--config-dir",
+            dir.to_str().unwrap(),
+            "play",
+            "unknown_slug",
+        ])
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -159,7 +183,10 @@ fn test_cli_add_rejects_missing_exe_and_prefix_without_mutating_config() {
         .unwrap();
     assert!(!out.status.success(), "expected failure for missing prefix");
     let raw = std::fs::read_to_string(dir.join("config.toml")).unwrap();
-    assert!(!raw.contains("bad_prefix"), "config.toml was mutated: {raw}");
+    assert!(
+        !raw.contains("bad_prefix"),
+        "config.toml was mutated: {raw}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -196,9 +223,16 @@ fn test_cli_library_reads_cache_filters_search_and_installed() {
         .args(["--config-dir", dir.to_str().unwrap(), "library"])
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("Baldur's Gate 3") && stdout.contains("[installed]"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("Baldur's Gate 3") && stdout.contains("[installed]"),
+        "stdout: {stdout}"
+    );
     assert!(stdout.contains("Hollow Knight"), "stdout: {stdout}");
 
     // 2. `library --search hollow` prints only Hollow Knight
@@ -214,16 +248,27 @@ fn test_cli_library_reads_cache_filters_search_and_installed() {
         .unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("Hollow Knight") && !stdout.contains("Baldur's Gate 3"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("Hollow Knight") && !stdout.contains("Baldur's Gate 3"),
+        "stdout: {stdout}"
+    );
 
     // 3. `library --installed` prints only BG3
     let out = cli()
-        .args(["--config-dir", dir.to_str().unwrap(), "library", "--installed"])
+        .args([
+            "--config-dir",
+            dir.to_str().unwrap(),
+            "library",
+            "--installed",
+        ])
         .output()
         .unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("Baldur's Gate 3") && !stdout.contains("Hollow Knight"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("Baldur's Gate 3") && !stdout.contains("Hollow Knight"),
+        "stdout: {stdout}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -256,7 +301,11 @@ fn test_cli_add_preserves_existing_env_and_metadata_on_update() {
         ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // Customize env, os, and install_dir directly in config.toml
     let cfg_path = dir.join("config.toml");
@@ -284,7 +333,11 @@ fn test_cli_add_preserves_existing_env_and_metadata_on_update() {
         ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     let reloaded = nebula_core::config::AppConfig::load_or_init(&cfg_path).unwrap();
     let updated = reloaded.get_game("stub").unwrap();
@@ -328,7 +381,10 @@ fn test_cli_updates_returns_nonzero_when_update_check_fails() {
         .args(["--config-dir", dir.to_str().unwrap(), "updates", "nogog"])
         .output()
         .unwrap();
-    assert!(!out.status.success(), "expected non-zero exit when update check fails");
+    assert!(
+        !out.status.success(),
+        "expected non-zero exit when update check fails"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -371,7 +427,9 @@ fn test_cli_add_autodetects_from_exe_and_from_dir() {
         String::from_utf8_lossy(&out.stderr)
     );
     let cfg = nebula_core::config::AppConfig::load_or_init(&dir.join("config.toml")).unwrap();
-    let game = cfg.get_game("baldurs-gate-3").expect("auto-derived slug missing");
+    let game = cfg
+        .get_game("baldurs-gate-3")
+        .expect("auto-derived slug missing");
     assert_eq!(game.name, "Baldur's Gate 3");
     assert_eq!(game.gog_id.as_deref(), Some("1456460669"));
     assert_eq!(game.os, nebula_core::config::GameOs::Windows);
@@ -437,7 +495,11 @@ fn test_cli_add_stores_relative_paths_as_absolute() {
         ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     let cfg = nebula_core::config::AppConfig::load_or_init(&dir.join("config.toml")).unwrap();
     let g = cfg.get_game("rel").unwrap();
@@ -472,11 +534,19 @@ fn test_cli_add_keeps_existing_args_when_no_arg_flag_is_given() {
         .args(["--arg=--skip-launcher", "--arg=-dx11"])
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // Re-run `add` for the same slug without --arg
     let out = cli().args(base_args).output().unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     let cfg = nebula_core::config::AppConfig::load_or_init(&dir.join("config.toml")).unwrap();
     assert_eq!(

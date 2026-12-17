@@ -1,0 +1,420 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::future::Future;
+use std::io::{Seek, SeekFrom, Write};
+use std::path::Path;
+use std::time::Duration;
+
+use tokio::sync::watch;
+use tracing::{debug, warn};
+
+use crate::auth::{save_tokens_atomic, AuthClient, AuthTokens};
+use crate::error::NebulaError;
+use crate::library::{installer_version_key, LibraryClient, ProductInstaller};
+
+use super::extract::extract_mojosetup_archive_async;
+use super::{verify_file_md5_async, MojoSetupExtractResult};
+use crate::downloader::fs_safety::check_available_space;
+use crate::downloader::{emit_phase, DownloadPhase, DownloadProgress};
+
+fn sanitize_part_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "installer".to_string()
+    } else {
+        cleaned
+    }
+}
+
+const MAX_INSTALLER_TRANSIENT_RETRIES: usize = 3;
+
+/// File name of the resumable partial download for one installer file of one version.
+pub(in crate::downloader) fn installer_part_name(file_id: &str, version: &str) -> String {
+    format!(
+        ".installer-{}.v{}.sh.part",
+        sanitize_part_id(file_id),
+        sanitize_part_id(version)
+    )
+}
+
+/// Remove leftover partial downloads of the same installer file from other versions (or from
+/// the older, version-less naming scheme) so they are never resumed or left behind.
+fn remove_stale_installer_parts(install_dir: &Path, file_tag: &str, keep_name: &str) {
+    let legacy = format!(".installer-{file_tag}.sh.part");
+    let versioned_prefix = format!(".installer-{file_tag}.v");
+    let Ok(entries) = fs::read_dir(install_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let is_same_file =
+            name == legacy || (name.starts_with(&versioned_prefix) && name.ends_with(".sh.part"));
+        if is_same_file && name != keep_name {
+            debug!(
+                stale = name,
+                "removing partial installer download of another version"
+            );
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+async fn installer_retry_backoff<F: Future<Output = ()> + Unpin>(
+    retry: usize,
+    cancel: &mut F,
+) -> Result<(), NebulaError> {
+    tokio::select! {
+        biased;
+        _ = &mut *cancel => Err(NebulaError::Cancelled),
+        _ = tokio::time::sleep(Duration::from_millis(250 * retry as u64)) => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::downloader) async fn download_and_extract_mojosetup_installer<
+    F: Future<Output = ()> + Unpin,
+>(
+    library_client: &LibraryClient,
+    installer: &ProductInstaller,
+    install_dir: &Path,
+    tokens: &mut AuthTokens,
+    auth_refresher: Option<(&AuthClient, Option<&Path>)>,
+    progress_tx: &Option<watch::Sender<DownloadProgress>>,
+    cancel: &mut F,
+) -> Result<(u64, u64, MojoSetupExtractResult), NebulaError> {
+    let mut total_downloaded = 0u64;
+    let mut total_reused = 0u64;
+    let mut merged_files = Vec::new();
+    let mut merged_md5s = BTreeMap::new();
+
+    for file_item in &installer.files {
+        let resolved = match library_client
+            .resolve_downlink(&file_item.downlink, &tokens.access_token)
+            .await
+        {
+            Ok(r) => r,
+            Err(NebulaError::AuthHttp { status: 401, .. }) => {
+                if let Some((auth_client, auth_path)) = auth_refresher {
+                    let refreshed = auth_client.refresh_galaxy_token(tokens).await?;
+                    if let Some(path) = auth_path {
+                        let _ = save_tokens_atomic(path, &refreshed);
+                    }
+                    *tokens = refreshed;
+                    library_client
+                        .resolve_downlink(&file_item.downlink, &tokens.access_token)
+                        .await?
+                } else {
+                    return Err(NebulaError::AuthHttp {
+                        status: 401,
+                        message: "Unauthorized".into(),
+                    });
+                }
+            }
+            Err(e) => return Err(e),
+        };
+
+        let checksum_info = match resolved.checksum.as_deref() {
+            Some(url) if !url.is_empty() => {
+                library_client.fetch_checksum_xml(url).await.ok().flatten()
+            }
+            _ => None,
+        };
+        let expected_size = checksum_info
+            .as_ref()
+            .and_then(|c| c.total_size)
+            .unwrap_or(file_item.size);
+        let expected_md5 = checksum_info.as_ref().map(|c| c.md5.as_str());
+
+        // Key the partial download on installer file id *and* version: GOG reuses file ids
+        // (e.g. `en3installer0`) across versions, so a leftover from an older version must
+        // never be resumed with the new version's bytes.
+        let file_tag = sanitize_part_id(&file_item.id);
+        let part_name = installer_part_name(&file_item.id, &installer_version_key(installer).0);
+        let part_path = install_dir.join(&part_name);
+        remove_stale_installer_parts(install_dir, &file_tag, &part_name);
+
+        let mut existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        if expected_size > 0 && existing_len > expected_size {
+            warn!(
+                existing_len,
+                expected_size,
+                "partial installer download is larger than the installer; discarding it"
+            );
+            let _ = fs::remove_file(&part_path);
+            existing_len = 0;
+        }
+        // Reserve ~2x installer size (remaining installer bytes + extracted payload headroom)
+        let remaining_installer = expected_size.saturating_sub(existing_len);
+        check_available_space(
+            install_dir,
+            remaining_installer.saturating_add(expected_size),
+        )?;
+        fs::create_dir_all(install_dir)?;
+
+        let mut transient_retries = 0usize;
+        // One restart from scratch is allowed when a resumed file turns out to be unusable
+        let mut clean_restart_used = false;
+        // Bytes of this file that were already on disk; counted only once the file is accepted
+        let mut file_reused = 0u64;
+        loop {
+            let current_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+            let mut resumed = false;
+
+            if expected_size == 0 || current_len < expected_size {
+                let mut req = library_client.http_client().get(&resolved.downlink);
+                if current_len > 0 {
+                    req = req.header("Range", format!("bytes={current_len}-"));
+                }
+                let send_res = tokio::select! {
+                    biased;
+                    _ = &mut *cancel => return Err(NebulaError::Cancelled),
+                    r = req.send() => r,
+                };
+                let mut resp = match send_res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if transient_retries < MAX_INSTALLER_TRANSIENT_RETRIES {
+                            transient_retries += 1;
+                            warn!(
+                                transient_retries,
+                                "MojoSetup installer request failed; retrying: {}",
+                                e.without_url()
+                            );
+                            installer_retry_backoff(transient_retries, cancel).await?;
+                            continue;
+                        }
+                        return Err(NebulaError::Http(e.without_url()));
+                    }
+                };
+                let status = resp.status();
+
+                if status.as_u16() == 416 && expected_size > 0 && current_len == expected_size {
+                    resumed = true;
+                    file_reused = current_len;
+                } else if status.as_u16() == 416 && current_len > 0 && !clean_restart_used {
+                    // Leftover cannot be resumed (e.g. installer size unknown): start over
+                    warn!(
+                        current_len,
+                        "installer Range request not satisfiable; restarting download"
+                    );
+                    let _ = fs::remove_file(&part_path);
+                    clean_restart_used = true;
+                    file_reused = 0;
+                    continue;
+                } else if status.is_server_error() || status.as_u16() == 429 {
+                    if transient_retries < MAX_INSTALLER_TRANSIENT_RETRIES {
+                        transient_retries += 1;
+                        warn!(
+                            transient_retries,
+                            status = status.as_u16(),
+                            "MojoSetup installer download got a transient HTTP status; retrying"
+                        );
+                        installer_retry_backoff(transient_retries, cancel).await?;
+                        continue;
+                    }
+                    return Err(NebulaError::Download(format!(
+                        "MojoSetup installer download returned HTTP {}",
+                        status.as_u16()
+                    )));
+                } else if status.is_success() {
+                    let (mut out, mut offset) = if status.as_u16() == 206 && current_len > 0 {
+                        resumed = true;
+                        // A transient-retry resume keeps the bytes counted on the first attempt
+                        if transient_retries == 0 {
+                            file_reused = current_len;
+                        }
+                        let mut f = OpenOptions::new().write(true).open(&part_path)?;
+                        f.seek(SeekFrom::End(0))?;
+                        (f, current_len)
+                    } else {
+                        file_reused = 0;
+                        let f = File::create(&part_path)?;
+                        (f, 0u64)
+                    };
+
+                    let total_expected = resp
+                        .content_length()
+                        .map(|cl| offset.saturating_add(cl))
+                        .unwrap_or(expected_size);
+
+                    let mut stream_err = None;
+                    loop {
+                        let next_chunk = tokio::select! {
+                            biased;
+                            _ = &mut *cancel => return Err(NebulaError::Cancelled),
+                            c = resp.chunk() => c,
+                        };
+                        let bytes = match next_chunk {
+                            Ok(Some(bytes)) => bytes,
+                            Ok(None) => break,
+                            Err(e) => {
+                                stream_err = Some(e);
+                                break;
+                            }
+                        };
+                        out.write_all(&bytes)?;
+                        let len = bytes.len() as u64;
+                        offset = offset.saturating_add(len);
+                        total_downloaded = total_downloaded.saturating_add(len);
+
+                        if let Some(tx) = progress_tx {
+                            let _ = tx.send(DownloadProgress {
+                                phase: DownloadPhase::Downloading,
+                                bytes_downloaded: offset,
+                                bytes_to_download: total_expected,
+                                bytes_reused: total_reused.saturating_add(file_reused),
+                                chunks_completed: 0,
+                                chunks_total: 1,
+                                files_total: installer.files.len(),
+                                active_concurrency: 1,
+                            });
+                        }
+                    }
+                    out.flush()?;
+                    drop(out);
+                    if let Some(e) = stream_err {
+                        // Keep what we have on disk and resume it with a Range request
+                        if transient_retries < MAX_INSTALLER_TRANSIENT_RETRIES {
+                            transient_retries += 1;
+                            warn!(
+                                transient_retries,
+                                "MojoSetup installer stream interrupted; resuming: {}",
+                                e.without_url()
+                            );
+                            installer_retry_backoff(transient_retries, cancel).await?;
+                            continue;
+                        }
+                        return Err(NebulaError::Http(e.without_url()));
+                    }
+                } else {
+                    return Err(NebulaError::Download(format!(
+                        "MojoSetup installer download returned HTTP {}",
+                        status.as_u16()
+                    )));
+                }
+            } else {
+                resumed = true;
+                file_reused = current_len;
+            }
+
+            if let Some(exp_md5) = expected_md5 {
+                let actual_md5 = verify_file_md5_async(&part_path, cancel).await?;
+                if !actual_md5.eq_ignore_ascii_case(exp_md5) {
+                    let _ = fs::remove_file(&part_path);
+                    if resumed && !clean_restart_used {
+                        warn!("resumed MojoSetup installer MD5 mismatch; retrying clean download");
+                        clean_restart_used = true;
+                        file_reused = 0;
+                        continue;
+                    }
+                    return Err(NebulaError::ChecksumMismatch {
+                        path: part_path.clone(),
+                        expected: exp_md5.to_string(),
+                        actual: actual_md5,
+                    });
+                }
+            }
+            break;
+        }
+        total_reused = total_reused.saturating_add(file_reused);
+
+        emit_phase(progress_tx, DownloadPhase::ExtractingSmallFiles);
+        let extracted = extract_mojosetup_archive_async(&part_path, install_dir, cancel).await?;
+        let _ = fs::remove_file(&part_path);
+
+        merged_files.extend(extracted.tracked_files);
+        merged_md5s.extend(extracted.file_md5s);
+    }
+
+    let unique_files: Vec<String> = merged_files
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    Ok((
+        total_downloaded,
+        total_reused,
+        MojoSetupExtractResult {
+            tracked_files: unique_files,
+            file_md5s: merged_md5s,
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::downloader::test_support::{mock_tokens, unique_test_dir, write_http};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn test_mojosetup_insufficient_space_does_not_create_empty_install_dir() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let base_clone = base_url.clone();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let body = format!(r#"{{"downlink":"{base_clone}/cdn/huge.sh"}}"#);
+                write_http(&mut stream, "200 OK", body.as_bytes()).await;
+            }
+        });
+
+        let root = unique_test_dir("mojo_nospace");
+        let install_dir = root.join("never_created");
+        let lib_client =
+            LibraryClient::with_base_urls(base_url.clone(), base_url.clone(), base_url.clone())
+                .unwrap()
+                .with_api_base_url(base_url.clone());
+        let installer = ProductInstaller {
+            id: "inst_huge".into(),
+            name: "Huge".into(),
+            os: "linux".into(),
+            language: "en".into(),
+            version: Some("1.0.0".into()),
+            total_size: u64::MAX / 2,
+            files: vec![crate::library::ProductInstallerFile {
+                id: "en3installer0".into(),
+                size: u64::MAX / 2,
+                downlink: format!("{base_url}/downlink/huge"),
+            }],
+        };
+
+        let mut tokens = mock_tokens();
+        let mut cancel = Box::pin(std::future::pending::<()>());
+        let err = download_and_extract_mojosetup_installer(
+            &lib_client,
+            &installer,
+            &install_dir,
+            &mut tokens,
+            None,
+            &None,
+            &mut cancel,
+        )
+        .await
+        .err()
+        .expect("expected InsufficientSpace error");
+        assert!(
+            matches!(err, NebulaError::InsufficientSpace { .. }),
+            "expected InsufficientSpace, got {err:?}"
+        );
+        assert!(
+            !install_dir.exists(),
+            "install_dir must not be created when preflight space check fails"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+}
