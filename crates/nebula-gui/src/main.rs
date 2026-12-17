@@ -1,3 +1,4 @@
+mod covers;
 mod state;
 
 slint::include_modules!();

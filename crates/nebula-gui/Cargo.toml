@@ -21,3 +21,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [build-dependencies]
 slint-build = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["net", "io-util"] }
