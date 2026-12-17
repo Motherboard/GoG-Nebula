@@ -479,7 +479,9 @@ pub fn project_rows(
                     "Update check failed".to_string()
                 } else if matches!(
                     updates.get(slug),
-                    Some(UpdateCheckRecord::Checked(UpdateCheckStatus::UpToDate { .. }))
+                    Some(UpdateCheckRecord::Checked(
+                        UpdateCheckStatus::UpToDate { .. }
+                    ))
                 ) {
                     "Up to date".to_string()
                 } else {
@@ -522,8 +524,9 @@ pub fn project_rows(
                             ))
                         )
                     });
-                    let update_failed = cfg_slug
-                        .is_some_and(|s| matches!(updates.get(s), Some(UpdateCheckRecord::Failed(_))));
+                    let update_failed = cfg_slug.is_some_and(|s| {
+                        matches!(updates.get(s), Some(UpdateCheckRecord::Failed(_)))
+                    });
                     let job_status = active_job.and_then(|j| {
                         job_ref
                             .as_ref()
@@ -648,7 +651,11 @@ pub fn project_detail(
                 Some(UpdateCheckRecord::Checked(UpdateCheckStatus::UnknownLocalBuild {
                     latest_version_name,
                     ..
-                })) => (format!("Latest on GOG: {latest_version_name}"), false, false),
+                })) => (
+                    format!("Latest on GOG: {latest_version_name}"),
+                    false,
+                    false,
+                ),
                 Some(UpdateCheckRecord::Failed(err)) => {
                     (format!("Update check failed: {err}"), false, true)
                 }
@@ -1229,7 +1236,8 @@ mod tests {
         let mut running: HashMap<String, bool> = HashMap::new();
         running.insert("bg3".into(), true);
 
-        let g_running = compute_action_guards(Some("bg3"), Some("1456460669"), true, &running, None);
+        let g_running =
+            compute_action_guards(Some("bg3"), Some("1456460669"), true, &running, None);
         assert!(!g_running.can_play_online);
         assert!(!g_running.can_play_offline);
         assert!(g_running.can_stop);
@@ -1251,7 +1259,13 @@ mod tests {
             kind: JobKind::Update,
         };
         let empty_running = HashMap::new();
-        let g_busy = compute_action_guards(Some("bg3"), Some("1456460669"), true, &empty_running, Some(&job));
+        let g_busy = compute_action_guards(
+            Some("bg3"),
+            Some("1456460669"),
+            true,
+            &empty_running,
+            Some(&job),
+        );
         assert!(!g_busy.can_play_online);
         assert!(!g_busy.can_play_offline);
         assert!(!g_busy.can_update);
@@ -1259,7 +1273,8 @@ mod tests {
         assert!(!g_busy.can_edit_launch_options);
         assert!(!g_busy.can_remove);
 
-        let g_other_busy = compute_action_guards(Some("bg2"), None, true, &empty_running, Some(&job));
+        let g_other_busy =
+            compute_action_guards(Some("bg2"), None, true, &empty_running, Some(&job));
         assert!(g_other_busy.can_play_online);
         assert!(g_other_busy.can_play_offline);
         assert!(!g_other_busy.can_update);

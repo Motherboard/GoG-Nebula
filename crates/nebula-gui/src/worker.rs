@@ -225,7 +225,10 @@ impl UpdateScheduler {
         }
     }
 
-    fn pop_next_runnable(&mut self, max_parallel: usize) -> Option<(QueuedUpdateCheck, UpdatePriority)> {
+    fn pop_next_runnable(
+        &mut self,
+        max_parallel: usize,
+    ) -> Option<(QueuedUpdateCheck, UpdatePriority)> {
         let limit = max_parallel.max(1);
         let active = self.in_flight.len();
         // High-priority manual requests go first and receive 1 express slot if all regular
@@ -479,7 +482,11 @@ impl WorkerState {
                 GameKey::Library(id) => self
                     .library_cache
                     .as_ref()
-                    .and_then(|c| id.parse::<u64>().ok().map(|n| c.games.iter().any(|g| g.id == n)))
+                    .and_then(|c| {
+                        id.parse::<u64>()
+                            .ok()
+                            .map(|n| c.games.iter().any(|g| g.id == n))
+                    })
                     .unwrap_or(false),
             };
             if exists {
@@ -867,7 +874,10 @@ impl WorkerState {
                         g.gog_id.as_deref() == Some(&id_str) && self.running_games.contains_key(s)
                     });
                 if conflicting_running {
-                    self.banner_err(format!("Cannot install `{}` while it is running.", owned.title));
+                    self.banner_err(format!(
+                        "Cannot install `{}` while it is running.",
+                        owned.title
+                    ));
                     return true;
                 }
 
@@ -1045,9 +1055,7 @@ impl WorkerState {
                 if self.running_games.contains_key(&slug) || self.is_job_on_slug(&slug) {
                     self.sink.push_modal_error(
                         ModalKind::AddExisting,
-                        format!(
-                            "Cannot modify `{slug}` while it is running or has an active job."
-                        ),
+                        format!("Cannot modify `{slug}` while it is running or has an active job."),
                     );
                     return true;
                 }
@@ -1217,13 +1225,14 @@ impl WorkerState {
                         return true;
                     }
                 };
-                let max_parallel = match parse_parallel_update_checks(&draft.max_parallel_update_checks) {
-                    Ok(n) => n,
-                    Err(msg) => {
-                        self.sink.push_modal_error(ModalKind::RunnerSettings, msg);
-                        return true;
-                    }
-                };
+                let max_parallel =
+                    match parse_parallel_update_checks(&draft.max_parallel_update_checks) {
+                        Ok(n) => n,
+                        Err(msg) => {
+                            self.sink.push_modal_error(ModalKind::RunnerSettings, msg);
+                            return true;
+                        }
+                    };
                 let was_auto = self.config.updates.auto_check_updates;
                 let mut candidate = self.config.clone();
                 candidate.runner.umu_path = PathBuf::from(draft.umu_path.trim());
@@ -1391,7 +1400,10 @@ impl WorkerState {
             return;
         }
         if self.running_games.contains_key(&slug) {
-            self.banner_err(format!("Cannot {} `{slug}` while it is running.", kind.verb().to_ascii_lowercase()));
+            self.banner_err(format!(
+                "Cannot {} `{slug}` while it is running.",
+                kind.verb().to_ascii_lowercase()
+            ));
             return;
         }
         let Some(game) = self.config.games.get(&slug).cloned() else {
@@ -1613,7 +1625,9 @@ impl WorkerState {
                 self.running_games.remove(&slug);
                 match result {
                     Ok(0) => debug!(slug = %slug, "game exited cleanly"),
-                    Ok(code) => self.banner_err(format!("Game `{slug}` exited with status {code}.")),
+                    Ok(code) => {
+                        self.banner_err(format!("Game `{slug}` exited with status {code}."))
+                    }
                     Err(e) => self.banner_err(format!("Game `{slug}` failed: {e}")),
                 }
                 self.push_snapshot_and_maybe_cover();
@@ -1750,7 +1764,9 @@ fn spawn_progress_forwarder(
                 );
                 let pct = view.progress_fraction_milli / 10;
                 sink.push_job(Some(view.clone()));
-                if phase_changed || pct != last_emitted_pct || snap.phase == DownloadPhase::Completed
+                if phase_changed
+                    || pct != last_emitted_pct
+                    || snap.phase == DownloadPhase::Completed
                 {
                     last_emitted_pct = pct;
                     let _ = ev_tx.send(InternalEvent::JobProgress(view));
@@ -1916,7 +1932,10 @@ mod tests {
             self.notify.notify_waiters();
         }
         fn push_cover(&self, generation: u64, cover: Option<DecodedCover>) {
-            self.covers.lock().unwrap().push((generation, cover.is_some()));
+            self.covers
+                .lock()
+                .unwrap()
+                .push((generation, cover.is_some()));
             self.notify.notify_waiters();
         }
         fn push_job(&self, _job: Option<JobView>) {
@@ -1962,7 +1981,10 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while !pred() {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            assert!(!remaining.is_zero(), "timed out waiting for worker condition");
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for worker condition"
+            );
             let _ = tokio::time::timeout(Duration::from_millis(50), sink.notify.notified()).await;
         }
     }
@@ -2017,9 +2039,13 @@ mod tests {
                 .unwrap_or(false)
         })
         .await;
-        assert!(exe.is_file(), "Remove from Nebula must never delete game files");
+        assert!(
+            exe.is_file(),
+            "Remove from Nebula must never delete game files"
+        );
 
-        tx.send(UiCommand::RequestQuit { force_stop: true }).unwrap();
+        tx.send(UiCommand::RequestQuit { force_stop: true })
+            .unwrap();
         wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
         let _ = std::fs::remove_dir_all(&cfg_dir);
     }
@@ -2094,7 +2120,8 @@ mod tests {
         })
         .await;
 
-        tx.send(UiCommand::RemoveGame { slug: "g1".into() }).unwrap();
+        tx.send(UiCommand::RemoveGame { slug: "g1".into() })
+            .unwrap();
         wait_until(&sink, || {
             sink.banners
                 .lock()
@@ -2119,10 +2146,20 @@ mod tests {
         .await;
 
         // Verify cover generations strictly advanced across rapid switches
-        let gens: Vec<u64> = sink.covers.lock().unwrap().iter().map(|(g, _)| *g).collect();
-        assert!(gens.windows(2).all(|w| w[1] >= w[0]), "stale cover gen pushed: {gens:?}");
+        let gens: Vec<u64> = sink
+            .covers
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(g, _)| *g)
+            .collect();
+        assert!(
+            gens.windows(2).all(|w| w[1] >= w[0]),
+            "stale cover gen pushed: {gens:?}"
+        );
 
-        tx.send(UiCommand::RequestQuit { force_stop: true }).unwrap();
+        tx.send(UiCommand::RequestQuit { force_stop: true })
+            .unwrap();
         wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
         let _ = std::fs::remove_dir_all(&cfg_dir);
     }
@@ -2150,7 +2187,11 @@ mod tests {
                 .any(|(m, _)| *m == ModalKind::Login)
         })
         .await;
-        assert!(!sink.modals_closed.lock().unwrap().contains(&ModalKind::Login));
+        assert!(!sink
+            .modals_closed
+            .lock()
+            .unwrap()
+            .contains(&ModalKind::Login));
 
         // 2. Malformed env line in RunnerSettings -> emits inline RunnerSettings error, does NOT close modal
         tx.send(UiCommand::SaveRunnerSettings(RunnerSettingsDraft {
@@ -2217,7 +2258,8 @@ mod tests {
             .unwrap()
             .contains(&ModalKind::AddExisting));
 
-        tx.send(UiCommand::RequestQuit { force_stop: true }).unwrap();
+        tx.send(UiCommand::RequestQuit { force_stop: true })
+            .unwrap();
         wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
         let _ = std::fs::remove_dir_all(&cfg_dir);
     }
@@ -2330,7 +2372,10 @@ mod tests {
                 .as_ref()
                 .is_some_and(|d| d.is_running && d.is_launching && d.launch_progress_milli > 0)
         });
-        assert!(saw_launching, "expected at least one launching snapshot before Running");
+        assert!(
+            saw_launching,
+            "expected at least one launching snapshot before Running"
+        );
 
         tx.send(UiCommand::StopGame {
             slug: "demo".into(),
@@ -2346,7 +2391,8 @@ mod tests {
         })
         .await;
 
-        tx.send(UiCommand::RequestQuit { force_stop: true }).unwrap();
+        tx.send(UiCommand::RequestQuit { force_stop: true })
+            .unwrap();
         wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
         let _ = std::fs::remove_dir_all(&cfg_dir);
     }
@@ -2373,7 +2419,10 @@ mod tests {
         // Manually requesting g3 promotes it from low_queue to high_queue and grants 1 express slot
         sched.enqueue("g3".into(), UpdatePriority::High, true);
         let (i3, p3) = sched.pop_next_runnable(2).unwrap();
-        assert_eq!((i3.slug.as_str(), p3, i3.manual), ("g3", UpdatePriority::High, true));
+        assert_eq!(
+            (i3.slug.as_str(), p3, i3.manual),
+            ("g3", UpdatePriority::High, true)
+        );
         sched.mark_started(i3.slug, p3, i3.manual, tokio::spawn(async {}));
 
         // Clicking manual on already in-flight g1 upgrades its manual flag without duplicating
@@ -2455,7 +2504,10 @@ mod tests {
                     }
 
                     let (status, body) = if path_id == "1002" {
-                        ("500 Internal Server Error", r#"{"error":"boom"}"#.to_string())
+                        (
+                            "500 Internal Server Error",
+                            r#"{"error":"boom"}"#.to_string(),
+                        )
                     } else {
                         (
                             "200 OK",
@@ -2502,7 +2554,9 @@ mod tests {
 
         // Manually click Check Update on g3: must jump ahead of queued g2 and run immediately
         // even while g1 is still blocked!
-        cmd_tx.send(UiCommand::CheckUpdatesOne("g3".into())).unwrap();
+        cmd_tx
+            .send(UiCommand::CheckUpdatesOne("g3".into()))
+            .unwrap();
         wait_until(&sink, || {
             sink.snapshots.lock().unwrap().iter().any(|s| {
                 s.rows
@@ -2521,9 +2575,9 @@ mod tests {
         g1_release.notify_one();
         wait_until(&sink, || {
             sink.snapshots.lock().unwrap().last().is_some_and(|s| {
-                s.rows
-                    .iter()
-                    .any(|r| r.slug == "g2" && r.update_failed && r.status_label == "Update check failed")
+                s.rows.iter().any(|r| {
+                    r.slug == "g2" && r.update_failed && r.status_label == "Update check failed"
+                })
             })
         })
         .await;

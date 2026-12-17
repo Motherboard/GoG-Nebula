@@ -327,7 +327,16 @@ pub async fn launch_game<F: Future<Output = ()>>(
     options: LaunchOptions,
     shutdown: F,
 ) -> Result<i32, NebulaError> {
-    launch_game_with_progress(config, slug, auth_client, auth_path, options, None, shutdown).await
+    launch_game_with_progress(
+        config,
+        slug,
+        auth_client,
+        auth_path,
+        options,
+        None,
+        shutdown,
+    )
+    .await
 }
 
 pub async fn launch_game_with_progress<F: Future<Output = ()>>(
@@ -433,7 +442,9 @@ async fn launch_game_inner<F: Future<Output = ()>>(
                         debug!("background Galaxy token refresh succeeded");
                     }
                     Err(e) => {
-                        warn!("background Galaxy token refresh failed (will retry on game auth): {e}");
+                        warn!(
+                            "background Galaxy token refresh failed (will retry on game auth): {e}"
+                        );
                     }
                 }
             }));

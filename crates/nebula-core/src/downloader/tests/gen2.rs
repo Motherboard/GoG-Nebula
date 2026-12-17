@@ -1523,7 +1523,10 @@ async fn test_install_game_preserves_concurrent_config_edits() {
 
     let reloaded = AppConfig::load_or_init(&cfg_path).unwrap();
     assert_eq!(reloaded.runner.proton_path, "GE-Proton-Custom");
-    assert!(reloaded.get_game("other").is_ok(), "unrelated game edit lost");
+    assert!(
+        reloaded.get_game("other").is_ok(),
+        "unrelated game edit lost"
+    );
     let installed = reloaded.get_game("concurrent_game").unwrap();
     assert_eq!(
         installed.env.get("MANGOHUD").map(String::as_str),

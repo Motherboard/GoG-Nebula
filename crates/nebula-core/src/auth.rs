@@ -925,7 +925,11 @@ mod tests {
         assert_eq!(refreshed.access_token, "acc_fresh");
         assert_eq!(refreshed.refresh_token, "ref_fresh");
         let reqs = seen_reqs.lock().unwrap().clone();
-        assert_eq!(reqs.len(), 1, "expired rotated disk token must still trigger refresh");
+        assert_eq!(
+            reqs.len(),
+            1,
+            "expired rotated disk token must still trigger refresh"
+        );
         assert!(
             reqs[0].contains("refresh_token=ref_1"),
             "must refresh with newer on-disk refresh_token ref_1, got: {}",

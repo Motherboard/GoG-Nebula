@@ -106,7 +106,11 @@ pub fn cover_image_urls(image_prefix: &str) -> Vec<String> {
         format!("https://{trimmed}")
     };
     let lower = normalized.to_ascii_lowercase();
-    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png") || lower.ends_with(".webp") {
+    if lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".png")
+        || lower.ends_with(".webp")
+    {
         return vec![normalized];
     }
     vec![format!("{normalized}_392.jpg"), format!("{normalized}.jpg")]

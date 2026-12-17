@@ -33,8 +33,8 @@ fn cache_file_path(covers_dir: &Path, gog_id: &str) -> Option<PathBuf> {
 fn decode_bytes(raw: &[u8]) -> Option<DecodedCover> {
     let img = image::load_from_memory(raw).ok()?;
     let img = if img.width() > MAX_COVER_WIDTH && img.width() > 0 {
-        let new_h = ((img.height() as u64 * MAX_COVER_WIDTH as u64) / img.width() as u64)
-            .max(1) as u32;
+        let new_h =
+            ((img.height() as u64 * MAX_COVER_WIDTH as u64) / img.width() as u64).max(1) as u32;
         img.resize_exact(MAX_COVER_WIDTH, new_h, FilterType::Triangle)
     } else {
         img
