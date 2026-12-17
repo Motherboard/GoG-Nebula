@@ -12,7 +12,8 @@ use crate::config::{AppConfig, GameConfig, GameOs};
 use crate::downloader::mojosetup::{installer_part_name, MAX_INSTALLER_TRANSIENT_RETRIES};
 use crate::downloader::test_support::{
     build_fake_mojosetup_sh, install_mock_linux_game, linux_install_opts, mock_owned_linux_cache,
-    mock_tokens, mojo_v, spawn_mock_mojosetup_server, unique_test_dir, MockMojoOffer,
+    mock_tokens, mojo_v, spawn_mock_mojosetup_server, unique_test_dir, MockInstallerFault,
+    MockMojoOffer,
 };
 use crate::downloader::{
     install_game, update_game, verify_game, ConcurrencyMode, DownloadOptions, UpdateOptions,
@@ -854,7 +855,7 @@ async fn test_mojosetup_retries_transient_503_and_succeeds() {
             with_checksum: true,
             truncate_next_full_download_at: None,
             hide_size: false,
-            fail_next_n_with: Some((503, 1)),
+            fail_next_n_with: Some((MockInstallerFault::Status(503), 1)),
         },
     )
     .await;
@@ -885,7 +886,7 @@ async fn test_mojosetup_fails_after_exhausting_transient_503_retries() {
             with_checksum: true,
             truncate_next_full_download_at: None,
             hide_size: false,
-            fail_next_n_with: Some((503, usize::MAX)),
+            fail_next_n_with: Some((MockInstallerFault::Status(503), usize::MAX)),
         },
     )
     .await;
@@ -898,6 +899,71 @@ async fn test_mojosetup_fails_after_exhausting_transient_503_retries() {
     assert!(
         matches!(err, NebulaError::Download(ref msg) if msg.contains("503")),
         "expected Download error mentioning HTTP 503, got {err:?}"
+    );
+    assert_eq!(
+        srv.installer_requests.load(Ordering::SeqCst),
+        MAX_INSTALLER_TRANSIENT_RETRIES + 1,
+        "expected exactly MAX_INSTALLER_TRANSIENT_RETRIES + 1 attempts"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn test_mojosetup_retries_a_failed_installer_request_and_succeeds() {
+    let sh = mojo_v("v1");
+    let srv = spawn_mock_mojosetup_server(
+        "9115",
+        MockMojoOffer {
+            version: "1.0.0".into(),
+            file_id: "en3installer0".into(),
+            sh: Arc::new(sh),
+            with_checksum: true,
+            truncate_next_full_download_at: None,
+            hide_size: false,
+            fail_next_n_with: Some((MockInstallerFault::HangUp, 1)),
+        },
+    )
+    .await;
+    let root = unique_test_dir("mojo_hangup_once");
+    let install_dir = root.join("game");
+
+    install_mock_linux_game(&srv, 9115, &install_dir)
+        .await
+        .expect("a single failed installer request should be retried and succeed");
+    assert_eq!(fs::read(install_dir.join("game.bin")).unwrap(), b"ELF-v1");
+    assert_eq!(
+        srv.installer_requests.load(Ordering::SeqCst),
+        2,
+        "expected 1 failed request + 1 retry"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn test_mojosetup_fails_after_exhausting_failed_installer_request_retries() {
+    let sh = mojo_v("v1");
+    let srv = spawn_mock_mojosetup_server(
+        "9116",
+        MockMojoOffer {
+            version: "1.0.0".into(),
+            file_id: "en3installer0".into(),
+            sh: Arc::new(sh),
+            with_checksum: true,
+            truncate_next_full_download_at: None,
+            hide_size: false,
+            fail_next_n_with: Some((MockInstallerFault::HangUp, usize::MAX)),
+        },
+    )
+    .await;
+    let root = unique_test_dir("mojo_hangup_exhaust");
+    let install_dir = root.join("game");
+
+    let err = install_mock_linux_game(&srv, 9116, &install_dir)
+        .await
+        .expect_err("installer requests that keep failing must fail once retries are exhausted");
+    assert!(
+        matches!(err, NebulaError::Http(_)),
+        "expected an Http error from the failed request, got {err:?}"
     );
     assert_eq!(
         srv.installer_requests.load(Ordering::SeqCst),

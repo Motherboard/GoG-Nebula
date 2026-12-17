@@ -246,6 +246,15 @@ pub(super) fn build_fake_mojosetup_sh(entries: &[(&str, &[u8], u32)]) -> Vec<u8>
     buf
 }
 
+/// How the mock CDN fails an installer (`/cdn/game.sh`) request.
+#[derive(Clone, Copy)]
+pub(super) enum MockInstallerFault {
+    /// Answer with this HTTP status code and an empty body.
+    Status(u16),
+    /// Read the request, then close the connection without sending a response.
+    HangUp,
+}
+
 /// What the mock GOG server currently offers for a Gen 1 (MojoSetup) Linux product.
 pub(super) struct MockMojoOffer {
     pub(super) version: String,
@@ -258,8 +267,8 @@ pub(super) struct MockMojoOffer {
     pub(super) truncate_next_full_download_at: Option<usize>,
     /// Report the installer size as 0 (unknown) in the products API.
     pub(super) hide_size: bool,
-    /// Return this HTTP status code for the next N `/cdn/game.sh` requests.
-    pub(super) fail_next_n_with: Option<(u16, usize)>,
+    /// Fail the next N `/cdn/game.sh` requests this way.
+    pub(super) fail_next_n_with: Option<(MockInstallerFault, usize)>,
 }
 
 pub(super) struct MockMojoServer {
@@ -373,12 +382,12 @@ pub(super) async fn spawn_mock_mojosetup_server(
                     write_http(&mut stream, "200 OK", body.as_bytes()).await;
                 } else if line.contains("/cdn/game.sh") {
                     installer_requests.fetch_add(1, Ordering::SeqCst);
-                    let forced_status = {
+                    let forced_fault = {
                         let mut o = offer.lock().unwrap();
-                        if let Some((code, rem)) = o.fail_next_n_with.as_mut() {
+                        if let Some((fault, rem)) = o.fail_next_n_with.as_mut() {
                             if *rem > 0 {
                                 *rem -= 1;
-                                Some(*code)
+                                Some(*fault)
                             } else {
                                 None
                             }
@@ -392,8 +401,13 @@ pub(super) async fn spawn_mock_mojosetup_server(
                             .and_then(|r| r.split('-').next())
                             .and_then(|s| s.trim().parse::<usize>().ok())
                     });
-                    if let Some(code) = forced_status {
-                        write_http(&mut stream, &format!("{code} Error"), b"").await;
+                    if let Some(fault) = forced_fault {
+                        match fault {
+                            MockInstallerFault::Status(code) => {
+                                write_http(&mut stream, &format!("{code} Error"), b"").await;
+                            }
+                            MockInstallerFault::HangUp => drop(stream),
+                        }
                     } else if let Some(start) = range_start {
                         range_requests.lock().unwrap().push(start);
                         if start >= sh.len() {

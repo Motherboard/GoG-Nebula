@@ -8,6 +8,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+use crate::downloader::adaptive::ADAPTIVE_WINDOW_SECS;
 use crate::downloader::fs_safety::check_available_space;
 use crate::downloader::test_support::{make_chunk, spawn_mock_cdn, unique_test_dir, zlib_compress};
 use crate::downloader::{
@@ -601,6 +602,19 @@ async fn test_delta_execute_succeeds_with_readonly_0444_intact_file() {
     res.expect("intact 0444 file should not fail with EACCES");
 }
 
+/// Answer a `/secure_link` request with one CDN endpoint serving `{base_url}/store/100/...`.
+async fn respond_secure_link(stream: &mut tokio::net::TcpStream, base_url: &str) {
+    let body = format!(
+        r#"{{"product_id":100,"urls":[{{"endpoint_name":"mock","url_format":"{{base_url}}/{{path}}","parameters":{{"base_url":"{base_url}","path":"store/100"}},"priority":10,"supports_generation":[2],"fallback_only":false}}]}}"#
+    );
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
 #[tokio::test]
 async fn test_downloader_cancels_mid_chunk_download_and_exits_cleanly() {
     let mut chunks = Vec::new();
@@ -637,15 +651,7 @@ async fn test_downloader_cancels_mid_chunk_download_and_exits_cleanly() {
                     .and_then(|l| l.split_whitespace().nth(1))
                     .unwrap_or("");
                 if req_path.contains("/secure_link") {
-                    let body = format!(
-                        r#"{{"product_id":100,"urls":[{{"endpoint_name":"mock","url_format":"{{base_url}}/{{path}}","parameters":{{"base_url":"{base_url}","path":"store/100"}},"priority":10,"supports_generation":[2],"fallback_only":false}}]}}"#
-                    );
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                    let _ = stream.shutdown().await;
+                    respond_secure_link(&mut stream, &base_url).await;
                 } else if req_path.starts_with("/store/100/") {
                     started.notify_one();
                     // Stall the chunk response until the test tears down
@@ -707,4 +713,133 @@ async fn test_downloader_cancels_mid_chunk_download_and_exits_cleanly() {
         matches!(res, Err(NebulaError::Cancelled)),
         "expected Cancelled, got {res:?}"
     );
+}
+
+/// One adaptive window with traffic and no errors must scale the workers up (1 -> 3 for
+/// `min 1, initial 1, max 4`), wake the extra workers and report the new concurrency.
+#[tokio::test]
+async fn test_adaptive_adjuster_scales_up_workers_after_a_window_with_traffic() {
+    let mut chunks = Vec::new();
+    let mut comp = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..8u32 {
+        let raw = format!("adaptive-chunk-payload-{i:02}");
+        expected.extend_from_slice(raw.as_bytes());
+        let (c, c_comp) = make_chunk(raw.as_bytes());
+        chunks.push(c);
+        comp.push(c_comp);
+    }
+    // Worker 0 gets chunk 0 at once; every other chunk request stalls until teardown
+    let first_md5 = chunks[0].compressed_md5.clone();
+    let first_comp = comp[0].clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let base_clone = base.clone();
+    let stalled = Arc::new(AtomicUsize::new(0));
+    let stalled_srv = stalled.clone();
+    let stall_seen = Arc::new(tokio::sync::Notify::new());
+    let stall_seen_srv = stall_seen.clone();
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let base_url = base_clone.clone();
+            let first_md5 = first_md5.clone();
+            let first_comp = first_comp.clone();
+            let stalled = stalled_srv.clone();
+            let stall_seen = stall_seen_srv.clone();
+            let mut release = release_rx.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let req_path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                if req_path.contains("/secure_link") {
+                    respond_secure_link(&mut stream, &base_url).await;
+                } else if req_path.starts_with("/store/100/") && req_path.contains(&first_md5) {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        first_comp.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(&first_comp).await;
+                    let _ = stream.shutdown().await;
+                } else if req_path.starts_with("/store/100/") {
+                    stalled.fetch_add(1, Ordering::SeqCst);
+                    stall_seen.notify_one();
+                    let _ = release.wait_for(|&done| done).await;
+                }
+            });
+        }
+    });
+
+    let depot = DepotManifestEnvelope {
+        version: 2,
+        depot: DepotBody {
+            items: vec![DepotItem::DepotFile {
+                path: "adaptive.bin".into(),
+                chunks,
+                flags: vec![],
+                md5: Some(md5_hex(&expected)),
+                sha256: None,
+                sfc_ref: None,
+            }],
+        },
+    };
+    let dir = unique_test_dir("adaptive_scale_up");
+    let plan = plan_delta(&dir, &[("100".into(), depot)]).unwrap();
+    let http = reqwest::Client::new();
+    let sl = SecureLinkCache::new(http.clone(), base, "tok".into());
+    let (progress_tx, progress_rx) = tokio::sync::watch::channel(Default::default());
+
+    // Cancel once three chunk requests are stalled at the same time: only the adjuster
+    // can raise the worker count from 1 to 3
+    let stalled_cancel = stalled.clone();
+    let cancel = async move {
+        while stalled_cancel.load(Ordering::SeqCst) < 3 {
+            stall_seen.notified().await;
+        }
+    };
+
+    let res = tokio::time::timeout(
+        Duration::from_secs(ADAPTIVE_WINDOW_SECS * 3),
+        execute_delta_plan(
+            &dir,
+            &plan,
+            None,
+            &sl,
+            &http,
+            ConcurrencyMode::Adaptive {
+                min: 1,
+                initial: 1,
+                max: 4,
+            },
+            Some(progress_tx),
+            cancel,
+        ),
+    )
+    .await;
+
+    let _ = release_tx.send(true);
+    let _ = fs::remove_dir_all(&dir);
+    let res = res.expect("adjuster never woke the extra workers");
+    assert!(
+        matches!(res, Err(NebulaError::Cancelled)),
+        "expected Cancelled, got {res:?}"
+    );
+    assert_eq!(stalled.load(Ordering::SeqCst), 3);
+    let last = progress_rx.borrow().clone();
+    assert_eq!(
+        last.active_concurrency, 3,
+        "adjuster must report the new concurrency"
+    );
+    assert_eq!(last.chunks_completed, 1);
 }
