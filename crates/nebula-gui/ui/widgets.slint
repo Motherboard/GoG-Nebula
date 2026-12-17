@@ -76,10 +76,13 @@ export component DarkInput inherits Rectangle {
     callback accepted();
 
     height: 32px;
+    min-width: 0px;
+    preferred-width: 0px;
     border-radius: 6px;
     background: Theme.bg;
     border-width: 1px;
     border-color: input.has-focus ? Theme.border-focus : Theme.border;
+    clip: true;
 
     HorizontalLayout {
         padding-left: 10px;
@@ -88,6 +91,8 @@ export component DarkInput inherits Rectangle {
 
         Rectangle {
             clip: true;
+            min-width: 0px;
+            preferred-width: 0px;
             horizontal-stretch: 1;
             Text {
                 visible: root.text == "" && root.placeholder != "";
@@ -95,6 +100,7 @@ export component DarkInput inherits Rectangle {
                 color: Theme.text-dim;
                 font-size: 13px;
                 vertical-alignment: center;
+                overflow: elide;
                 height: 100%;
                 width: 100%;
             }
@@ -121,6 +127,8 @@ export component DarkMultilineInput inherits Rectangle {
     in property <string> placeholder: "";
 
     min-height: 68px;
+    min-width: 0px;
+    preferred-width: 0px;
     border-radius: 6px;
     background: Theme.bg;
     border-width: 1px;

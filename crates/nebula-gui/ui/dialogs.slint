@@ -56,9 +56,11 @@ export component LoginModal inherits Rectangle {
                 font-weight: 700;
             }
 
-            ScrollView {
+            login-sv := ScrollView {
                 vertical-stretch: 1;
+                content-width: self.visible-width;
                 VerticalLayout {
+                    width: login-sv.visible-width;
                     spacing: 10px;
                     Text {
                         text: "1. Open GOG sign-in in your browser, sign in, and copy the final redirected URL (or code).";
@@ -93,7 +95,7 @@ export component LoginModal inherits Rectangle {
                             }
                         }
                     }
-                    ModalErrorBanner { message: root.error-text; }
+                    if root.error-text != "": ModalErrorBanner { message: root.error-text; }
                 }
             }
 
@@ -195,10 +197,12 @@ export component AddExistingModal inherits Rectangle {
 
             Text { text: "Add Existing Game"; color: Theme.text; font-size: 18px; font-weight: 700; }
 
-            ScrollView {
+            add-sv := ScrollView {
                 vertical-stretch: 1;
+                content-width: self.visible-width;
                 VerticalLayout {
-                    padding-right: 6px;
+                    width: add-sv.visible-width;
+                    padding-right: 10px;
                     spacing: 8px;
 
                     Text {
@@ -208,7 +212,7 @@ export component AddExistingModal inherits Rectangle {
                         wrap: word-wrap;
                     }
 
-                    ModalErrorBanner { message: root.error-text; }
+                    if root.error-text != "": ModalErrorBanner { message: root.error-text; }
 
                     Text { text: "Game Folder (optional, enables auto-detect)"; color: Theme.text-muted; font-size: 11px; }
                     HorizontalLayout {
@@ -316,13 +320,15 @@ export component LaunchOptionsModal inherits Rectangle {
 
             Text { text: "Launch Options — " + root.slug; color: Theme.text; font-size: 18px; font-weight: 700; }
 
-            ScrollView {
+            launch-sv := ScrollView {
                 vertical-stretch: 1;
+                content-width: self.visible-width;
                 VerticalLayout {
-                    padding-right: 6px;
+                    width: launch-sv.visible-width;
+                    padding-right: 10px;
                     spacing: 8px;
 
-                    ModalErrorBanner { message: root.error-text; }
+                    if root.error-text != "": ModalErrorBanner { message: root.error-text; }
 
                     HorizontalLayout {
                         spacing: 10px;
@@ -442,13 +448,15 @@ export component RunnerSettingsModal inherits Rectangle {
 
             Text { text: "Runner & Global Settings"; color: Theme.text; font-size: 18px; font-weight: 700; }
 
-            ScrollView {
+            runner-sv := ScrollView {
                 vertical-stretch: 1;
+                content-width: self.visible-width;
                 VerticalLayout {
-                    padding-right: 6px;
+                    width: runner-sv.visible-width;
+                    padding-right: 10px;
                     spacing: 8px;
 
-                    ModalErrorBanner { message: root.error-text; }
+                    if root.error-text != "": ModalErrorBanner { message: root.error-text; }
 
                     Text { text: "umu-run Executable Path"; color: Theme.text-muted; font-size: 11px; }
                     HorizontalLayout {

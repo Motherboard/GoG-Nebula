@@ -366,11 +366,13 @@ export component MainWindow inherits Window {
                 horizontal-stretch: 1;
                 background: Theme.bg;
 
-                ScrollView {
+                detail-sv := ScrollView {
                     width: 100%;
                     height: 100%;
+                    content-width: self.visible-width;
 
                     VerticalLayout {
+                        width: detail-sv.visible-width;
                         padding: 22px;
                         spacing: 16px;
                         alignment: start;
