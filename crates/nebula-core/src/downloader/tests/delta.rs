@@ -600,3 +600,111 @@ async fn test_delta_execute_succeeds_with_readonly_0444_intact_file() {
     let _ = fs::remove_dir_all(&dir);
     res.expect("intact 0444 file should not fail with EACCES");
 }
+
+#[tokio::test]
+async fn test_downloader_cancels_mid_chunk_download_and_exits_cleanly() {
+    let mut chunks = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..4u32 {
+        let raw = format!("stalled-chunk-payload-{i:02}");
+        expected.extend_from_slice(raw.as_bytes());
+        let (c, _) = make_chunk(raw.as_bytes());
+        chunks.push(c);
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let base_clone = base.clone();
+    let chunk_started = Arc::new(tokio::sync::Notify::new());
+    let chunk_started_srv = chunk_started.clone();
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let base_url = base_clone.clone();
+            let started = chunk_started_srv.clone();
+            let mut release = release_rx.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let req_path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                if req_path.contains("/secure_link") {
+                    let body = format!(
+                        r#"{{"product_id":100,"urls":[{{"endpoint_name":"mock","url_format":"{{base_url}}/{{path}}","parameters":{{"base_url":"{base_url}","path":"store/100"}},"priority":10,"supports_generation":[2],"fallback_only":false}}]}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                } else if req_path.starts_with("/store/100/") {
+                    started.notify_one();
+                    // Stall the chunk response until the test tears down
+                    let _ = release.wait_for(|&done| done).await;
+                }
+            });
+        }
+    });
+
+    let depot = DepotManifestEnvelope {
+        version: 2,
+        depot: DepotBody {
+            items: vec![DepotItem::DepotFile {
+                path: "stalled.bin".into(),
+                chunks,
+                flags: vec![],
+                md5: Some(md5_hex(&expected)),
+                sha256: None,
+                sfc_ref: None,
+            }],
+        },
+    };
+    let dir = unique_test_dir("mid_download_cancel");
+    let plan = plan_delta(&dir, &[("100".into(), depot)]).unwrap();
+    let http = reqwest::Client::new();
+    let sl = SecureLinkCache::new(http.clone(), base, "tok".into());
+
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        chunk_started.notified().await;
+        let _ = cancel_tx.send(());
+    });
+
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        execute_delta_plan(
+            &dir,
+            &plan,
+            None,
+            &sl,
+            &http,
+            ConcurrencyMode::Adaptive {
+                min: 1,
+                initial: 2,
+                max: 4,
+            },
+            None,
+            async move {
+                let _ = cancel_rx.await;
+            },
+        ),
+    )
+    .await
+    .expect("execute_delta_plan hung instead of cancelling mid-download");
+
+    let _ = release_tx.send(true);
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        matches!(res, Err(NebulaError::Cancelled)),
+        "expected Cancelled, got {res:?}"
+    );
+}
