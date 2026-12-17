@@ -7,7 +7,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::auth::{save_tokens_atomic, AuthClient, AuthTokens};
+use crate::auth::{refresh_and_persist, AuthClient, AuthTokens};
 use crate::config::GameOs;
 use crate::error::NebulaError;
 use crate::library::{
@@ -65,11 +65,7 @@ async fn fetch_product_downloads_with_refresh(
                     message: "Unauthorized".into(),
                 });
             };
-            let refreshed = auth_client.refresh_galaxy_token(tokens).await?;
-            if let Some(path) = auth_path {
-                let _ = save_tokens_atomic(path, &refreshed);
-            }
-            *tokens = refreshed;
+            *tokens = refresh_and_persist(auth_client, tokens, auth_path).await?;
             library_client
                 .fetch_product_downloads(product_id, &tokens.access_token)
                 .await

@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use tokio::sync::Mutex;
-use tracing::{debug, warn};
+use tracing::debug;
 
-use crate::auth::{current_unix_secs, save_tokens_atomic, AuthClient, AuthTokens};
+use crate::auth::{current_unix_secs, refresh_and_persist, AuthClient, AuthTokens};
 use crate::error::NebulaError;
 use crate::library::LibraryClient;
 
@@ -197,12 +197,12 @@ impl SecureLinkCache {
             let mut guard = refresher.tokens.lock().await;
             if force_refresh || guard.is_expired_or_near(current_unix_secs()) {
                 debug!("refreshing GOG OAuth access token for secure_link");
-                let refreshed = refresher.auth_client.refresh_galaxy_token(&guard).await?;
-                if let Some(ref path) = refresher.auth_path {
-                    if let Err(e) = save_tokens_atomic(path, &refreshed) {
-                        warn!("failed to persist refreshed auth tokens: {e}");
-                    }
-                }
+                let refreshed = refresh_and_persist(
+                    &refresher.auth_client,
+                    &guard,
+                    refresher.auth_path.as_deref(),
+                )
+                .await?;
                 let new_access = refreshed.access_token.clone();
                 *guard = refreshed;
                 *self.access_token.lock().await = new_access.clone();

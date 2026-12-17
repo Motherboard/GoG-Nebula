@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 use url::Url;
 
 use crate::error::NebulaError;
@@ -162,6 +163,20 @@ pub fn load_tokens(path: &Path) -> Result<AuthTokens, NebulaError> {
         ))
     })?;
     Ok(tokens)
+}
+
+pub(crate) async fn refresh_and_persist(
+    auth: &AuthClient,
+    tokens: &AuthTokens,
+    path: Option<&Path>,
+) -> Result<AuthTokens, NebulaError> {
+    let refreshed = auth.refresh_galaxy_token(tokens).await?;
+    if let Some(path) = path {
+        if let Err(e) = save_tokens_atomic(path, &refreshed) {
+            warn!("failed to persist refreshed auth tokens: {e}");
+        }
+    }
+    Ok(refreshed)
 }
 
 pub fn save_tokens_atomic(path: &Path, tokens: &AuthTokens) -> Result<(), NebulaError> {

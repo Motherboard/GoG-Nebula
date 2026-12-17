@@ -6,7 +6,7 @@ use prost::Message;
 use tokio::sync::{broadcast, Mutex};
 use tracing::{debug, info, warn};
 
-use crate::auth::{current_unix_secs, save_tokens_atomic, AuthClient, AuthTokens};
+use crate::auth::{current_unix_secs, refresh_and_persist, AuthClient, AuthTokens};
 use crate::comm::framing::{response_header, Frame};
 use crate::comm::CommEvent;
 use crate::encode_galaxy_user_id;
@@ -160,13 +160,9 @@ async fn handle_auth_info_request(
         let mut guard = state.tokens.lock().await;
         if guard.is_expired_or_near(current_unix_secs()) {
             debug!("Galaxy token near expiry during AuthInfoRequest; refreshing");
-            match state.auth_client.refresh_galaxy_token(&guard).await {
+            match refresh_and_persist(&state.auth_client, &guard, state.auth_path.as_deref()).await
+            {
                 Ok(refreshed) => {
-                    if let Some(ref path) = state.auth_path {
-                        if let Err(e) = save_tokens_atomic(path, &refreshed) {
-                            warn!("failed to persist refreshed auth tokens: {e}");
-                        }
-                    }
                     *guard = refreshed;
                 }
                 Err(ref e) if is_oauth_unauthorized(e) => {

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tracing::{debug, warn};
 
-use crate::auth::{save_tokens_atomic, AuthClient, AuthTokens};
+use crate::auth::{refresh_and_persist, AuthClient, AuthTokens};
 use crate::error::NebulaError;
 use crate::library::{installer_version_key, LibraryClient, ProductInstaller};
 
@@ -104,11 +104,7 @@ pub(in crate::downloader) async fn download_and_extract_mojosetup_installer<
             Ok(r) => r,
             Err(NebulaError::AuthHttp { status: 401, .. }) => {
                 if let Some((auth_client, auth_path)) = auth_refresher {
-                    let refreshed = auth_client.refresh_galaxy_token(tokens).await?;
-                    if let Some(path) = auth_path {
-                        let _ = save_tokens_atomic(path, &refreshed);
-                    }
-                    *tokens = refreshed;
+                    *tokens = refresh_and_persist(auth_client, tokens, auth_path).await?;
                     library_client
                         .resolve_downlink(&file_item.downlink, &tokens.access_token)
                         .await?
