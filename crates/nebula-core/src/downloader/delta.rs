@@ -479,6 +479,288 @@ fn concurrency_bounds(mode: ConcurrencyMode) -> ConcurrencyBounds {
     }
 }
 
+#[derive(Clone)]
+struct TransferCounters {
+    downloaded_bytes: Arc<AtomicU64>,
+    completed_chunks: Arc<AtomicUsize>,
+    active_concurrency: Arc<AtomicUsize>,
+}
+
+#[derive(Clone)]
+struct DeltaTransfer {
+    counters: TransferCounters,
+    progress: ProgressReporter,
+}
+
+#[derive(Clone)]
+struct ChunkRunState {
+    chunks: Arc<Vec<PlannedChunk>>,
+    next_idx: Arc<AtomicUsize>,
+    window_bytes: Arc<AtomicU64>,
+    window_errors: Arc<AtomicUsize>,
+    stop_tx: watch::Sender<bool>,
+    stop_rx: watch::Receiver<bool>,
+    target_tx: watch::Sender<usize>,
+    target_rx: watch::Receiver<usize>,
+    worker_pool_size: usize,
+    http: reqwest::Client,
+    secure_links: SecureLinkCache,
+    install_dir: PathBuf,
+    transfer: DeltaTransfer,
+}
+
+async fn download_chunks<F: Future<Output = ()> + Unpin>(
+    install_dir: &Path,
+    chunks: &[PlannedChunk],
+    bounds: ConcurrencyBounds,
+    http: &reqwest::Client,
+    secure_links: &SecureLinkCache,
+    transfer: &DeltaTransfer,
+    cancel: &mut F,
+) -> Result<(), NebulaError> {
+    if chunks.is_empty() {
+        return Ok(());
+    }
+
+    let chunks = Arc::new(chunks.to_vec());
+    let worker_pool_size = bounds.max_workers.min(chunks.len());
+    let initial_clamped = bounds.initial_target.min(worker_pool_size).max(1);
+    transfer
+        .counters
+        .active_concurrency
+        .store(initial_clamped, Ordering::Relaxed);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (target_tx, target_rx) = watch::channel(initial_clamped);
+
+    let state = ChunkRunState {
+        chunks,
+        next_idx: Arc::new(AtomicUsize::new(0)),
+        window_bytes: Arc::new(AtomicU64::new(0)),
+        window_errors: Arc::new(AtomicUsize::new(0)),
+        stop_tx,
+        stop_rx,
+        target_tx,
+        target_rx,
+        worker_pool_size,
+        http: http.clone(),
+        secure_links: secure_links.clone(),
+        install_dir: install_dir.to_path_buf(),
+        transfer: transfer.clone(),
+    };
+
+    let mut join_set = spawn_chunk_workers(&state);
+    let adjuster_handle = spawn_concurrency_adjuster(bounds.adaptive, &state);
+    await_workers(&mut join_set, &state.stop_tx, adjuster_handle, cancel).await
+}
+
+fn spawn_chunk_workers(state: &ChunkRunState) -> JoinSet<Result<(), NebulaError>> {
+    let mut join_set: JoinSet<Result<(), NebulaError>> = JoinSet::new();
+    for worker_id in 0..state.worker_pool_size {
+        join_set.spawn(run_chunk_worker(worker_id, state.clone()));
+    }
+    join_set
+}
+
+async fn run_chunk_worker(worker_id: usize, mut state: ChunkRunState) -> Result<(), NebulaError> {
+    loop {
+        // Gate worker against current target concurrency without busy-looping
+        loop {
+            if *state.stop_rx.borrow() {
+                return Ok(());
+            }
+            if state.next_idx.load(Ordering::Relaxed) >= state.chunks.len() {
+                let _ = state.target_tx.send(state.worker_pool_size);
+                return Ok(());
+            }
+            if worker_id < *state.target_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = state.stop_rx.changed() => return Ok(()),
+                res = state.target_rx.changed() => {
+                    if res.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        let idx = state.next_idx.fetch_add(1, Ordering::Relaxed);
+        let Some(planned) = state.chunks.get(idx) else {
+            // Wake any sleeping idle workers so they exit immediately
+            let _ = state.target_tx.send(state.worker_pool_size);
+            return Ok(());
+        };
+
+        let raw = tokio::select! {
+            biased;
+            _ = state.stop_rx.changed() => return Ok(()),
+            res = download_and_decompress_chunk(
+                &state.http,
+                &state.secure_links,
+                &planned.product_id,
+                &planned.chunk,
+                &planned.rel_path,
+                Some(state.window_errors.as_ref()),
+            ) => match res {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    let _ = state.stop_tx.send(true);
+                    return Err(e);
+                }
+            }
+        };
+
+        if *state.stop_rx.borrow() {
+            return Ok(());
+        }
+
+        let abs_path = state.install_dir.join(&planned.rel_path);
+        let offset = planned.offset;
+        let write_res = tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
+            let file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&abs_path)?;
+            file.write_all_at(&raw, offset)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| NebulaError::Download(format!("chunk write task failed: {e}")))?;
+
+        if let Err(e) = write_res {
+            let _ = state.stop_tx.send(true);
+            return Err(e);
+        }
+
+        state
+            .window_bytes
+            .fetch_add(planned.chunk.compressed_size, Ordering::Relaxed);
+        let dl = state
+            .transfer
+            .counters
+            .downloaded_bytes
+            .fetch_add(planned.chunk.compressed_size, Ordering::Relaxed)
+            + planned.chunk.compressed_size;
+        let done = state
+            .transfer
+            .counters
+            .completed_chunks
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        state.transfer.progress.downloading(
+            dl,
+            done,
+            state
+                .transfer
+                .counters
+                .active_concurrency
+                .load(Ordering::Relaxed),
+        );
+    }
+}
+
+fn spawn_concurrency_adjuster(
+    adaptive_bounds: Option<(usize, usize, usize)>,
+    state: &ChunkRunState,
+) -> Option<tokio::task::JoinHandle<()>> {
+    // Adaptive concurrency adjuster task (exits automatically when workers finish or stop)
+    adaptive_bounds.map(|(min, initial, max)| {
+        let mut ctrl = AdaptiveConcurrency::new(
+            min,
+            initial.min(state.worker_pool_size),
+            max.min(state.worker_pool_size),
+        );
+        let mut state = state.clone();
+
+        tokio::spawn(async move {
+            let window = Duration::from_secs(ADAPTIVE_WINDOW_SECS);
+            let mut ticker = tokio::time::interval(window);
+            ticker.tick().await; // skip immediate first tick
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = state.stop_rx.changed() => break,
+                    _ = ticker.tick() => {
+                        let b = state.window_bytes.swap(0, Ordering::Relaxed);
+                        let errs = state.window_errors.swap(0, Ordering::Relaxed);
+                        let prev = ctrl.current();
+                        let next = ctrl.record_window(b, window, errs);
+                        if next != prev {
+                            debug!(prev, next, bytes = b, errors = errs, "adjusted download concurrency");
+                            state.transfer.counters.active_concurrency.store(next, Ordering::Relaxed);
+                            let _ = state.target_tx.send(next);
+                            state.transfer.progress.downloading(
+                                state.transfer.counters.downloaded_bytes.load(Ordering::Relaxed),
+                                state.transfer.counters.completed_chunks.load(Ordering::Relaxed),
+                                next,
+                            );
+                        }
+                    }
+                }
+            }
+        })
+    })
+}
+
+async fn await_workers<F: Future<Output = ()> + Unpin>(
+    join_set: &mut JoinSet<Result<(), NebulaError>>,
+    stop_tx: &watch::Sender<bool>,
+    adjuster_handle: Option<tokio::task::JoinHandle<()>>,
+    cancel: &mut F,
+) -> Result<(), NebulaError> {
+    let mut first_err: Option<NebulaError> = None;
+    let mut cancelled = false;
+
+    while !join_set.is_empty() {
+        tokio::select! {
+            biased;
+            _ = &mut *cancel, if !cancelled => {
+                cancelled = true;
+                let _ = stop_tx.send(true);
+                join_set.abort_all();
+            }
+            res = join_set.join_next() => {
+                if let Some(res) = res {
+                    match res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                            let _ = stop_tx.send(true);
+                            join_set.abort_all();
+                        }
+                        Err(e) if !e.is_cancelled() => {
+                            if first_err.is_none() {
+                                first_err = Some(NebulaError::Download(format!("worker panicked: {e}")));
+                            }
+                            let _ = stop_tx.send(true);
+                            join_set.abort_all();
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = stop_tx.send(true);
+    if let Some(h) = adjuster_handle {
+        let _ = h.await;
+    }
+
+    if cancelled {
+        return Err(NebulaError::Cancelled);
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_delta_plan<F: Future<Output = ()>>(
     install_dir: &Path,
@@ -516,11 +798,8 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
 
     let (total_chunks, total_bytes_to_download) = download_totals(plan, sfc);
     let bounds = concurrency_bounds(concurrency_mode);
-    let initial_target = bounds.initial_target;
-    let max_workers = bounds.max_workers;
-    let adaptive_bounds = bounds.adaptive;
 
-    let active_concurrency = Arc::new(AtomicUsize::new(initial_target));
+    let active_concurrency = Arc::new(AtomicUsize::new(bounds.initial_target));
     let progress = ProgressReporter::new(progress_tx).with_totals(
         total_bytes_to_download,
         plan.bytes_reused,
@@ -528,216 +807,29 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
         plan.files.len(),
     );
 
-    progress.downloading(0, 0, initial_target);
+    progress.downloading(0, 0, bounds.initial_target);
 
     let downloaded_bytes = Arc::new(AtomicU64::new(0));
     let completed_chunks = Arc::new(AtomicUsize::new(0));
+    let transfer = DeltaTransfer {
+        counters: TransferCounters {
+            downloaded_bytes: downloaded_bytes.clone(),
+            completed_chunks: completed_chunks.clone(),
+            active_concurrency: active_concurrency.clone(),
+        },
+        progress: progress.clone(),
+    };
 
-    if !plan.chunks_to_download.is_empty() {
-        let chunks = Arc::new(plan.chunks_to_download.clone());
-        let next_idx = Arc::new(AtomicUsize::new(0));
-        let window_bytes = Arc::new(AtomicU64::new(0));
-        let window_errors = Arc::new(AtomicUsize::new(0));
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let worker_pool_size = max_workers.min(chunks.len());
-        let initial_clamped = initial_target.min(worker_pool_size).max(1);
-        active_concurrency.store(initial_clamped, Ordering::Relaxed);
-        let (target_tx, target_rx) = watch::channel(initial_clamped);
-        let mut join_set: JoinSet<Result<(), NebulaError>> = JoinSet::new();
-
-        for worker_id in 0..worker_pool_size {
-            let chunks = chunks.clone();
-            let next_idx = next_idx.clone();
-            let window_bytes = window_bytes.clone();
-            let window_errors = window_errors.clone();
-            let stop_tx = stop_tx.clone();
-            let mut stop_rx = stop_rx.clone();
-            let target_tx_done = target_tx.clone();
-            let mut target_rx = target_rx.clone();
-            let http = http.clone();
-            let secure_links = secure_links.clone();
-            let install_dir = install_dir.to_path_buf();
-            let downloaded_bytes = downloaded_bytes.clone();
-            let completed_chunks = completed_chunks.clone();
-            let active_concurrency = active_concurrency.clone();
-            let progress = progress.clone();
-
-            join_set.spawn(async move {
-                loop {
-                    // Gate worker against current target concurrency without busy-looping
-                    loop {
-                        if *stop_rx.borrow() {
-                            return Ok(());
-                        }
-                        if next_idx.load(Ordering::Relaxed) >= chunks.len() {
-                            let _ = target_tx_done.send(worker_pool_size);
-                            return Ok(());
-                        }
-                        if worker_id < *target_rx.borrow() {
-                            break;
-                        }
-                        tokio::select! {
-                            biased;
-                            _ = stop_rx.changed() => return Ok(()),
-                            res = target_rx.changed() => {
-                                if res.is_err() {
-                                    return Ok(());
-                                }
-                            }
-                        }
-                    }
-
-                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    let Some(planned) = chunks.get(idx) else {
-                        // Wake any sleeping idle workers so they exit immediately
-                        let _ = target_tx_done.send(worker_pool_size);
-                        return Ok(());
-                    };
-
-                    let raw = tokio::select! {
-                        biased;
-                        _ = stop_rx.changed() => return Ok(()),
-                        res = download_and_decompress_chunk(
-                            &http,
-                            &secure_links,
-                            &planned.product_id,
-                            &planned.chunk,
-                            &planned.rel_path,
-                            Some(window_errors.as_ref()),
-                        ) => match res {
-                            Ok(bytes) => bytes,
-                            Err(e) => {
-                                let _ = stop_tx.send(true);
-                                return Err(e);
-                            }
-                        }
-                    };
-
-                    if *stop_rx.borrow() {
-                        return Ok(());
-                    }
-
-                    let abs_path = install_dir.join(&planned.rel_path);
-                    let offset = planned.offset;
-                    let write_res =
-                        tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
-                            let file = OpenOptions::new()
-                                .write(true)
-                                .create(true)
-                                .truncate(false)
-                                .open(&abs_path)?;
-                            file.write_all_at(&raw, offset)?;
-                            Ok(())
-                        })
-                        .await
-                        .map_err(|e| {
-                            NebulaError::Download(format!("chunk write task failed: {e}"))
-                        })?;
-
-                    if let Err(e) = write_res {
-                        let _ = stop_tx.send(true);
-                        return Err(e);
-                    }
-
-                    window_bytes.fetch_add(planned.chunk.compressed_size, Ordering::Relaxed);
-                    let dl = downloaded_bytes
-                        .fetch_add(planned.chunk.compressed_size, Ordering::Relaxed)
-                        + planned.chunk.compressed_size;
-                    let done = completed_chunks.fetch_add(1, Ordering::Relaxed) + 1;
-                    progress.downloading(dl, done, active_concurrency.load(Ordering::Relaxed));
-                }
-            });
-        }
-
-        // Adaptive concurrency adjuster task (exits automatically when workers finish or stop)
-        let adjuster_handle = adaptive_bounds.map(|(min, initial, max)| {
-            let mut ctrl = AdaptiveConcurrency::new(min, initial.min(worker_pool_size), max.min(worker_pool_size));
-            let mut stop_rx = stop_rx.clone();
-            let target_tx = target_tx.clone();
-            let window_bytes = window_bytes.clone();
-            let window_errors = window_errors.clone();
-            let active_concurrency = active_concurrency.clone();
-            let downloaded_bytes = downloaded_bytes.clone();
-            let completed_chunks = completed_chunks.clone();
-            let progress = progress.clone();
-
-            tokio::spawn(async move {
-                let window = Duration::from_secs(ADAPTIVE_WINDOW_SECS);
-                let mut ticker = tokio::time::interval(window);
-                ticker.tick().await; // skip immediate first tick
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = stop_rx.changed() => break,
-                        _ = ticker.tick() => {
-                            let b = window_bytes.swap(0, Ordering::Relaxed);
-                            let errs = window_errors.swap(0, Ordering::Relaxed);
-                            let prev = ctrl.current();
-                            let next = ctrl.record_window(b, window, errs);
-                            if next != prev {
-                                debug!(prev, next, bytes = b, errors = errs, "adjusted download concurrency");
-                                active_concurrency.store(next, Ordering::Relaxed);
-                                let _ = target_tx.send(next);
-                                progress.downloading(
-                                    downloaded_bytes.load(Ordering::Relaxed),
-                                    completed_chunks.load(Ordering::Relaxed),
-                                    next,
-                                );
-                            }
-                        }
-                    }
-                }
-            })
-        });
-
-        let mut first_err: Option<NebulaError> = None;
-        let mut cancelled = false;
-
-        while !join_set.is_empty() {
-            tokio::select! {
-                biased;
-                _ = &mut cancel, if !cancelled => {
-                    cancelled = true;
-                    let _ = stop_tx.send(true);
-                    join_set.abort_all();
-                }
-                res = join_set.join_next() => {
-                    if let Some(res) = res {
-                        match res {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => {
-                                if first_err.is_none() {
-                                    first_err = Some(e);
-                                }
-                                let _ = stop_tx.send(true);
-                                join_set.abort_all();
-                            }
-                            Err(e) if !e.is_cancelled() => {
-                                if first_err.is_none() {
-                                    first_err = Some(NebulaError::Download(format!("worker panicked: {e}")));
-                                }
-                                let _ = stop_tx.send(true);
-                                join_set.abort_all();
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                }
-            }
-        }
-
-        let _ = stop_tx.send(true);
-        if let Some(h) = adjuster_handle {
-            let _ = h.await;
-        }
-
-        if cancelled {
-            return Err(NebulaError::Cancelled);
-        }
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-    }
+    download_chunks(
+        install_dir,
+        &plan.chunks_to_download,
+        bounds,
+        http,
+        secure_links,
+        &transfer,
+        &mut cancel,
+    )
+    .await?;
 
     // Truncate modified regular files to exact target size and ensure executable permissions
     // without touching intact read-only (0444) files or blocking Tokio async worker threads.
