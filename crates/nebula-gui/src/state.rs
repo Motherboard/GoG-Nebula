@@ -340,29 +340,6 @@ fn job_matches_game(job: &JobRef, slug: Option<&str>, gog_id: Option<&str>) -> b
 
 pub fn compute_action_guards(
     slug: Option<&str>,
-    is_installed: bool,
-    running_games: &HashMap<String, bool>,
-    active_job: Option<&JobRef>,
-) -> ActionGuards {
-    let is_this_running = slug.is_some_and(|s| running_games.contains_key(s));
-    let any_online_running = running_games.values().any(|&online| online);
-    let any_job_active = active_job.is_some();
-    let is_this_job = active_job.is_some_and(|j| job_matches_game(j, slug, None));
-
-    ActionGuards {
-        can_play_online: is_installed && !is_this_running && !is_this_job && !any_online_running,
-        can_play_offline: is_installed && !is_this_running && !is_this_job,
-        can_stop: is_this_running,
-        can_update: is_installed && !is_this_running && !any_job_active,
-        can_verify: is_installed && !is_this_running && !any_job_active,
-        can_install: !is_installed && !is_this_running && !any_job_active,
-        can_edit_launch_options: is_installed && !is_this_running && !is_this_job,
-        can_remove: is_installed && !is_this_running && !is_this_job,
-    }
-}
-
-pub fn compute_action_guards_with_id(
-    slug: Option<&str>,
     gog_id: Option<&str>,
     is_installed: bool,
     running_games: &HashMap<String, bool>,
@@ -577,7 +554,7 @@ pub fn project_detail(
                 .and_then(|id| find_owned_by_gog_id(cache, id));
             let is_running = running_games.contains_key(slug);
             let running_online = running_games.get(slug).copied().unwrap_or(false);
-            let guards = compute_action_guards_with_id(
+            let guards = compute_action_guards(
                 Some(slug),
                 game.gog_id.as_deref(),
                 true,
@@ -665,7 +642,7 @@ pub fn project_detail(
             } else {
                 GameOs::Linux
             };
-            let guards = compute_action_guards_with_id(
+            let guards = compute_action_guards(
                 Some(&owned.slug),
                 Some(id_str),
                 false,
@@ -1028,7 +1005,7 @@ mod tests {
         let mut running: HashMap<String, bool> = HashMap::new();
         running.insert("bg3".into(), true);
 
-        let g_running = compute_action_guards(Some("bg3"), true, &running, None);
+        let g_running = compute_action_guards(Some("bg3"), Some("1456460669"), true, &running, None);
         assert!(!g_running.can_play_online);
         assert!(!g_running.can_play_offline);
         assert!(g_running.can_stop);
@@ -1038,7 +1015,7 @@ mod tests {
         assert!(!g_running.can_edit_launch_options);
         assert!(!g_running.can_remove);
 
-        let g_other = compute_action_guards(Some("bg2"), true, &running, None);
+        let g_other = compute_action_guards(Some("bg2"), None, true, &running, None);
         assert!(!g_other.can_play_online);
         assert!(g_other.can_play_offline);
         assert!(g_other.can_update);
@@ -1050,7 +1027,7 @@ mod tests {
             kind: JobKind::Update,
         };
         let empty_running = HashMap::new();
-        let g_busy = compute_action_guards(Some("bg3"), true, &empty_running, Some(&job));
+        let g_busy = compute_action_guards(Some("bg3"), Some("1456460669"), true, &empty_running, Some(&job));
         assert!(!g_busy.can_play_online);
         assert!(!g_busy.can_play_offline);
         assert!(!g_busy.can_update);
@@ -1058,7 +1035,7 @@ mod tests {
         assert!(!g_busy.can_edit_launch_options);
         assert!(!g_busy.can_remove);
 
-        let g_other_busy = compute_action_guards(Some("bg2"), true, &empty_running, Some(&job));
+        let g_other_busy = compute_action_guards(Some("bg2"), None, true, &empty_running, Some(&job));
         assert!(g_other_busy.can_play_online);
         assert!(g_other_busy.can_play_offline);
         assert!(!g_other_busy.can_update);
