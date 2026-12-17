@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use tokio::fs::{self, File, OpenOptions};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tracing::{debug, warn};
 
 use crate::auth::{refresh_and_persist, AuthClient, AuthTokens};
@@ -36,6 +36,7 @@ fn sanitize_part_id(raw: &str) -> String {
 }
 
 const MAX_INSTALLER_TRANSIENT_RETRIES: usize = 3;
+const INSTALLER_WRITE_BUF_BYTES: usize = 1024 * 1024;
 
 /// File name of the resumable partial download for one installer file of one version.
 pub(in crate::downloader) fn installer_part_name(file_id: &str, version: &str) -> String {
@@ -54,17 +55,23 @@ async fn remove_stale_installer_parts(install_dir: &Path, file_tag: &str, keep_n
     let Ok(mut entries) = fs::read_dir(install_dir).await else {
         return;
     };
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let is_same_file =
-            name == legacy || (name.starts_with(&versioned_prefix) && name.ends_with(".sh.part"));
-        if is_same_file && name != keep_name {
-            debug!(
-                stale = name,
-                "removing partial installer download of another version"
-            );
-            let _ = fs::remove_file(entry.path()).await;
+    loop {
+        match entries.next_entry().await {
+            Ok(Some(entry)) => {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                let is_same_file = name == legacy
+                    || (name.starts_with(&versioned_prefix) && name.ends_with(".sh.part"));
+                if is_same_file && name != keep_name {
+                    debug!(
+                        stale = name,
+                        "removing partial installer download of another version"
+                    );
+                    let _ = fs::remove_file(entry.path()).await;
+                }
+            }
+            Ok(None) => break,
+            Err(_) => continue,
         }
     }
 }
@@ -223,7 +230,7 @@ pub(in crate::downloader) async fn download_and_extract_mojosetup_installer<
                         status.as_u16()
                     )));
                 } else if status.is_success() {
-                    let (mut out, mut offset) = if status.as_u16() == 206 && current_len > 0 {
+                    let (file, mut offset) = if status.as_u16() == 206 && current_len > 0 {
                         resumed = true;
                         // A transient-retry resume keeps the bytes counted on the first attempt
                         if transient_retries == 0 {
@@ -237,6 +244,7 @@ pub(in crate::downloader) async fn download_and_extract_mojosetup_installer<
                         let f = File::create(&part_path).await?;
                         (f, 0u64)
                     };
+                    let mut out = BufWriter::with_capacity(INSTALLER_WRITE_BUF_BYTES, file);
 
                     let total_expected = resp
                         .content_length()
@@ -253,7 +261,10 @@ pub(in crate::downloader) async fn download_and_extract_mojosetup_installer<
                     loop {
                         let next_chunk = tokio::select! {
                             biased;
-                            _ = &mut *cancel => return Err(NebulaError::Cancelled),
+                            _ = &mut *cancel => {
+                                let _ = out.flush().await;
+                                return Err(NebulaError::Cancelled);
+                            }
                             c = resp.chunk() => c,
                         };
                         let bytes = match next_chunk {
@@ -406,6 +417,109 @@ mod tests {
             !install_dir.exists(),
             "install_dir must not be created when preflight space check fails"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_mojosetup_cancel_mid_stream_flushes_buffered_bytes() {
+        let first_chunk = vec![b'A'; 4096];
+        let total_size = first_chunk.len() * 2;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let base_clone = base_url.clone();
+        let chunk_for_server = first_chunk.clone();
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let mut hold_rx = Some(hold_rx);
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let line = req.lines().next().unwrap_or("");
+                if line.contains("/downlink/stall") {
+                    let body = format!(r#"{{"downlink":"{base_clone}/cdn/stall.sh"}}"#);
+                    write_http(&mut stream, "200 OK", body.as_bytes()).await;
+                } else if line.contains("/cdn/stall.sh") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {total_size}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(&chunk_for_server).await;
+                    let _ = stream.flush().await;
+                    // Stall the rest of the body until the test finishes
+                    if let Some(rx) = hold_rx.take() {
+                        let _ = rx.await;
+                    }
+                    break;
+                }
+            }
+        });
+
+        let root = unique_test_dir("mojo_cancel_flush");
+        let install_dir = root.join("game");
+        let lib_client =
+            LibraryClient::with_base_urls(base_url.clone(), base_url.clone(), base_url.clone())
+                .unwrap()
+                .with_api_base_url(base_url.clone());
+        let installer = ProductInstaller {
+            id: "inst_stall".into(),
+            name: "Stall".into(),
+            os: "linux".into(),
+            language: "en".into(),
+            version: Some("1.0.0".into()),
+            total_size: total_size as u64,
+            files: vec![crate::library::ProductInstallerFile {
+                id: "en3installer0".into(),
+                size: total_size as u64,
+                downlink: format!("{base_url}/downlink/stall"),
+            }],
+        };
+
+        let (progress_tx, mut progress_rx) =
+            tokio::sync::watch::channel(crate::downloader::DownloadProgress::default());
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            loop {
+                if progress_rx.borrow().bytes_downloaded >= first_chunk.len() as u64 {
+                    let _ = cancel_tx.send(());
+                    break;
+                }
+                if progress_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut tokens = mock_tokens();
+        let mut cancel = Box::pin(async move {
+            let _ = cancel_rx.await;
+        });
+        let err = download_and_extract_mojosetup_installer(
+            &lib_client,
+            &installer,
+            &install_dir,
+            &mut tokens,
+            None,
+            &ProgressReporter::new(Some(progress_tx)),
+            &mut cancel,
+        )
+        .await
+        .err()
+        .expect("expected Cancelled error");
+        assert!(matches!(err, NebulaError::Cancelled), "got {err:?}");
+
+        let part_path = install_dir.join(installer_part_name("en3installer0", "1.0.0"));
+        let on_disk = std::fs::read(&part_path).unwrap();
+        assert_eq!(
+            on_disk.len(),
+            total_size / 2,
+            "buffered bytes must be flushed to .part before returning Cancelled"
+        );
+
+        let _ = hold_tx.send(());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
