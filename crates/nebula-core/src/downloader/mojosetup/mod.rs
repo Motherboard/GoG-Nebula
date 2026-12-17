@@ -193,6 +193,55 @@ fn same_install_prefs(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn install_mojosetup_set<F: Future<Output = ()> + Unpin>(
+    library_client: &LibraryClient,
+    base_installer: &ProductInstaller,
+    dlc_installers: &[ProductInstaller],
+    install_dir: &Path,
+    tokens: &mut AuthTokens,
+    auth_refresher: Option<(&AuthClient, Option<&Path>)>,
+    progress_tx: &Option<watch::Sender<DownloadProgress>>,
+    cancel: &mut F,
+) -> Result<(u64, u64, MojoSetupExtractResult), NebulaError> {
+    let (mut bytes_downloaded, mut bytes_reused, mut extracted) =
+        download_and_extract_mojosetup_installer(
+            library_client,
+            base_installer,
+            install_dir,
+            tokens,
+            auth_refresher,
+            progress_tx,
+            cancel,
+        )
+        .await?;
+
+    for dlc in dlc_installers {
+        let (dl, reused, dlc_ext) = download_and_extract_mojosetup_installer(
+            library_client,
+            dlc,
+            install_dir,
+            tokens,
+            auth_refresher,
+            progress_tx,
+            cancel,
+        )
+        .await?;
+        bytes_downloaded = bytes_downloaded.saturating_add(dl);
+        bytes_reused = bytes_reused.saturating_add(reused);
+        extracted.tracked_files.extend(dlc_ext.tracked_files);
+        extracted.file_md5s.extend(dlc_ext.file_md5s);
+    }
+    extracted.tracked_files = extracted
+        .tracked_files
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    Ok((bytes_downloaded, bytes_reused, extracted))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     library_client: &LibraryClient,
     product_id: &str,
@@ -217,40 +266,17 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     )
     .await?;
 
-    let (mut bytes_downloaded, mut bytes_reused, mut extracted) =
-        download_and_extract_mojosetup_installer(
-            library_client,
-            &base_installer,
-            &install_dir,
-            &mut live_tokens,
-            auth_refresher,
-            progress_tx,
-            cancel,
-        )
-        .await?;
-
-    for dlc in &dlc_installers {
-        let (dl, reused, dlc_ext) = download_and_extract_mojosetup_installer(
-            library_client,
-            dlc,
-            &install_dir,
-            &mut live_tokens,
-            auth_refresher,
-            progress_tx,
-            cancel,
-        )
-        .await?;
-        bytes_downloaded = bytes_downloaded.saturating_add(dl);
-        bytes_reused = bytes_reused.saturating_add(reused);
-        extracted.tracked_files.extend(dlc_ext.tracked_files);
-        extracted.file_md5s.extend(dlc_ext.file_md5s);
-    }
-    extracted.tracked_files = extracted
-        .tracked_files
-        .into_iter()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let (bytes_downloaded, bytes_reused, extracted) = install_mojosetup_set(
+        library_client,
+        &base_installer,
+        &dlc_installers,
+        &install_dir,
+        &mut live_tokens,
+        auth_refresher,
+        progress_tx,
+        cancel,
+    )
+    .await?;
 
     let rel_paths: Vec<PathBuf> = extracted.tracked_files.iter().map(PathBuf::from).collect();
     let empty_flags: Vec<String> = Vec::new();
@@ -335,40 +361,17 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
         });
     }
 
-    let (mut bytes_downloaded, mut bytes_reused, mut extracted) =
-        download_and_extract_mojosetup_installer(
-            library_client,
-            &base_installer,
-            install_dir,
-            &mut live_tokens,
-            auth_refresher,
-            progress_tx,
-            cancel,
-        )
-        .await?;
-
-    for dlc in &dlc_installers {
-        let (dl, reused, dlc_ext) = download_and_extract_mojosetup_installer(
-            library_client,
-            dlc,
-            install_dir,
-            &mut live_tokens,
-            auth_refresher,
-            progress_tx,
-            cancel,
-        )
-        .await?;
-        bytes_downloaded = bytes_downloaded.saturating_add(dl);
-        bytes_reused = bytes_reused.saturating_add(reused);
-        extracted.tracked_files.extend(dlc_ext.tracked_files);
-        extracted.file_md5s.extend(dlc_ext.file_md5s);
-    }
-    extracted.tracked_files = extracted
-        .tracked_files
-        .into_iter()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let (bytes_downloaded, bytes_reused, extracted) = install_mojosetup_set(
+        library_client,
+        &base_installer,
+        &dlc_installers,
+        install_dir,
+        &mut live_tokens,
+        auth_refresher,
+        progress_tx,
+        cancel,
+    )
+    .await?;
 
     emit_phase(progress_tx, DownloadPhase::Finalizing);
     let mut files_removed = 0usize;
@@ -502,40 +505,17 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
         )));
     }
 
-    let (mut bytes_downloaded, mut bytes_reused, mut extracted) =
-        download_and_extract_mojosetup_installer(
-            library_client,
-            &base_installer,
-            install_dir,
-            &mut live_tokens,
-            auth_refresher,
-            progress_tx,
-            cancel,
-        )
-        .await?;
-
-    for dlc in &dlc_installers {
-        let (dl, reused, dlc_ext) = download_and_extract_mojosetup_installer(
-            library_client,
-            dlc,
-            install_dir,
-            &mut live_tokens,
-            auth_refresher,
-            progress_tx,
-            cancel,
-        )
-        .await?;
-        bytes_downloaded = bytes_downloaded.saturating_add(dl);
-        bytes_reused = bytes_reused.saturating_add(reused);
-        extracted.tracked_files.extend(dlc_ext.tracked_files);
-        extracted.file_md5s.extend(dlc_ext.file_md5s);
-    }
-    extracted.tracked_files = extracted
-        .tracked_files
-        .into_iter()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let (bytes_downloaded, bytes_reused, extracted) = install_mojosetup_set(
+        library_client,
+        &base_installer,
+        &dlc_installers,
+        install_dir,
+        &mut live_tokens,
+        auth_refresher,
+        progress_tx,
+        cancel,
+    )
+    .await?;
 
     let record = InstallRecord {
         product_id: gog_id.to_string(),
