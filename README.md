@@ -6,6 +6,7 @@ GoG-Nebula replaces the heavy Wine/QtWebEngine GOG Galaxy client with a lightwei
 
 ## Features
 
+- **Lightweight native desktop GUI (`gog-nebula-gui`)**: built with Slint's `renderer-software` (native Wayland & X11, zero OpenGL/Vulkan/WebView overhead), compact searchable Installed/Library sidebar, lazy disk-cached cover banner for the selected game (`$XDG_CACHE_HOME/gog-nebula/covers/`), live download/update/verify progress & cancellation, auto-detecting Add Existing dialog, per-game Launch Options, and Runner Settings.
 - **GOG OAuth2 authentication** with automatic token refresh and atomic `0600` credential storage (`~/.config/gog-nebula/auth.json`).
 - **Native `127.0.0.1:9977` Galaxy Communication Service** implementing GOG's protobuf wire framing (`AuthInfo`, `StartGameSession`, `LibraryInfo`, and `Webbroker` topic subscriptions) with zero Wine `GalaxyCommunication.exe` dependency.
 - **Direct Proton & Linux-native launching**: launches Windows games directly via `umu-run` + `GE-Proton` (bypassing third-party launchers such as Larian's launcher) and Linux-native games directly, with fail-fast online checks and an `--offline` mode.
@@ -28,13 +29,24 @@ cd GoG-Nebula
 cargo build --release
 ```
 
-The compiled binary is at `target/release/gog-nebula`. To install it into `~/.cargo/bin`:
+The compiled binaries are at `target/release/gog-nebula` (CLI) and `target/release/gog-nebula-gui` (desktop GUI). To install them into `~/.cargo/bin`:
 
 ```bash
 cargo install --path crates/nebula-cli
+cargo install --path crates/nebula-gui
 ```
 
-## Usage
+## Desktop GUI Usage
+
+```bash
+# Launch the native Slint desktop GUI (Wayland/X11, software renderer)
+gog-nebula-gui
+
+# Optional: use an isolated configuration directory
+gog-nebula-gui --config-dir /path/to/config
+```
+
+## CLI Usage
 
 ```bash
 # Sign in to your GOG account
@@ -115,7 +127,8 @@ args = []
 ## Workspace Structure
 
 - `crates/nebula-core` — UI-agnostic core library (`auth`, `config`, `comm`, `launcher`, `manifest`, `library`, `downloader`, and clean-room GOG protobuf definitions).
-- `crates/nebula-cli` — Thin CLI frontend (`gog-nebula`).
+- `crates/nebula-cli` — Thin headless CLI frontend (`gog-nebula`, zero GUI dependencies).
+- `crates/nebula-gui` — Lightweight native Slint desktop GUI (`gog-nebula-gui`, `renderer-software`).
 
 ## License
 
