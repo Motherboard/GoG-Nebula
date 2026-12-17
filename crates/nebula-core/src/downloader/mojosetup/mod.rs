@@ -7,7 +7,6 @@ use std::future::Future;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 use md5::{Digest, Md5};
 use tokio::sync::watch;
@@ -28,6 +27,7 @@ use download::download_and_extract_mojosetup_installer;
 #[cfg(test)]
 pub(super) use download::installer_part_name;
 
+use super::blocking::run_blocking_cancellable;
 use super::{
     emit_phase, ensure_product_owned, DownloadOptions, DownloadPhase, DownloadProgress,
     InstallOutcome, UpdateOutcome, VerifyOutcome,
@@ -59,22 +59,11 @@ async fn verify_file_md5_async<F: Future<Output = ()> + Unpin>(
     path: &Path,
     cancel: &mut F,
 ) -> Result<String, NebulaError> {
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let flag_clone = cancel_flag.clone();
     let path_owned = path.to_path_buf();
-    let mut handle =
-        tokio::task::spawn_blocking(move || hash_file_md5_cancellable(&path_owned, &flag_clone));
-    tokio::select! {
-        biased;
-        _ = cancel => {
-            cancel_flag.store(true, Ordering::Relaxed);
-            let _ = handle.await;
-            Err(NebulaError::Cancelled)
-        }
-        res = &mut handle => {
-            res.map_err(|e| NebulaError::Download(format!("MD5 verification task failed: {e}")))?
-        }
-    }
+    run_blocking_cancellable(cancel, "MD5 verification", move |flag| {
+        hash_file_md5_cancellable(&path_owned, flag)
+    })
+    .await
 }
 
 async fn fetch_product_downloads_with_refresh(
@@ -200,24 +189,12 @@ async fn verify_mojosetup_files_async<F: Future<Output = ()> + Unpin>(
     record: &InstallRecord,
     cancel: &mut F,
 ) -> Result<(bool, u64), NebulaError> {
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let flag_clone = cancel_flag.clone();
     let dir = install_dir.to_path_buf();
     let rec = record.clone();
-    let mut handle = tokio::task::spawn_blocking(move || {
-        verify_mojosetup_files_cancellable(&dir, &rec, &flag_clone)
-    });
-    tokio::select! {
-        biased;
-        _ = cancel => {
-            cancel_flag.store(true, Ordering::Relaxed);
-            let _ = handle.await;
-            Err(NebulaError::Cancelled)
-        }
-        res = &mut handle => {
-            res.map_err(|e| NebulaError::Download(format!("MojoSetup verify task failed: {e}")))?
-        }
-    }
+    run_blocking_cancellable(cancel, "MojoSetup verify", move |flag| {
+        verify_mojosetup_files_cancellable(&dir, &rec, flag)
+    })
+    .await
 }
 
 /// Whether a prior install record already matches the requested language/DLC selection.

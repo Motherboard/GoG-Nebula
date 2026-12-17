@@ -21,6 +21,7 @@ use crate::manifest::{
 };
 
 use super::adaptive::{AdaptiveConcurrency, ADAPTIVE_WINDOW_SECS};
+use super::blocking::run_blocking_cancellable;
 use super::fs_safety::{prepare_contained_parent, validate_relative_symlink_target};
 use super::secure_link::SecureLinkCache;
 use super::{ConcurrencyMode, DownloadPhase, DownloadProgress};
@@ -942,24 +943,11 @@ pub(super) async fn plan_delta_async<F: Future<Output = ()> + Unpin>(
     depots: Vec<(String, DepotManifestEnvelope)>,
     cancel: &mut F,
 ) -> Result<DeltaPlan, NebulaError> {
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let flag_clone = cancel_flag.clone();
     let dir_owned = install_dir.to_path_buf();
-    let mut handle = tokio::task::spawn_blocking(move || {
-        plan_delta_cancellable(&dir_owned, &depots, &flag_clone)
-    });
-
-    tokio::select! {
-        biased;
-        _ = cancel => {
-            cancel_flag.store(true, Ordering::Relaxed);
-            let _ = handle.await;
-            Err(NebulaError::Cancelled)
-        }
-        res = &mut handle => {
-            res.map_err(|e| NebulaError::Download(format!("delta planning task failed: {e}")))?
-        }
-    }
+    run_blocking_cancellable(cancel, "delta planning", move |flag| {
+        plan_delta_cancellable(&dir_owned, &depots, flag)
+    })
+    .await
 }
 
 fn create_depot_links(install_dir: &Path, links: &[PlannedLink]) -> Result<(), NebulaError> {
