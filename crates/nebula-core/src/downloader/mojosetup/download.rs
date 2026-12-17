@@ -5,17 +5,16 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::Duration;
 
-use tokio::sync::watch;
 use tracing::{debug, warn};
 
-use crate::auth::{save_tokens_atomic, AuthClient, AuthTokens};
+use crate::auth::{refresh_and_persist, AuthClient, AuthTokens};
 use crate::error::NebulaError;
 use crate::library::{installer_version_key, LibraryClient, ProductInstaller};
 
 use super::extract::extract_mojosetup_archive_async;
 use super::{verify_file_md5_async, MojoSetupExtractResult};
 use crate::downloader::fs_safety::check_available_space;
-use crate::downloader::{emit_phase, DownloadPhase, DownloadProgress};
+use crate::downloader::{DownloadPhase, ProgressReporter};
 
 fn sanitize_part_id(raw: &str) -> String {
     let cleaned: String = raw
@@ -89,7 +88,7 @@ pub(in crate::downloader) async fn download_and_extract_mojosetup_installer<
     install_dir: &Path,
     tokens: &mut AuthTokens,
     auth_refresher: Option<(&AuthClient, Option<&Path>)>,
-    progress_tx: &Option<watch::Sender<DownloadProgress>>,
+    progress: &ProgressReporter,
     cancel: &mut F,
 ) -> Result<(u64, u64, MojoSetupExtractResult), NebulaError> {
     let mut total_downloaded = 0u64;
@@ -105,11 +104,7 @@ pub(in crate::downloader) async fn download_and_extract_mojosetup_installer<
             Ok(r) => r,
             Err(NebulaError::AuthHttp { status: 401, .. }) => {
                 if let Some((auth_client, auth_path)) = auth_refresher {
-                    let refreshed = auth_client.refresh_galaxy_token(tokens).await?;
-                    if let Some(path) = auth_path {
-                        let _ = save_tokens_atomic(path, &refreshed);
-                    }
-                    *tokens = refreshed;
+                    *tokens = refresh_and_persist(auth_client, tokens, auth_path).await?;
                     library_client
                         .resolve_downlink(&file_item.downlink, &tokens.access_token)
                         .await?
@@ -246,6 +241,12 @@ pub(in crate::downloader) async fn download_and_extract_mojosetup_installer<
                         .content_length()
                         .map(|cl| offset.saturating_add(cl))
                         .unwrap_or(expected_size);
+                    let file_progress = progress.with_totals(
+                        total_expected,
+                        total_reused.saturating_add(file_reused),
+                        1,
+                        installer.files.len(),
+                    );
 
                     let mut stream_err = None;
                     loop {
@@ -267,18 +268,7 @@ pub(in crate::downloader) async fn download_and_extract_mojosetup_installer<
                         offset = offset.saturating_add(len);
                         total_downloaded = total_downloaded.saturating_add(len);
 
-                        if let Some(tx) = progress_tx {
-                            let _ = tx.send(DownloadProgress {
-                                phase: DownloadPhase::Downloading,
-                                bytes_downloaded: offset,
-                                bytes_to_download: total_expected,
-                                bytes_reused: total_reused.saturating_add(file_reused),
-                                chunks_completed: 0,
-                                chunks_total: 1,
-                                files_total: installer.files.len(),
-                                active_concurrency: 1,
-                            });
-                        }
+                        file_progress.downloading(offset, 0, 1);
                     }
                     out.flush()?;
                     drop(out);
@@ -328,7 +318,7 @@ pub(in crate::downloader) async fn download_and_extract_mojosetup_installer<
         }
         total_reused = total_reused.saturating_add(file_reused);
 
-        emit_phase(progress_tx, DownloadPhase::ExtractingSmallFiles);
+        progress.phase(DownloadPhase::ExtractingSmallFiles);
         let extracted = extract_mojosetup_archive_async(&part_path, install_dir, cancel).await?;
         let _ = fs::remove_file(&part_path);
 
@@ -401,7 +391,7 @@ mod tests {
             &install_dir,
             &mut tokens,
             None,
-            &None,
+            &ProgressReporter::default(),
             &mut cancel,
         )
         .await

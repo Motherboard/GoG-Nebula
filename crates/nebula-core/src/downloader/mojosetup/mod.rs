@@ -1,67 +1,49 @@
 mod download;
 mod extract;
 
-use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs;
 use std::future::Future;
-use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
-use md5::{Digest, Md5};
-
-use crate::auth::{save_tokens_atomic, AuthClient, AuthTokens};
+use crate::auth::{refresh_and_persist, AuthClient, AuthTokens};
+use crate::config::GameOs;
 use crate::error::NebulaError;
-use crate::library::{select_linux_installer, LibraryClient, ProductInstaller};
-use crate::manifest::{hex_encode, sanitize_depot_path, InstallRecord};
+use crate::library::{
+    installer_matches_local, installer_version_key, select_linux_installer, LibraryClient,
+    ProductInstaller,
+};
+use crate::manifest::{
+    detect_primary_executable_for_os, sanitize_depot_path, InstallRecord, InstallSource,
+    LocalBuildInfo,
+};
 
-pub(super) use download::download_and_extract_mojosetup_installer;
+use download::download_and_extract_mojosetup_installer;
 #[cfg(test)]
 pub(super) use download::installer_part_name;
+
+use super::blocking::run_blocking_cancellable;
+use super::fs_safety::{hash_file_md5, remove_obsolete_files};
+use super::{
+    ensure_product_owned, product_ids_for_local, DownloadOptions, DownloadPhase, InstallOutcome,
+    ProgressReporter, UpdateOutcome, VerifyOutcome,
+};
 
 pub(super) struct MojoSetupExtractResult {
     pub(super) tracked_files: Vec<String>,
     pub(super) file_md5s: BTreeMap<String, String>,
 }
 
-fn hash_file_md5_cancellable(path: &Path, cancel_flag: &AtomicBool) -> Result<String, NebulaError> {
-    let mut f = File::open(path)?;
-    let mut hasher = Md5::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        if cancel_flag.load(Ordering::Relaxed) {
-            return Err(NebulaError::Cancelled);
-        }
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex_encode(&hasher.finalize()))
-}
-
 async fn verify_file_md5_async<F: Future<Output = ()> + Unpin>(
     path: &Path,
     cancel: &mut F,
 ) -> Result<String, NebulaError> {
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let flag_clone = cancel_flag.clone();
     let path_owned = path.to_path_buf();
-    let mut handle =
-        tokio::task::spawn_blocking(move || hash_file_md5_cancellable(&path_owned, &flag_clone));
-    tokio::select! {
-        biased;
-        _ = cancel => {
-            cancel_flag.store(true, Ordering::Relaxed);
-            let _ = handle.await;
-            Err(NebulaError::Cancelled)
-        }
-        res = &mut handle => {
-            res.map_err(|e| NebulaError::Download(format!("MD5 verification task failed: {e}")))?
-        }
-    }
+    run_blocking_cancellable(cancel, "MD5 verification", move |flag| {
+        hash_file_md5(&path_owned, Some(flag))
+    })
+    .await
 }
 
 async fn fetch_product_downloads_with_refresh(
@@ -82,11 +64,7 @@ async fn fetch_product_downloads_with_refresh(
                     message: "Unauthorized".into(),
                 });
             };
-            let refreshed = auth_client.refresh_galaxy_token(tokens).await?;
-            if let Some(path) = auth_path {
-                let _ = save_tokens_atomic(path, &refreshed);
-            }
-            *tokens = refreshed;
+            *tokens = refresh_and_persist(auth_client, tokens, auth_path).await?;
             library_client
                 .fetch_product_downloads(product_id, &tokens.access_token)
                 .await
@@ -95,7 +73,7 @@ async fn fetch_product_downloads_with_refresh(
     }
 }
 
-pub(super) async fn collect_mojosetup_installers(
+async fn collect_mojosetup_installers(
     library_client: &LibraryClient,
     product_id: &str,
     owned_ids: &HashSet<u64>,
@@ -173,7 +151,7 @@ fn verify_mojosetup_files_cancellable(
         if !meta.is_file() {
             return Ok((false, verified_bytes));
         }
-        let actual = hash_file_md5_cancellable(&abs, cancel_flag)?;
+        let actual = hash_file_md5(&abs, Some(cancel_flag))?;
         if !actual.eq_ignore_ascii_case(expected_md5) {
             return Ok((false, verified_bytes));
         }
@@ -182,27 +160,376 @@ fn verify_mojosetup_files_cancellable(
     Ok((true, verified_bytes))
 }
 
-pub(super) async fn verify_mojosetup_files_async<F: Future<Output = ()> + Unpin>(
+async fn verify_mojosetup_files_async<F: Future<Output = ()> + Unpin>(
     install_dir: &Path,
     record: &InstallRecord,
     cancel: &mut F,
 ) -> Result<(bool, u64), NebulaError> {
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let flag_clone = cancel_flag.clone();
     let dir = install_dir.to_path_buf();
     let rec = record.clone();
-    let mut handle = tokio::task::spawn_blocking(move || {
-        verify_mojosetup_files_cancellable(&dir, &rec, &flag_clone)
+    run_blocking_cancellable(cancel, "MojoSetup verify", move |flag| {
+        verify_mojosetup_files_cancellable(&dir, &rec, flag)
+    })
+    .await
+}
+
+/// Whether a prior install record already matches the requested language/DLC selection.
+fn same_install_prefs(
+    prior: &InstallRecord,
+    lang: &str,
+    include_dlcs: bool,
+    installed_dlcs: &[String],
+) -> bool {
+    prior.language.eq_ignore_ascii_case(lang)
+        && prior.include_dlcs == include_dlcs
+        && prior.installed_dlcs.iter().collect::<BTreeSet<_>>()
+            == installed_dlcs.iter().collect::<BTreeSet<_>>()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn install_mojosetup_set<F: Future<Output = ()> + Unpin>(
+    library_client: &LibraryClient,
+    base_installer: &ProductInstaller,
+    dlc_installers: &[ProductInstaller],
+    install_dir: &Path,
+    tokens: &mut AuthTokens,
+    auth_refresher: Option<(&AuthClient, Option<&Path>)>,
+    progress: &ProgressReporter,
+    cancel: &mut F,
+) -> Result<(u64, u64, MojoSetupExtractResult), NebulaError> {
+    let (mut bytes_downloaded, mut bytes_reused, mut extracted) =
+        download_and_extract_mojosetup_installer(
+            library_client,
+            base_installer,
+            install_dir,
+            tokens,
+            auth_refresher,
+            progress,
+            cancel,
+        )
+        .await?;
+
+    for dlc in dlc_installers {
+        let (dl, reused, dlc_ext) = download_and_extract_mojosetup_installer(
+            library_client,
+            dlc,
+            install_dir,
+            tokens,
+            auth_refresher,
+            progress,
+            cancel,
+        )
+        .await?;
+        bytes_downloaded = bytes_downloaded.saturating_add(dl);
+        bytes_reused = bytes_reused.saturating_add(reused);
+        extracted.tracked_files.extend(dlc_ext.tracked_files);
+        extracted.file_md5s.extend(dlc_ext.file_md5s);
+    }
+    extracted.tracked_files = extracted
+        .tracked_files
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    Ok((bytes_downloaded, bytes_reused, extracted))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn install<F: Future<Output = ()> + Unpin>(
+    library_client: &LibraryClient,
+    product_id: &str,
+    title: &str,
+    install_dir: PathBuf,
+    owned_ids: &HashSet<u64>,
+    tokens: &AuthTokens,
+    auth_refresher: Option<(&AuthClient, Option<&Path>)>,
+    options: &DownloadOptions,
+    progress: &ProgressReporter,
+    cancel: &mut F,
+) -> Result<InstallOutcome, NebulaError> {
+    let mut live_tokens = tokens.clone();
+    let (base_installer, dlc_installers, installed_dlcs) = collect_mojosetup_installers(
+        library_client,
+        product_id,
+        owned_ids,
+        &options.lang,
+        options.include_dlcs,
+        &mut live_tokens,
+        auth_refresher,
+    )
+    .await?;
+
+    let (bytes_downloaded, bytes_reused, extracted) = install_mojosetup_set(
+        library_client,
+        &base_installer,
+        &dlc_installers,
+        &install_dir,
+        &mut live_tokens,
+        auth_refresher,
+        progress,
+        cancel,
+    )
+    .await?;
+
+    let rel_paths: Vec<PathBuf> = extracted.tracked_files.iter().map(PathBuf::from).collect();
+    let empty_flags: Vec<String> = Vec::new();
+    let file_refs: Vec<(&PathBuf, &[String])> = rel_paths
+        .iter()
+        .map(|p| (p, empty_flags.as_slice()))
+        .collect();
+    let (exe, working_dir) =
+        detect_primary_executable_for_os(&install_dir, product_id, GameOs::Linux, &file_refs)
+            .or_else(|| {
+                rel_paths
+                    .first()
+                    .map(|p| (install_dir.join(p), Some(install_dir.clone())))
+            })
+            .ok_or_else(|| {
+                NebulaError::Download(format!(
+                    "MojoSetup installer for `{title}` contained no extractable files"
+                ))
+            })?;
+
+    let (build_key, version_name) = installer_version_key(&base_installer);
+    let record = InstallRecord {
+        product_id: product_id.to_string(),
+        build_id: build_key,
+        version_name,
+        os: GameOs::Linux,
+        language: options.lang.clone(),
+        source: InstallSource::MojoSetup,
+        installer_id: Some(base_installer.id),
+        include_dlcs: options.include_dlcs,
+        installed_dlcs,
+        files: extracted.tracked_files,
+        file_md5s: extracted.file_md5s,
+    };
+
+    Ok(InstallOutcome {
+        record,
+        install_dir,
+        exe,
+        working_dir,
+        bytes_downloaded,
+        bytes_reused,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn update<F: Future<Output = ()> + Unpin>(
+    library_client: &LibraryClient,
+    gog_id: &str,
+    install_dir: &Path,
+    prior_record: Option<InstallRecord>,
+    local_info: Option<&LocalBuildInfo>,
+    owned_ids: &HashSet<u64>,
+    effective_lang: String,
+    effective_include_dlcs: bool,
+    tokens: &AuthTokens,
+    auth_refresher: Option<(&AuthClient, Option<&Path>)>,
+    progress: &ProgressReporter,
+    cancel: &mut F,
+) -> Result<UpdateOutcome, NebulaError> {
+    let mut live_tokens = tokens.clone();
+    let (base_installer, dlc_installers, installed_dlcs) = collect_mojosetup_installers(
+        library_client,
+        gog_id,
+        owned_ids,
+        &effective_lang,
+        effective_include_dlcs,
+        &mut live_tokens,
+        auth_refresher,
+    )
+    .await?;
+    let (build_key, version_name) = installer_version_key(&base_installer);
+
+    let same_version = local_info.is_some_and(|l| installer_matches_local(l, &build_key));
+    let same_prefs = prior_record.as_ref().is_some_and(|p| {
+        same_install_prefs(p, &effective_lang, effective_include_dlcs, &installed_dlcs)
     });
-    tokio::select! {
-        biased;
-        _ = cancel => {
-            cancel_flag.store(true, Ordering::Relaxed);
-            let _ = handle.await;
-            Err(NebulaError::Cancelled)
+    if same_version && same_prefs {
+        return Ok(UpdateOutcome::UpToDate {
+            build_id: build_key,
+            version_name,
+        });
+    }
+
+    let (bytes_downloaded, bytes_reused, extracted) = install_mojosetup_set(
+        library_client,
+        &base_installer,
+        &dlc_installers,
+        install_dir,
+        &mut live_tokens,
+        auth_refresher,
+        progress,
+        cancel,
+    )
+    .await?;
+
+    progress.phase(DownloadPhase::Finalizing);
+    let files_removed = prior_record
+        .as_ref()
+        .map(|prev| remove_obsolete_files(install_dir, &prev.files, &extracted.tracked_files))
+        .unwrap_or(0);
+
+    let record = InstallRecord {
+        product_id: gog_id.to_string(),
+        build_id: build_key,
+        version_name,
+        os: GameOs::Linux,
+        language: effective_lang,
+        source: InstallSource::MojoSetup,
+        installer_id: Some(base_installer.id),
+        include_dlcs: effective_include_dlcs,
+        installed_dlcs,
+        files: extracted.tracked_files,
+        file_md5s: extracted.file_md5s,
+    };
+
+    Ok(UpdateOutcome::Updated {
+        record,
+        bytes_downloaded,
+        bytes_reused,
+        files_removed,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
+    library_client: &LibraryClient,
+    slug: &str,
+    gog_id: &str,
+    install_dir: &Path,
+    prior_record: Option<&InstallRecord>,
+    local: LocalBuildInfo,
+    owned_ids: &HashSet<u64>,
+    tokens: &AuthTokens,
+    auth_refresher: Option<(&AuthClient, Option<&Path>)>,
+    progress: &ProgressReporter,
+    cancel: &mut F,
+) -> Result<VerifyOutcome, NebulaError> {
+    progress.phase(DownloadPhase::PlanningDelta);
+    let mut hashes_checked = false;
+    if let Some(rec) = prior_record {
+        hashes_checked = !rec.file_md5s.is_empty();
+        let (intact, verified_bytes) =
+            verify_mojosetup_files_async(install_dir, rec, cancel).await?;
+        if intact {
+            return Ok(VerifyOutcome {
+                build_id: rec.build_id.clone(),
+                version_name: rec.version_name.clone(),
+                record: None,
+                bytes_downloaded: 0,
+                bytes_reused: verified_bytes,
+            });
         }
-        res = &mut handle => {
-            res.map_err(|e| NebulaError::Download(format!("MojoSetup verify task failed: {e}")))?
-        }
+    }
+
+    // Corruption/missing file detected (or no stored file_md5s): re-download & re-extract installer to repair
+    let context = if hashes_checked {
+        "local verification found missing/corrupt files that cannot be repaired without ownership"
+    } else {
+        "no Nebula install record with file hashes exists, so verifying requires re-downloading the installer"
+    };
+    ensure_product_owned(slug, gog_id, owned_ids, context)?;
+    progress.phase(DownloadPhase::FetchingManifest);
+    let mut live_tokens = tokens.clone();
+    let lang = local
+        .language
+        .clone()
+        .unwrap_or_else(|| "en-US".to_string());
+    let include_dlcs = local.include_dlcs.unwrap_or(true);
+    let verify_ids = product_ids_for_local(gog_id, &local, owned_ids);
+
+    let (base_installer, dlc_installers, installed_dlcs) = collect_mojosetup_installers(
+        library_client,
+        gog_id,
+        &verify_ids,
+        &lang,
+        include_dlcs,
+        &mut live_tokens,
+        auth_refresher,
+    )
+    .await?;
+
+    // Repair only from the installer of the version that is actually installed: GOG serves
+    // just the latest Gen 1 installer, and extracting it here would silently upgrade the
+    // game without update's obsolete-file cleanup.
+    let (build_key, version_name) = installer_version_key(&base_installer);
+    if !installer_matches_local(&local, &build_key) {
+        let installed = local.version_name.as_deref().unwrap_or(&local.build_id);
+        return Err(NebulaError::BuildNotFound(format!(
+            "installed version {installed} of `{slug}` is no longer offered by GOG (latest installer: {version_name}) — run `gog-nebula update {slug}` to upgrade and repair"
+        )));
+    }
+
+    let (bytes_downloaded, bytes_reused, extracted) = install_mojosetup_set(
+        library_client,
+        &base_installer,
+        &dlc_installers,
+        install_dir,
+        &mut live_tokens,
+        auth_refresher,
+        progress,
+        cancel,
+    )
+    .await?;
+
+    let record = InstallRecord {
+        product_id: gog_id.to_string(),
+        build_id: build_key.clone(),
+        version_name: version_name.clone(),
+        os: GameOs::Linux,
+        language: lang,
+        source: InstallSource::MojoSetup,
+        installer_id: Some(base_installer.id),
+        include_dlcs,
+        installed_dlcs,
+        files: extracted.tracked_files,
+        file_md5s: extracted.file_md5s,
+    };
+
+    Ok(VerifyOutcome {
+        build_id: build_key,
+        version_name,
+        record: Some(record),
+        bytes_downloaded,
+        bytes_reused,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_same_install_prefs_ignores_dlc_order() {
+        let prior = InstallRecord {
+            product_id: "1".into(),
+            build_id: "1.0".into(),
+            version_name: "1.0".into(),
+            os: GameOs::Linux,
+            language: "en-US".into(),
+            source: InstallSource::MojoSetup,
+            installer_id: None,
+            include_dlcs: true,
+            installed_dlcs: vec!["20".into(), "10".into()],
+            files: vec![],
+            file_md5s: BTreeMap::new(),
+        };
+        assert!(same_install_prefs(
+            &prior,
+            "en-US",
+            true,
+            &["10".into(), "20".into()]
+        ));
+        assert!(!same_install_prefs(&prior, "en-US", true, &["10".into()]));
+        assert!(!same_install_prefs(
+            &prior,
+            "fr-FR",
+            true,
+            &["10".into(), "20".into()]
+        ));
     }
 }

@@ -556,3 +556,32 @@ fn test_cli_add_keeps_existing_args_when_no_arg_flag_is_given() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_add_failure_on_fresh_config_dir_does_not_create_config_toml() {
+    let dir = unique_test_dir("add_fail_no_cfg");
+    let cfg_dir = dir.join("fresh_cfg");
+    let empty_game_dir = dir.join("empty_game");
+    std::fs::create_dir_all(&empty_game_dir).unwrap();
+
+    let out = cli()
+        .args([
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "add",
+            "--dir",
+            empty_game_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "add on empty --dir should fail when no executable can be detected"
+    );
+    assert!(
+        !cfg_dir.join("config.toml").exists(),
+        "failed add must not create config.toml on disk"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

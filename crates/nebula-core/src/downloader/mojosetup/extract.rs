@@ -5,7 +5,6 @@ use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 use md5::{Digest, Md5};
 
@@ -13,6 +12,7 @@ use crate::error::NebulaError;
 use crate::manifest::{hex_encode, sanitize_depot_path};
 
 use super::MojoSetupExtractResult;
+use crate::downloader::blocking::run_blocking_cancellable;
 use crate::downloader::fs_safety::{
     check_available_space, ensure_existing_ancestors_within, prepare_contained_parent,
     validate_relative_symlink_target,
@@ -172,24 +172,12 @@ pub(super) async fn extract_mojosetup_archive_async<F: Future<Output = ()> + Unp
     install_dir: &Path,
     cancel: &mut F,
 ) -> Result<MojoSetupExtractResult, NebulaError> {
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let flag_clone = cancel_flag.clone();
     let arch = archive_path.to_path_buf();
     let dir = install_dir.to_path_buf();
-    let mut handle = tokio::task::spawn_blocking(move || {
-        extract_mojosetup_archive_cancellable(&arch, &dir, &flag_clone)
-    });
-    tokio::select! {
-        biased;
-        _ = cancel => {
-            cancel_flag.store(true, Ordering::Relaxed);
-            let _ = handle.await;
-            Err(NebulaError::Cancelled)
-        }
-        res = &mut handle => {
-            res.map_err(|e| NebulaError::Download(format!("MojoSetup extraction task failed: {e}")))?
-        }
-    }
+    run_blocking_cancellable(cancel, "MojoSetup extraction", move |flag| {
+        extract_mojosetup_archive_cancellable(&arch, &dir, flag)
+    })
+    .await
 }
 
 #[cfg(test)]

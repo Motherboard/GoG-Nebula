@@ -208,21 +208,9 @@ async fn stop_comm(tx: Option<oneshot::Sender<()>>, handle: Option<tokio::task::
 mod tests {
     use super::*;
     use crate::auth::{current_unix_secs, save_tokens_atomic, AuthTokens};
+    use crate::test_support::unique_test_dir;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::net::TcpListener;
-
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    fn unique_test_dir(prefix: &str) -> PathBuf {
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "gog_nebula_launch_{prefix}_{}_{id}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     fn make_stub_config(script_path: PathBuf, prefix: PathBuf) -> AppConfig {
         let mut games = BTreeMap::new();

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 use url::Url;
 
 use crate::error::NebulaError;
@@ -162,6 +163,20 @@ pub fn load_tokens(path: &Path) -> Result<AuthTokens, NebulaError> {
         ))
     })?;
     Ok(tokens)
+}
+
+pub(crate) async fn refresh_and_persist(
+    auth: &AuthClient,
+    tokens: &AuthTokens,
+    path: Option<&Path>,
+) -> Result<AuthTokens, NebulaError> {
+    let refreshed = auth.refresh_galaxy_token(tokens).await?;
+    if let Some(path) = path {
+        if let Err(e) = save_tokens_atomic(path, &refreshed) {
+            warn!("failed to persist refreshed auth tokens: {e}");
+        }
+    }
+    Ok(refreshed)
 }
 
 pub fn save_tokens_atomic(path: &Path, tokens: &AuthTokens) -> Result<(), NebulaError> {
@@ -371,23 +386,10 @@ impl AuthClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use crate::test_support::unique_test_dir;
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    fn unique_test_dir(prefix: &str) -> PathBuf {
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "gog_nebula_auth_{prefix}_{}_{id}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     fn sample_tokens(expires_at: u64) -> AuthTokens {
         AuthTokens {

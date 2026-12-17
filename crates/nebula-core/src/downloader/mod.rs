@@ -1,4 +1,5 @@
 mod adaptive;
+mod blocking;
 mod delta;
 mod fs_safety;
 mod gen2;
@@ -10,11 +11,14 @@ mod test_support;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use tokio::sync::watch;
 
 use crate::config::GameOs;
+use crate::error::NebulaError;
+use crate::manifest::{InstallRecord, LocalBuildInfo};
 
 pub use adaptive::AdaptiveConcurrency;
 pub use delta::{
@@ -121,13 +125,190 @@ pub struct InstallSummary {
     pub files_removed: usize,
 }
 
-pub(super) fn emit_phase(
-    progress_tx: &Option<watch::Sender<DownloadProgress>>,
-    phase: DownloadPhase,
-) {
-    if let Some(ref tx) = progress_tx {
-        let mut p = tx.borrow().clone();
-        p.phase = phase;
-        let _ = tx.send(p);
+pub(super) struct InstallOutcome {
+    pub(super) record: InstallRecord,
+    pub(super) install_dir: PathBuf,
+    pub(super) exe: PathBuf,
+    pub(super) working_dir: Option<PathBuf>,
+    pub(super) bytes_downloaded: u64,
+    pub(super) bytes_reused: u64,
+}
+
+pub(super) enum UpdateOutcome {
+    UpToDate {
+        build_id: String,
+        version_name: String,
+    },
+    Updated {
+        record: InstallRecord,
+        bytes_downloaded: u64,
+        bytes_reused: u64,
+        files_removed: usize,
+    },
+}
+
+pub(super) struct VerifyOutcome {
+    pub(super) build_id: String,
+    pub(super) version_name: String,
+    pub(super) record: Option<InstallRecord>,
+    pub(super) bytes_downloaded: u64,
+    pub(super) bytes_reused: u64,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ProgressReporter {
+    tx: Option<watch::Sender<DownloadProgress>>,
+    bytes_to_download: u64,
+    bytes_reused: u64,
+    chunks_total: usize,
+    files_total: usize,
+}
+
+impl ProgressReporter {
+    pub(super) fn new(tx: Option<watch::Sender<DownloadProgress>>) -> Self {
+        Self {
+            tx,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn with_totals(
+        &self,
+        bytes_to_download: u64,
+        bytes_reused: u64,
+        chunks_total: usize,
+        files_total: usize,
+    ) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            bytes_to_download,
+            bytes_reused,
+            chunks_total,
+            files_total,
+        }
+    }
+
+    pub(super) fn phase(&self, phase: DownloadPhase) {
+        if let Some(ref tx) = self.tx {
+            let mut p = tx.borrow().clone();
+            p.phase = phase;
+            let _ = tx.send(p);
+        }
+    }
+
+    pub(super) fn snapshot(
+        &self,
+        phase: DownloadPhase,
+        bytes_downloaded: u64,
+        chunks_completed: usize,
+        active_concurrency: usize,
+    ) -> DownloadProgress {
+        DownloadProgress {
+            phase,
+            bytes_downloaded,
+            bytes_to_download: self.bytes_to_download,
+            bytes_reused: self.bytes_reused,
+            chunks_completed,
+            chunks_total: self.chunks_total,
+            files_total: self.files_total,
+            active_concurrency,
+        }
+    }
+
+    pub(super) fn report(
+        &self,
+        phase: DownloadPhase,
+        bytes_downloaded: u64,
+        chunks_completed: usize,
+        active_concurrency: usize,
+    ) {
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send(self.snapshot(
+                phase,
+                bytes_downloaded,
+                chunks_completed,
+                active_concurrency,
+            ));
+        }
+    }
+
+    pub(super) fn downloading(
+        &self,
+        bytes_downloaded: u64,
+        chunks_completed: usize,
+        active_concurrency: usize,
+    ) {
+        self.report(
+            DownloadPhase::Downloading,
+            bytes_downloaded,
+            chunks_completed,
+            active_concurrency,
+        );
+    }
+
+    pub(super) fn sender(&self) -> Option<watch::Sender<DownloadProgress>> {
+        self.tx.clone()
+    }
+}
+
+pub(super) fn ensure_product_owned(
+    slug: &str,
+    gog_id: &str,
+    owned_ids: &HashSet<u64>,
+    context: &str,
+) -> Result<(), NebulaError> {
+    let product_id = gog_id.trim().parse::<u64>().map_err(|_| {
+        NebulaError::Config(format!(
+            "game `{slug}` has an invalid gog_id `{gog_id}` (expected a numeric GOG product ID)"
+        ))
+    })?;
+    if !owned_ids.contains(&product_id) {
+        return Err(NebulaError::Config(format!(
+            "game `{slug}` (product {gog_id}) is not owned by the current GOG account ({context}) — run `gog-nebula library --refresh` if you recently purchased it"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn product_ids_for_local(
+    gog_id: &str,
+    local: &LocalBuildInfo,
+    owned: &HashSet<u64>,
+) -> HashSet<u64> {
+    let include_dlcs = local.include_dlcs.unwrap_or(true);
+    match (include_dlcs, local.installed_dlcs.as_deref()) {
+        (false, _) => gog_id.parse::<u64>().into_iter().collect(),
+        (true, Some(dlcs)) => {
+            let mut set = HashSet::new();
+            if let Ok(base_id) = gog_id.parse::<u64>() {
+                set.insert(base_id);
+            }
+            for dlc in dlcs {
+                if let Ok(id) = dlc.parse::<u64>() {
+                    set.insert(id);
+                }
+            }
+            set
+        }
+        (true, None) => owned.clone(),
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn test_ownership_check_rejects_non_numeric_gog_id() {
+        let owned: HashSet<u64> = [1u64].into_iter().collect();
+        assert!(ensure_product_owned("g", "1", &owned, "ctx").is_ok());
+        assert!(ensure_product_owned("g", "2", &owned, "ctx").is_err());
+        assert!(
+            matches!(
+                ensure_product_owned("g", "not-a-number", &owned, "ctx"),
+                Err(NebulaError::Config(_))
+            ),
+            "a non-numeric gog_id must be rejected, not treated as owned"
+        );
     }
 }

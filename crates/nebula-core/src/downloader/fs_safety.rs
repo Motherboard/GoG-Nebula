@@ -1,9 +1,15 @@
+use std::collections::HashSet;
 use std::ffi::CString;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use md5::{Digest, Md5};
 
 use crate::error::NebulaError;
+use crate::manifest::{hex_encode, sanitize_depot_path};
 
 pub fn check_available_space(target_dir: &Path, required_bytes: u64) -> Result<(), NebulaError> {
     let abs_target = std::path::absolute(target_dir)?;
@@ -148,4 +154,48 @@ pub(super) fn validate_relative_symlink_target(
         }
     }
     Ok(())
+}
+
+pub(super) fn remove_obsolete_files(
+    install_dir: &Path,
+    prev_files: &[String],
+    new_files: &[String],
+) -> usize {
+    let new_set: HashSet<&str> = new_files.iter().map(String::as_str).collect();
+    let mut files_removed = 0usize;
+    for old_rel in prev_files {
+        if !new_set.contains(old_rel.as_str()) {
+            if let Ok(clean) = sanitize_depot_path(old_rel) {
+                let abs = install_dir.join(clean);
+                if fs::symlink_metadata(&abs)
+                    .map(|m| m.is_file() || m.file_type().is_symlink())
+                    .unwrap_or(false)
+                    && fs::remove_file(&abs).is_ok()
+                {
+                    files_removed += 1;
+                }
+            }
+        }
+    }
+    files_removed
+}
+
+pub(super) fn hash_file_md5(
+    path: &Path,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<String, NebulaError> {
+    let mut file = File::open(path)?;
+    let mut hasher = Md5::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(NebulaError::Cancelled);
+        }
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_encode(&hasher.finalize()))
 }
