@@ -432,6 +432,53 @@ fn decompress_chunk_bytes(comp_bytes: &[u8], chunk: &DepotChunk) -> Result<Vec<u
     }
 }
 
+struct ConcurrencyBounds {
+    initial_target: usize,
+    max_workers: usize,
+    adaptive: Option<(usize, usize, usize)>,
+}
+
+fn download_totals(plan: &DeltaPlan, sfc: Option<(&str, &SmallFilesContainer)>) -> (usize, u64) {
+    let sfc_chunk_count = if !plan.sfc_files_needed.is_empty() {
+        sfc.map(|(_, c)| c.chunks.len()).unwrap_or(0)
+    } else {
+        0
+    };
+    let sfc_bytes: u64 = if !plan.sfc_files_needed.is_empty() {
+        sfc.map(|(_, c)| c.chunks.iter().map(|ch| ch.compressed_size).sum())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    (
+        plan.chunks_to_download.len() + sfc_chunk_count,
+        plan.bytes_to_download.saturating_add(sfc_bytes),
+    )
+}
+
+fn concurrency_bounds(mode: ConcurrencyMode) -> ConcurrencyBounds {
+    match mode {
+        ConcurrencyMode::Fixed(n) => {
+            let n = n.max(1);
+            ConcurrencyBounds {
+                initial_target: n,
+                max_workers: n,
+                adaptive: None,
+            }
+        }
+        ConcurrencyMode::Adaptive { min, initial, max } => {
+            let min = min.max(1);
+            let max = max.max(min);
+            let initial = initial.clamp(min, max);
+            ConcurrencyBounds {
+                initial_target: initial,
+                max_workers: max,
+                adaptive: Some((min, initial, max)),
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_delta_plan<F: Future<Output = ()>>(
     install_dir: &Path,
@@ -467,33 +514,11 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
         .await?;
     }
 
-    let sfc_chunk_count = if !plan.sfc_files_needed.is_empty() {
-        sfc.map(|(_, c)| c.chunks.len()).unwrap_or(0)
-    } else {
-        0
-    };
-    let sfc_bytes: u64 = if !plan.sfc_files_needed.is_empty() {
-        sfc.map(|(_, c)| c.chunks.iter().map(|ch| ch.compressed_size).sum())
-            .unwrap_or(0)
-    } else {
-        0
-    };
-
-    let total_chunks = plan.chunks_to_download.len() + sfc_chunk_count;
-    let total_bytes_to_download = plan.bytes_to_download.saturating_add(sfc_bytes);
-
-    let (initial_target, max_workers, adaptive_bounds) = match concurrency_mode {
-        ConcurrencyMode::Fixed(n) => {
-            let n = n.max(1);
-            (n, n, None)
-        }
-        ConcurrencyMode::Adaptive { min, initial, max } => {
-            let min = min.max(1);
-            let max = max.max(min);
-            let initial = initial.clamp(min, max);
-            (initial, max, Some((min, initial, max)))
-        }
-    };
+    let (total_chunks, total_bytes_to_download) = download_totals(plan, sfc);
+    let bounds = concurrency_bounds(concurrency_mode);
+    let initial_target = bounds.initial_target;
+    let max_workers = bounds.max_workers;
+    let adaptive_bounds = bounds.adaptive;
 
     let active_concurrency = Arc::new(AtomicUsize::new(initial_target));
     let progress = ProgressReporter::new(progress_tx).with_totals(
