@@ -452,24 +452,34 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
         _ = tokio::task::yield_now() => {}
     }
 
-    fs::create_dir_all(install_dir)?;
-    for dir in &plan.directories {
-        fs::create_dir_all(install_dir.join(dir))?;
-    }
-    for file in &plan.files {
-        let abs = install_dir.join(&file.rel_path);
-        if let Some(parent) = abs.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if fs::symlink_metadata(&abs)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false)
-        {
-            fs::remove_file(&abs)?;
-        }
-        if !file.is_sfc && file.expected_size == 0 && !abs.exists() {
-            File::create(&abs)?;
-        }
+    {
+        let install_dir_owned = install_dir.to_path_buf();
+        let directories_owned = plan.directories.clone();
+        let files_owned = plan.files.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
+            fs::create_dir_all(&install_dir_owned)?;
+            for dir in &directories_owned {
+                fs::create_dir_all(install_dir_owned.join(dir))?;
+            }
+            for file in &files_owned {
+                let abs = install_dir_owned.join(&file.rel_path);
+                if let Some(parent) = abs.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if fs::symlink_metadata(&abs)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    fs::remove_file(&abs)?;
+                }
+                if !file.is_sfc && file.expected_size == 0 && !abs.exists() {
+                    File::create(&abs)?;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| NebulaError::Download(format!("install tree prep task failed: {e}")))??;
     }
 
     let sfc_chunk_count = if !plan.sfc_files_needed.is_empty() {
