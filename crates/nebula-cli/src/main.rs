@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use nebula_core::auth::{
     authorization_url, current_unix_secs, extract_auth_code, load_tokens, save_tokens_atomic,
     AuthClient,
@@ -60,6 +60,37 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Args, Default)]
+struct AddArgs {
+    /// Game slug in config.toml (auto-derived from game name if omitted)
+    #[arg(long)]
+    slug: Option<String>,
+    /// Display name (auto-detected from goggame-*.info if omitted)
+    #[arg(long)]
+    name: Option<String>,
+    /// Path to the game executable (auto-detected from --dir if omitted)
+    #[arg(long, required_unless_present = "dir")]
+    exe: Option<PathBuf>,
+    /// Game install directory (auto-detects exe, gog_id, name, and prefix)
+    #[arg(long, required_unless_present = "exe")]
+    dir: Option<PathBuf>,
+    /// Wine/Proton prefix directory (auto-detected from drive_c path for Windows games)
+    #[arg(long)]
+    prefix: Option<PathBuf>,
+    /// Target OS (auto-detected from metadata or executable if omitted)
+    #[arg(long, value_enum)]
+    os: Option<CliOs>,
+    /// GOG product ID (auto-detected from goggame-*.info / nebula-install.json if omitted)
+    #[arg(long)]
+    gog_id: Option<String>,
+    /// Optional working directory when launching the game
+    #[arg(long)]
+    working_dir: Option<PathBuf>,
+    /// Extra command-line arguments passed to the executable (repeatable)
+    #[arg(long = "arg")]
+    args: Vec<String>,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Authenticate with your GOG account via OAuth2
@@ -73,35 +104,7 @@ enum Commands {
     /// List configured games
     Games,
     /// Add or update a game in config.toml (auto-detects GOG metadata from --exe or --dir)
-    Add {
-        /// Game slug in config.toml (auto-derived from game name if omitted)
-        #[arg(long)]
-        slug: Option<String>,
-        /// Display name (auto-detected from goggame-*.info if omitted)
-        #[arg(long)]
-        name: Option<String>,
-        /// Path to the game executable (auto-detected from --dir if omitted)
-        #[arg(long, required_unless_present = "dir")]
-        exe: Option<PathBuf>,
-        /// Game install directory (auto-detects exe, gog_id, name, and prefix)
-        #[arg(long, required_unless_present = "exe")]
-        dir: Option<PathBuf>,
-        /// Wine/Proton prefix directory (auto-detected from drive_c path for Windows games)
-        #[arg(long)]
-        prefix: Option<PathBuf>,
-        /// Target OS (auto-detected from metadata or executable if omitted)
-        #[arg(long, value_enum)]
-        os: Option<CliOs>,
-        /// GOG product ID (auto-detected from goggame-*.info / nebula-install.json if omitted)
-        #[arg(long)]
-        gog_id: Option<String>,
-        /// Optional working directory when launching the game
-        #[arg(long)]
-        working_dir: Option<PathBuf>,
-        /// Extra command-line arguments passed to the executable (repeatable)
-        #[arg(long = "arg")]
-        args: Vec<String>,
-    },
+    Add(AddArgs),
     /// Launch a configured game (with local 127.0.0.1:9977 Galaxy service unless --offline)
     Play {
         /// Game slug from config.toml (e.g. `bg3`)
@@ -273,18 +276,8 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             }
             Ok(0)
         }
-        Commands::Add {
-            slug,
-            name,
-            exe,
-            dir,
-            prefix,
-            os,
-            gog_id,
-            working_dir,
-            args,
-        } => {
-            if let Some(ref d) = dir {
+        Commands::Add(add_args) => {
+            if let Some(ref d) = add_args.dir {
                 if !d.is_dir() {
                     return Err(NebulaError::InvalidPath {
                         field: "dir",
@@ -292,139 +285,13 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                     });
                 }
             }
-
-            let detected = match (&dir, &exe) {
-                (Some(d), _) => detect_gog_install_in_dir(d),
-                (None, Some(e)) => detect_gog_install_from_exe(e),
-                (None, None) => None,
-            };
-
-            let exe_was_explicit = exe.is_some();
-            // Store paths given on the command line as absolute: `play` may run from any cwd
-            let prefix = prefix.map(absolutize);
-            let working_dir = working_dir.map(absolutize);
-            let resolved_exe = match exe {
-                Some(e) => absolutize(e),
-                None => detected
-                    .as_ref()
-                    .and_then(|d| d.primary_exe.clone())
-                    .ok_or_else(|| {
-                        NebulaError::Config(
-                            "could not auto-detect primary executable from --dir; pass --exe explicitly"
-                                .into(),
-                        )
-                    })?,
-            };
-
             let mut cfg = AppConfig::load_or_init(&cfg_path)?;
-            let existing_by_slug = slug.as_ref().and_then(|s| cfg.games.get(s).cloned());
+            let (resolved_slug, game) = resolve_add_args(&cfg, add_args)?;
+            let resolved_name = game.name.clone();
+            let resolved_os = game.os;
+            let resolved_gog_id = game.gog_id.clone();
 
-            let resolved_name = name
-                .or_else(|| existing_by_slug.as_ref().map(|g| g.name.clone()))
-                .or_else(|| detected.as_ref().and_then(|d| d.name.clone()))
-                .ok_or_else(|| {
-                    NebulaError::Config(
-                        "--name is required when game metadata cannot be auto-detected".into(),
-                    )
-                })?;
-
-            let resolved_slug = match slug {
-                Some(s) => s,
-                None => {
-                    let s = slugify_game_name(&resolved_name);
-                    if s.is_empty() {
-                        return Err(NebulaError::Config(
-                            "could not derive slug from game name; pass --slug explicitly".into(),
-                        ));
-                    }
-                    s
-                }
-            };
-            let existing = existing_by_slug.or_else(|| cfg.games.get(&resolved_slug).cloned());
-
-            let detected_prefix = detect_wine_prefix(&resolved_exe)
-                .or_else(|| dir.as_deref().and_then(detect_wine_prefix));
-
-            let resolved_os = os
-                .map(GameOs::from)
-                .or_else(|| existing.as_ref().map(|g| g.os))
-                .or_else(|| detected.as_ref().and_then(|d| d.os))
-                .unwrap_or_else(|| {
-                    let looks_windows = prefix.is_some()
-                        || detected_prefix.is_some()
-                        || resolved_exe
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|e| e.eq_ignore_ascii_case("exe"))
-                            .unwrap_or(false);
-                    if looks_windows {
-                        GameOs::Windows
-                    } else {
-                        GameOs::Linux
-                    }
-                });
-
-            let resolved_prefix = match resolved_os {
-                GameOs::Windows => prefix
-                    .or_else(|| {
-                        existing
-                            .as_ref()
-                            .filter(|g| !g.prefix.as_os_str().is_empty())
-                            .map(|g| g.prefix.clone())
-                    })
-                    .or(detected_prefix)
-                    .ok_or_else(|| {
-                        NebulaError::Config(
-                            "--prefix is required for Windows games outside a Wine drive_c directory"
-                                .into(),
-                        )
-                    })?,
-                GameOs::Linux => prefix
-                    .or_else(|| existing.as_ref().map(|g| g.prefix.clone()))
-                    .unwrap_or_default(),
-            };
-
-            let resolved_gog_id = gog_id
-                .or_else(|| existing.as_ref().and_then(|g| g.gog_id.clone()))
-                .or_else(|| detected.as_ref().and_then(|d| d.gog_id.clone()));
-
-            let resolved_install_dir = dir
-                .map(absolutize)
-                .or_else(|| existing.as_ref().and_then(|g| g.install_dir.clone()))
-                .or_else(|| detected.as_ref().map(|d| d.install_dir.clone()));
-
-            let resolved_working_dir = working_dir
-                .or_else(|| existing.as_ref().and_then(|g| g.working_dir.clone()))
-                .or_else(|| {
-                    if exe_was_explicit {
-                        None
-                    } else {
-                        detected.as_ref().and_then(|d| d.working_dir.clone())
-                    }
-                });
-
-            cfg.add_game(
-                resolved_slug.clone(),
-                GameConfig {
-                    name: resolved_name.clone(),
-                    gog_id: resolved_gog_id.clone(),
-                    os: resolved_os,
-                    exe: resolved_exe,
-                    prefix: resolved_prefix,
-                    install_dir: resolved_install_dir,
-                    working_dir: resolved_working_dir,
-                    // Keep previously configured args unless new ones were passed
-                    args: if args.is_empty() {
-                        existing
-                            .as_ref()
-                            .map(|g| g.args.clone())
-                            .unwrap_or_default()
-                    } else {
-                        args
-                    },
-                    env: existing.map(|g| g.env).unwrap_or_default(),
-                },
-            );
+            cfg.add_game(resolved_slug.clone(), game);
             cfg.validate_game(&resolved_slug)?;
             cfg.save_atomic(&cfg_path)?;
             match resolved_gog_id {
@@ -732,6 +599,163 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
     }
 }
 
+fn resolve_add_args(
+    cfg: &AppConfig,
+    add_args: AddArgs,
+) -> Result<(String, GameConfig), NebulaError> {
+    let AddArgs {
+        slug,
+        name,
+        exe,
+        dir,
+        prefix,
+        os,
+        gog_id,
+        working_dir,
+        args,
+    } = add_args;
+
+    if let Some(ref d) = dir {
+        if !d.is_dir() {
+            return Err(NebulaError::InvalidPath {
+                field: "dir",
+                path: d.clone(),
+            });
+        }
+    }
+
+    let detected = match (&dir, &exe) {
+        (Some(d), _) => detect_gog_install_in_dir(d),
+        (None, Some(e)) => detect_gog_install_from_exe(e),
+        (None, None) => None,
+    };
+
+    let exe_was_explicit = exe.is_some();
+    // Store paths given on the command line as absolute: `play` may run from any cwd
+    let prefix = prefix.map(absolutize);
+    let working_dir = working_dir.map(absolutize);
+    let resolved_exe = match exe {
+        Some(e) => absolutize(e),
+        None => detected
+            .as_ref()
+            .and_then(|d| d.primary_exe.clone())
+            .ok_or_else(|| {
+                NebulaError::Config(
+                    "could not auto-detect primary executable from --dir; pass --exe explicitly"
+                        .into(),
+                )
+            })?,
+    };
+
+    let existing_by_slug = slug.as_ref().and_then(|s| cfg.games.get(s).cloned());
+
+    let resolved_name = name
+        .or_else(|| existing_by_slug.as_ref().map(|g| g.name.clone()))
+        .or_else(|| detected.as_ref().and_then(|d| d.name.clone()))
+        .ok_or_else(|| {
+            NebulaError::Config(
+                "--name is required when game metadata cannot be auto-detected".into(),
+            )
+        })?;
+
+    let resolved_slug = match slug {
+        Some(s) => s,
+        None => {
+            let s = slugify_game_name(&resolved_name);
+            if s.is_empty() {
+                return Err(NebulaError::Config(
+                    "could not derive slug from game name; pass --slug explicitly".into(),
+                ));
+            }
+            s
+        }
+    };
+    let existing = existing_by_slug.or_else(|| cfg.games.get(&resolved_slug).cloned());
+
+    let detected_prefix =
+        detect_wine_prefix(&resolved_exe).or_else(|| dir.as_deref().and_then(detect_wine_prefix));
+
+    let resolved_os = os
+        .map(GameOs::from)
+        .or_else(|| existing.as_ref().map(|g| g.os))
+        .or_else(|| detected.as_ref().and_then(|d| d.os))
+        .unwrap_or_else(|| {
+            let looks_windows = prefix.is_some()
+                || detected_prefix.is_some()
+                || resolved_exe
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("exe"))
+                    .unwrap_or(false);
+            if looks_windows {
+                GameOs::Windows
+            } else {
+                GameOs::Linux
+            }
+        });
+
+    let resolved_prefix = match resolved_os {
+        GameOs::Windows => prefix
+            .or_else(|| {
+                existing
+                    .as_ref()
+                    .filter(|g| !g.prefix.as_os_str().is_empty())
+                    .map(|g| g.prefix.clone())
+            })
+            .or(detected_prefix)
+            .ok_or_else(|| {
+                NebulaError::Config(
+                    "--prefix is required for Windows games outside a Wine drive_c directory"
+                        .into(),
+                )
+            })?,
+        GameOs::Linux => prefix
+            .or_else(|| existing.as_ref().map(|g| g.prefix.clone()))
+            .unwrap_or_default(),
+    };
+
+    let resolved_gog_id = gog_id
+        .or_else(|| existing.as_ref().and_then(|g| g.gog_id.clone()))
+        .or_else(|| detected.as_ref().and_then(|d| d.gog_id.clone()));
+
+    let resolved_install_dir = dir
+        .map(absolutize)
+        .or_else(|| existing.as_ref().and_then(|g| g.install_dir.clone()))
+        .or_else(|| detected.as_ref().map(|d| d.install_dir.clone()));
+
+    let resolved_working_dir = working_dir
+        .or_else(|| existing.as_ref().and_then(|g| g.working_dir.clone()))
+        .or_else(|| {
+            if exe_was_explicit {
+                None
+            } else {
+                detected.as_ref().and_then(|d| d.working_dir.clone())
+            }
+        });
+
+    let game = GameConfig {
+        name: resolved_name,
+        gog_id: resolved_gog_id,
+        os: resolved_os,
+        exe: resolved_exe,
+        prefix: resolved_prefix,
+        install_dir: resolved_install_dir,
+        working_dir: resolved_working_dir,
+        // Keep previously configured args unless new ones were passed
+        args: if args.is_empty() {
+            existing
+                .as_ref()
+                .map(|g| g.args.clone())
+                .unwrap_or_default()
+        } else {
+            args
+        },
+        env: existing.map(|g| g.env).unwrap_or_default(),
+    };
+
+    Ok((resolved_slug, game))
+}
+
 fn absolutize(path: PathBuf) -> PathBuf {
     if path.is_relative() {
         std::path::absolute(&path).unwrap_or(path)
@@ -832,5 +856,111 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {}
         _ = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "gog_nebula_cli_unit_{label}_{}_{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_resolve_add_args_detects_linux_and_preserves_existing_overrides() {
+        let dir = temp_dir("linux_preserve");
+        let exe = dir.join("start.sh");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        std::fs::write(
+            dir.join("gameinfo"),
+            "Hollow Knight\n1.5.78\n100\nen-US\n1207658924\n",
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+
+        // First add: auto-detects name, slug, os, gog_id, exe from --dir
+        let (slug, game) = resolve_add_args(
+            &cfg,
+            AddArgs {
+                dir: Some(dir.clone()),
+                args: vec!["--fullscreen".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(slug, "hollow-knight");
+        assert_eq!(game.name, "Hollow Knight");
+        assert_eq!(game.gog_id.as_deref(), Some("1207658924"));
+        assert_eq!(game.os, GameOs::Linux);
+        assert_eq!(game.exe, exe);
+        assert_eq!(game.args, vec!["--fullscreen"]);
+
+        // Second add: keeps existing env & args when omitted
+        let mut stored = game;
+        stored.env = BTreeMap::from([("SDL_VIDEODRIVER".into(), "wayland".into())]);
+        cfg.add_game(slug.clone(), stored);
+
+        let (slug2, updated) = resolve_add_args(
+            &cfg,
+            AddArgs {
+                slug: Some(slug.clone()),
+                exe: Some(exe.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(slug2, slug);
+        assert_eq!(updated.args, vec!["--fullscreen"]);
+        assert_eq!(
+            updated.env.get("SDL_VIDEODRIVER").map(String::as_str),
+            Some("wayland")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_add_args_rejects_missing_dir_and_missing_windows_prefix() {
+        let dir = temp_dir("errors");
+        let cfg = AppConfig::default_for_host();
+
+        let missing_dir = resolve_add_args(
+            &cfg,
+            AddArgs {
+                dir: Some(dir.join("does_not_exist")),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            missing_dir,
+            Err(NebulaError::InvalidPath { field: "dir", .. })
+        ));
+
+        let win_exe = dir.join("game.exe");
+        std::fs::write(&win_exe, "MZ").unwrap();
+        let missing_prefix = resolve_add_args(
+            &cfg,
+            AddArgs {
+                name: Some("Win Game".into()),
+                exe: Some(win_exe),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(missing_prefix, Err(NebulaError::Config(_))));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
