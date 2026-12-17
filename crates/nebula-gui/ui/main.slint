@@ -46,6 +46,7 @@ export component MainWindow inherits Window {
     in property <string> detail-build-label: "";
     in property <string> detail-update-label: "";
     in property <bool> detail-has-update: false;
+    in property <bool> detail-update-failed: false;
     in property <string> detail-install-dir: "";
     in property <bool> detail-supports-windows: true;
     in property <bool> detail-supports-linux: false;
@@ -124,6 +125,8 @@ export component MainWindow inherits Window {
     in-out property <string> runner-proton-path: "";
     in-out property <string> runner-install-root: "";
     in-out property <string> runner-env: "";
+    in-out property <bool> runner-auto-check-updates: true;
+    in-out property <string> runner-max-parallel-update-checks: "4";
     in-out property <string> runner-error-text: "";
 
     in-out property <bool> confirm-close-open: false;
@@ -337,6 +340,7 @@ export component MainWindow inherits Window {
                                         text: row.status-label;
                                         color: row.is-running ? Theme.emerald
                                             : row.has-update ? Theme.amber
+                                            : row.update-failed ? Theme.crimson
                                             : row.is-installed ? Theme.text-muted
                                             : Theme.text-dim;
                                         font-size: 11px;
@@ -525,7 +529,7 @@ export component MainWindow inherits Window {
                                         if root.detail-gog-id != "": PillBadge { label: "GOG #" + root.detail-gog-id; }
                                     }
 
-                                    if root.detail-is-running || root.detail-has-update: HorizontalLayout {
+                                    if root.detail-is-running || root.detail-has-update || root.detail-update-failed: HorizontalLayout {
                                         spacing: 6px;
                                         alignment: start;
                                         if root.detail-is-running: PillBadge {
@@ -542,6 +546,12 @@ export component MainWindow inherits Window {
                                             fg-color: Theme.amber;
                                             stroke-color: Theme.amber;
                                         }
+                                        if root.detail-update-failed && !root.detail-is-running && !root.detail-has-update: PillBadge {
+                                            label: "Update Check Failed";
+                                            bg-color: Theme.crimson-bg;
+                                            fg-color: Theme.crimson;
+                                            stroke-color: Theme.crimson;
+                                        }
                                     }
 
                                     if root.detail-build-label != "": Text {
@@ -552,7 +562,9 @@ export component MainWindow inherits Window {
 
                                     if root.detail-update-label != "": Text {
                                         text: root.detail-update-label;
-                                        color: root.detail-has-update ? Theme.amber : Theme.text-muted;
+                                        color: root.detail-has-update ? Theme.amber
+                                            : root.detail-update-failed ? Theme.crimson
+                                            : Theme.text-muted;
                                         font-size: 12px;
                                         wrap: word-wrap;
                                     }
@@ -631,6 +643,12 @@ export component MainWindow inherits Window {
                                         fg-color: Theme.amber;
                                         stroke-color: Theme.amber;
                                     }
+                                    if root.detail-update-failed && !root.detail-is-running && !root.detail-has-update: PillBadge {
+                                        label: "Check Failed";
+                                        bg-color: Theme.crimson-bg;
+                                        fg-color: Theme.crimson;
+                                        stroke-color: Theme.crimson;
+                                    }
                                 }
 
                                 if root.detail-build-label != "": Text {
@@ -641,7 +659,9 @@ export component MainWindow inherits Window {
 
                                 if root.detail-update-label != "": Text {
                                     text: root.detail-update-label;
-                                    color: root.detail-has-update ? Theme.amber : Theme.text-muted;
+                                    color: root.detail-has-update ? Theme.amber
+                                        : root.detail-update-failed ? Theme.crimson
+                                        : Theme.text-muted;
                                     font-size: 12px;
                                     wrap: word-wrap;
                                 }
@@ -693,7 +713,6 @@ export component MainWindow inherits Window {
                                     NebulaButton {
                                         label: "Check Update";
                                         compact: true;
-                                        enabled: !root.checking-updates;
                                         clicked => { root.check-update-selected(); }
                                     }
                                     NebulaButton {
@@ -939,6 +958,8 @@ export component MainWindow inherits Window {
         proton-path <=> root.runner-proton-path;
         install-root <=> root.runner-install-root;
         env <=> root.runner-env;
+        auto-check-updates <=> root.runner-auto-check-updates;
+        max-parallel-update-checks <=> root.runner-max-parallel-update-checks;
         error-text: root.runner-error-text;
         browse-umu => { root.browse-runner-umu(); }
         browse-install-root => { root.browse-runner-install-root(); }

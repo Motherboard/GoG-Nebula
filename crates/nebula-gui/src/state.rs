@@ -1,11 +1,19 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
-use nebula_core::config::{AppConfig, GameConfig, GameOs};
+use nebula_core::config::{
+    AppConfig, GameConfig, GameOs, MAX_PARALLEL_UPDATE_CHECKS, MIN_PARALLEL_UPDATE_CHECKS,
+};
 use nebula_core::downloader::{DownloadPhase, DownloadProgress};
 use nebula_core::launcher::LaunchProgress;
 use nebula_core::library::{LibraryCache, OwnedGame, UpdateCheckStatus, WorksOn};
 use nebula_core::manifest::{slugify_game_name, DetectedGogInstall, LocalBuildInfo};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCheckRecord {
+    Checked(UpdateCheckStatus),
+    Failed(String),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabKind {
@@ -71,6 +79,7 @@ pub struct GameRowView {
     pub is_installed: bool,
     pub is_running: bool,
     pub has_update: bool,
+    pub update_failed: bool,
     pub status_label: String,
 }
 
@@ -107,6 +116,7 @@ pub struct GameDetailView {
     pub build_label: String,
     pub update_label: String,
     pub has_update: bool,
+    pub update_failed: bool,
     pub install_dir_display: String,
     pub default_install_dir: String,
     pub guards: ActionGuards,
@@ -249,6 +259,8 @@ pub struct RunnerSettingsDraft {
     pub proton_path: String,
     pub install_root: String,
     pub env: String,
+    pub auto_check_updates: bool,
+    pub max_parallel_update_checks: String,
 }
 
 impl RunnerSettingsDraft {
@@ -258,8 +270,25 @@ impl RunnerSettingsDraft {
             proton_path: cfg.runner.proton_path.clone(),
             install_root: cfg.runner.install_root.to_string_lossy().into_owned(),
             env: format_env_lines(&cfg.runner.env),
+            auto_check_updates: cfg.updates.auto_check_updates,
+            max_parallel_update_checks: cfg.updates.effective_max_parallel_checks().to_string(),
         }
     }
+}
+
+pub fn parse_parallel_update_checks(raw: &str) -> Result<usize, String> {
+    let trimmed = raw.trim();
+    let parsed = trimmed.parse::<usize>().map_err(|_| {
+        format!(
+            "Max parallel update checks must be a whole number ({MIN_PARALLEL_UPDATE_CHECKS}–{MAX_PARALLEL_UPDATE_CHECKS})."
+        )
+    })?;
+    if !(MIN_PARALLEL_UPDATE_CHECKS..=MAX_PARALLEL_UPDATE_CHECKS).contains(&parsed) {
+        return Err(format!(
+            "Max parallel update checks must be between {MIN_PARALLEL_UPDATE_CHECKS} and {MAX_PARALLEL_UPDATE_CHECKS}."
+        ));
+    }
+    Ok(parsed)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -401,7 +430,7 @@ pub fn project_rows(
     search: &str,
     config: &AppConfig,
     cache: Option<&LibraryCache>,
-    updates: &HashMap<String, UpdateCheckStatus>,
+    updates: &HashMap<String, UpdateCheckRecord>,
     running_games: &HashMap<String, bool>,
     launching: &HashMap<String, LaunchProgress>,
     active_job: Option<&JobView>,
@@ -423,8 +452,11 @@ pub fn project_rows(
                 let is_running = running_games.contains_key(slug);
                 let has_update = matches!(
                     updates.get(slug),
-                    Some(UpdateCheckStatus::UpdateAvailable { .. })
+                    Some(UpdateCheckRecord::Checked(
+                        UpdateCheckStatus::UpdateAvailable { .. }
+                    ))
                 );
+                let update_failed = matches!(updates.get(slug), Some(UpdateCheckRecord::Failed(_)));
                 let job_status = active_job.and_then(|j| {
                     job_ref
                         .as_ref()
@@ -443,7 +475,12 @@ pub fn project_rows(
                     }
                 } else if has_update {
                     "Update available".to_string()
-                } else if matches!(updates.get(slug), Some(UpdateCheckStatus::UpToDate { .. })) {
+                } else if update_failed {
+                    "Update check failed".to_string()
+                } else if matches!(
+                    updates.get(slug),
+                    Some(UpdateCheckRecord::Checked(UpdateCheckStatus::UpToDate { .. }))
+                ) {
                     "Up to date".to_string()
                 } else {
                     "Installed".to_string()
@@ -461,6 +498,7 @@ pub fn project_rows(
                     is_installed: true,
                     is_running,
                     has_update,
+                    update_failed,
                     status_label,
                 });
             }
@@ -479,9 +517,13 @@ pub fn project_rows(
                     let has_update = cfg_slug.is_some_and(|s| {
                         matches!(
                             updates.get(s),
-                            Some(UpdateCheckStatus::UpdateAvailable { .. })
+                            Some(UpdateCheckRecord::Checked(
+                                UpdateCheckStatus::UpdateAvailable { .. }
+                            ))
                         )
                     });
+                    let update_failed = cfg_slug
+                        .is_some_and(|s| matches!(updates.get(s), Some(UpdateCheckRecord::Failed(_))));
                     let job_status = active_job.and_then(|j| {
                         job_ref
                             .as_ref()
@@ -509,6 +551,8 @@ pub fn project_rows(
                         }
                     } else if has_update {
                         "Update available".to_string()
+                    } else if update_failed {
+                        "Update check failed".to_string()
                     } else if is_installed {
                         "Installed".to_string()
                     } else {
@@ -527,6 +571,7 @@ pub fn project_rows(
                         is_installed,
                         is_running,
                         has_update,
+                        update_failed,
                         status_label,
                     });
                 }
@@ -549,7 +594,7 @@ pub fn project_detail(
     config: &AppConfig,
     cache: Option<&LibraryCache>,
     local_build: Option<&LocalBuildInfo>,
-    updates: &HashMap<String, UpdateCheckStatus>,
+    updates: &HashMap<String, UpdateCheckRecord>,
     running_games: &HashMap<String, bool>,
     launching: &HashMap<String, LaunchProgress>,
     active_job: Option<&JobView>,
@@ -586,23 +631,28 @@ pub fn project_detail(
                 running_games,
                 job_ref.as_ref(),
             );
-            let (update_label, has_update) = match updates.get(slug) {
-                Some(UpdateCheckStatus::UpToDate { version_name, .. }) => {
-                    (format!("Up to date ({version_name})"), false)
-                }
-                Some(UpdateCheckStatus::UpdateAvailable {
+            let (update_label, has_update, update_failed) = match updates.get(slug) {
+                Some(UpdateCheckRecord::Checked(UpdateCheckStatus::UpToDate {
+                    version_name,
+                    ..
+                })) => (format!("Up to date ({version_name})"), false, false),
+                Some(UpdateCheckRecord::Checked(UpdateCheckStatus::UpdateAvailable {
                     installed_build_id,
                     latest_version_name,
                     ..
-                }) => (
+                })) => (
                     format!("Update available: {installed_build_id} -> {latest_version_name}"),
                     true,
+                    false,
                 ),
-                Some(UpdateCheckStatus::UnknownLocalBuild {
+                Some(UpdateCheckRecord::Checked(UpdateCheckStatus::UnknownLocalBuild {
                     latest_version_name,
                     ..
-                }) => (format!("Latest on GOG: {latest_version_name}"), false),
-                None => (String::new(), false),
+                })) => (format!("Latest on GOG: {latest_version_name}"), false, false),
+                Some(UpdateCheckRecord::Failed(err)) => {
+                    (format!("Update check failed: {err}"), false, true)
+                }
+                None => (String::new(), false, false),
             };
             let build_label = match local_build {
                 Some(lb) => match lb.version_name.as_deref() {
@@ -644,6 +694,7 @@ pub fn project_detail(
                 build_label,
                 update_label,
                 has_update,
+                update_failed,
                 install_dir_display,
                 default_install_dir: config
                     .resolve_install_container(slug, None)
@@ -702,6 +753,7 @@ pub fn project_detail(
                 },
                 update_label: String::new(),
                 has_update: false,
+                update_failed: false,
                 install_dir_display: String::new(),
                 default_install_dir: config
                     .resolve_install_container(&owned.slug, None)
@@ -978,11 +1030,11 @@ mod tests {
         let mut updates = HashMap::new();
         updates.insert(
             "bg3".to_string(),
-            UpdateCheckStatus::UpdateAvailable {
+            UpdateCheckRecord::Checked(UpdateCheckStatus::UpdateAvailable {
                 installed_build_id: "100".into(),
                 latest_build_id: "200".into(),
                 latest_version_name: "Patch9".into(),
-            },
+            }),
         );
         let mut running = HashMap::new();
         running.insert("local".to_string(), false);
@@ -1116,6 +1168,60 @@ mod tests {
         assert!(detail_live.is_running);
         assert!(!detail_live.is_launching);
         assert_eq!(detail_live.launch_progress_milli, 0);
+    }
+
+    #[test]
+    fn test_update_failed_badge_and_parallel_setting_validation() {
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.add_game(
+            "bg3".into(),
+            sample_game(
+                "Baldur's Gate 3",
+                Some("1456460669"),
+                GameOs::Windows,
+                PathBuf::from("/games/bg3.exe"),
+            ),
+        );
+        let mut updates = HashMap::new();
+        updates.insert(
+            "bg3".to_string(),
+            UpdateCheckRecord::Failed("network unreachable".into()),
+        );
+        let rows = project_rows(
+            TabKind::Installed,
+            "",
+            &cfg,
+            None,
+            &updates,
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+        );
+        assert!(rows[0].update_failed);
+        assert!(!rows[0].has_update);
+        assert_eq!(rows[0].status_label, "Update check failed");
+
+        let detail = project_detail(
+            Some(&GameKey::Installed("bg3".into())),
+            &cfg,
+            None,
+            None,
+            &updates,
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+        )
+        .unwrap();
+        assert!(detail.update_failed);
+        assert!(!detail.has_update);
+        assert!(detail.update_label.contains("network unreachable"));
+
+        assert_eq!(parse_parallel_update_checks("4"), Ok(4));
+        assert_eq!(parse_parallel_update_checks("16"), Ok(16));
+        assert!(parse_parallel_update_checks("0").is_err());
+        assert!(parse_parallel_update_checks("17").is_err());
+        assert!(parse_parallel_update_checks("abc").is_err());
     }
 
     #[test]

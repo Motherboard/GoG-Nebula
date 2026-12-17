@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { NebulaButton, DarkInput, DarkMultilineInput, OsToggle } from "widgets.slint";
+import { NebulaButton, DarkInput, DarkMultilineInput, NebulaCheckBox, OsToggle } from "widgets.slint";
 
 component ModalBackdrop inherits Rectangle {
     background: Theme.overlay;
@@ -426,6 +426,8 @@ export component RunnerSettingsModal inherits Rectangle {
     in-out property <string> proton-path;
     in-out property <string> install-root;
     in-out property <string> env;
+    in-out property <bool> auto-check-updates: true;
+    in-out property <string> max-parallel-update-checks: "4";
     in property <string> error-text: "";
     callback browse-umu();
     callback browse-install-root();
@@ -436,7 +438,7 @@ export component RunnerSettingsModal inherits Rectangle {
 
     Rectangle {
         width: Math.min(560px, parent.width - 24px);
-        height: Math.min(440px, parent.height - 24px);
+        height: Math.min(520px, parent.height - 24px);
         border-radius: 10px;
         background: Theme.surface;
         border-width: 1px;
@@ -477,6 +479,28 @@ export component RunnerSettingsModal inherits Rectangle {
 
                     Text { text: "Global Runner Environment (KEY=VALUE per line)"; color: Theme.text-muted; font-size: 11px; }
                     DarkMultilineInput { text <=> root.env; height: 84px; placeholder: "DXVK_HUD=fps"; }
+
+                    Rectangle { height: 1px; background: Theme.border; }
+                    Text { text: "Update Checks"; color: Theme.text; font-size: 13px; font-weight: 600; }
+                    NebulaCheckBox {
+                        label: "Automatically check for game updates on startup and every hour";
+                        checked <=> root.auto-check-updates;
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: start;
+                        Text {
+                            text: "Max parallel update checks (1–16):";
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                        DarkInput {
+                            width: 72px;
+                            text <=> root.max-parallel-update-checks;
+                            placeholder: "4";
+                        }
+                    }
                 }
             }
 

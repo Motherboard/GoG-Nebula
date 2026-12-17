@@ -35,6 +35,43 @@ pub fn default_install_root() -> PathBuf {
     home_dir().join("Games").join("gog")
 }
 
+pub const DEFAULT_AUTO_CHECK_UPDATES: bool = true;
+pub const DEFAULT_MAX_PARALLEL_UPDATE_CHECKS: usize = 4;
+pub const MIN_PARALLEL_UPDATE_CHECKS: usize = 1;
+pub const MAX_PARALLEL_UPDATE_CHECKS: usize = 16;
+
+fn default_auto_check_updates() -> bool {
+    DEFAULT_AUTO_CHECK_UPDATES
+}
+
+fn default_max_parallel_update_checks() -> usize {
+    DEFAULT_MAX_PARALLEL_UPDATE_CHECKS
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateConfig {
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+    #[serde(default = "default_max_parallel_update_checks")]
+    pub max_parallel_checks: usize,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            auto_check_updates: DEFAULT_AUTO_CHECK_UPDATES,
+            max_parallel_checks: DEFAULT_MAX_PARALLEL_UPDATE_CHECKS,
+        }
+    }
+}
+
+impl UpdateConfig {
+    pub fn effective_max_parallel_checks(&self) -> usize {
+        self.max_parallel_checks
+            .clamp(MIN_PARALLEL_UPDATE_CHECKS, MAX_PARALLEL_UPDATE_CHECKS)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunnerConfig {
     pub umu_path: PathBuf,
@@ -117,6 +154,8 @@ fn has_any_goggame_info(dir: &Path) -> bool {
 pub struct AppConfig {
     pub runner: RunnerConfig,
     #[serde(default)]
+    pub updates: UpdateConfig,
+    #[serde(default)]
     pub games: BTreeMap<String, GameConfig>,
 }
 
@@ -190,6 +229,7 @@ impl AppConfig {
                 install_root: default_install_root(),
                 env: BTreeMap::new(),
             },
+            updates: UpdateConfig::default(),
             games,
         }
     }
@@ -578,5 +618,35 @@ prefix = "{}"
         assert!(cfg.remove_game("bg3").is_none());
         assert!(cfg.get_game("bg3").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_update_config_defaults_clamping_and_backward_compat() {
+        let cfg = AppConfig::default_for_host();
+        assert!(cfg.updates.auto_check_updates);
+        assert_eq!(cfg.updates.max_parallel_checks, 4);
+        assert_eq!(cfg.updates.effective_max_parallel_checks(), 4);
+
+        // Legacy config without [updates] section deserializes with defaults
+        let legacy = r#"
+[runner]
+umu_path = "/usr/bin/umu-run"
+proton_path = "GE-Proton"
+"#;
+        let parsed: AppConfig = toml::from_str(legacy).unwrap();
+        assert!(parsed.updates.auto_check_updates);
+        assert_eq!(parsed.updates.max_parallel_checks, 4);
+
+        // Clamping bounds
+        let zero = UpdateConfig {
+            auto_check_updates: false,
+            max_parallel_checks: 0,
+        };
+        assert_eq!(zero.effective_max_parallel_checks(), 1);
+        let huge = UpdateConfig {
+            auto_check_updates: true,
+            max_parallel_checks: 999,
+        };
+        assert_eq!(huge.effective_max_parallel_checks(), 16);
     }
 }

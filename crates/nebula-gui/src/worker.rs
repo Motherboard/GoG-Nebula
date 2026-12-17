@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,12 +33,14 @@ use tracing::{debug, info, warn};
 use crate::covers::{load_or_fetch_cover, DecodedCover};
 use crate::state::{
     default_tab, draft_from_detected, format_bytes, parse_args_lines, parse_env_lines,
-    project_detail, project_rows, AddExistingDraft, AuthView, BannerMessage, GameDetailView,
-    GameKey, GameRowView, JobKind, JobView, LaunchOptionsDraft, RunnerSettingsDraft, TabKind,
+    parse_parallel_update_checks, project_detail, project_rows, AddExistingDraft, AuthView,
+    BannerMessage, GameDetailView, GameKey, GameRowView, JobKind, JobView, LaunchOptionsDraft,
+    RunnerSettingsDraft, TabKind, UpdateCheckRecord,
 };
 
 const PROGRESS_THROTTLE_MS: u64 = 100;
 const QUIT_SHUTDOWN_TIMEOUT_SECS: u64 = 5;
+const AUTO_UPDATE_INTERVAL_SECS: u64 = 3600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModalKind {
@@ -156,11 +158,144 @@ struct ActiveJobHandle {
     latest_view: JobView,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdatePriority {
+    High,
+    Low,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QueuedUpdateCheck {
+    slug: String,
+    manual: bool,
+}
+
+#[derive(Debug, Default)]
+struct ManualUpdateBatch {
+    remaining: HashSet<String>,
+    avail: usize,
+    errs: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct UpdateScheduler {
+    high_queue: VecDeque<QueuedUpdateCheck>,
+    low_queue: VecDeque<QueuedUpdateCheck>,
+    in_flight: HashMap<String, (bool, JoinHandle<()>)>,
+    in_flight_high: HashSet<String>,
+}
+
+impl UpdateScheduler {
+    fn enqueue(&mut self, slug: String, priority: UpdatePriority, manual: bool) {
+        if let Some((in_flight_manual, _)) = self.in_flight.get_mut(&slug) {
+            if manual {
+                *in_flight_manual = true;
+            }
+            return;
+        }
+        match priority {
+            UpdatePriority::High => {
+                let mut merged_manual = manual;
+                if let Some(pos) = self.low_queue.iter().position(|q| q.slug == slug) {
+                    if let Some(old) = self.low_queue.remove(pos) {
+                        merged_manual |= old.manual;
+                    }
+                }
+                if let Some(pos) = self.high_queue.iter().position(|q| q.slug == slug) {
+                    if let Some(old) = self.high_queue.remove(pos) {
+                        merged_manual |= old.manual;
+                    }
+                }
+                self.high_queue.push_front(QueuedUpdateCheck {
+                    slug,
+                    manual: merged_manual,
+                });
+            }
+            UpdatePriority::Low => {
+                if let Some(existing) = self.high_queue.iter_mut().find(|q| q.slug == slug) {
+                    existing.manual |= manual;
+                    return;
+                }
+                if let Some(existing) = self.low_queue.iter_mut().find(|q| q.slug == slug) {
+                    existing.manual |= manual;
+                    return;
+                }
+                self.low_queue.push_back(QueuedUpdateCheck { slug, manual });
+            }
+        }
+    }
+
+    fn pop_next_runnable(&mut self, max_parallel: usize) -> Option<(QueuedUpdateCheck, UpdatePriority)> {
+        let limit = max_parallel.max(1);
+        let active = self.in_flight.len();
+        // High-priority manual requests go first and receive 1 express slot if all regular
+        // slots are currently occupied by low-priority background checks.
+        if !self.high_queue.is_empty()
+            && (active < limit || (active == limit && self.in_flight_high.is_empty()))
+        {
+            return self
+                .high_queue
+                .pop_front()
+                .map(|item| (item, UpdatePriority::High));
+        }
+        if active < limit && !self.low_queue.is_empty() {
+            return self
+                .low_queue
+                .pop_front()
+                .map(|item| (item, UpdatePriority::Low));
+        }
+        None
+    }
+
+    fn mark_started(
+        &mut self,
+        slug: String,
+        priority: UpdatePriority,
+        manual: bool,
+        handle: JoinHandle<()>,
+    ) {
+        if priority == UpdatePriority::High {
+            self.in_flight_high.insert(slug.clone());
+        }
+        self.in_flight.insert(slug, (manual, handle));
+    }
+
+    fn complete(&mut self, slug: &str) -> bool {
+        self.in_flight_high.remove(slug);
+        self.in_flight
+            .remove(slug)
+            .map(|(manual, _)| manual)
+            .unwrap_or(false)
+    }
+
+    fn abort_all(&mut self) {
+        self.high_queue.clear();
+        self.low_queue.clear();
+        self.in_flight_high.clear();
+        for (_, (_, handle)) in self.in_flight.drain() {
+            handle.abort();
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        !self.in_flight.is_empty() || !self.high_queue.is_empty() || !self.low_queue.is_empty()
+    }
+
+    fn has_manual_pending(&self) -> bool {
+        self.in_flight.values().any(|(m, _)| *m)
+            || self.high_queue.iter().any(|q| q.manual)
+            || self.low_queue.iter().any(|q| q.manual)
+    }
+}
+
 enum InternalEvent {
     LoginFinished(Result<AuthTokens, String>),
     TokenWarmed,
     SyncFinished(Result<LibraryCache, String>),
-    UpdatesFinished(Vec<(String, Result<UpdateCheckStatus, String>)>),
+    UpdateCheckFinished {
+        slug: String,
+        result: Result<UpdateCheckStatus, String>,
+    },
     LaunchProgress {
         slug: String,
         progress: LaunchProgress,
@@ -207,7 +342,7 @@ struct WorkerState {
     covers_dir: PathBuf,
     config: AppConfig,
     library_cache: Option<LibraryCache>,
-    updates: HashMap<String, UpdateCheckStatus>,
+    updates: HashMap<String, UpdateCheckRecord>,
     local_builds: HashMap<String, LocalBuildInfo>,
     tab: TabKind,
     search: String,
@@ -215,7 +350,8 @@ struct WorkerState {
     auth_view: AuthView,
     login_in_flight: bool,
     syncing_library: bool,
-    checking_updates: bool,
+    update_scheduler: UpdateScheduler,
+    manual_update_batch: Option<ManualUpdateBatch>,
     running_games: HashMap<String, RunningGameHandle>,
     active_job: Option<ActiveJobHandle>,
     cover_gen: u64,
@@ -326,6 +462,9 @@ impl WorkerState {
                 job.latest_view.progress_fraction_milli / 10
             ));
         }
+        if self.update_scheduler.is_busy() {
+            parts.push("Checking updates...".to_string());
+        }
         if parts.is_empty() {
             "Ready".to_string()
         } else {
@@ -399,7 +538,7 @@ impl WorkerState {
             detail,
             auth: self.auth_view.clone(),
             syncing_library: self.syncing_library,
-            checking_updates: self.checking_updates,
+            checking_updates: self.update_scheduler.has_manual_pending(),
             has_active_work: !self.running_games.is_empty() || self.active_job.is_some(),
             footer_status: self.footer_status(),
         };
@@ -472,6 +611,9 @@ impl WorkerState {
                             }
                         });
                     }
+                }
+                if self.config.updates.auto_check_updates {
+                    self.enqueue_auto_update_checks();
                 }
             }
             UiCommand::SetTab(tab) => {
@@ -569,10 +711,34 @@ impl WorkerState {
                     .filter(|(_, g)| g.gog_id.is_some())
                     .map(|(s, _)| s.clone())
                     .collect();
-                self.spawn_update_checks(slugs);
+                if slugs.is_empty() {
+                    self.banner_ok("No configured games with a GOG ID to check.");
+                    return true;
+                }
+                let mut batch = ManualUpdateBatch::default();
+                for slug in slugs {
+                    batch.remaining.insert(slug.clone());
+                    self.update_scheduler
+                        .enqueue(slug, UpdatePriority::Low, true);
+                }
+                self.manual_update_batch = Some(batch);
+                self.drain_update_queue();
+                self.push_snapshot_and_maybe_cover();
             }
             UiCommand::CheckUpdatesOne(slug) => {
-                self.spawn_update_checks(vec![slug]);
+                if !self
+                    .config
+                    .games
+                    .get(&slug)
+                    .is_some_and(|g| g.gog_id.is_some())
+                {
+                    self.banner_ok("This game has no GOG ID configured to check for updates.");
+                    return true;
+                }
+                self.update_scheduler
+                    .enqueue(slug, UpdatePriority::High, true);
+                self.drain_update_queue();
+                self.push_snapshot_and_maybe_cover();
             }
             UiCommand::LaunchGame { slug, offline } => {
                 if self.running_games.contains_key(&slug) {
@@ -1051,11 +1217,21 @@ impl WorkerState {
                         return true;
                     }
                 };
+                let max_parallel = match parse_parallel_update_checks(&draft.max_parallel_update_checks) {
+                    Ok(n) => n,
+                    Err(msg) => {
+                        self.sink.push_modal_error(ModalKind::RunnerSettings, msg);
+                        return true;
+                    }
+                };
+                let was_auto = self.config.updates.auto_check_updates;
                 let mut candidate = self.config.clone();
                 candidate.runner.umu_path = PathBuf::from(draft.umu_path.trim());
                 candidate.runner.proton_path = draft.proton_path.trim().to_string();
                 candidate.runner.install_root = PathBuf::from(draft.install_root.trim());
                 candidate.runner.env = env;
+                candidate.updates.auto_check_updates = draft.auto_check_updates;
+                candidate.updates.max_parallel_checks = max_parallel;
                 if let Err(e) = candidate.save_atomic(&self.cfg_path()) {
                     self.sink.push_modal_error(
                         ModalKind::RunnerSettings,
@@ -1065,7 +1241,12 @@ impl WorkerState {
                 }
                 self.config = candidate;
                 self.sink.push_modal_closed(ModalKind::RunnerSettings);
-                self.banner_ok("Saved runner settings.");
+                self.banner_ok("Saved settings.");
+                if !was_auto && self.config.updates.auto_check_updates {
+                    self.enqueue_auto_update_checks();
+                } else {
+                    self.drain_update_queue();
+                }
                 self.push_snapshot_and_maybe_cover();
             }
             UiCommand::PickPath(target) => {
@@ -1121,6 +1302,7 @@ impl WorkerState {
                 if let Some(h) = self.cover_task.take() {
                     h.abort();
                 }
+                self.update_scheduler.abort_all();
                 let mut joins: Vec<JoinHandle<()>> = Vec::new();
                 for (_, mut g) in self.running_games.drain() {
                     if let Some(tx) = g.stop_tx.take() {
@@ -1152,46 +1334,55 @@ impl WorkerState {
         true
     }
 
-    fn spawn_update_checks(&mut self, slugs: Vec<String>) {
-        if slugs.is_empty() {
-            self.banner_ok("No configured games with a GOG ID to check.");
-            return;
-        }
-        if self.checking_updates {
-            return;
-        }
-        self.checking_updates = true;
-        self.push_snapshot_and_maybe_cover();
-
-        let games: Vec<(String, GameConfig)> = slugs
-            .into_iter()
-            .filter_map(|s| self.config.games.get(&s).cloned().map(|g| (s, g)))
+    fn enqueue_auto_update_checks(&mut self) {
+        let slugs: Vec<String> = self
+            .config
+            .games
+            .iter()
+            .filter(|(_, g)| g.gog_id.is_some())
+            .map(|(s, _)| s.clone())
             .collect();
-        let lib_client = self.library_client.clone();
-        let auth_client = self.auth_client.clone();
-        let auth_path = self.auth_path();
-        let ev_tx = self.ev_tx.clone();
-        tokio::spawn(async move {
-            let has_linux = games.iter().any(|(_, g)| g.os == GameOs::Linux);
-            let token = if has_linux {
-                auth_client
-                    .ensure_fresh_tokens(&auth_path)
-                    .await
-                    .ok()
-                    .map(|t| t.access_token)
-            } else {
-                None
+        if slugs.is_empty() {
+            return;
+        }
+        for slug in slugs {
+            self.update_scheduler
+                .enqueue(slug, UpdatePriority::Low, false);
+        }
+        self.drain_update_queue();
+        self.push_snapshot_and_maybe_cover();
+    }
+
+    fn drain_update_queue(&mut self) {
+        let max_parallel = self.config.updates.effective_max_parallel_checks();
+        while let Some((item, priority)) = self.update_scheduler.pop_next_runnable(max_parallel) {
+            let Some(game) = self.config.games.get(&item.slug).cloned() else {
+                continue;
             };
-            let mut results = Vec::with_capacity(games.len());
-            for (slug, game) in games {
-                let r = lib_client
+            let lib_client = self.library_client.clone();
+            let auth_client = self.auth_client.clone();
+            let auth_path = self.auth_path();
+            let ev_tx = self.ev_tx.clone();
+            let slug = item.slug.clone();
+            let handle = tokio::spawn(async move {
+                let token = if game.os == GameOs::Linux {
+                    auth_client
+                        .ensure_fresh_tokens(&auth_path)
+                        .await
+                        .ok()
+                        .map(|t| t.access_token)
+                } else {
+                    None
+                };
+                let result = lib_client
                     .check_update_with_token(&game, token.as_deref())
                     .await
                     .map_err(|e| e.to_string());
-                results.push((slug, r));
-            }
-            let _ = ev_tx.send(InternalEvent::UpdatesFinished(results));
-        });
+                let _ = ev_tx.send(InternalEvent::UpdateCheckFinished { slug, result });
+            });
+            self.update_scheduler
+                .mark_started(item.slug, priority, item.manual, handle);
+        }
     }
 
     fn start_existing_game_job(&mut self, slug: String, kind: JobKind) {
@@ -1334,28 +1525,80 @@ impl WorkerState {
                 self.banner_err(format!("Library sync failed: {msg}"));
                 self.push_snapshot_and_maybe_cover();
             }
-            InternalEvent::UpdatesFinished(results) => {
-                self.checking_updates = false;
-                let mut avail = 0usize;
-                let mut errs = Vec::new();
-                for (slug, res) in results {
-                    match res {
-                        Ok(status) => {
-                            if matches!(status, UpdateCheckStatus::UpdateAvailable { .. }) {
-                                avail += 1;
-                            }
-                            self.updates.insert(slug, status);
-                        }
-                        Err(e) => errs.push(format!("{slug}: {e}")),
+            InternalEvent::UpdateCheckFinished { slug, result } => {
+                let manual = self.update_scheduler.complete(&slug);
+                match &result {
+                    Ok(status) => {
+                        self.updates
+                            .insert(slug.clone(), UpdateCheckRecord::Checked(status.clone()));
+                    }
+                    Err(err) => {
+                        self.updates
+                            .insert(slug.clone(), UpdateCheckRecord::Failed(err.clone()));
                     }
                 }
-                if !errs.is_empty() {
-                    self.banner_err(format!("Update check error: {}", errs.join("; ")));
-                } else if avail > 0 {
-                    self.banner_ok(format!("{avail} game update(s) available."));
-                } else {
-                    self.banner_ok("All checked games are up to date.");
+
+                // Batch summary reporting for manual bulk `↑ Updates`
+                let mut handled_by_batch = false;
+                if let Some(ref mut batch) = self.manual_update_batch {
+                    if batch.remaining.remove(&slug) {
+                        handled_by_batch = true;
+                        match &result {
+                            Ok(UpdateCheckStatus::UpdateAvailable { .. }) => batch.avail += 1,
+                            Err(e) => batch.errs.push(format!("{slug}: {e}")),
+                            Ok(_) => {}
+                        }
+                        if batch.remaining.is_empty() {
+                            let finished = self.manual_update_batch.take().unwrap();
+                            if !finished.errs.is_empty() {
+                                self.banner_err(format!(
+                                    "Update check error: {}",
+                                    finished.errs.join("; ")
+                                ));
+                            } else if finished.avail > 0 {
+                                self.banner_ok(format!(
+                                    "{} game update(s) available.",
+                                    finished.avail
+                                ));
+                            } else {
+                                self.banner_ok("All checked games are up to date.");
+                            }
+                        }
+                    }
                 }
+
+                // Single-game manual Check Update reports immediately via banner;
+                // automatic background checks stay completely silent (badge only).
+                if manual && !handled_by_batch {
+                    let display = self
+                        .config
+                        .games
+                        .get(&slug)
+                        .map(|g| g.name.as_str())
+                        .unwrap_or(&slug);
+                    match result {
+                        Ok(UpdateCheckStatus::UpdateAvailable {
+                            latest_version_name,
+                            ..
+                        }) => self.banner_ok(format!(
+                            "Update available for {display}: {latest_version_name}"
+                        )),
+                        Ok(UpdateCheckStatus::UpToDate { version_name, .. }) => {
+                            self.banner_ok(format!("{display} is up to date ({version_name})."))
+                        }
+                        Ok(UpdateCheckStatus::UnknownLocalBuild {
+                            latest_version_name,
+                            ..
+                        }) => self.banner_ok(format!(
+                            "Latest on GOG for {display}: {latest_version_name}"
+                        )),
+                        Err(e) => {
+                            self.banner_err(format!("Update check failed for {display}: {e}"))
+                        }
+                    }
+                }
+
+                self.drain_update_queue();
                 self.push_snapshot_and_maybe_cover();
             }
             InternalEvent::LaunchProgress { slug, progress } => {
@@ -1398,10 +1641,10 @@ impl WorkerState {
                         if matches!(kind, JobKind::Install | JobKind::Update) {
                             self.updates.insert(
                                 summary.slug.clone(),
-                                UpdateCheckStatus::UpToDate {
+                                UpdateCheckRecord::Checked(UpdateCheckStatus::UpToDate {
                                     build_id: summary.build_id.clone(),
                                     version_name: summary.version_name.clone(),
-                                },
+                                }),
                             );
                         }
                         self.banner_ok(format!(
@@ -1521,9 +1764,8 @@ async fn run_worker_loop(
     config_dir: PathBuf,
     cache_dir: PathBuf,
     sink: Arc<dyn UiSink>,
-    mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
+    cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
 ) {
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let auth_client = match AuthClient::new() {
         Ok(c) => c,
         Err(e) => {
@@ -1538,6 +1780,28 @@ async fn run_worker_loop(
             return;
         }
     };
+    run_worker_loop_with_clients(
+        config_dir,
+        cache_dir,
+        sink,
+        cmd_rx,
+        auth_client,
+        library_client,
+        Duration::from_secs(AUTO_UPDATE_INTERVAL_SECS),
+    )
+    .await;
+}
+
+async fn run_worker_loop_with_clients(
+    config_dir: PathBuf,
+    cache_dir: PathBuf,
+    sink: Arc<dyn UiSink>,
+    mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
+    auth_client: AuthClient,
+    library_client: LibraryClient,
+    auto_update_interval: Duration,
+) {
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let cover_http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(15))
@@ -1558,7 +1822,8 @@ async fn run_worker_loop(
         auth_view: AuthView::default(),
         login_in_flight: false,
         syncing_library: false,
-        checking_updates: false,
+        update_scheduler: UpdateScheduler::default(),
+        manual_update_batch: None,
         running_games: HashMap::new(),
         active_job: None,
         cover_gen: 0,
@@ -1570,6 +1835,12 @@ async fn run_worker_loop(
         sink,
         ev_tx,
     };
+
+    let mut auto_update_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + auto_update_interval,
+        auto_update_interval,
+    );
+    auto_update_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
@@ -1586,6 +1857,11 @@ async fn run_worker_loop(
             maybe_ev = ev_rx.recv() => {
                 if let Some(ev) = maybe_ev {
                     state.handle_internal(ev);
+                }
+            }
+            _ = auto_update_tick.tick() => {
+                if state.config.updates.auto_check_updates {
+                    state.enqueue_auto_update_checks();
                 }
             }
         }
@@ -1882,6 +2158,8 @@ mod tests {
             proton_path: "GE-Proton".into(),
             install_root: cfg_dir.to_string_lossy().into_owned(),
             env: "BAD_LINE_WITHOUT_EQUALS".into(),
+            auto_check_updates: true,
+            max_parallel_update_checks: "4".into(),
         }))
         .unwrap();
         wait_until(&sink, || {
@@ -1904,6 +2182,8 @@ mod tests {
             proton_path: "GE-Proton".into(),
             install_root: cfg_dir.to_string_lossy().into_owned(),
             env: "DXVK_HUD=fps".into(),
+            auto_check_updates: false,
+            max_parallel_update_checks: "6".into(),
         }))
         .unwrap();
         wait_until(&sink, || {
@@ -2068,6 +2348,208 @@ mod tests {
 
         tx.send(UiCommand::RequestQuit { force_stop: true }).unwrap();
         wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[tokio::test]
+    async fn test_update_scheduler_priority_promotion_concurrency_limit_and_express_slot() {
+        let mut sched = UpdateScheduler::default();
+        sched.enqueue("g1".into(), UpdatePriority::Low, false);
+        sched.enqueue("g2".into(), UpdatePriority::Low, false);
+        sched.enqueue("g3".into(), UpdatePriority::Low, false);
+
+        // Max parallel = 2 -> only g1 and g2 can start
+        let (i1, p1) = sched.pop_next_runnable(2).unwrap();
+        assert_eq!((i1.slug.as_str(), p1), ("g1", UpdatePriority::Low));
+        sched.mark_started(i1.slug, p1, i1.manual, tokio::spawn(async {}));
+
+        let (i2, p2) = sched.pop_next_runnable(2).unwrap();
+        assert_eq!((i2.slug.as_str(), p2), ("g2", UpdatePriority::Low));
+        sched.mark_started(i2.slug, p2, i2.manual, tokio::spawn(async {}));
+
+        // 3rd low-priority item must wait while 2 slots are full
+        assert!(sched.pop_next_runnable(2).is_none());
+
+        // Manually requesting g3 promotes it from low_queue to high_queue and grants 1 express slot
+        sched.enqueue("g3".into(), UpdatePriority::High, true);
+        let (i3, p3) = sched.pop_next_runnable(2).unwrap();
+        assert_eq!((i3.slug.as_str(), p3, i3.manual), ("g3", UpdatePriority::High, true));
+        sched.mark_started(i3.slug, p3, i3.manual, tokio::spawn(async {}));
+
+        // Clicking manual on already in-flight g1 upgrades its manual flag without duplicating
+        sched.enqueue("g1".into(), UpdatePriority::High, true);
+        assert!(sched.complete("g1"));
+        assert!(!sched.complete("g2"));
+        assert!(sched.complete("g3"));
+        assert!(!sched.is_busy());
+    }
+
+    #[tokio::test]
+    async fn test_worker_auto_updates_respect_max_parallel_prioritize_manual_and_fail_silently() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let cfg_dir = temp_dir("auto_updates_priority");
+        let cache_dir = cfg_dir.join("cache");
+        let exe = cfg_dir.join("game.exe");
+        std::fs::write(&exe, b"pe").unwrap();
+
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.updates.auto_check_updates = true;
+        cfg.updates.max_parallel_checks = 1;
+        for (slug, id) in [("g1", "1001"), ("g2", "1002"), ("g3", "1003")] {
+            cfg.add_game(
+                slug.into(),
+                GameConfig {
+                    name: format!("Game {slug}"),
+                    gog_id: Some(id.into()),
+                    os: GameOs::Windows,
+                    exe: exe.clone(),
+                    prefix: cfg_dir.clone(),
+                    install_dir: Some(cfg_dir.clone()),
+                    working_dir: None,
+                    args: vec![],
+                    env: BTreeMap::new(),
+                },
+            );
+        }
+        cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let g1_started = Arc::new(Notify::new());
+        let g1_release = Arc::new(Notify::new());
+        let request_order: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let g1_started_srv = g1_started.clone();
+        let g1_release_srv = g1_release.clone();
+        let order_srv = request_order.clone();
+        let mock_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let g1_started_c = g1_started_srv.clone();
+                let g1_release_c = g1_release_srv.clone();
+                let order_c = order_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path_id = if req.contains("/1001/") {
+                        "1001"
+                    } else if req.contains("/1002/") {
+                        "1002"
+                    } else if req.contains("/1003/") {
+                        "1003"
+                    } else {
+                        "other"
+                    };
+                    order_c.lock().unwrap().push(path_id.to_string());
+
+                    if path_id == "1001" {
+                        g1_started_c.notify_one();
+                        g1_release_c.notified().await;
+                    }
+
+                    let (status, body) = if path_id == "1002" {
+                        ("500 Internal Server Error", r#"{"error":"boom"}"#.to_string())
+                    } else {
+                        (
+                            "200 OK",
+                            format!(
+                                r#"{{"items":[{{"build_id":"b99","product_id":"{path_id}","version_name":"v2.0","os":"windows","public":true,"generation":2,"link":"https://cdn/meta"}}]}}"#
+                            ),
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let auth_client = AuthClient::with_base_urls(base.clone(), base.clone()).unwrap();
+        let lib_client =
+            LibraryClient::with_base_urls(base.clone(), base.clone(), base.clone()).unwrap();
+        let sink = Arc::new(MockSink::default());
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let worker_task = tokio::spawn(run_worker_loop_with_clients(
+            cfg_dir.clone(),
+            cache_dir,
+            sink.clone(),
+            cmd_rx,
+            auth_client,
+            lib_client,
+            Duration::from_secs(3600),
+        ));
+
+        cmd_tx.send(UiCommand::Init).unwrap();
+        // Wait for g1 (first auto-check) to occupy the single background slot
+        tokio::time::timeout(Duration::from_secs(3), g1_started.notified())
+            .await
+            .expect("g1 auto-check did not start");
+
+        // Confirm max_parallel_checks = 1 prevented g2/g3 from starting yet
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(*request_order.lock().unwrap(), vec!["1001".to_string()]);
+
+        // Manually click Check Update on g3: must jump ahead of queued g2 and run immediately
+        // even while g1 is still blocked!
+        cmd_tx.send(UiCommand::CheckUpdatesOne("g3".into())).unwrap();
+        wait_until(&sink, || {
+            sink.snapshots.lock().unwrap().iter().any(|s| {
+                s.rows
+                    .iter()
+                    .any(|r| r.slug == "g3" && r.status_label != "Installed")
+            }) || sink
+                .banners
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|b| b.text.contains("Game g3"))
+        })
+        .await;
+
+        // Release g1 so g2 runs afterwards and fails with HTTP 500
+        g1_release.notify_one();
+        wait_until(&sink, || {
+            sink.snapshots.lock().unwrap().last().is_some_and(|s| {
+                s.rows
+                    .iter()
+                    .any(|r| r.slug == "g2" && r.update_failed && r.status_label == "Update check failed")
+            })
+        })
+        .await;
+
+        // Verify g3 ran BEFORE g2
+        let order = request_order.lock().unwrap().clone();
+        let pos_g3 = order.iter().position(|id| id == "1003").unwrap();
+        let pos_g2 = order.iter().position(|id| id == "1002").unwrap();
+        assert!(
+            pos_g3 < pos_g2,
+            "manual g3 check must overtake queued background g2: {order:?}"
+        );
+
+        // Verify failed automatic check on g2 produced NO error banner
+        let banners = sink.banners.lock().unwrap().clone();
+        assert!(
+            !banners.iter().any(|b| b.is_error),
+            "automatic update failure must not show an error banner: {banners:?}"
+        );
+
+        cmd_tx
+            .send(UiCommand::RequestQuit { force_stop: true })
+            .unwrap();
+        wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
+        let _ = worker_task.await;
+        mock_srv.abort();
         let _ = std::fs::remove_dir_all(&cfg_dir);
     }
 }

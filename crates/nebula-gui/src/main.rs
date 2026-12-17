@@ -80,6 +80,7 @@ impl UiSink for SlintUiSink {
                     is_installed: r.is_installed,
                     is_running: r.is_running,
                     has_update: r.has_update,
+                    update_failed: r.update_failed,
                     status_label: SharedString::from(r.status_label),
                 })
                 .collect();
@@ -129,6 +130,7 @@ impl UiSink for SlintUiSink {
                 ui.set_detail_build_label(SharedString::from(d.build_label));
                 ui.set_detail_update_label(SharedString::from(d.update_label));
                 ui.set_detail_has_update(d.has_update);
+                ui.set_detail_update_failed(d.update_failed);
                 ui.set_detail_install_dir(SharedString::from(d.install_dir_display));
                 ui.set_detail_supports_windows(d.supports_windows);
                 ui.set_detail_supports_linux(d.supports_linux);
@@ -283,6 +285,10 @@ impl UiSink for SlintUiSink {
             ui.set_runner_proton_path(SharedString::from(draft.proton_path));
             ui.set_runner_install_root(SharedString::from(draft.install_root));
             ui.set_runner_env(SharedString::from(draft.env));
+            ui.set_runner_auto_check_updates(draft.auto_check_updates);
+            ui.set_runner_max_parallel_update_checks(SharedString::from(
+                draft.max_parallel_update_checks,
+            ));
             ui.set_runner_error_text(SharedString::new());
             ui.set_runner_modal_open(true);
         });
@@ -732,6 +738,10 @@ fn main() {
                     proton_path: u.get_runner_proton_path().to_string(),
                     install_root: u.get_runner_install_root().to_string(),
                     env: u.get_runner_env().to_string(),
+                    auto_check_updates: u.get_runner_auto_check_updates(),
+                    max_parallel_update_checks: u
+                        .get_runner_max_parallel_update_checks()
+                        .to_string(),
                 };
                 let _ = tx.send(UiCommand::SaveRunnerSettings(draft));
             }

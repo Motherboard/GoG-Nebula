@@ -733,6 +733,7 @@ mod tests {
                 install_root: PathBuf::from("/tmp"),
                 env: BTreeMap::new(),
             },
+            updates: crate::config::UpdateConfig::default(),
             games,
         }
     }
@@ -1002,6 +1003,7 @@ mod tests {
                 install_root: dir.clone(),
                 env: BTreeMap::new(),
             },
+            updates: crate::config::UpdateConfig::default(),
             games,
         };
         let auth_client = AuthClient::new().unwrap();
