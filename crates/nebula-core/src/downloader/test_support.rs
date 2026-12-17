@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use flate2::write::ZlibEncoder;
@@ -19,17 +19,7 @@ use super::delta::{execute_delta_plan, plan_delta, DeltaPlan};
 use super::ops::install_game;
 use super::{ConcurrencyMode, DownloadOptions, InstallSummary, SecureLinkCache};
 
-static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-pub(super) fn unique_test_dir(prefix: &str) -> PathBuf {
-    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "gog_nebula_dl_{prefix}_{}_{id}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
+pub(super) use crate::test_support::unique_test_dir;
 
 pub(super) fn zlib_compress(raw: &[u8]) -> Vec<u8> {
     let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());

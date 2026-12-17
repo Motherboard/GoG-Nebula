@@ -832,22 +832,10 @@ pub fn slugify_game_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::unique_test_dir;
     use flate2::write::ZlibEncoder;
     use flate2::Compression;
     use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    fn unique_test_dir(prefix: &str) -> PathBuf {
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "gog_nebula_manifest_{prefix}_{}_{id}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     fn zlib_bytes(raw: &[u8]) -> Vec<u8> {
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
