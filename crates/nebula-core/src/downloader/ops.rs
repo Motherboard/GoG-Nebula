@@ -14,8 +14,8 @@ use crate::manifest::{
 };
 
 use super::{
-    emit_phase, ensure_product_owned, gen2, mojosetup, ConcurrencyMode, DownloadOptions,
-    DownloadPhase, DownloadProgress, InstallSummary, UpdateOptions, UpdateOutcome,
+    ensure_product_owned, gen2, mojosetup, ConcurrencyMode, DownloadOptions, DownloadPhase,
+    DownloadProgress, InstallSummary, ProgressReporter, UpdateOptions, UpdateOutcome,
 };
 
 /// Launch customizations of an existing config entry to carry over on (re)install: `env` is
@@ -70,8 +70,9 @@ pub async fn install_game<F: Future<Output = ()>>(
     let product_id = owned.id.to_string();
     let owned_ids = cache.owned_id_set();
     let container = config.resolve_install_container(&owned.slug, dir_override);
+    let progress = ProgressReporter::new(progress_tx);
 
-    emit_phase(&progress_tx, DownloadPhase::FetchingManifest);
+    progress.phase(DownloadPhase::FetchingManifest);
     let builds = match library_client.fetch_builds(&product_id, options.os).await {
         Ok(b) => b,
         Err(_) if options.os == GameOs::Linux => Vec::new(),
@@ -89,7 +90,7 @@ pub async fn install_game<F: Future<Output = ()>>(
             tokens,
             auth_refresher,
             &options,
-            &progress_tx,
+            &progress,
             &mut cancel,
         )
         .await?
@@ -111,13 +112,13 @@ pub async fn install_game<F: Future<Output = ()>>(
             auth_refresher,
             &container,
             &options,
-            &progress_tx,
+            &progress,
             &mut cancel,
         )
         .await?
     };
 
-    emit_phase(&progress_tx, DownloadPhase::Finalizing);
+    progress.phase(DownloadPhase::Finalizing);
     save_install_record_atomic(&outcome.install_dir, &outcome.record)?;
     if outcome.record.source == InstallSource::Gen2 {
         let _ = update_goggame_info_build_id(
@@ -148,7 +149,7 @@ pub async fn install_game<F: Future<Output = ()>>(
         },
     );
     config.save_atomic(config_path)?;
-    emit_phase(&progress_tx, DownloadPhase::Completed);
+    progress.phase(DownloadPhase::Completed);
 
     Ok(InstallSummary {
         slug: owned.slug.clone(),
@@ -203,7 +204,8 @@ pub async fn update_game<F: Future<Output = ()>>(
         .or_else(|| local_info.as_ref().and_then(|l| l.include_dlcs))
         .unwrap_or(true);
 
-    emit_phase(&progress_tx, DownloadPhase::FetchingManifest);
+    let progress = ProgressReporter::new(progress_tx);
+    progress.phase(DownloadPhase::FetchingManifest);
     let builds = match library_client.fetch_builds(gog_id, game.os).await {
         Ok(b) => b,
         Err(_) if game.os == GameOs::Linux => Vec::new(),
@@ -223,7 +225,7 @@ pub async fn update_game<F: Future<Output = ()>>(
             effective_include_dlcs,
             tokens,
             auth_refresher,
-            &progress_tx,
+            &progress,
             &mut cancel,
         )
         .await?
@@ -247,7 +249,7 @@ pub async fn update_game<F: Future<Output = ()>>(
             options.concurrency,
             tokens,
             auth_refresher,
-            &progress_tx,
+            &progress,
             &mut cancel,
         )
         .await?
@@ -277,7 +279,7 @@ pub async fn update_game<F: Future<Output = ()>>(
             )
         }
     };
-    emit_phase(&progress_tx, DownloadPhase::Completed);
+    progress.phase(DownloadPhase::Completed);
 
     Ok(InstallSummary {
         slug: slug.to_string(),
@@ -327,6 +329,7 @@ pub async fn verify_game<F: Future<Output = ()>>(
         ))
     })?;
 
+    let progress = ProgressReporter::new(progress_tx);
     let outcome = if local.source == InstallSource::MojoSetup {
         mojosetup::verify(
             library_client,
@@ -338,7 +341,7 @@ pub async fn verify_game<F: Future<Output = ()>>(
             owned_ids,
             tokens,
             auth_refresher,
-            &progress_tx,
+            &progress,
             &mut cancel,
         )
         .await?
@@ -354,17 +357,17 @@ pub async fn verify_game<F: Future<Output = ()>>(
             tokens,
             auth_refresher,
             concurrency,
-            &progress_tx,
+            &progress,
             &mut cancel,
         )
         .await?
     };
 
     if let Some(ref record) = outcome.record {
-        emit_phase(&progress_tx, DownloadPhase::Finalizing);
+        progress.phase(DownloadPhase::Finalizing);
         save_install_record_atomic(&install_dir, record)?;
     }
-    emit_phase(&progress_tx, DownloadPhase::Completed);
+    progress.phase(DownloadPhase::Completed);
 
     Ok(InstallSummary {
         slug: slug.to_string(),

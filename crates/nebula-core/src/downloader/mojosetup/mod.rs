@@ -7,8 +7,6 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tokio::sync::watch;
-
 use crate::auth::{save_tokens_atomic, AuthClient, AuthTokens};
 use crate::config::GameOs;
 use crate::error::NebulaError;
@@ -29,8 +27,8 @@ use super::blocking::run_blocking_cancellable;
 use super::delta::hash_file_md5;
 use super::fs_safety::remove_obsolete_files;
 use super::{
-    emit_phase, ensure_product_owned, product_ids_for_local, DownloadOptions, DownloadPhase,
-    DownloadProgress, InstallOutcome, UpdateOutcome, VerifyOutcome,
+    ensure_product_owned, product_ids_for_local, DownloadOptions, DownloadPhase, InstallOutcome,
+    ProgressReporter, UpdateOutcome, VerifyOutcome,
 };
 
 pub(super) struct MojoSetupExtractResult {
@@ -201,7 +199,7 @@ async fn install_mojosetup_set<F: Future<Output = ()> + Unpin>(
     install_dir: &Path,
     tokens: &mut AuthTokens,
     auth_refresher: Option<(&AuthClient, Option<&Path>)>,
-    progress_tx: &Option<watch::Sender<DownloadProgress>>,
+    progress: &ProgressReporter,
     cancel: &mut F,
 ) -> Result<(u64, u64, MojoSetupExtractResult), NebulaError> {
     let (mut bytes_downloaded, mut bytes_reused, mut extracted) =
@@ -211,7 +209,7 @@ async fn install_mojosetup_set<F: Future<Output = ()> + Unpin>(
             install_dir,
             tokens,
             auth_refresher,
-            progress_tx,
+            progress,
             cancel,
         )
         .await?;
@@ -223,7 +221,7 @@ async fn install_mojosetup_set<F: Future<Output = ()> + Unpin>(
             install_dir,
             tokens,
             auth_refresher,
-            progress_tx,
+            progress,
             cancel,
         )
         .await?;
@@ -252,7 +250,7 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     tokens: &AuthTokens,
     auth_refresher: Option<(&AuthClient, Option<&Path>)>,
     options: &DownloadOptions,
-    progress_tx: &Option<watch::Sender<DownloadProgress>>,
+    progress: &ProgressReporter,
     cancel: &mut F,
 ) -> Result<InstallOutcome, NebulaError> {
     let mut live_tokens = tokens.clone();
@@ -274,7 +272,7 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
         &install_dir,
         &mut live_tokens,
         auth_refresher,
-        progress_tx,
+        progress,
         cancel,
     )
     .await?;
@@ -335,7 +333,7 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     effective_include_dlcs: bool,
     tokens: &AuthTokens,
     auth_refresher: Option<(&AuthClient, Option<&Path>)>,
-    progress_tx: &Option<watch::Sender<DownloadProgress>>,
+    progress: &ProgressReporter,
     cancel: &mut F,
 ) -> Result<UpdateOutcome, NebulaError> {
     let mut live_tokens = tokens.clone();
@@ -369,12 +367,12 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
         install_dir,
         &mut live_tokens,
         auth_refresher,
-        progress_tx,
+        progress,
         cancel,
     )
     .await?;
 
-    emit_phase(progress_tx, DownloadPhase::Finalizing);
+    progress.phase(DownloadPhase::Finalizing);
     let files_removed = prior_record
         .as_ref()
         .map(|prev| remove_obsolete_files(install_dir, &prev.files, &extracted.tracked_files))
@@ -413,10 +411,10 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
     owned_ids: &HashSet<u64>,
     tokens: &AuthTokens,
     auth_refresher: Option<(&AuthClient, Option<&Path>)>,
-    progress_tx: &Option<watch::Sender<DownloadProgress>>,
+    progress: &ProgressReporter,
     cancel: &mut F,
 ) -> Result<VerifyOutcome, NebulaError> {
-    emit_phase(progress_tx, DownloadPhase::PlanningDelta);
+    progress.phase(DownloadPhase::PlanningDelta);
     let mut hashes_checked = false;
     if let Some(rec) = prior_record {
         hashes_checked = !rec.file_md5s.is_empty();
@@ -440,7 +438,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
         "no Nebula install record with file hashes exists, so verifying requires re-downloading the installer"
     };
     ensure_product_owned(slug, gog_id, owned_ids, context)?;
-    emit_phase(progress_tx, DownloadPhase::FetchingManifest);
+    progress.phase(DownloadPhase::FetchingManifest);
     let mut live_tokens = tokens.clone();
     let lang = local
         .language
@@ -478,7 +476,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
         install_dir,
         &mut live_tokens,
         auth_refresher,
-        progress_tx,
+        progress,
         cancel,
     )
     .await?;

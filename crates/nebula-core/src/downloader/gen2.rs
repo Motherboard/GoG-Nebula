@@ -3,8 +3,6 @@ use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
-use tokio::sync::watch;
-
 use crate::auth::{AuthClient, AuthTokens};
 use crate::config::GameOs;
 use crate::error::NebulaError;
@@ -18,8 +16,8 @@ use super::delta::{execute_delta_plan, plan_delta_async, DeltaPlan};
 use super::fs_safety::{check_available_space, remove_obsolete_files};
 use super::secure_link::make_secure_link_cache;
 use super::{
-    emit_phase, ensure_product_owned, product_ids_for_local, ConcurrencyMode, DownloadOptions,
-    DownloadPhase, DownloadProgress, InstallOutcome, UpdateOutcome, VerifyOutcome,
+    ensure_product_owned, product_ids_for_local, ConcurrencyMode, DownloadOptions, DownloadPhase,
+    InstallOutcome, ProgressReporter, UpdateOutcome, VerifyOutcome,
 };
 
 async fn fetch_selected_depots(
@@ -87,7 +85,7 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     auth_refresher: Option<(&AuthClient, Option<&Path>)>,
     container: &Path,
     options: &DownloadOptions,
-    progress_tx: &Option<watch::Sender<DownloadProgress>>,
+    progress: &ProgressReporter,
     cancel: &mut F,
 ) -> Result<InstallOutcome, NebulaError> {
     let build_manifest = library_client.fetch_build_manifest(&latest.link).await?;
@@ -109,7 +107,7 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
         GameOs::Linux => container.to_path_buf(),
     };
 
-    emit_phase(progress_tx, DownloadPhase::PlanningDelta);
+    progress.phase(DownloadPhase::PlanningDelta);
     let plan = plan_delta_async(&install_dir, depots, cancel).await?;
     let space_needed = plan.total_installed_bytes.saturating_sub(plan.bytes_reused);
     check_available_space(&install_dir, space_needed)?;
@@ -131,7 +129,7 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
         &secure_links,
         library_client.http_client(),
         options.concurrency,
-        progress_tx.clone(),
+        progress.sender(),
         &mut *cancel,
     )
     .await?;
@@ -193,7 +191,7 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     concurrency: ConcurrencyMode,
     tokens: &AuthTokens,
     auth_refresher: Option<(&AuthClient, Option<&Path>)>,
-    progress_tx: &Option<watch::Sender<DownloadProgress>>,
+    progress: &ProgressReporter,
     cancel: &mut F,
 ) -> Result<UpdateOutcome, NebulaError> {
     let build_manifest = library_client.fetch_build_manifest(&latest.link).await?;
@@ -206,7 +204,7 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     )
     .await?;
 
-    emit_phase(progress_tx, DownloadPhase::PlanningDelta);
+    progress.phase(DownloadPhase::PlanningDelta);
     let mut plan = plan_delta_async(install_dir, depots, cancel).await?;
     preserve_existing_goggame_info(install_dir, gog_id, &mut plan);
     let space_needed = plan.total_installed_bytes.saturating_sub(plan.bytes_reused);
@@ -225,12 +223,12 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
         &secure_links,
         library_client.http_client(),
         concurrency,
-        progress_tx.clone(),
+        progress.sender(),
         &mut *cancel,
     )
     .await?;
 
-    emit_phase(progress_tx, DownloadPhase::Finalizing);
+    progress.phase(DownloadPhase::Finalizing);
     let files_removed = prior_record
         .as_ref()
         .map(|prev| remove_obsolete_files(install_dir, &prev.files, &plan.tracked_relative_paths))
@@ -270,10 +268,10 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
     tokens: &AuthTokens,
     auth_refresher: Option<(&AuthClient, Option<&Path>)>,
     concurrency: ConcurrencyMode,
-    progress_tx: &Option<watch::Sender<DownloadProgress>>,
+    progress: &ProgressReporter,
     cancel: &mut F,
 ) -> Result<VerifyOutcome, NebulaError> {
-    emit_phase(progress_tx, DownloadPhase::FetchingManifest);
+    progress.phase(DownloadPhase::FetchingManifest);
     let builds = library_client.fetch_builds(gog_id, os).await?;
     let target_build = builds
         .iter()
@@ -304,7 +302,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
     )
     .await?;
 
-    emit_phase(progress_tx, DownloadPhase::PlanningDelta);
+    progress.phase(DownloadPhase::PlanningDelta);
     let mut plan = plan_delta_async(install_dir, depots, cancel).await?;
     preserve_existing_goggame_info(install_dir, gog_id, &mut plan);
     if !plan.chunks_to_download.is_empty() || !plan.sfc_files_needed.is_empty() {
@@ -331,7 +329,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
         &secure_links,
         library_client.http_client(),
         concurrency,
-        progress_tx.clone(),
+        progress.sender(),
         &mut *cancel,
     )
     .await?;

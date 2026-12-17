@@ -24,7 +24,7 @@ use super::adaptive::{AdaptiveConcurrency, ADAPTIVE_WINDOW_SECS};
 use super::blocking::run_blocking_cancellable;
 use super::fs_safety::{prepare_contained_parent, validate_relative_symlink_target};
 use super::secure_link::SecureLinkCache;
-use super::{ConcurrencyMode, DownloadPhase, DownloadProgress};
+use super::{ConcurrencyMode, DownloadPhase, DownloadProgress, ProgressReporter};
 
 const MAX_CHUNK_RETRIES: usize = 3;
 
@@ -521,22 +521,14 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
     };
 
     let active_concurrency = Arc::new(AtomicUsize::new(initial_target));
-    let emit = |phase: DownloadPhase, downloaded: u64, completed: usize, active: usize| {
-        if let Some(ref tx) = progress_tx {
-            let _ = tx.send(DownloadProgress {
-                phase,
-                bytes_downloaded: downloaded,
-                bytes_to_download: total_bytes_to_download,
-                bytes_reused: plan.bytes_reused,
-                chunks_completed: completed,
-                chunks_total: total_chunks,
-                files_total: plan.files.len(),
-                active_concurrency: active,
-            });
-        }
-    };
+    let progress = ProgressReporter::new(progress_tx).with_totals(
+        total_bytes_to_download,
+        plan.bytes_reused,
+        total_chunks,
+        plan.files.len(),
+    );
 
-    emit(DownloadPhase::Downloading, 0, 0, initial_target);
+    progress.downloading(0, 0, initial_target);
 
     let downloaded_bytes = Arc::new(AtomicU64::new(0));
     let completed_chunks = Arc::new(AtomicUsize::new(0));
@@ -568,9 +560,7 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
             let downloaded_bytes = downloaded_bytes.clone();
             let completed_chunks = completed_chunks.clone();
             let active_concurrency = active_concurrency.clone();
-            let progress_tx = progress_tx.clone();
-            let bytes_reused = plan.bytes_reused;
-            let files_total = plan.files.len();
+            let progress = progress.clone();
 
             join_set.spawn(async move {
                 loop {
@@ -654,18 +644,7 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
                         .fetch_add(planned.chunk.compressed_size, Ordering::Relaxed)
                         + planned.chunk.compressed_size;
                     let done = completed_chunks.fetch_add(1, Ordering::Relaxed) + 1;
-                    if let Some(ref tx) = progress_tx {
-                        let _ = tx.send(DownloadProgress {
-                            phase: DownloadPhase::Downloading,
-                            bytes_downloaded: dl,
-                            bytes_to_download: total_bytes_to_download,
-                            bytes_reused,
-                            chunks_completed: done,
-                            chunks_total: total_chunks,
-                            files_total,
-                            active_concurrency: active_concurrency.load(Ordering::Relaxed),
-                        });
-                    }
+                    progress.downloading(dl, done, active_concurrency.load(Ordering::Relaxed));
                 }
             });
         }
@@ -680,9 +659,7 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
             let active_concurrency = active_concurrency.clone();
             let downloaded_bytes = downloaded_bytes.clone();
             let completed_chunks = completed_chunks.clone();
-            let progress_tx = progress_tx.clone();
-            let bytes_reused = plan.bytes_reused;
-            let files_total = plan.files.len();
+            let progress = progress.clone();
 
             tokio::spawn(async move {
                 let window = Duration::from_secs(ADAPTIVE_WINDOW_SECS);
@@ -701,18 +678,11 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
                                 debug!(prev, next, bytes = b, errors = errs, "adjusted download concurrency");
                                 active_concurrency.store(next, Ordering::Relaxed);
                                 let _ = target_tx.send(next);
-                                if let Some(ref tx) = progress_tx {
-                                    let _ = tx.send(DownloadProgress {
-                                        phase: DownloadPhase::Downloading,
-                                        bytes_downloaded: downloaded_bytes.load(Ordering::Relaxed),
-                                        bytes_to_download: total_bytes_to_download,
-                                        bytes_reused,
-                                        chunks_completed: completed_chunks.load(Ordering::Relaxed),
-                                        chunks_total: total_chunks,
-                                        files_total,
-                                        active_concurrency: next,
-                                    });
-                                }
+                                progress.downloading(
+                                    downloaded_bytes.load(Ordering::Relaxed),
+                                    completed_chunks.load(Ordering::Relaxed),
+                                    next,
+                                );
                             }
                         }
                     }
@@ -807,7 +777,7 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
             ));
         };
 
-        emit(
+        progress.report(
             DownloadPhase::ExtractingSmallFiles,
             downloaded_bytes.load(Ordering::Relaxed),
             completed_chunks.load(Ordering::Relaxed),
@@ -894,7 +864,7 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
             let dl = downloaded_bytes.fetch_add(chunk.compressed_size, Ordering::Relaxed)
                 + chunk.compressed_size;
             let done = completed_chunks.fetch_add(1, Ordering::Relaxed) + 1;
-            emit(DownloadPhase::ExtractingSmallFiles, dl, done, 1);
+            progress.report(DownloadPhase::ExtractingSmallFiles, dl, done, 1);
         }
 
         let install_dir_owned = install_dir.to_path_buf();
@@ -931,16 +901,12 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
             .map_err(|e| NebulaError::Download(format!("symlink creation task failed: {e}")))??;
     }
 
-    let final_progress = DownloadProgress {
-        phase: DownloadPhase::Completed,
-        bytes_downloaded: downloaded_bytes.load(Ordering::Relaxed),
-        bytes_to_download: total_bytes_to_download,
-        bytes_reused: plan.bytes_reused,
-        chunks_completed: completed_chunks.load(Ordering::Relaxed),
-        chunks_total: total_chunks,
-        files_total: plan.files.len(),
-        active_concurrency: active_concurrency.load(Ordering::Relaxed),
-    };
+    let final_progress = progress.snapshot(
+        DownloadPhase::Completed,
+        downloaded_bytes.load(Ordering::Relaxed),
+        completed_chunks.load(Ordering::Relaxed),
+        active_concurrency.load(Ordering::Relaxed),
+    );
     Ok(final_progress)
 }
 

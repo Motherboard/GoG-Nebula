@@ -155,14 +155,99 @@ pub(super) struct VerifyOutcome {
     pub(super) bytes_reused: u64,
 }
 
-pub(super) fn emit_phase(
-    progress_tx: &Option<watch::Sender<DownloadProgress>>,
-    phase: DownloadPhase,
-) {
-    if let Some(ref tx) = progress_tx {
-        let mut p = tx.borrow().clone();
-        p.phase = phase;
-        let _ = tx.send(p);
+#[derive(Clone, Default)]
+pub(super) struct ProgressReporter {
+    tx: Option<watch::Sender<DownloadProgress>>,
+    bytes_to_download: u64,
+    bytes_reused: u64,
+    chunks_total: usize,
+    files_total: usize,
+}
+
+impl ProgressReporter {
+    pub(super) fn new(tx: Option<watch::Sender<DownloadProgress>>) -> Self {
+        Self {
+            tx,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn with_totals(
+        &self,
+        bytes_to_download: u64,
+        bytes_reused: u64,
+        chunks_total: usize,
+        files_total: usize,
+    ) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            bytes_to_download,
+            bytes_reused,
+            chunks_total,
+            files_total,
+        }
+    }
+
+    pub(super) fn phase(&self, phase: DownloadPhase) {
+        if let Some(ref tx) = self.tx {
+            let mut p = tx.borrow().clone();
+            p.phase = phase;
+            let _ = tx.send(p);
+        }
+    }
+
+    pub(super) fn snapshot(
+        &self,
+        phase: DownloadPhase,
+        bytes_downloaded: u64,
+        chunks_completed: usize,
+        active_concurrency: usize,
+    ) -> DownloadProgress {
+        DownloadProgress {
+            phase,
+            bytes_downloaded,
+            bytes_to_download: self.bytes_to_download,
+            bytes_reused: self.bytes_reused,
+            chunks_completed,
+            chunks_total: self.chunks_total,
+            files_total: self.files_total,
+            active_concurrency,
+        }
+    }
+
+    pub(super) fn report(
+        &self,
+        phase: DownloadPhase,
+        bytes_downloaded: u64,
+        chunks_completed: usize,
+        active_concurrency: usize,
+    ) {
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send(self.snapshot(
+                phase,
+                bytes_downloaded,
+                chunks_completed,
+                active_concurrency,
+            ));
+        }
+    }
+
+    pub(super) fn downloading(
+        &self,
+        bytes_downloaded: u64,
+        chunks_completed: usize,
+        active_concurrency: usize,
+    ) {
+        self.report(
+            DownloadPhase::Downloading,
+            bytes_downloaded,
+            chunks_completed,
+            active_concurrency,
+        );
+    }
+
+    pub(super) fn sender(&self) -> Option<watch::Sender<DownloadProgress>> {
+        self.tx.clone()
     }
 }
 
