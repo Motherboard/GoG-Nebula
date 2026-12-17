@@ -27,6 +27,7 @@ pub(super) use download::installer_part_name;
 
 use super::blocking::run_blocking_cancellable;
 use super::delta::hash_file_md5;
+use super::fs_safety::remove_obsolete_files;
 use super::{
     emit_phase, ensure_product_owned, product_ids_for_local, DownloadOptions, DownloadPhase,
     DownloadProgress, InstallOutcome, UpdateOutcome, VerifyOutcome,
@@ -374,24 +375,10 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     .await?;
 
     emit_phase(progress_tx, DownloadPhase::Finalizing);
-    let mut files_removed = 0usize;
-    if let Some(prev) = prior_record {
-        let new_set: HashSet<&str> = extracted.tracked_files.iter().map(String::as_str).collect();
-        for old_rel in prev.files {
-            if !new_set.contains(old_rel.as_str()) {
-                if let Ok(clean) = sanitize_depot_path(&old_rel) {
-                    let abs = install_dir.join(clean);
-                    if fs::symlink_metadata(&abs)
-                        .map(|m| m.is_file() || m.file_type().is_symlink())
-                        .unwrap_or(false)
-                        && fs::remove_file(&abs).is_ok()
-                    {
-                        files_removed += 1;
-                    }
-                }
-            }
-        }
-    }
+    let files_removed = prior_record
+        .as_ref()
+        .map(|prev| remove_obsolete_files(install_dir, &prev.files, &extracted.tracked_files))
+        .unwrap_or(0);
 
     let record = InstallRecord {
         product_id: gog_id.to_string(),

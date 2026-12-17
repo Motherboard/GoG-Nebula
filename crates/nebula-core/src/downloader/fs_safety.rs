@@ -1,9 +1,11 @@
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::NebulaError;
+use crate::manifest::sanitize_depot_path;
 
 pub fn check_available_space(target_dir: &Path, required_bytes: u64) -> Result<(), NebulaError> {
     let abs_target = std::path::absolute(target_dir)?;
@@ -148,4 +150,28 @@ pub(super) fn validate_relative_symlink_target(
         }
     }
     Ok(())
+}
+
+pub(super) fn remove_obsolete_files(
+    install_dir: &Path,
+    prev_files: &[String],
+    new_files: &[String],
+) -> usize {
+    let new_set: HashSet<&str> = new_files.iter().map(String::as_str).collect();
+    let mut files_removed = 0usize;
+    for old_rel in prev_files {
+        if !new_set.contains(old_rel.as_str()) {
+            if let Ok(clean) = sanitize_depot_path(old_rel) {
+                let abs = install_dir.join(clean);
+                if fs::symlink_metadata(&abs)
+                    .map(|m| m.is_file() || m.file_type().is_symlink())
+                    .unwrap_or(false)
+                    && fs::remove_file(&abs).is_ok()
+                {
+                    files_removed += 1;
+                }
+            }
+        }
+    }
+    files_removed
 }
