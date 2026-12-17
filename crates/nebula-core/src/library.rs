@@ -368,10 +368,9 @@ impl LibraryClient {
         content_base_url: String,
         cdn_base_url: String,
     ) -> Result<Self, NebulaError> {
-        let client = reqwest::Client::builder()
+        let client = crate::http::client_builder()
             .connect_timeout(Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
             .read_timeout(Duration::from_secs(HTTP_READ_TIMEOUT_SECS))
-            .user_agent(concat!("gog-nebula/", env!("CARGO_PKG_VERSION")))
             .build()?;
         Ok(Self {
             client,

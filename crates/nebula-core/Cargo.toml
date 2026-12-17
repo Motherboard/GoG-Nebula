@@ -17,6 +17,7 @@ tokio = { version = "1", features = ["fs", "net", "io-util", "process", "signal"
 toml = "1"
 tracing = "0.1"
 url = "2"
+webpki-root-certs = "1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [build-dependencies]

@@ -283,9 +283,8 @@ impl AuthClient {
         auth_base_url: String,
         users_base_url: String,
     ) -> Result<Self, NebulaError> {
-        let client = reqwest::Client::builder()
+        let client = crate::http::client_builder()
             .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
-            .user_agent(concat!("gog-nebula/", env!("CARGO_PKG_VERSION")))
             .build()?;
         Ok(Self {
             client,
