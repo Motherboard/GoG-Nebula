@@ -4,9 +4,11 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
 use tracing::warn;
 use url::Url;
 
@@ -170,6 +172,17 @@ pub(crate) async fn refresh_and_persist(
     tokens: &AuthTokens,
     path: Option<&Path>,
 ) -> Result<AuthTokens, NebulaError> {
+    let _guard = auth.refresh_lock.lock().await;
+    if let Some(p) = path {
+        if let Ok(saved) = load_tokens(p) {
+            let now = current_unix_secs();
+            let rotated = saved.refresh_token != tokens.refresh_token
+                || (saved.access_token != tokens.access_token && !saved.is_expired_or_near(now));
+            if rotated {
+                return Ok(saved);
+            }
+        }
+    }
     let refreshed = auth.refresh_galaxy_token(tokens).await?;
     if let Some(path) = path {
         if let Err(e) = save_tokens_atomic_off_runtime(path, &refreshed).await {
@@ -269,6 +282,7 @@ pub struct AuthClient {
     client: reqwest::Client,
     auth_base_url: String,
     users_base_url: String,
+    refresh_lock: Arc<Mutex<()>>,
 }
 
 impl AuthClient {
@@ -290,6 +304,7 @@ impl AuthClient {
             client,
             auth_base_url: auth_base_url.trim_end_matches('/').to_string(),
             users_base_url: users_base_url.trim_end_matches('/').to_string(),
+            refresh_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -350,7 +365,12 @@ impl AuthClient {
         if !tokens.is_expired_or_near(current_unix_secs()) {
             return Ok(tokens);
         }
-        let refreshed = self.refresh_galaxy_token(&tokens).await?;
+        let _guard = self.refresh_lock.lock().await;
+        let current = load_tokens(path)?;
+        if !current.is_expired_or_near(current_unix_secs()) {
+            return Ok(current);
+        }
+        let refreshed = self.refresh_galaxy_token(&current).await?;
         save_tokens_atomic_off_runtime(path, &refreshed).await?;
         Ok(refreshed)
     }
@@ -759,6 +779,87 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, NebulaError::AuthHttp { status: 403, .. }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_refresh_deduplicates_http_calls() {
+        use std::sync::atomic::AtomicUsize;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_inner = hits_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let n = hits_inner.fetch_add(1, Ordering::SeqCst) + 1;
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    let body = format!(
+                        r#"{{"access_token":"acc_{n}","refresh_token":"ref_{n}","expires_in":3600,"user_id":"42"}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = unique_test_dir("auth_concurrent_refresh");
+        let auth_path = dir.join("auth.json");
+        let stale = AuthTokens {
+            user_id: "42".into(),
+            username: "cantfind".into(),
+            access_token: "old_acc".into(),
+            refresh_token: "old_ref".into(),
+            expires_at: 1,
+        };
+        save_tokens_atomic(&auth_path, &stale).unwrap();
+
+        // 1. Two concurrent ensure_fresh_tokens calls on cloned AuthClients -> exactly 1 HTTP hit
+        let client = AuthClient::with_base_urls(base.clone(), base).unwrap();
+        let c1 = client.clone();
+        let c2 = client.clone();
+        let p1 = auth_path.clone();
+        let p2 = auth_path.clone();
+        let (r1, r2) = tokio::join!(
+            async move { c1.ensure_fresh_tokens(&p1).await.unwrap() },
+            async move { c2.ensure_fresh_tokens(&p2).await.unwrap() }
+        );
+        assert_eq!(r1.access_token, "acc_1");
+        assert_eq!(r2.access_token, "acc_1");
+        assert_eq!(r1.refresh_token, "ref_1");
+        assert_eq!(r2.refresh_token, "ref_1");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 2. Two concurrent refresh_and_persist calls from the same stale token -> exactly 1 more HTTP hit
+        let stale2 = r1.clone();
+        let c3 = client.clone();
+        let c4 = client.clone();
+        let p3 = auth_path.clone();
+        let p4 = auth_path.clone();
+        let s3 = stale2.clone();
+        let s4 = stale2.clone();
+        let (r3, r4) = tokio::join!(
+            async move { refresh_and_persist(&c3, &s3, Some(&p3)).await.unwrap() },
+            async move { refresh_and_persist(&c4, &s4, Some(&p4)).await.unwrap() }
+        );
+        assert_eq!(r3.access_token, "acc_2");
+        assert_eq!(r4.access_token, "acc_2");
+        assert_eq!(r3.refresh_token, "ref_2");
+        assert_eq!(r4.refresh_token, "ref_2");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

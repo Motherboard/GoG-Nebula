@@ -93,6 +93,25 @@ impl LibraryCache {
     }
 }
 
+pub fn cover_image_urls(image_prefix: &str) -> Vec<String> {
+    let trimmed = image_prefix.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let normalized = if let Some(rest) = trimmed.strip_prefix("//") {
+        format!("https://{rest}")
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let lower = normalized.to_ascii_lowercase();
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png") || lower.ends_with(".webp") {
+        return vec![normalized];
+    }
+    vec![format!("{normalized}_392.jpg"), format!("{normalized}.jpg")]
+}
+
 pub fn load_library_cache(path: &Path) -> Result<Option<LibraryCache>, NebulaError> {
     match std::fs::read_to_string(path) {
         Ok(raw) => Ok(Some(serde_json::from_str(&raw)?)),
@@ -1032,5 +1051,28 @@ mod tests {
             &local_gameinfo_no_suffix,
             "1.1.0 (gog-2)"
         ));
+    }
+
+    #[test]
+    fn test_cover_image_urls_builds_392_and_fallback_https_urls() {
+        assert_eq!(
+            cover_image_urls("//images-2.gog-statics.com/89b5917e"),
+            vec![
+                "https://images-2.gog-statics.com/89b5917e_392.jpg".to_string(),
+                "https://images-2.gog-statics.com/89b5917e.jpg".to_string(),
+            ]
+        );
+        assert_eq!(
+            cover_image_urls("https://images-1.gog-statics.com/abc/"),
+            vec![
+                "https://images-1.gog-statics.com/abc_392.jpg".to_string(),
+                "https://images-1.gog-statics.com/abc.jpg".to_string(),
+            ]
+        );
+        assert_eq!(
+            cover_image_urls("https://images-1.gog-statics.com/already.jpg"),
+            vec!["https://images-1.gog-statics.com/already.jpg".to_string()]
+        );
+        assert!(cover_image_urls("   ").is_empty());
     }
 }

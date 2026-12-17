@@ -129,6 +129,19 @@ pub fn default_config_dir() -> PathBuf {
     home_dir().join(".config").join("gog-nebula")
 }
 
+pub fn default_cache_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("gog-nebula");
+        }
+    }
+    home_dir().join(".cache").join("gog-nebula")
+}
+
+pub fn covers_cache_dir(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("covers")
+}
+
 pub fn config_file_path(config_dir: &Path) -> PathBuf {
     config_dir.join("config.toml")
 }
@@ -223,6 +236,10 @@ impl AppConfig {
 
     pub fn add_game(&mut self, slug: String, game: GameConfig) {
         self.games.insert(slug, game);
+    }
+
+    pub fn remove_game(&mut self, slug: &str) -> Option<GameConfig> {
+        self.games.remove(slug)
     }
 
     pub fn resolve_install_container(&self, slug: &str, dir_override: Option<&Path>) -> PathBuf {
@@ -546,6 +563,20 @@ prefix = "{}"
             env: BTreeMap::new(),
         };
         assert_eq!(game.resolve_install_dir(), Some(game_root));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cache_dirs_and_remove_game() {
+        let dir = unique_test_dir("cache_remove");
+        assert!(default_cache_dir().ends_with("gog-nebula"));
+        assert_eq!(covers_cache_dir(&dir), dir.join("covers"));
+
+        let mut cfg = AppConfig::default_for_host();
+        let removed = cfg.remove_game("bg3");
+        assert!(removed.is_some());
+        assert!(cfg.remove_game("bg3").is_none());
+        assert!(cfg.get_game("bg3").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
