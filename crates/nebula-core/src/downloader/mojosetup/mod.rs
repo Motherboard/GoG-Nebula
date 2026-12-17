@@ -24,8 +24,7 @@ use download::download_and_extract_mojosetup_installer;
 pub(super) use download::installer_part_name;
 
 use super::blocking::run_blocking_cancellable;
-use super::delta::hash_file_md5;
-use super::fs_safety::remove_obsolete_files;
+use super::fs_safety::{hash_file_md5, remove_obsolete_files};
 use super::{
     ensure_product_owned, product_ids_for_local, DownloadOptions, DownloadPhase, InstallOutcome,
     ProgressReporter, UpdateOutcome, VerifyOutcome,

@@ -22,7 +22,7 @@ use crate::manifest::{
 
 use super::adaptive::{AdaptiveConcurrency, ADAPTIVE_WINDOW_SECS};
 use super::blocking::run_blocking_cancellable;
-use super::fs_safety::{prepare_contained_parent, validate_relative_symlink_target};
+use super::fs_safety::{hash_file_md5, prepare_contained_parent, validate_relative_symlink_target};
 use super::secure_link::SecureLinkCache;
 use super::{ConcurrencyMode, DownloadPhase, DownloadProgress, ProgressReporter};
 
@@ -77,26 +77,6 @@ struct FileSpec {
     flags: Vec<String>,
     md5: Option<String>,
     sfc_ref: Option<SfcRef>,
-}
-
-pub(super) fn hash_file_md5(
-    path: &Path,
-    cancel_flag: Option<&AtomicBool>,
-) -> Result<String, NebulaError> {
-    let mut file = File::open(path)?;
-    let mut hasher = Md5::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Err(NebulaError::Cancelled);
-        }
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex_encode(&hasher.finalize()))
 }
 
 fn streaming_range_md5(file: &mut File, offset: u64, len: u64) -> Result<String, NebulaError> {
