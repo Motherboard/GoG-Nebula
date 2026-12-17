@@ -831,35 +831,7 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
     )
     .await?;
 
-    // Truncate modified regular files to exact target size and ensure executable permissions
-    // without touching intact read-only (0444) files or blocking Tokio async worker threads.
-    {
-        let install_dir_owned = install_dir.to_path_buf();
-        let files_owned = plan.files.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
-            for file in &files_owned {
-                if file.is_sfc {
-                    continue;
-                }
-                let abs = install_dir_owned.join(&file.rel_path);
-                let Ok(meta) = fs::metadata(&abs) else {
-                    continue;
-                };
-                if meta.len() != file.expected_size {
-                    let f = OpenOptions::new().write(true).open(&abs)?;
-                    f.set_len(file.expected_size)?;
-                }
-                if file.flags.iter().any(|fl| fl == "executable")
-                    && (meta.permissions().mode() & 0o111) != 0o111
-                {
-                    fs::set_permissions(&abs, fs::Permissions::from_mode(0o755))?;
-                }
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|e| NebulaError::Download(format!("post-download finalize task failed: {e}")))??;
-    }
+    finalize_file_sizes_and_modes(install_dir, &plan.files).await?;
 
     // Extract needed smallFilesContainer files without holding all FDs open (avoids EMFILE)
     if !plan.sfc_files_needed.is_empty() {
@@ -1012,6 +984,39 @@ pub(super) async fn plan_delta_async<F: Future<Output = ()> + Unpin>(
         plan_delta_cancellable(&dir_owned, &depots, flag)
     })
     .await
+}
+
+/// Truncate modified regular files to exact target size and ensure executable permissions
+/// without touching intact read-only (0444) files or blocking Tokio async worker threads.
+async fn finalize_file_sizes_and_modes(
+    install_dir: &Path,
+    files: &[PlannedFile],
+) -> Result<(), NebulaError> {
+    let install_dir_owned = install_dir.to_path_buf();
+    let files_owned = files.to_vec();
+    tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
+        for file in &files_owned {
+            if file.is_sfc {
+                continue;
+            }
+            let abs = install_dir_owned.join(&file.rel_path);
+            let Ok(meta) = fs::metadata(&abs) else {
+                continue;
+            };
+            if meta.len() != file.expected_size {
+                let f = OpenOptions::new().write(true).open(&abs)?;
+                f.set_len(file.expected_size)?;
+            }
+            if file.flags.iter().any(|fl| fl == "executable")
+                && (meta.permissions().mode() & 0o111) != 0o111
+            {
+                fs::set_permissions(&abs, fs::Permissions::from_mode(0o755))?;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| NebulaError::Download(format!("post-download finalize task failed: {e}")))?
 }
 
 fn prepare_install_tree_cancellable(
