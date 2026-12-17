@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::future::Future;
@@ -34,6 +35,17 @@ fn strip_mojosetup_prefix(name: &str, has_x86_64: bool) -> Option<&str> {
     None
 }
 
+/// The entry's name. zip 9 returns an error when the stored name is neither
+/// UTF-8 nor decodable as CP437.
+fn entry_name<'a, R: Read>(
+    entry: &'a zip::read::ZipFile<'_, R>,
+    index: usize,
+) -> Result<Cow<'a, str>, NebulaError> {
+    entry
+        .name()
+        .map_err(|e| NebulaError::Download(format!("failed reading ZIP entry {index} name: {e}")))
+}
+
 fn extract_mojosetup_archive_cancellable(
     archive_path: &Path,
     install_dir: &Path,
@@ -49,8 +61,7 @@ fn extract_mojosetup_archive_cancellable(
         let entry = archive
             .by_index(i)
             .map_err(|e| NebulaError::Download(format!("failed reading ZIP entry {i}: {e}")))?;
-        if entry
-            .name()
+        if entry_name(&entry, i)?
             .trim_start_matches("./")
             .starts_with("data/x86_64/")
         {
@@ -67,7 +78,7 @@ fn extract_mojosetup_archive_cancellable(
         let entry = archive
             .by_index(i)
             .map_err(|e| NebulaError::Download(format!("failed reading ZIP entry {i}: {e}")))?;
-        if strip_mojosetup_prefix(entry.name(), has_x86_64).is_some() {
+        if strip_mojosetup_prefix(&entry_name(&entry, i)?, has_x86_64).is_some() {
             total_extracted_bytes = total_extracted_bytes.saturating_add(entry.size());
         }
     }
@@ -87,7 +98,8 @@ fn extract_mojosetup_archive_cancellable(
         let mut entry = archive
             .by_index(i)
             .map_err(|e| NebulaError::Download(format!("failed reading ZIP entry {i}: {e}")))?;
-        let Some(stripped) = strip_mojosetup_prefix(entry.name(), has_x86_64) else {
+        let name = entry_name(&entry, i)?;
+        let Some(stripped) = strip_mojosetup_prefix(&name, has_x86_64) else {
             continue;
         };
         let stripped = stripped.trim_end_matches('/');

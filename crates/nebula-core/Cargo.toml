@@ -17,7 +17,7 @@ tokio = { version = "1", features = ["fs", "net", "io-util", "process", "signal"
 toml = "1"
 tracing = "0.1"
 url = "2"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
 prost-build = "0.14"
