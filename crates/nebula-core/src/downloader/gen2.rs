@@ -17,7 +17,7 @@ use super::fs_safety::{check_available_space, remove_obsolete_files};
 use super::secure_link::make_secure_link_cache;
 use super::{
     ensure_product_owned, product_ids_for_local, ConcurrencyMode, DownloadOptions, DownloadPhase,
-    InstallOutcome, ProgressReporter, UpdateOutcome, VerifyOutcome,
+    DownloadProgress, InstallOutcome, ProgressReporter, UpdateOutcome, VerifyOutcome,
 };
 
 async fn fetch_selected_depots(
@@ -75,6 +75,44 @@ fn preserve_existing_goggame_info(install_dir: &Path, gog_id: &str, plan: &mut D
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn run_delta_plan<F: Future<Output = ()> + Unpin>(
+    install_dir: &Path,
+    prepare_dir: Option<&Path>,
+    plan: &DeltaPlan,
+    build_manifest: &crate::manifest::BuildManifest,
+    library_client: &LibraryClient,
+    tokens: &AuthTokens,
+    auth_refresher: Option<(&AuthClient, Option<&Path>)>,
+    concurrency: ConcurrencyMode,
+    progress: &ProgressReporter,
+    cancel: &mut F,
+) -> Result<DownloadProgress, NebulaError> {
+    let space_needed = plan.total_installed_bytes.saturating_sub(plan.bytes_reused);
+    check_available_space(install_dir, space_needed)?;
+    if let Some(dir) = prepare_dir {
+        fs::create_dir_all(dir)?;
+    }
+
+    let secure_links = make_secure_link_cache(library_client, tokens, auth_refresher);
+    let sfc_arg = build_manifest
+        .small_files_container
+        .as_ref()
+        .map(|s| (build_manifest.base_product_id.as_str(), s));
+
+    execute_delta_plan(
+        install_dir,
+        plan,
+        sfc_arg,
+        &secure_links,
+        library_client.http_client(),
+        concurrency,
+        progress.sender(),
+        &mut *cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     library_client: &LibraryClient,
     product_id: &str,
@@ -109,28 +147,18 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
 
     progress.phase(DownloadPhase::PlanningDelta);
     let plan = plan_delta_async(&install_dir, depots, cancel).await?;
-    let space_needed = plan.total_installed_bytes.saturating_sub(plan.bytes_reused);
-    check_available_space(&install_dir, space_needed)?;
-
-    if options.os == GameOs::Windows {
-        fs::create_dir_all(container)?;
-    }
-
-    let secure_links = make_secure_link_cache(library_client, tokens, auth_refresher);
-    let sfc_arg = build_manifest
-        .small_files_container
-        .as_ref()
-        .map(|s| (build_manifest.base_product_id.as_str(), s));
-
-    let final_prog = execute_delta_plan(
+    let prepare_dir = (options.os == GameOs::Windows).then_some(container);
+    let final_prog = run_delta_plan(
         &install_dir,
+        prepare_dir,
         &plan,
-        sfc_arg,
-        &secure_links,
-        library_client.http_client(),
+        &build_manifest,
+        library_client,
+        tokens,
+        auth_refresher,
         options.concurrency,
-        progress.sender(),
-        &mut *cancel,
+        progress,
+        cancel,
     )
     .await?;
 
@@ -207,24 +235,17 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     progress.phase(DownloadPhase::PlanningDelta);
     let mut plan = plan_delta_async(install_dir, depots, cancel).await?;
     preserve_existing_goggame_info(install_dir, gog_id, &mut plan);
-    let space_needed = plan.total_installed_bytes.saturating_sub(plan.bytes_reused);
-    check_available_space(install_dir, space_needed)?;
-
-    let secure_links = make_secure_link_cache(library_client, tokens, auth_refresher);
-    let sfc_arg = build_manifest
-        .small_files_container
-        .as_ref()
-        .map(|s| (build_manifest.base_product_id.as_str(), s));
-
-    let final_prog = execute_delta_plan(
+    let final_prog = run_delta_plan(
         install_dir,
+        None,
         &plan,
-        sfc_arg,
-        &secure_links,
-        library_client.http_client(),
+        &build_manifest,
+        library_client,
+        tokens,
+        auth_refresher,
         concurrency,
-        progress.sender(),
-        &mut *cancel,
+        progress,
+        cancel,
     )
     .await?;
 
@@ -313,24 +334,17 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
             "local verification found missing/corrupt files that cannot be repaired without ownership",
         )?;
     }
-    let space_needed = plan.total_installed_bytes.saturating_sub(plan.bytes_reused);
-    check_available_space(install_dir, space_needed)?;
-
-    let secure_links = make_secure_link_cache(library_client, tokens, auth_refresher);
-    let sfc_arg = build_manifest
-        .small_files_container
-        .as_ref()
-        .map(|s| (build_manifest.base_product_id.as_str(), s));
-
-    let final_prog = execute_delta_plan(
+    let final_prog = run_delta_plan(
         install_dir,
+        None,
         &plan,
-        sfc_arg,
-        &secure_links,
-        library_client.http_client(),
+        &build_manifest,
+        library_client,
+        tokens,
+        auth_refresher,
         concurrency,
-        progress.sender(),
-        &mut *cancel,
+        progress,
+        cancel,
     )
     .await?;
 
