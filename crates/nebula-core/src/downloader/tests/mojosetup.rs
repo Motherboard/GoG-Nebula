@@ -9,7 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::config::{AppConfig, GameConfig, GameOs};
-use crate::downloader::mojosetup::installer_part_name;
+use crate::downloader::mojosetup::{installer_part_name, MAX_INSTALLER_TRANSIENT_RETRIES};
 use crate::downloader::test_support::{
     build_fake_mojosetup_sh, install_mock_linux_game, linux_install_opts, mock_owned_linux_cache,
     mock_tokens, mojo_v, spawn_mock_mojosetup_server, unique_test_dir, MockMojoOffer,
@@ -17,6 +17,7 @@ use crate::downloader::test_support::{
 use crate::downloader::{
     install_game, update_game, verify_game, ConcurrencyMode, DownloadOptions, UpdateOptions,
 };
+use crate::error::NebulaError;
 use crate::library::{LibraryCache, LibraryClient};
 use crate::manifest::{
     load_install_record, md5_hex, save_install_record_atomic, InstallRecord, InstallSource,
@@ -365,6 +366,7 @@ async fn test_mojosetup_verify_refuses_to_repair_with_a_newer_installer() {
             with_checksum: true,
             truncate_next_full_download_at: None,
             hide_size: false,
+            fail_next_n_with: None,
         },
     )
     .await;
@@ -435,6 +437,7 @@ async fn test_gen1_update_check_ignores_gog_version_suffix_for_gameinfo_installs
             with_checksum: true,
             truncate_next_full_download_at: None,
             hide_size: false,
+            fail_next_n_with: None,
         },
     )
     .await;
@@ -480,6 +483,7 @@ async fn test_mojosetup_never_splices_a_partial_download_of_another_version() {
             with_checksum: false,
             truncate_next_full_download_at: None,
             hide_size: false,
+            fail_next_n_with: None,
         },
     )
     .await;
@@ -519,6 +523,7 @@ async fn test_mojosetup_resumes_after_a_mid_stream_connection_reset() {
             with_checksum: true,
             truncate_next_full_download_at: Some(cut),
             hide_size: false,
+            fail_next_n_with: None,
         },
     )
     .await;
@@ -549,6 +554,7 @@ async fn test_mojosetup_discards_an_oversized_partial_download() {
             with_checksum: false,
             truncate_next_full_download_at: None,
             hide_size: false,
+            fail_next_n_with: None,
         },
     )
     .await;
@@ -583,6 +589,7 @@ async fn test_mojosetup_restarts_cleanly_on_416_when_size_is_unknown() {
             with_checksum: false,
             truncate_next_full_download_at: None,
             hide_size: true,
+            fail_next_n_with: None,
         },
     )
     .await;
@@ -617,6 +624,7 @@ async fn test_mojosetup_reports_no_reused_bytes_after_discarding_a_bad_resume() 
             with_checksum: true,
             truncate_next_full_download_at: None,
             hide_size: false,
+            fail_next_n_with: None,
         },
     )
     .await;
@@ -657,6 +665,7 @@ async fn test_reinstall_keeps_custom_args_of_the_same_product() {
             with_checksum: true,
             truncate_next_full_download_at: None,
             hide_size: false,
+            fail_next_n_with: None,
         },
     )
     .await;
@@ -767,6 +776,7 @@ async fn test_mojosetup_update_skips_redownload_when_only_gog_suffix_differs() {
             with_checksum: true,
             truncate_next_full_download_at: None,
             hide_size: false,
+            fail_next_n_with: None,
         },
     )
     .await;
@@ -830,4 +840,69 @@ async fn test_mojosetup_update_skips_redownload_when_only_gog_suffix_differs() {
         "update_game should treat 1.0.0 vs 1.0.0 (gog-2) as up to date"
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_mojosetup_retries_transient_503_and_succeeds() {
+    let sh = mojo_v("v1");
+    let srv = spawn_mock_mojosetup_server(
+        "9113",
+        MockMojoOffer {
+            version: "1.0.0".into(),
+            file_id: "en3installer0".into(),
+            sh: Arc::new(sh),
+            with_checksum: true,
+            truncate_next_full_download_at: None,
+            hide_size: false,
+            fail_next_n_with: Some((503, 1)),
+        },
+    )
+    .await;
+    let root = unique_test_dir("mojo_503_once");
+    let install_dir = root.join("game");
+
+    install_mock_linux_game(&srv, 9113, &install_dir)
+        .await
+        .expect("single transient 503 should be retried and succeed");
+    assert_eq!(fs::read(install_dir.join("game.bin")).unwrap(), b"ELF-v1");
+    assert_eq!(
+        srv.installer_requests.load(Ordering::SeqCst),
+        2,
+        "expected 1 failed attempt + 1 retry"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn test_mojosetup_fails_after_exhausting_transient_503_retries() {
+    let sh = mojo_v("v1");
+    let srv = spawn_mock_mojosetup_server(
+        "9114",
+        MockMojoOffer {
+            version: "1.0.0".into(),
+            file_id: "en3installer0".into(),
+            sh: Arc::new(sh),
+            with_checksum: true,
+            truncate_next_full_download_at: None,
+            hide_size: false,
+            fail_next_n_with: Some((503, usize::MAX)),
+        },
+    )
+    .await;
+    let root = unique_test_dir("mojo_503_exhaust");
+    let install_dir = root.join("game");
+
+    let err = install_mock_linux_game(&srv, 9114, &install_dir)
+        .await
+        .expect_err("persistent 503 must fail once retries are exhausted");
+    assert!(
+        matches!(err, NebulaError::Download(ref msg) if msg.contains("503")),
+        "expected Download error mentioning HTTP 503, got {err:?}"
+    );
+    assert_eq!(
+        srv.installer_requests.load(Ordering::SeqCst),
+        MAX_INSTALLER_TRANSIENT_RETRIES + 1,
+        "expected exactly MAX_INSTALLER_TRANSIENT_RETRIES + 1 attempts"
+    );
+    let _ = fs::remove_dir_all(&root);
 }

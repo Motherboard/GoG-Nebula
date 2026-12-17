@@ -258,6 +258,8 @@ pub(super) struct MockMojoOffer {
     pub(super) truncate_next_full_download_at: Option<usize>,
     /// Report the installer size as 0 (unknown) in the products API.
     pub(super) hide_size: bool,
+    /// Return this HTTP status code for the next N `/cdn/game.sh` requests.
+    pub(super) fail_next_n_with: Option<(u16, usize)>,
 }
 
 pub(super) struct MockMojoServer {
@@ -371,13 +373,28 @@ pub(super) async fn spawn_mock_mojosetup_server(
                     write_http(&mut stream, "200 OK", body.as_bytes()).await;
                 } else if line.contains("/cdn/game.sh") {
                     installer_requests.fetch_add(1, Ordering::SeqCst);
+                    let forced_status = {
+                        let mut o = offer.lock().unwrap();
+                        if let Some((code, rem)) = o.fail_next_n_with.as_mut() {
+                            if *rem > 0 {
+                                *rem -= 1;
+                                Some(*code)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
                     let range_start = req.lines().find_map(|l| {
                         l.to_ascii_lowercase()
                             .strip_prefix("range: bytes=")
                             .and_then(|r| r.split('-').next())
                             .and_then(|s| s.trim().parse::<usize>().ok())
                     });
-                    if let Some(start) = range_start {
+                    if let Some(code) = forced_status {
+                        write_http(&mut stream, &format!("{code} Error"), b"").await;
+                    } else if let Some(start) = range_start {
                         range_requests.lock().unwrap().push(start);
                         if start >= sh.len() {
                             write_http(&mut stream, "416 Range Not Satisfiable", b"").await;

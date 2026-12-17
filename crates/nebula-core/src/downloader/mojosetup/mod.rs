@@ -21,7 +21,7 @@ use crate::manifest::{
 
 use download::download_and_extract_mojosetup_installer;
 #[cfg(test)]
-pub(super) use download::installer_part_name;
+pub(super) use download::{installer_part_name, MAX_INSTALLER_TRANSIENT_RETRIES};
 
 use super::blocking::run_blocking_cancellable;
 use super::fs_safety::{hash_file_md5, remove_obsolete_files};

@@ -35,7 +35,7 @@ fn sanitize_part_id(raw: &str) -> String {
     }
 }
 
-const MAX_INSTALLER_TRANSIENT_RETRIES: usize = 3;
+pub(in crate::downloader) const MAX_INSTALLER_TRANSIENT_RETRIES: usize = 3;
 const INSTALLER_WRITE_BUF_BYTES: usize = 1024 * 1024;
 
 /// File name of the resumable partial download for one installer file of one version.
