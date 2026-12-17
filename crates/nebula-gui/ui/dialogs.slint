@@ -1,3 +1,4 @@
+import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { NebulaButton, DarkInput, DarkMultilineInput, OsToggle } from "widgets.slint";
 
@@ -6,9 +7,30 @@ component ModalBackdrop inherits Rectangle {
     TouchArea {}
 }
 
+component ModalErrorBanner inherits Rectangle {
+    in property <string> message;
+    visible: root.message != "";
+    border-radius: 6px;
+    background: Theme.crimson-bg;
+    border-width: 1px;
+    border-color: Theme.crimson;
+
+    VerticalLayout {
+        padding: 8px;
+        Text {
+            text: root.message;
+            color: Theme.text;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+    }
+}
+
 export component LoginModal inherits Rectangle {
     in property <string> auth-url;
     in-out property <string> code-input;
+    in property <bool> submitting: false;
+    in property <string> error-text: "";
     callback open-browser();
     callback submit(string);
     callback close();
@@ -16,16 +38,16 @@ export component LoginModal inherits Rectangle {
     ModalBackdrop { width: 100%; height: 100%; }
 
     Rectangle {
-        width: 520px;
-        height: 290px;
+        width: Math.min(520px, parent.width - 24px);
+        height: Math.min(340px, parent.height - 24px);
         border-radius: 10px;
         background: Theme.surface;
         border-width: 1px;
         border-color: Theme.border;
 
         VerticalLayout {
-            padding: 20px;
-            spacing: 12px;
+            padding: 18px;
+            spacing: 10px;
 
             Text {
                 text: "Sign In to GOG";
@@ -33,45 +55,60 @@ export component LoginModal inherits Rectangle {
                 font-size: 18px;
                 font-weight: 700;
             }
-            Text {
-                text: "1. Open GOG sign-in in your browser, sign in, and copy the final redirected URL (or code).";
-                color: Theme.text-muted;
-                font-size: 12px;
-                wrap: word-wrap;
-            }
-            HorizontalLayout {
-                spacing: 8px;
-                NebulaButton {
-                    label: "Open GOG Sign-In in Browser";
-                    primary: true;
-                    clicked => { root.open-browser(); }
+
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: "1. Open GOG sign-in in your browser, sign in, and copy the final redirected URL (or code).";
+                        color: Theme.text-muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        NebulaButton {
+                            label: "Open GOG Sign-In in Browser";
+                            primary: true;
+                            enabled: !root.submitting;
+                            clicked => { root.open-browser(); }
+                        }
+                    }
+                    DarkInput {
+                        text: root.auth-url;
+                        read-only: true;
+                    }
+                    Text {
+                        text: "2. Paste the redirected URL or authorization code:";
+                        color: Theme.text-muted;
+                        font-size: 12px;
+                    }
+                    DarkInput {
+                        text <=> root.code-input;
+                        placeholder: "https://embed.gog.com/on_login_success?origin=client&code=...";
+                        accepted => {
+                            if (!root.submitting && root.code-input != "") {
+                                root.submit(root.code-input);
+                            }
+                        }
+                    }
+                    ModalErrorBanner { message: root.error-text; }
                 }
             }
-            DarkInput {
-                text: root.auth-url;
-                read-only: true;
-            }
-            Text {
-                text: "2. Paste the redirected URL or authorization code:";
-                color: Theme.text-muted;
-                font-size: 12px;
-            }
-            DarkInput {
-                text <=> root.code-input;
-                placeholder: "https://embed.gog.com/on_login_success?origin=client&code=...";
-                accepted => { root.submit(root.code-input); }
-            }
+
             HorizontalLayout {
                 spacing: 8px;
                 alignment: end;
                 NebulaButton {
                     label: "Cancel";
+                    enabled: !root.submitting;
                     clicked => { root.close(); }
                 }
                 NebulaButton {
-                    label: "Sign In";
+                    label: root.submitting ? "Signing In..." : "Sign In";
                     primary: true;
-                    enabled: root.code-input != "";
+                    enabled: !root.submitting && root.code-input != "";
                     clicked => { root.submit(root.code-input); }
                 }
             }
@@ -89,8 +126,8 @@ export component AccountModal inherits Rectangle {
     ModalBackdrop { width: 100%; height: 100%; }
 
     Rectangle {
-        width: 380px;
-        height: 210px;
+        width: Math.min(380px, parent.width - 24px);
+        height: Math.min(220px, parent.height - 24px);
         border-radius: 10px;
         background: Theme.surface;
         border-width: 1px;
@@ -133,6 +170,7 @@ export component AddExistingModal inherits Rectangle {
     in-out property <string> working-dir;
     in-out property <string> args;
     in property <string> detected-summary;
+    in property <string> error-text: "";
     callback browse-dir();
     callback browse-exe();
     callback browse-prefix();
@@ -144,8 +182,8 @@ export component AddExistingModal inherits Rectangle {
     ModalBackdrop { width: 100%; height: 100%; }
 
     Rectangle {
-        width: 600px;
-        height: 540px;
+        width: Math.min(600px, parent.width - 24px);
+        height: Math.min(580px, parent.height - 24px);
         border-radius: 10px;
         background: Theme.surface;
         border-width: 1px;
@@ -153,85 +191,86 @@ export component AddExistingModal inherits Rectangle {
 
         VerticalLayout {
             padding: 18px;
-            spacing: 8px;
+            spacing: 10px;
 
             Text { text: "Add Existing Game"; color: Theme.text; font-size: 18px; font-weight: 700; }
-            Text {
-                text: root.detected-summary != "" ? root.detected-summary : "Pick a GOG game folder or executable to auto-detect metadata, or fill in fields below.";
-                color: Theme.text-muted;
-                font-size: 12px;
-                wrap: word-wrap;
-            }
 
-            Text { text: "Game Folder (optional, enables auto-detect)"; color: Theme.text-muted; font-size: 11px; }
-            HorizontalLayout {
-                spacing: 6px;
-                DarkInput { text <=> root.dir; horizontal-stretch: 1; placeholder: "/path/to/Baldurs Gate 3"; }
-                NebulaButton { label: "Detect"; compact: true; clicked => { root.detect-dir(root.dir); } }
-                NebulaButton { label: "Browse..."; compact: true; clicked => { root.browse-dir(); } }
-            }
-
-            Text { text: "Executable"; color: Theme.text-muted; font-size: 11px; }
-            HorizontalLayout {
-                spacing: 6px;
-                DarkInput { text <=> root.exe; horizontal-stretch: 1; placeholder: "/path/to/game.exe or start.sh"; }
-                NebulaButton { label: "Detect"; compact: true; clicked => { root.detect-exe(root.exe); } }
-                NebulaButton { label: "Browse..."; compact: true; clicked => { root.browse-exe(); } }
-            }
-
-            HorizontalLayout {
-                spacing: 10px;
+            ScrollView {
+                vertical-stretch: 1;
                 VerticalLayout {
-                    horizontal-stretch: 2;
-                    spacing: 4px;
-                    Text { text: "Display Name"; color: Theme.text-muted; font-size: 11px; }
-                    DarkInput { text <=> root.name; placeholder: "Baldur's Gate 3"; }
-                }
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    spacing: 4px;
-                    Text { text: "Slug"; color: Theme.text-muted; font-size: 11px; }
-                    DarkInput { text <=> root.slug; placeholder: "bg3"; }
-                }
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    spacing: 4px;
-                    Text { text: "GOG ID (optional)"; color: Theme.text-muted; font-size: 11px; }
-                    DarkInput { text <=> root.gog-id; placeholder: "1456460669"; }
-                }
-            }
+                    padding-right: 6px;
+                    spacing: 8px;
 
-            HorizontalLayout {
-                spacing: 10px;
-                alignment: start;
-                Text { text: "OS:"; color: Theme.text-muted; font-size: 12px; vertical-alignment: center; }
-                OsToggle { is-linux <=> root.is-linux; }
-            }
+                    Text {
+                        text: root.detected-summary != "" ? root.detected-summary : "Pick a GOG game folder or executable to auto-detect metadata, or fill in fields below.";
+                        color: Theme.text-muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
 
-            Text { text: "Wine/Proton Prefix (Windows games)"; color: Theme.text-muted; font-size: 11px; }
-            HorizontalLayout {
-                spacing: 6px;
-                DarkInput { text <=> root.prefix; horizontal-stretch: 1; placeholder: "/home/user/Games/gog/game-prefix"; }
-                NebulaButton { label: "Browse..."; compact: true; clicked => { root.browse-prefix(); } }
-            }
+                    ModalErrorBanner { message: root.error-text; }
 
-            HorizontalLayout {
-                spacing: 10px;
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    spacing: 4px;
+                    Text { text: "Game Folder (optional, enables auto-detect)"; color: Theme.text-muted; font-size: 11px; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        DarkInput { text <=> root.dir; horizontal-stretch: 1; placeholder: "/path/to/Baldurs Gate 3"; }
+                        NebulaButton { label: "Detect"; compact: true; clicked => { root.detect-dir(root.dir); } }
+                        NebulaButton { label: "Browse..."; compact: true; clicked => { root.browse-dir(); } }
+                    }
+
+                    Text { text: "Executable"; color: Theme.text-muted; font-size: 11px; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        DarkInput { text <=> root.exe; horizontal-stretch: 1; placeholder: "/path/to/game.exe or start.sh"; }
+                        NebulaButton { label: "Detect"; compact: true; clicked => { root.detect-exe(root.exe); } }
+                        NebulaButton { label: "Browse..."; compact: true; clicked => { root.browse-exe(); } }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 2;
+                            spacing: 4px;
+                            Text { text: "Display Name"; color: Theme.text-muted; font-size: 11px; }
+                            DarkInput { text <=> root.name; placeholder: "Baldur's Gate 3"; }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "Slug"; color: Theme.text-muted; font-size: 11px; }
+                            DarkInput { text <=> root.slug; placeholder: "bg3"; }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "GOG ID (optional)"; color: Theme.text-muted; font-size: 11px; }
+                            DarkInput { text <=> root.gog-id; placeholder: "1456460669"; }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: start;
+                        Text { text: "OS:"; color: Theme.text-muted; font-size: 12px; vertical-alignment: center; }
+                        OsToggle { is-linux <=> root.is-linux; }
+                    }
+
+                    Text { text: "Wine/Proton Prefix (Windows games)"; color: Theme.text-muted; font-size: 11px; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        DarkInput { text <=> root.prefix; horizontal-stretch: 1; placeholder: "/home/user/Games/gog/game-prefix"; }
+                        NebulaButton { label: "Browse..."; compact: true; clicked => { root.browse-prefix(); } }
+                    }
+
                     Text { text: "Working Directory (optional)"; color: Theme.text-muted; font-size: 11px; }
                     DarkInput { text <=> root.working-dir; placeholder: "Defaults to executable parent"; }
-                }
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    spacing: 4px;
+
                     Text { text: "Extra Args (one per line)"; color: Theme.text-muted; font-size: 11px; }
-                    DarkInput { text <=> root.args; placeholder: "--skip-launcher"; }
+                    DarkMultilineInput { text <=> root.args; height: 68px; placeholder: "--skip-launcher"; }
                 }
             }
 
-            Rectangle { vertical-stretch: 1; }
+            Rectangle { height: 1px; background: Theme.border; }
             HorizontalLayout {
                 spacing: 8px;
                 alignment: end;
@@ -253,6 +292,7 @@ export component LaunchOptionsModal inherits Rectangle {
     in-out property <string> working-dir;
     in-out property <string> args;
     in-out property <string> env;
+    in property <string> error-text: "";
     callback browse-exe();
     callback browse-prefix();
     callback browse-working-dir();
@@ -263,8 +303,8 @@ export component LaunchOptionsModal inherits Rectangle {
     ModalBackdrop { width: 100%; height: 100%; }
 
     Rectangle {
-        width: 620px;
-        height: 580px;
+        width: Math.min(620px, parent.width - 24px);
+        height: Math.min(580px, parent.height - 24px);
         border-radius: 10px;
         background: Theme.surface;
         border-width: 1px;
@@ -272,71 +312,81 @@ export component LaunchOptionsModal inherits Rectangle {
 
         VerticalLayout {
             padding: 18px;
-            spacing: 8px;
+            spacing: 10px;
 
             Text { text: "Launch Options — " + root.slug; color: Theme.text; font-size: 18px; font-weight: 700; }
 
-            HorizontalLayout {
-                spacing: 10px;
+            ScrollView {
+                vertical-stretch: 1;
                 VerticalLayout {
-                    horizontal-stretch: 2;
-                    spacing: 4px;
-                    Text { text: "Display Name"; color: Theme.text-muted; font-size: 11px; }
-                    DarkInput { text <=> root.name; }
+                    padding-right: 6px;
+                    spacing: 8px;
+
+                    ModalErrorBanner { message: root.error-text; }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 2;
+                            spacing: 4px;
+                            Text { text: "Display Name"; color: Theme.text-muted; font-size: 11px; }
+                            DarkInput { text <=> root.name; }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "GOG ID"; color: Theme.text-muted; font-size: 11px; }
+                            DarkInput { text <=> root.gog-id; }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: start;
+                        Text { text: "OS:"; color: Theme.text-muted; font-size: 12px; vertical-alignment: center; }
+                        OsToggle { is-linux <=> root.is-linux; }
+                    }
+
+                    Text { text: "Executable"; color: Theme.text-muted; font-size: 11px; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        DarkInput { text <=> root.exe; horizontal-stretch: 1; }
+                        NebulaButton { label: "Browse..."; compact: true; clicked => { root.browse-exe(); } }
+                    }
+
+                    Text { text: "Wine/Proton Prefix (Windows)"; color: Theme.text-muted; font-size: 11px; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        DarkInput { text <=> root.prefix; horizontal-stretch: 1; }
+                        NebulaButton { label: "Browse..."; compact: true; clicked => { root.browse-prefix(); } }
+                    }
+
+                    Text { text: "Working Directory (optional)"; color: Theme.text-muted; font-size: 11px; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        DarkInput { text <=> root.working-dir; horizontal-stretch: 1; }
+                        NebulaButton { label: "Browse..."; compact: true; clicked => { root.browse-working-dir(); } }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "Arguments (one per line)"; color: Theme.text-muted; font-size: 11px; }
+                            DarkMultilineInput { text <=> root.args; height: 92px; placeholder: "--skip-launcher"; }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "Environment (KEY=VALUE per line)"; color: Theme.text-muted; font-size: 11px; }
+                            DarkMultilineInput { text <=> root.env; height: 92px; placeholder: "MANGOHUD=1"; }
+                        }
+                    }
                 }
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    spacing: 4px;
-                    Text { text: "GOG ID"; color: Theme.text-muted; font-size: 11px; }
-                    DarkInput { text <=> root.gog-id; }
-                }
             }
 
-            HorizontalLayout {
-                spacing: 10px;
-                alignment: start;
-                Text { text: "OS:"; color: Theme.text-muted; font-size: 12px; vertical-alignment: center; }
-                OsToggle { is-linux <=> root.is-linux; }
-            }
-
-            Text { text: "Executable"; color: Theme.text-muted; font-size: 11px; }
-            HorizontalLayout {
-                spacing: 6px;
-                DarkInput { text <=> root.exe; horizontal-stretch: 1; }
-                NebulaButton { label: "Browse..."; compact: true; clicked => { root.browse-exe(); } }
-            }
-
-            Text { text: "Wine/Proton Prefix (Windows)"; color: Theme.text-muted; font-size: 11px; }
-            HorizontalLayout {
-                spacing: 6px;
-                DarkInput { text <=> root.prefix; horizontal-stretch: 1; }
-                NebulaButton { label: "Browse..."; compact: true; clicked => { root.browse-prefix(); } }
-            }
-
-            Text { text: "Working Directory (optional)"; color: Theme.text-muted; font-size: 11px; }
-            HorizontalLayout {
-                spacing: 6px;
-                DarkInput { text <=> root.working-dir; horizontal-stretch: 1; }
-                NebulaButton { label: "Browse..."; compact: true; clicked => { root.browse-working-dir(); } }
-            }
-
-            HorizontalLayout {
-                spacing: 10px;
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    spacing: 4px;
-                    Text { text: "Arguments (one per line)"; color: Theme.text-muted; font-size: 11px; }
-                    DarkMultilineInput { text <=> root.args; height: 92px; placeholder: "--skip-launcher"; }
-                }
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    spacing: 4px;
-                    Text { text: "Environment (KEY=VALUE per line)"; color: Theme.text-muted; font-size: 11px; }
-                    DarkMultilineInput { text <=> root.env; height: 92px; placeholder: "MANGOHUD=1"; }
-                }
-            }
-
-            Rectangle { vertical-stretch: 1; }
+            Rectangle { height: 1px; background: Theme.border; }
             HorizontalLayout {
                 spacing: 8px;
                 alignment: space-between;
@@ -370,6 +420,7 @@ export component RunnerSettingsModal inherits Rectangle {
     in-out property <string> proton-path;
     in-out property <string> install-root;
     in-out property <string> env;
+    in property <string> error-text: "";
     callback browse-umu();
     callback browse-install-root();
     callback save();
@@ -378,40 +429,50 @@ export component RunnerSettingsModal inherits Rectangle {
     ModalBackdrop { width: 100%; height: 100%; }
 
     Rectangle {
-        width: 560px;
-        height: 410px;
+        width: Math.min(560px, parent.width - 24px);
+        height: Math.min(440px, parent.height - 24px);
         border-radius: 10px;
         background: Theme.surface;
         border-width: 1px;
         border-color: Theme.border;
 
         VerticalLayout {
-            padding: 20px;
+            padding: 18px;
             spacing: 10px;
 
             Text { text: "Runner & Global Settings"; color: Theme.text; font-size: 18px; font-weight: 700; }
 
-            Text { text: "umu-run Executable Path"; color: Theme.text-muted; font-size: 11px; }
-            HorizontalLayout {
-                spacing: 6px;
-                DarkInput { text <=> root.umu-path; horizontal-stretch: 1; }
-                NebulaButton { label: "Browse..."; compact: true; clicked => { root.browse-umu(); } }
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    padding-right: 6px;
+                    spacing: 8px;
+
+                    ModalErrorBanner { message: root.error-text; }
+
+                    Text { text: "umu-run Executable Path"; color: Theme.text-muted; font-size: 11px; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        DarkInput { text <=> root.umu-path; horizontal-stretch: 1; }
+                        NebulaButton { label: "Browse..."; compact: true; clicked => { root.browse-umu(); } }
+                    }
+
+                    Text { text: "Proton Path (PROTONPATH, e.g. GE-Proton)"; color: Theme.text-muted; font-size: 11px; }
+                    DarkInput { text <=> root.proton-path; }
+
+                    Text { text: "Default Game Install Folder"; color: Theme.text-muted; font-size: 11px; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        DarkInput { text <=> root.install-root; horizontal-stretch: 1; }
+                        NebulaButton { label: "Browse..."; compact: true; clicked => { root.browse-install-root(); } }
+                    }
+
+                    Text { text: "Global Runner Environment (KEY=VALUE per line)"; color: Theme.text-muted; font-size: 11px; }
+                    DarkMultilineInput { text <=> root.env; height: 84px; placeholder: "DXVK_HUD=fps"; }
+                }
             }
 
-            Text { text: "Proton Path (PROTONPATH, e.g. GE-Proton)"; color: Theme.text-muted; font-size: 11px; }
-            DarkInput { text <=> root.proton-path; }
-
-            Text { text: "Default Game Install Folder"; color: Theme.text-muted; font-size: 11px; }
-            HorizontalLayout {
-                spacing: 6px;
-                DarkInput { text <=> root.install-root; horizontal-stretch: 1; }
-                NebulaButton { label: "Browse..."; compact: true; clicked => { root.browse-install-root(); } }
-            }
-
-            Text { text: "Global Runner Environment (KEY=VALUE per line)"; color: Theme.text-muted; font-size: 11px; }
-            DarkMultilineInput { text <=> root.env; height: 84px; placeholder: "DXVK_HUD=fps"; }
-
-            Rectangle { vertical-stretch: 1; }
+            Rectangle { height: 1px; background: Theme.border; }
             HorizontalLayout {
                 spacing: 8px;
                 alignment: end;
@@ -430,8 +491,8 @@ export component ConfirmCloseModal inherits Rectangle {
     ModalBackdrop { width: 100%; height: 100%; }
 
     Rectangle {
-        width: 440px;
-        height: 195px;
+        width: Math.min(440px, parent.width - 24px);
+        height: Math.min(210px, parent.height - 24px);
         border-radius: 10px;
         background: Theme.surface;
         border-width: 1px;

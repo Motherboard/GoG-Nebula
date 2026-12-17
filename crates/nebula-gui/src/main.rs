@@ -10,7 +10,10 @@ use std::sync::{Arc, Mutex};
 use clap::Parser;
 use nebula_core::auth::authorization_url;
 use nebula_core::config::{default_cache_dir, default_config_dir, GameOs};
-use slint::{CloseRequestResponse, ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
+use slint::{
+    CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer,
+    SharedString, VecModel,
+};
 use tracing_subscriber::EnvFilter;
 
 use crate::covers::DecodedCover;
@@ -18,7 +21,7 @@ use crate::state::{
     AddExistingDraft, BannerMessage, GameKey, JobView, LaunchOptionsDraft, RunnerSettingsDraft,
     TabKind,
 };
-use crate::worker::{spawn_worker, PickerTarget, UiCommand, UiSink, UiSnapshot};
+use crate::worker::{spawn_worker, ModalKind, PickerTarget, UiCommand, UiSink, UiSnapshot};
 
 slint::include_modules!();
 
@@ -80,8 +83,13 @@ impl UiSink for SlintUiSink {
                     status_label: SharedString::from(r.status_label),
                 })
                 .collect();
-            let model = Rc::new(VecModel::from(rows));
-            ui.set_game_rows(ModelRc::from(model));
+            let existing = ui.get_game_rows();
+            if let Some(vec_model) = existing.as_any().downcast_ref::<VecModel<SlintGameRow>>() {
+                vec_model.set_vec(rows);
+            } else {
+                let model = Rc::new(VecModel::from(rows));
+                ui.set_game_rows(ModelRc::from(model));
+            }
 
             let sel_encoded = snap.selected_key.as_ref().map(GameKey::encode);
             ui.set_selected_key(SharedString::from(sel_encoded.as_deref().unwrap_or("")));
@@ -256,6 +264,7 @@ impl UiSink for SlintUiSink {
             ui.set_launch_working_dir(SharedString::from(draft.working_dir));
             ui.set_launch_args(SharedString::from(draft.args));
             ui.set_launch_env(SharedString::from(draft.env));
+            ui.set_launch_error_text(SharedString::new());
             ui.set_launch_modal_open(true);
         });
     }
@@ -270,6 +279,7 @@ impl UiSink for SlintUiSink {
             ui.set_runner_proton_path(SharedString::from(draft.proton_path));
             ui.set_runner_install_root(SharedString::from(draft.install_root));
             ui.set_runner_env(SharedString::from(draft.env));
+            ui.set_runner_error_text(SharedString::new());
             ui.set_runner_modal_open(true);
         });
     }
@@ -295,12 +305,55 @@ impl UiSink for SlintUiSink {
         });
     }
 
-    fn push_login_closed(&self) {
+    fn push_modal_error(&self, modal: ModalKind, message: String) {
+        let weak = self.weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let s = SharedString::from(message);
+            match modal {
+                ModalKind::Login => ui.set_login_error_text(s),
+                ModalKind::AddExisting => ui.set_add_error_text(s),
+                ModalKind::LaunchOptions => ui.set_launch_error_text(s),
+                ModalKind::RunnerSettings => ui.set_runner_error_text(s),
+            }
+        });
+    }
+
+    fn push_modal_closed(&self, modal: ModalKind) {
+        let weak = self.weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            match modal {
+                ModalKind::Login => {
+                    ui.set_login_modal_open(false);
+                    ui.set_login_code_input(SharedString::new());
+                    ui.set_login_error_text(SharedString::new());
+                }
+                ModalKind::AddExisting => {
+                    ui.set_add_modal_open(false);
+                    ui.set_add_error_text(SharedString::new());
+                }
+                ModalKind::LaunchOptions => {
+                    ui.set_launch_modal_open(false);
+                    ui.set_launch_error_text(SharedString::new());
+                }
+                ModalKind::RunnerSettings => {
+                    ui.set_runner_modal_open(false);
+                    ui.set_runner_error_text(SharedString::new());
+                }
+            }
+        });
+    }
+
+    fn push_login_busy(&self, busy: bool) {
         let weak = self.weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = weak.upgrade() {
-                ui.set_login_modal_open(false);
-                ui.set_login_code_input(SharedString::new());
+                ui.set_login_submitting(busy);
             }
         });
     }
@@ -514,6 +567,7 @@ fn main() {
                 u.set_add_working_dir(SharedString::new());
                 u.set_add_args(SharedString::new());
                 u.set_add_detected_summary(SharedString::new());
+                u.set_add_error_text(SharedString::new());
                 u.set_add_modal_open(true);
             }
         });

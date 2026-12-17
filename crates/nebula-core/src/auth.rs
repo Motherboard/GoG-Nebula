@@ -173,17 +173,21 @@ pub(crate) async fn refresh_and_persist(
     path: Option<&Path>,
 ) -> Result<AuthTokens, NebulaError> {
     let _guard = auth.refresh_lock.lock().await;
+    let mut effective = tokens.clone();
     if let Some(p) = path {
         if let Ok(saved) = load_tokens(p) {
             let now = current_unix_secs();
-            let rotated = saved.refresh_token != tokens.refresh_token
-                || (saved.access_token != tokens.access_token && !saved.is_expired_or_near(now));
-            if rotated {
+            let changed = saved.refresh_token != tokens.refresh_token
+                || saved.access_token != tokens.access_token;
+            if changed && !saved.is_expired_or_near(now) {
                 return Ok(saved);
+            }
+            if saved.refresh_token != tokens.refresh_token {
+                effective = saved;
             }
         }
     }
-    let refreshed = auth.refresh_galaxy_token(tokens).await?;
+    let refreshed = auth.refresh_galaxy_token(&effective).await?;
     if let Some(path) = path {
         if let Err(e) = save_tokens_atomic_off_runtime(path, &refreshed).await {
             warn!("failed to persist refreshed auth tokens: {e}");
@@ -859,6 +863,74 @@ mod tests {
         assert_eq!(r3.refresh_token, "ref_2");
         assert_eq!(r4.refresh_token, "ref_2");
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_refresh_and_persist_refreshes_expired_rotated_token_using_saved_refresh_token() {
+        let seen_reqs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_clone = seen_reqs.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_inner = seen_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    seen_inner.lock().unwrap().push(req);
+                    let body = r#"{"access_token":"acc_fresh","refresh_token":"ref_fresh","expires_in":3600,"user_id":"42"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = unique_test_dir("auth_expired_rotated");
+        let auth_path = dir.join("auth.json");
+
+        // On-disk auth.json was rotated earlier to (A1, R1), and A1 has now expired!
+        let saved_expired = AuthTokens {
+            user_id: "42".into(),
+            username: "cantfind".into(),
+            access_token: "acc_1".into(),
+            refresh_token: "ref_1".into(),
+            expires_at: 1,
+        };
+        save_tokens_atomic(&auth_path, &saved_expired).unwrap();
+
+        // Caller still holds older in-memory (A0, R0)
+        let stale_caller = AuthTokens {
+            user_id: "42".into(),
+            username: "cantfind".into(),
+            access_token: "acc_0".into(),
+            refresh_token: "ref_0".into(),
+            expires_at: 1,
+        };
+
+        let client = AuthClient::with_base_urls(base.clone(), base).unwrap();
+        let refreshed = refresh_and_persist(&client, &stale_caller, Some(&auth_path))
+            .await
+            .unwrap();
+        assert_eq!(refreshed.access_token, "acc_fresh");
+        assert_eq!(refreshed.refresh_token, "ref_fresh");
+        let reqs = seen_reqs.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1, "expired rotated disk token must still trigger refresh");
+        assert!(
+            reqs[0].contains("refresh_token=ref_1"),
+            "must refresh with newer on-disk refresh_token ref_1, got: {}",
+            reqs[0]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

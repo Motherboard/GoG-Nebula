@@ -39,6 +39,14 @@ const PROGRESS_THROTTLE_MS: u64 = 100;
 const QUIT_SHUTDOWN_TIMEOUT_SECS: u64 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModalKind {
+    Login,
+    AddExisting,
+    LaunchOptions,
+    RunnerSettings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickerTarget {
     InstallDir,
     AddDir,
@@ -75,7 +83,9 @@ pub trait UiSink: Send + Sync + 'static {
     fn push_launch_options(&self, draft: LaunchOptionsDraft);
     fn push_runner_settings(&self, draft: RunnerSettingsDraft);
     fn push_picked_path(&self, target: PickerTarget, path: String);
-    fn push_login_closed(&self);
+    fn push_modal_error(&self, modal: ModalKind, message: String);
+    fn push_modal_closed(&self, modal: ModalKind);
+    fn push_login_busy(&self, busy: bool);
     fn push_quit_ready(&self);
 }
 
@@ -195,6 +205,7 @@ struct WorkerState {
     search: String,
     selected_key: Option<GameKey>,
     auth_view: AuthView,
+    login_in_flight: bool,
     syncing_library: bool,
     checking_updates: bool,
     running_games: HashMap<String, RunningGameHandle>,
@@ -439,20 +450,29 @@ impl WorkerState {
             UiCommand::OpenBrowserLogin => {
                 let url = authorization_url();
                 match std::process::Command::new("xdg-open").arg(&url).spawn() {
-                    Ok(_) => self.banner_ok("Opened GOG sign-in in your browser."),
-                    Err(e) => self.banner_err(format!(
-                        "Could not run xdg-open ({e}); copy the sign-in URL above into your browser."
-                    )),
+                    Ok(_) => self.sink.push_modal_error(ModalKind::Login, String::new()),
+                    Err(e) => self.sink.push_modal_error(
+                        ModalKind::Login,
+                        format!(
+                            "Could not run xdg-open ({e}); copy the sign-in URL above into your browser."
+                        ),
+                    ),
                 }
             }
             UiCommand::SubmitLoginCode(raw) => {
+                if self.login_in_flight {
+                    return true;
+                }
                 let code = match extract_auth_code(&raw) {
                     Ok(c) => c,
                     Err(e) => {
-                        self.banner_err(e.to_string());
+                        self.sink.push_modal_error(ModalKind::Login, e.to_string());
                         return true;
                     }
                 };
+                self.login_in_flight = true;
+                self.sink.push_modal_error(ModalKind::Login, String::new());
+                self.sink.push_login_busy(true);
                 let auth_client = self.auth_client.clone();
                 let auth_path = self.auth_path();
                 let ev_tx = self.ev_tx.clone();
@@ -782,7 +802,8 @@ impl WorkerState {
             UiCommand::SaveAddedGame(draft) => {
                 let name = draft.name.trim().to_string();
                 if name.is_empty() {
-                    self.banner_err("Game name is required.");
+                    self.sink
+                        .push_modal_error(ModalKind::AddExisting, "Game name is required.".into());
                     return true;
                 }
                 let slug = if draft.slug.trim().is_empty() {
@@ -791,21 +812,27 @@ impl WorkerState {
                     draft.slug.trim().to_string()
                 };
                 if slug.is_empty() {
-                    self.banner_err("Game slug is required.");
+                    self.sink
+                        .push_modal_error(ModalKind::AddExisting, "Game slug is required.".into());
                     return true;
                 }
                 if self.running_games.contains_key(&slug) || self.is_job_on_slug(&slug) {
-                    self.banner_err(format!(
-                        "Cannot modify `{slug}` while it is running or has an active job."
-                    ));
+                    self.sink.push_modal_error(
+                        ModalKind::AddExisting,
+                        format!(
+                            "Cannot modify `{slug}` while it is running or has an active job."
+                        ),
+                    );
                     return true;
                 }
                 let exe = PathBuf::from(draft.exe.trim());
                 let prefix = PathBuf::from(draft.prefix.trim());
-                let gog_id = (!draft.gog_id.trim().is_empty()).then(|| draft.gog_id.trim().to_string());
-                let install_dir = (!draft.dir.trim().is_empty()).then(|| PathBuf::from(draft.dir.trim()));
-                let working_dir =
-                    (!draft.working_dir.trim().is_empty()).then(|| PathBuf::from(draft.working_dir.trim()));
+                let gog_id =
+                    (!draft.gog_id.trim().is_empty()).then(|| draft.gog_id.trim().to_string());
+                let install_dir =
+                    (!draft.dir.trim().is_empty()).then(|| PathBuf::from(draft.dir.trim()));
+                let working_dir = (!draft.working_dir.trim().is_empty())
+                    .then(|| PathBuf::from(draft.working_dir.trim()));
                 let args = parse_args_lines(&draft.args);
 
                 let mut candidate = self.config.clone();
@@ -829,17 +856,22 @@ impl WorkerState {
                     },
                 );
                 if let Err(e) = candidate.validate_game(&slug) {
-                    self.banner_err(e.to_string());
+                    self.sink
+                        .push_modal_error(ModalKind::AddExisting, e.to_string());
                     return true;
                 }
                 if let Err(e) = candidate.save_atomic(&self.cfg_path()) {
-                    self.banner_err(format!("Failed to save config.toml: {e}"));
+                    self.sink.push_modal_error(
+                        ModalKind::AddExisting,
+                        format!("Failed to save config.toml: {e}"),
+                    );
                     return true;
                 }
                 self.config = candidate;
                 self.refresh_local_builds();
                 self.tab = TabKind::Installed;
                 self.selected_key = Some(GameKey::Installed(slug.clone()));
+                self.sink.push_modal_closed(ModalKind::AddExisting);
                 self.banner_ok(format!("Added `{name}` ({slug}) to GoG-Nebula."));
                 self.push_snapshot_and_maybe_cover();
             }
@@ -858,21 +890,27 @@ impl WorkerState {
             UiCommand::SaveLaunchOptions(draft) => {
                 let slug = draft.slug.trim().to_string();
                 if self.running_games.contains_key(&slug) || self.is_job_on_slug(&slug) {
-                    self.banner_err(format!(
-                        "Cannot save Launch Options for `{slug}` while it is running or has an active job."
-                    ));
+                    self.sink.push_modal_error(
+                        ModalKind::LaunchOptions,
+                        format!(
+                            "Cannot save Launch Options for `{slug}` while it is running or has an active job."
+                        ),
+                    );
                     return true;
                 }
                 let env = match parse_env_lines(&draft.env) {
                     Ok(e) => e,
                     Err(msg) => {
-                        self.banner_err(msg);
+                        self.sink.push_modal_error(ModalKind::LaunchOptions, msg);
                         return true;
                     }
                 };
                 let name = draft.name.trim().to_string();
                 if name.is_empty() {
-                    self.banner_err("Game name cannot be empty.");
+                    self.sink.push_modal_error(
+                        ModalKind::LaunchOptions,
+                        "Game name cannot be empty.".into(),
+                    );
                     return true;
                 }
                 let mut candidate = self.config.clone();
@@ -894,15 +932,20 @@ impl WorkerState {
                     },
                 );
                 if let Err(e) = candidate.validate_game(&slug) {
-                    self.banner_err(e.to_string());
+                    self.sink
+                        .push_modal_error(ModalKind::LaunchOptions, e.to_string());
                     return true;
                 }
                 if let Err(e) = candidate.save_atomic(&self.cfg_path()) {
-                    self.banner_err(format!("Failed to save config.toml: {e}"));
+                    self.sink.push_modal_error(
+                        ModalKind::LaunchOptions,
+                        format!("Failed to save config.toml: {e}"),
+                    );
                     return true;
                 }
                 self.config = candidate;
                 self.refresh_local_builds();
+                self.sink.push_modal_closed(ModalKind::LaunchOptions);
                 self.banner_ok(format!("Saved launch options for `{name}`."));
                 self.push_snapshot_and_maybe_cover();
             }
@@ -929,6 +972,7 @@ impl WorkerState {
                 self.config = candidate;
                 self.updates.remove(&slug);
                 self.local_builds.remove(&slug);
+                self.sink.push_modal_closed(ModalKind::LaunchOptions);
                 self.banner_ok(format!(
                     "Removed `{}` from Nebula (game files on disk were not deleted).",
                     removed.name
@@ -943,7 +987,7 @@ impl WorkerState {
                 let env = match parse_env_lines(&draft.env) {
                     Ok(e) => e,
                     Err(msg) => {
-                        self.banner_err(msg);
+                        self.sink.push_modal_error(ModalKind::RunnerSettings, msg);
                         return true;
                     }
                 };
@@ -953,10 +997,14 @@ impl WorkerState {
                 candidate.runner.install_root = PathBuf::from(draft.install_root.trim());
                 candidate.runner.env = env;
                 if let Err(e) = candidate.save_atomic(&self.cfg_path()) {
-                    self.banner_err(format!("Failed to save runner settings: {e}"));
+                    self.sink.push_modal_error(
+                        ModalKind::RunnerSettings,
+                        format!("Failed to save runner settings: {e}"),
+                    );
                     return true;
                 }
                 self.config = candidate;
+                self.sink.push_modal_closed(ModalKind::RunnerSettings);
                 self.banner_ok("Saved runner settings.");
                 self.push_snapshot_and_maybe_cover();
             }
@@ -1193,8 +1241,10 @@ impl WorkerState {
     fn handle_internal(&mut self, ev: InternalEvent) {
         match ev {
             InternalEvent::LoginFinished(Ok(tokens)) => {
+                self.login_in_flight = false;
+                self.sink.push_login_busy(false);
                 self.reload_auth_view();
-                self.sink.push_login_closed();
+                self.sink.push_modal_closed(ModalKind::Login);
                 self.banner_ok(format!("Signed in as {}.", tokens.username));
                 self.push_snapshot_and_maybe_cover();
                 if self.library_cache.is_none() {
@@ -1202,7 +1252,10 @@ impl WorkerState {
                 }
             }
             InternalEvent::LoginFinished(Err(msg)) => {
-                self.banner_err(format!("Sign-in failed: {msg}"));
+                self.login_in_flight = false;
+                self.sink.push_login_busy(false);
+                self.sink
+                    .push_modal_error(ModalKind::Login, format!("Sign-in failed: {msg}"));
             }
             InternalEvent::SyncFinished(Ok(cache)) => {
                 let count = cache.games.len();
@@ -1351,6 +1404,7 @@ fn spawn_progress_forwarder(
             .checked_sub(Duration::from_millis(PROGRESS_THROTTLE_MS))
             .unwrap_or_else(Instant::now);
         let mut last_phase = DownloadPhase::FetchingManifest;
+        let mut last_emitted_pct: i32 = -1;
         let mut speed_anchor_time = Instant::now();
         let mut speed_anchor_bytes = 0u64;
         let mut current_bps = 0u64;
@@ -1366,7 +1420,8 @@ fn spawn_progress_forwarder(
                 speed_anchor_bytes = snap.bytes_downloaded;
             }
             let phase_changed = snap.phase != last_phase;
-            let throttle_ok = now.duration_since(last_emit) >= Duration::from_millis(PROGRESS_THROTTLE_MS);
+            let throttle_ok =
+                now.duration_since(last_emit) >= Duration::from_millis(PROGRESS_THROTTLE_MS);
             if phase_changed || throttle_ok || snap.phase == DownloadPhase::Completed {
                 last_phase = snap.phase;
                 last_emit = now;
@@ -1378,8 +1433,13 @@ fn spawn_progress_forwarder(
                     &snap,
                     current_bps,
                 );
+                let pct = view.progress_fraction_milli / 10;
                 sink.push_job(Some(view.clone()));
-                let _ = ev_tx.send(InternalEvent::JobProgress(view));
+                if phase_changed || pct != last_emitted_pct || snap.phase == DownloadPhase::Completed
+                {
+                    last_emitted_pct = pct;
+                    let _ = ev_tx.send(InternalEvent::JobProgress(view));
+                }
             }
         }
     });
@@ -1424,6 +1484,7 @@ async fn run_worker_loop(
         search: String::new(),
         selected_key: None,
         auth_view: AuthView::default(),
+        login_in_flight: false,
         syncing_library: false,
         checking_updates: false,
         running_games: HashMap::new(),
@@ -1495,6 +1556,8 @@ mod tests {
         banners: Mutex<Vec<BannerMessage>>,
         drafts: Mutex<Vec<AddExistingDraft>>,
         covers: Mutex<Vec<(u64, bool)>>,
+        modal_errors: Mutex<Vec<(ModalKind, String)>>,
+        modals_closed: Mutex<Vec<ModalKind>>,
         quit_ready: Mutex<bool>,
         notify: Notify,
     }
@@ -1528,7 +1591,17 @@ mod tests {
         fn push_picked_path(&self, _target: PickerTarget, _path: String) {
             self.notify.notify_waiters();
         }
-        fn push_login_closed(&self) {
+        fn push_modal_error(&self, modal: ModalKind, message: String) {
+            if !message.is_empty() {
+                self.modal_errors.lock().unwrap().push((modal, message));
+            }
+            self.notify.notify_waiters();
+        }
+        fn push_modal_closed(&self, modal: ModalKind) {
+            self.modals_closed.lock().unwrap().push(modal);
+            self.notify.notify_waiters();
+        }
+        fn push_login_busy(&self, _busy: bool) {
             self.notify.notify_waiters();
         }
         fn push_quit_ready(&self) {
@@ -1704,5 +1777,150 @@ mod tests {
         tx.send(UiCommand::RequestQuit { force_stop: true }).unwrap();
         wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
         let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[tokio::test]
+    async fn test_worker_modal_errors_stay_inline_and_only_close_on_valid_save() {
+        let cfg_dir = temp_dir("modal_errors");
+        let cache_dir = cfg_dir.join("cache");
+        let exe = cfg_dir.join("game.sh");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+
+        let sink = Arc::new(MockSink::default());
+        let tx = spawn_worker(cfg_dir.clone(), cache_dir, sink.clone());
+        tx.send(UiCommand::Init).unwrap();
+        wait_until(&sink, || !sink.snapshots.lock().unwrap().is_empty()).await;
+
+        // 1. Invalid login code -> emits inline Login modal error, does NOT close Login modal
+        tx.send(UiCommand::SubmitLoginCode("not-a-valid-code!!!".into()))
+            .unwrap();
+        wait_until(&sink, || {
+            sink.modal_errors
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, _)| *m == ModalKind::Login)
+        })
+        .await;
+        assert!(!sink.modals_closed.lock().unwrap().contains(&ModalKind::Login));
+
+        // 2. Malformed env line in RunnerSettings -> emits inline RunnerSettings error, does NOT close modal
+        tx.send(UiCommand::SaveRunnerSettings(RunnerSettingsDraft {
+            umu_path: "/usr/bin/true".into(),
+            proton_path: "GE-Proton".into(),
+            install_root: cfg_dir.to_string_lossy().into_owned(),
+            env: "BAD_LINE_WITHOUT_EQUALS".into(),
+        }))
+        .unwrap();
+        wait_until(&sink, || {
+            sink.modal_errors
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, _)| *m == ModalKind::RunnerSettings)
+        })
+        .await;
+        assert!(!sink
+            .modals_closed
+            .lock()
+            .unwrap()
+            .contains(&ModalKind::RunnerSettings));
+
+        // 3. Valid RunnerSettings -> closes RunnerSettings modal
+        tx.send(UiCommand::SaveRunnerSettings(RunnerSettingsDraft {
+            umu_path: "/usr/bin/true".into(),
+            proton_path: "GE-Proton".into(),
+            install_root: cfg_dir.to_string_lossy().into_owned(),
+            env: "DXVK_HUD=fps".into(),
+        }))
+        .unwrap();
+        wait_until(&sink, || {
+            sink.modals_closed
+                .lock()
+                .unwrap()
+                .contains(&ModalKind::RunnerSettings)
+        })
+        .await;
+
+        // 4. Invalid AddExisting (missing exe) -> emits inline AddExisting error, does NOT close modal
+        tx.send(UiCommand::SaveAddedGame(AddExistingDraft {
+            slug: "bad".into(),
+            name: "Bad".into(),
+            os: GameOs::Linux,
+            exe: "/nonexistent/nope.sh".into(),
+            ..AddExistingDraft::default()
+        }))
+        .unwrap();
+        wait_until(&sink, || {
+            sink.modal_errors
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, _)| *m == ModalKind::AddExisting)
+        })
+        .await;
+        assert!(!sink
+            .modals_closed
+            .lock()
+            .unwrap()
+            .contains(&ModalKind::AddExisting));
+
+        tx.send(UiCommand::RequestQuit { force_stop: true }).unwrap();
+        wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[tokio::test]
+    async fn test_progress_forwarder_throttles_internal_events_to_integer_percent_changes() {
+        let (prog_tx, prog_rx) = watch::channel(DownloadProgress::default());
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let sink = Arc::new(MockSink::default());
+
+        spawn_progress_forwarder(
+            "bg3".into(),
+            Some("1456460669".into()),
+            "Baldur's Gate 3".into(),
+            JobKind::Update,
+            prog_rx,
+            sink,
+            ev_tx,
+        );
+
+        // Send 5 updates all within 10% (100..104 out of 1000) spaced >100ms apart:
+        // only ONE InternalEvent::JobProgress should be emitted for 10%!
+        for bytes in [100u64, 101, 102, 103, 104] {
+            prog_tx
+                .send(DownloadProgress {
+                    phase: DownloadPhase::Downloading,
+                    bytes_downloaded: bytes,
+                    bytes_to_download: 1000,
+                    ..DownloadProgress::default()
+                })
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(115)).await;
+        }
+        // Now advance to 11% (112/1000) -> emits a second InternalEvent::JobProgress
+        prog_tx
+            .send(DownloadProgress {
+                phase: DownloadPhase::Downloading,
+                bytes_downloaded: 112,
+                bytes_to_download: 1000,
+                ..DownloadProgress::default()
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        drop(prog_tx);
+
+        let mut events = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let InternalEvent::JobProgress(v) = ev {
+                events.push(v.progress_fraction_milli / 10);
+            }
+        }
+        assert_eq!(
+            events,
+            vec![10, 11],
+            "expected one JobProgress snapshot event per integer percent, got: {events:?}"
+        );
     }
 }
