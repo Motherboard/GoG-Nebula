@@ -16,7 +16,9 @@ use nebula_core::downloader::{
     DownloadProgress, InstallSummary, UpdateOptions,
 };
 use nebula_core::error::NebulaError;
-use nebula_core::launcher::{launch_game, LaunchOptions};
+use nebula_core::launcher::{
+    launch_game_with_progress, LaunchOptions, LaunchPhase, LaunchProgress,
+};
 use nebula_core::library::{
     load_library_cache, save_library_cache_atomic, LibraryCache, LibraryClient, UpdateCheckStatus,
 };
@@ -141,6 +143,7 @@ pub enum UiCommand {
 struct RunningGameHandle {
     online: bool,
     name: String,
+    launch_progress: LaunchProgress,
     stop_tx: Option<oneshot::Sender<()>>,
     join: JoinHandle<()>,
 }
@@ -157,6 +160,10 @@ enum InternalEvent {
     LoginFinished(Result<AuthTokens, String>),
     SyncFinished(Result<LibraryCache, String>),
     UpdatesFinished(Vec<(String, Result<UpdateCheckStatus, String>)>),
+    LaunchProgress {
+        slug: String,
+        progress: LaunchProgress,
+    },
     GameExited {
         slug: String,
         result: Result<i32, String>,
@@ -271,6 +278,13 @@ impl WorkerState {
             .collect()
     }
 
+    fn launching_map(&self) -> HashMap<String, LaunchProgress> {
+        self.running_games
+            .iter()
+            .map(|(slug, h)| (slug.clone(), h.launch_progress.clone()))
+            .collect()
+    }
+
     fn is_job_on_slug(&self, slug: &str) -> bool {
         self.active_job.as_ref().is_some_and(|j| j.slug == slug)
     }
@@ -280,7 +294,14 @@ impl WorkerState {
         let running_count = self.running_games.len();
         if running_count == 1 {
             if let Some((_, h)) = self.running_games.iter().next() {
-                if h.online {
+                if !h.launch_progress.phase.is_running() {
+                    parts.push(format!(
+                        "Launching {}: {} ({}%)",
+                        h.name,
+                        h.launch_progress.detail,
+                        h.launch_progress.phase.progress_milli() / 10
+                    ));
+                } else if h.online {
                     parts.push(format!("127.0.0.1:9977 active for {}", h.name));
                 } else {
                     parts.push(format!("Running {} (offline)", h.name));
@@ -330,6 +351,7 @@ impl WorkerState {
 
     fn push_snapshot_and_maybe_cover(&mut self) {
         let running_map = self.running_map();
+        let launching_map = self.launching_map();
         let job_view = self.active_job.as_ref().map(|j| j.latest_view.clone());
         let rows = project_rows(
             self.tab,
@@ -338,6 +360,7 @@ impl WorkerState {
             self.library_cache.as_ref(),
             &self.updates,
             &running_map,
+            &launching_map,
             job_view.as_ref(),
         );
         self.ensure_valid_selection(&rows);
@@ -353,6 +376,7 @@ impl WorkerState {
             local_build,
             &self.updates,
             &running_map,
+            &launching_map,
             job_view.as_ref(),
         );
 
@@ -565,6 +589,25 @@ impl WorkerState {
                 }
 
                 let (stop_tx, stop_rx) = oneshot::channel();
+                let initial_progress = LaunchProgress::new(LaunchPhase::Validating);
+                let (prog_tx, mut prog_rx) = watch::channel(initial_progress.clone());
+                let slug_for_prog = slug.clone();
+                let ev_tx_prog = self.ev_tx.clone();
+                tokio::spawn(async move {
+                    while prog_rx.changed().await.is_ok() {
+                        let progress = prog_rx.borrow().clone();
+                        if ev_tx_prog
+                            .send(InternalEvent::LaunchProgress {
+                                slug: slug_for_prog.clone(),
+                                progress,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+
                 let cfg_clone = self.config.clone();
                 let auth_client = self.auth_client.clone();
                 let auth_path = self.auth_path();
@@ -578,12 +621,13 @@ impl WorkerState {
                     let shutdown = async move {
                         let _ = stop_rx.await;
                     };
-                    let res = launch_game(
+                    let res = launch_game_with_progress(
                         &cfg_clone,
                         &slug_clone,
                         &auth_client,
                         &auth_path,
                         opts,
+                        Some(prog_tx),
                         shutdown,
                     )
                     .await
@@ -599,6 +643,7 @@ impl WorkerState {
                     RunningGameHandle {
                         online: !offline,
                         name: game_name.clone(),
+                        launch_progress: initial_progress,
                         stop_tx: Some(stop_tx),
                         join,
                     },
@@ -1294,6 +1339,14 @@ impl WorkerState {
                 }
                 self.push_snapshot_and_maybe_cover();
             }
+            InternalEvent::LaunchProgress { slug, progress } => {
+                if let Some(handle) = self.running_games.get_mut(&slug) {
+                    if handle.launch_progress != progress {
+                        handle.launch_progress = progress;
+                        self.push_snapshot_and_maybe_cover();
+                    }
+                }
+            }
             InternalEvent::GameExited { slug, result } => {
                 self.running_games.remove(&slug);
                 match result {
@@ -1922,5 +1975,80 @@ mod tests {
             vec![10, 11],
             "expected one JobProgress snapshot event per integer percent, got: {events:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_worker_launch_emits_launch_progress_and_transitions_to_running() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let cfg_dir = temp_dir("launch_progress_worker");
+        let cache_dir = cfg_dir.join("cache");
+        let script = cfg_dir.join("slow_linux_game.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 0.8\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.add_game(
+            "demo".into(),
+            GameConfig {
+                name: "Demo Linux Game".into(),
+                gog_id: None,
+                os: GameOs::Linux,
+                exe: script,
+                prefix: PathBuf::new(),
+                install_dir: Some(cfg_dir.clone()),
+                working_dir: Some(cfg_dir.clone()),
+                args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+            },
+        );
+        cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+
+        let sink = Arc::new(MockSink::default());
+        let tx = spawn_worker(cfg_dir.clone(), cache_dir, sink.clone());
+        tx.send(UiCommand::Init).unwrap();
+        wait_until(&sink, || !sink.snapshots.lock().unwrap().is_empty()).await;
+
+        tx.send(UiCommand::LaunchGame {
+            slug: "demo".into(),
+            offline: true,
+        })
+        .unwrap();
+
+        // Wait until the game transitions through launching into Running
+        wait_until(&sink, || {
+            sink.snapshots.lock().unwrap().iter().any(|s| {
+                s.detail
+                    .as_ref()
+                    .is_some_and(|d| d.is_running && !d.is_launching)
+            })
+        })
+        .await;
+
+        let saw_launching = sink.snapshots.lock().unwrap().iter().any(|s| {
+            s.detail
+                .as_ref()
+                .is_some_and(|d| d.is_running && d.is_launching && d.launch_progress_milli > 0)
+        });
+        assert!(saw_launching, "expected at least one launching snapshot before Running");
+
+        tx.send(UiCommand::StopGame {
+            slug: "demo".into(),
+        })
+        .unwrap();
+        wait_until(&sink, || {
+            sink.snapshots
+                .lock()
+                .unwrap()
+                .last()
+                .and_then(|s| s.detail.as_ref())
+                .is_some_and(|d| !d.is_running && !d.is_launching)
+        })
+        .await;
+
+        tx.send(UiCommand::RequestQuit { force_stop: true }).unwrap();
+        wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
+        let _ = std::fs::remove_dir_all(&cfg_dir);
     }
 }

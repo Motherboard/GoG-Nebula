@@ -122,6 +122,9 @@ impl UiSink for SlintUiSink {
                 ui.set_detail_is_installed(d.is_installed);
                 ui.set_detail_is_running(d.is_running);
                 ui.set_detail_running_online(d.running_online);
+                ui.set_detail_is_launching(d.is_launching);
+                ui.set_detail_launch_phase(SharedString::from(d.launch_phase_label));
+                ui.set_detail_launch_fraction_milli(d.launch_progress_milli);
                 ui.set_detail_runner_label(SharedString::from(d.runner_label));
                 ui.set_detail_build_label(SharedString::from(d.build_label));
                 ui.set_detail_update_label(SharedString::from(d.update_label));
@@ -144,6 +147,7 @@ impl UiSink for SlintUiSink {
                 }
             } else {
                 ui.set_has_selection(false);
+                ui.set_detail_is_launching(false);
                 ui.set_has_cover(false);
                 ui.set_cover_image(Image::default());
             }

@@ -26,6 +26,7 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommEvent {
+    ClientConnected,
     GameSessionStarted {
         game_pid: u32,
     },
@@ -123,6 +124,7 @@ impl CommServer {
                     match accept_res {
                         Ok((stream, peer)) => {
                             debug!(%peer, "accepted Galaxy comm client");
+                            let _ = self.state.events.send(CommEvent::ClientConnected);
                             let state = self.state.clone();
                             let rx = shutdown_rx.clone();
                             self.tracked_connections.fetch_add(1, Ordering::Relaxed);
@@ -418,6 +420,7 @@ mod tests {
         assert_eq!(resp.header.r#type, 2);
 
         // Verify broadcast events emitted
+        assert_eq!(events_rx.try_recv().unwrap(), CommEvent::ClientConnected);
         assert_eq!(
             events_rx.try_recv().unwrap(),
             CommEvent::GameSessionStarted { game_pid: 2476 }

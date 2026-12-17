@@ -317,3 +317,76 @@ export component ProgressCard inherits Rectangle {
         }
     }
 }
+
+export component LaunchProgressCard inherits Rectangle {
+    in property <string> heading;
+    in property <string> phase;
+    in property <int> fraction-milli: 0;
+    callback stop-clicked();
+
+    border-radius: 8px;
+    background: Theme.surface-alt;
+    border-width: 1px;
+    border-color: Theme.accent;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: space-between;
+            Text {
+                text: root.heading;
+                color: Theme.text;
+                font-size: 13px;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            NebulaButton {
+                label: "Stop";
+                compact: true;
+                danger: true;
+                clicked => { root.stop-clicked(); }
+            }
+        }
+
+        Rectangle {
+            height: 8px;
+            border-radius: 4px;
+            background: Theme.bg;
+            clip: true;
+
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                height: 100%;
+                width: parent.width * (Math.clamp(root.fraction-milli, 0, 1000) / 1000.0);
+                border-radius: 4px;
+                background: Theme.accent;
+
+                animate width { duration: 180ms; easing: ease-out; }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: space-between;
+            Text {
+                text: root.phase;
+                color: Theme.text-muted;
+                font-size: 12px;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            Text {
+                text: Math.round(Math.clamp(root.fraction-milli, 0, 1000) / 10) + "%";
+                color: Theme.text;
+                font-size: 12px;
+                font-weight: 600;
+            }
+        }
+    }
+}

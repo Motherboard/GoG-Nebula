@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use nebula_core::config::{AppConfig, GameConfig, GameOs};
 use nebula_core::downloader::{DownloadPhase, DownloadProgress};
+use nebula_core::launcher::LaunchProgress;
 use nebula_core::library::{LibraryCache, OwnedGame, UpdateCheckStatus, WorksOn};
 use nebula_core::manifest::{slugify_game_name, DetectedGogInstall, LocalBuildInfo};
 
@@ -96,6 +97,9 @@ pub struct GameDetailView {
     pub is_installed: bool,
     pub is_running: bool,
     pub running_online: bool,
+    pub is_launching: bool,
+    pub launch_phase_label: String,
+    pub launch_progress_milli: i32,
     pub os: GameOs,
     pub supports_windows: bool,
     pub supports_linux: bool,
@@ -391,6 +395,7 @@ fn find_owned_by_gog_id<'a>(
     cache?.games.iter().find(|g| g.id == id)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn project_rows(
     tab: TabKind,
     search: &str,
@@ -398,6 +403,7 @@ pub fn project_rows(
     cache: Option<&LibraryCache>,
     updates: &HashMap<String, UpdateCheckStatus>,
     running_games: &HashMap<String, bool>,
+    launching: &HashMap<String, LaunchProgress>,
     active_job: Option<&JobView>,
 ) -> Vec<GameRowView> {
     let job_ref = active_job.map(|j| JobRef {
@@ -428,7 +434,9 @@ pub fn project_rows(
                 let status_label = if let Some(js) = job_status {
                     js
                 } else if is_running {
-                    if running_games.get(slug).copied().unwrap_or(false) {
+                    if let Some(lp) = launching.get(slug).filter(|p| !p.phase.is_running()) {
+                        format!("Starting {}%", lp.phase.progress_milli() / 10)
+                    } else if running_games.get(slug).copied().unwrap_or(false) {
                         "Running (Online)".to_string()
                     } else {
                         "Running (Offline)".to_string()
@@ -491,7 +499,14 @@ pub fn project_rows(
                     let status_label = if let Some(js) = job_status {
                         js
                     } else if is_running {
-                        "Running".to_string()
+                        if let Some(lp) = cfg_slug
+                            .and_then(|s| launching.get(s))
+                            .filter(|p| !p.phase.is_running())
+                        {
+                            format!("Starting {}%", lp.phase.progress_milli() / 10)
+                        } else {
+                            "Running".to_string()
+                        }
                     } else if has_update {
                         "Update available".to_string()
                     } else if is_installed {
@@ -536,6 +551,7 @@ pub fn project_detail(
     local_build: Option<&LocalBuildInfo>,
     updates: &HashMap<String, UpdateCheckStatus>,
     running_games: &HashMap<String, bool>,
+    launching: &HashMap<String, LaunchProgress>,
     active_job: Option<&JobView>,
 ) -> Option<GameDetailView> {
     let key = selected?;
@@ -554,6 +570,15 @@ pub fn project_detail(
                 .and_then(|id| find_owned_by_gog_id(cache, id));
             let is_running = running_games.contains_key(slug);
             let running_online = running_games.get(slug).copied().unwrap_or(false);
+            let active_launch = if is_running {
+                launching.get(slug).filter(|p| !p.phase.is_running())
+            } else {
+                None
+            };
+            let (is_launching, launch_phase_label, launch_progress_milli) = match active_launch {
+                Some(lp) => (true, lp.detail.clone(), lp.phase.progress_milli()),
+                None => (false, String::new(), 0),
+            };
             let guards = compute_action_guards(
                 Some(slug),
                 game.gog_id.as_deref(),
@@ -607,6 +632,9 @@ pub fn project_detail(
                 is_installed: true,
                 is_running,
                 running_online,
+                is_launching,
+                launch_phase_label,
+                launch_progress_milli,
                 os: game.os,
                 supports_windows: owned.map(|o| o.works_on.windows).unwrap_or(true),
                 supports_linux: owned
@@ -634,6 +662,7 @@ pub fn project_detail(
                     local_build,
                     updates,
                     running_games,
+                    launching,
                     active_job,
                 );
             }
@@ -659,6 +688,9 @@ pub fn project_detail(
                 is_installed: false,
                 is_running: false,
                 running_online: false,
+                is_launching: false,
+                launch_phase_label: String::new(),
+                launch_progress_milli: 0,
                 os: preferred_os,
                 supports_windows: owned.works_on.windows,
                 supports_linux: owned.works_on.linux,
@@ -955,6 +987,7 @@ mod tests {
         let mut running = HashMap::new();
         running.insert("local".to_string(), false);
 
+        let empty_launching = HashMap::new();
         let inst_rows = project_rows(
             TabKind::Installed,
             "",
@@ -962,6 +995,7 @@ mod tests {
             Some(&cache),
             &updates,
             &running,
+            &empty_launching,
             None,
         );
         assert_eq!(inst_rows.len(), 2);
@@ -977,6 +1011,7 @@ mod tests {
             Some(&cache),
             &updates,
             &running,
+            &empty_launching,
             None,
         );
         assert_eq!(lib_rows.len(), 2);
@@ -994,10 +1029,93 @@ mod tests {
             Some(&cache),
             &updates,
             &running,
+            &empty_launching,
             None,
         );
         assert_eq!(search_rows.len(), 1);
         assert_eq!(search_rows[0].title, "Baldur's Gate II: Enhanced Edition");
+    }
+
+    #[test]
+    fn test_launch_progress_projects_while_starting_and_clears_when_running() {
+        use nebula_core::launcher::LaunchPhase;
+
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.add_game(
+            "bg3".into(),
+            sample_game(
+                "Baldur's Gate 3",
+                Some("1456460669"),
+                GameOs::Windows,
+                PathBuf::from("/games/bg3.exe"),
+            ),
+        );
+        let mut running = HashMap::new();
+        running.insert("bg3".to_string(), true);
+
+        let mut launching = HashMap::new();
+        launching.insert(
+            "bg3".to_string(),
+            LaunchProgress::new(LaunchPhase::StartingProton),
+        );
+
+        let rows = project_rows(
+            TabKind::Installed,
+            "",
+            &cfg,
+            None,
+            &HashMap::new(),
+            &running,
+            &launching,
+            None,
+        );
+        assert_eq!(rows[0].status_label, "Starting 60%");
+
+        let detail = project_detail(
+            Some(&GameKey::Installed("bg3".into())),
+            &cfg,
+            None,
+            None,
+            &HashMap::new(),
+            &running,
+            &launching,
+            None,
+        )
+        .unwrap();
+        assert!(detail.is_running);
+        assert!(detail.is_launching);
+        assert_eq!(detail.launch_progress_milli, 600);
+        assert_eq!(detail.launch_phase_label, "Starting Proton environment...");
+
+        // Once Running is reached, is_launching clears cleanly
+        launching.insert("bg3".to_string(), LaunchProgress::new(LaunchPhase::Running));
+        let rows_live = project_rows(
+            TabKind::Installed,
+            "",
+            &cfg,
+            None,
+            &HashMap::new(),
+            &running,
+            &launching,
+            None,
+        );
+        assert_eq!(rows_live[0].status_label, "Running (Online)");
+
+        let detail_live = project_detail(
+            Some(&GameKey::Installed("bg3".into())),
+            &cfg,
+            None,
+            None,
+            &HashMap::new(),
+            &running,
+            &launching,
+            None,
+        )
+        .unwrap();
+        assert!(detail_live.is_running);
+        assert!(!detail_live.is_launching);
+        assert_eq!(detail_live.launch_progress_milli, 0);
     }
 
     #[test]

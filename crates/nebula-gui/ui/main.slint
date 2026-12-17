@@ -1,6 +1,6 @@
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme, SlintGameRow } from "theme.slint";
-import { PillBadge, NebulaButton, DarkInput, NebulaCheckBox, OsToggle, ProgressCard } from "widgets.slint";
+import { PillBadge, NebulaButton, DarkInput, NebulaCheckBox, OsToggle, ProgressCard, LaunchProgressCard } from "widgets.slint";
 import { LoginModal, AccountModal, AddExistingModal, LaunchOptionsModal, RunnerSettingsModal, ConfirmCloseModal } from "dialogs.slint";
 
 export { SlintGameRow }
@@ -39,6 +39,9 @@ export component MainWindow inherits Window {
     in property <bool> detail-is-installed: false;
     in property <bool> detail-is-running: false;
     in property <bool> detail-running-online: false;
+    in property <bool> detail-is-launching: false;
+    in property <string> detail-launch-phase: "";
+    in property <int> detail-launch-fraction-milli: 0;
     in property <string> detail-runner-label: "";
     in property <string> detail-build-label: "";
     in property <string> detail-update-label: "";
@@ -526,10 +529,12 @@ export component MainWindow inherits Window {
                                         spacing: 6px;
                                         alignment: start;
                                         if root.detail-is-running: PillBadge {
-                                            label: root.detail-running-online ? "● Running (Online)" : "● Running (Offline)";
-                                            bg-color: Theme.emerald-bg;
-                                            fg-color: Theme.emerald;
-                                            stroke-color: Theme.emerald;
+                                            label: root.detail-is-launching
+                                                ? "● Starting..."
+                                                : (root.detail-running-online ? "● Running (Online)" : "● Running (Offline)");
+                                            bg-color: root.detail-is-launching ? Theme.surface-selected : Theme.emerald-bg;
+                                            fg-color: root.detail-is-launching ? Theme.accent-hover : Theme.emerald;
+                                            stroke-color: root.detail-is-launching ? Theme.accent : Theme.emerald;
                                         }
                                         if root.detail-has-update && !root.detail-is-running: PillBadge {
                                             label: "Update Available";
@@ -613,10 +618,12 @@ export component MainWindow inherits Window {
                                     PillBadge { label: root.detail-runner-label; }
                                     if root.detail-gog-id != "": PillBadge { label: "GOG #" + root.detail-gog-id; }
                                     if root.detail-is-running: PillBadge {
-                                        label: root.detail-running-online ? "● Running" : "● Offline";
-                                        bg-color: Theme.emerald-bg;
-                                        fg-color: Theme.emerald;
-                                        stroke-color: Theme.emerald;
+                                        label: root.detail-is-launching
+                                            ? "● Starting..."
+                                            : (root.detail-running-online ? "● Running" : "● Offline");
+                                        bg-color: root.detail-is-launching ? Theme.surface-selected : Theme.emerald-bg;
+                                        fg-color: root.detail-is-launching ? Theme.accent-hover : Theme.emerald;
+                                        stroke-color: root.detail-is-launching ? Theme.accent : Theme.emerald;
                                     }
                                     if root.detail-has-update && !root.detail-is-running: PillBadge {
                                         label: "Update";
@@ -703,6 +710,14 @@ export component MainWindow inherits Window {
                                         clicked => { root.verify-game(); }
                                     }
                                 }
+                            }
+
+                            // Launch progress card (auto-hides once the game reaches Running)
+                            if root.detail-is-running && root.detail-is-launching: LaunchProgressCard {
+                                heading: "Launching " + root.detail-title;
+                                phase: root.detail-launch-phase;
+                                fraction-milli: root.detail-launch-fraction-milli;
+                                stop-clicked => { root.stop-game(); }
                             }
 
                             // Install Card (Uninstalled library game)
