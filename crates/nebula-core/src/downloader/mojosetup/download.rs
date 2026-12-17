@@ -172,6 +172,257 @@ async fn prepare_part_file(
     Ok(part_path)
 }
 
+struct FileDownload {
+    bytes_downloaded: u64,
+    bytes_reused: u64,
+}
+
+struct DownloadTarget<'a> {
+    part_path: &'a Path,
+    file: &'a ResolvedInstallerFile,
+    total_reused_before: u64,
+    total_files: usize,
+}
+
+struct ResumeState {
+    transient_retries: usize,
+    clean_restart_used: bool,
+    file_reused: u64,
+    bytes_downloaded: u64,
+}
+
+enum TransientRetryKind {
+    RequestFailed(reqwest::Error),
+    HttpStatus(u16),
+    StreamInterrupted(reqwest::Error),
+}
+
+enum AttemptOutcome {
+    Complete,
+    RetryTransient(TransientRetryKind),
+    RestartClean,
+}
+
+async fn stream_response_to_part<F: Future<Output = ()> + Unpin>(
+    resp: &mut reqwest::Response,
+    target: &DownloadTarget<'_>,
+    current_len: u64,
+    state: &mut ResumeState,
+    progress: &ProgressReporter,
+    cancel: &mut F,
+) -> Result<(bool, Option<reqwest::Error>), NebulaError> {
+    let status = resp.status();
+    let (resumed, file, mut offset) = if status.as_u16() == 206 && current_len > 0 {
+        // A transient-retry resume keeps the bytes counted on the first attempt
+        if state.transient_retries == 0 {
+            state.file_reused = current_len;
+        }
+        let mut f = OpenOptions::new()
+            .write(true)
+            .open(target.part_path)
+            .await?;
+        f.seek(SeekFrom::End(0)).await?;
+        (true, f, current_len)
+    } else {
+        state.file_reused = 0;
+        let f = File::create(target.part_path).await?;
+        (false, f, 0u64)
+    };
+    let mut out = BufWriter::with_capacity(INSTALLER_WRITE_BUF_BYTES, file);
+
+    let total_expected = resp
+        .content_length()
+        .map(|cl| offset.saturating_add(cl))
+        .unwrap_or(target.file.expected_size);
+    let file_progress = progress.with_totals(
+        total_expected,
+        target.total_reused_before.saturating_add(state.file_reused),
+        1,
+        target.total_files,
+    );
+
+    let mut stream_err = None;
+    loop {
+        let next_chunk = tokio::select! {
+            biased;
+            _ = &mut *cancel => {
+                let _ = out.flush().await;
+                return Err(NebulaError::Cancelled);
+            }
+            c = resp.chunk() => c,
+        };
+        let bytes = match next_chunk {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => break,
+            Err(e) => {
+                stream_err = Some(e);
+                break;
+            }
+        };
+        out.write_all(&bytes).await?;
+        let len = bytes.len() as u64;
+        offset = offset.saturating_add(len);
+        state.bytes_downloaded = state.bytes_downloaded.saturating_add(len);
+
+        file_progress.downloading(offset, 0, 1);
+    }
+    out.flush().await?;
+    drop(out);
+    Ok((resumed, stream_err))
+}
+
+async fn run_download_attempt<F: Future<Output = ()> + Unpin>(
+    http: &reqwest::Client,
+    target: &DownloadTarget<'_>,
+    state: &mut ResumeState,
+    progress: &ProgressReporter,
+    cancel: &mut F,
+) -> Result<AttemptOutcome, NebulaError> {
+    let expected_size = target.file.expected_size;
+    let current_len = fs::metadata(target.part_path)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let resumed = if expected_size == 0 || current_len < expected_size {
+        let mut req = http.get(&target.file.downlink);
+        if current_len > 0 {
+            req = req.header("Range", format!("bytes={current_len}-"));
+        }
+        let send_res = tokio::select! {
+            biased;
+            _ = &mut *cancel => return Err(NebulaError::Cancelled),
+            r = req.send() => r,
+        };
+        let mut resp = match send_res {
+            Ok(r) => r,
+            Err(e) => {
+                return Ok(AttemptOutcome::RetryTransient(
+                    TransientRetryKind::RequestFailed(e),
+                ));
+            }
+        };
+        let status = resp.status();
+
+        if status.as_u16() == 416 && expected_size > 0 && current_len == expected_size {
+            state.file_reused = current_len;
+            true
+        } else if status.as_u16() == 416 && current_len > 0 && !state.clean_restart_used {
+            // Leftover cannot be resumed (e.g. installer size unknown): start over
+            warn!(
+                current_len,
+                "installer Range request not satisfiable; restarting download"
+            );
+            let _ = fs::remove_file(target.part_path).await;
+            return Ok(AttemptOutcome::RestartClean);
+        } else if status.is_server_error() || status.as_u16() == 429 {
+            return Ok(AttemptOutcome::RetryTransient(
+                TransientRetryKind::HttpStatus(status.as_u16()),
+            ));
+        } else if status.is_success() {
+            let (was_resumed, stream_err) =
+                stream_response_to_part(&mut resp, target, current_len, state, progress, cancel)
+                    .await?;
+            if let Some(e) = stream_err {
+                // Keep what we have on disk and resume it with a Range request
+                return Ok(AttemptOutcome::RetryTransient(
+                    TransientRetryKind::StreamInterrupted(e),
+                ));
+            }
+            was_resumed
+        } else {
+            return Err(NebulaError::Download(format!(
+                "MojoSetup installer download returned HTTP {}",
+                status.as_u16()
+            )));
+        }
+    } else {
+        state.file_reused = current_len;
+        true
+    };
+
+    if let Some(exp_md5) = target.file.expected_md5.as_deref() {
+        let actual_md5 = verify_file_md5_async(target.part_path, cancel).await?;
+        if !actual_md5.eq_ignore_ascii_case(exp_md5) {
+            let _ = fs::remove_file(target.part_path).await;
+            if resumed && !state.clean_restart_used {
+                warn!("resumed MojoSetup installer MD5 mismatch; retrying clean download");
+                return Ok(AttemptOutcome::RestartClean);
+            }
+            return Err(NebulaError::ChecksumMismatch {
+                path: target.part_path.to_path_buf(),
+                expected: exp_md5.to_string(),
+                actual: actual_md5,
+            });
+        }
+    }
+
+    Ok(AttemptOutcome::Complete)
+}
+
+async fn download_with_resume<F: Future<Output = ()> + Unpin>(
+    http: &reqwest::Client,
+    target: &DownloadTarget<'_>,
+    progress: &ProgressReporter,
+    cancel: &mut F,
+) -> Result<FileDownload, NebulaError> {
+    let mut state = ResumeState {
+        transient_retries: 0,
+        // One restart from scratch is allowed when a resumed file turns out to be unusable
+        clean_restart_used: false,
+        // Bytes of this file that were already on disk; counted only once the file is accepted
+        file_reused: 0,
+        bytes_downloaded: 0,
+    };
+
+    loop {
+        match run_download_attempt(http, target, &mut state, progress, cancel).await? {
+            AttemptOutcome::Complete => break,
+            AttemptOutcome::RestartClean => {
+                state.clean_restart_used = true;
+                state.file_reused = 0;
+            }
+            AttemptOutcome::RetryTransient(kind) => {
+                if state.transient_retries < MAX_INSTALLER_TRANSIENT_RETRIES {
+                    state.transient_retries += 1;
+                    match kind {
+                        TransientRetryKind::RequestFailed(e) => warn!(
+                            transient_retries = state.transient_retries,
+                            "MojoSetup installer request failed; retrying: {}",
+                            e.without_url()
+                        ),
+                        TransientRetryKind::HttpStatus(status) => warn!(
+                            transient_retries = state.transient_retries,
+                            status,
+                            "MojoSetup installer download got a transient HTTP status; retrying"
+                        ),
+                        TransientRetryKind::StreamInterrupted(e) => warn!(
+                            transient_retries = state.transient_retries,
+                            "MojoSetup installer stream interrupted; resuming: {}",
+                            e.without_url()
+                        ),
+                    }
+                    installer_retry_backoff(state.transient_retries, cancel).await?;
+                } else {
+                    return Err(match kind {
+                        TransientRetryKind::RequestFailed(e)
+                        | TransientRetryKind::StreamInterrupted(e) => {
+                            NebulaError::Http(e.without_url())
+                        }
+                        TransientRetryKind::HttpStatus(status) => NebulaError::Download(format!(
+                            "MojoSetup installer download returned HTTP {status}"
+                        )),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(FileDownload {
+        bytes_downloaded: state.bytes_downloaded,
+        bytes_reused: state.file_reused,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::downloader) async fn download_and_extract_mojosetup_installer<
     F: Future<Output = ()> + Unpin,
@@ -192,177 +443,23 @@ pub(in crate::downloader) async fn download_and_extract_mojosetup_installer<
     for file_item in &installer.files {
         let resolved =
             resolve_installer_file(library_client, file_item, tokens, auth_refresher).await?;
-        let expected_size = resolved.expected_size;
-        let expected_md5 = resolved.expected_md5.as_deref();
-
-        let part_path =
-            prepare_part_file(install_dir, installer, &file_item.id, expected_size).await?;
-
-        let mut transient_retries = 0usize;
-        // One restart from scratch is allowed when a resumed file turns out to be unusable
-        let mut clean_restart_used = false;
-        // Bytes of this file that were already on disk; counted only once the file is accepted
-        let mut file_reused = 0u64;
-        loop {
-            let current_len = fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0);
-            let mut resumed = false;
-
-            if expected_size == 0 || current_len < expected_size {
-                let mut req = library_client.http_client().get(&resolved.downlink);
-                if current_len > 0 {
-                    req = req.header("Range", format!("bytes={current_len}-"));
-                }
-                let send_res = tokio::select! {
-                    biased;
-                    _ = &mut *cancel => return Err(NebulaError::Cancelled),
-                    r = req.send() => r,
-                };
-                let mut resp = match send_res {
-                    Ok(r) => r,
-                    Err(e) => {
-                        if transient_retries < MAX_INSTALLER_TRANSIENT_RETRIES {
-                            transient_retries += 1;
-                            warn!(
-                                transient_retries,
-                                "MojoSetup installer request failed; retrying: {}",
-                                e.without_url()
-                            );
-                            installer_retry_backoff(transient_retries, cancel).await?;
-                            continue;
-                        }
-                        return Err(NebulaError::Http(e.without_url()));
-                    }
-                };
-                let status = resp.status();
-
-                if status.as_u16() == 416 && expected_size > 0 && current_len == expected_size {
-                    resumed = true;
-                    file_reused = current_len;
-                } else if status.as_u16() == 416 && current_len > 0 && !clean_restart_used {
-                    // Leftover cannot be resumed (e.g. installer size unknown): start over
-                    warn!(
-                        current_len,
-                        "installer Range request not satisfiable; restarting download"
-                    );
-                    let _ = fs::remove_file(&part_path).await;
-                    clean_restart_used = true;
-                    file_reused = 0;
-                    continue;
-                } else if status.is_server_error() || status.as_u16() == 429 {
-                    if transient_retries < MAX_INSTALLER_TRANSIENT_RETRIES {
-                        transient_retries += 1;
-                        warn!(
-                            transient_retries,
-                            status = status.as_u16(),
-                            "MojoSetup installer download got a transient HTTP status; retrying"
-                        );
-                        installer_retry_backoff(transient_retries, cancel).await?;
-                        continue;
-                    }
-                    return Err(NebulaError::Download(format!(
-                        "MojoSetup installer download returned HTTP {}",
-                        status.as_u16()
-                    )));
-                } else if status.is_success() {
-                    let (file, mut offset) = if status.as_u16() == 206 && current_len > 0 {
-                        resumed = true;
-                        // A transient-retry resume keeps the bytes counted on the first attempt
-                        if transient_retries == 0 {
-                            file_reused = current_len;
-                        }
-                        let mut f = OpenOptions::new().write(true).open(&part_path).await?;
-                        f.seek(SeekFrom::End(0)).await?;
-                        (f, current_len)
-                    } else {
-                        file_reused = 0;
-                        let f = File::create(&part_path).await?;
-                        (f, 0u64)
-                    };
-                    let mut out = BufWriter::with_capacity(INSTALLER_WRITE_BUF_BYTES, file);
-
-                    let total_expected = resp
-                        .content_length()
-                        .map(|cl| offset.saturating_add(cl))
-                        .unwrap_or(expected_size);
-                    let file_progress = progress.with_totals(
-                        total_expected,
-                        total_reused.saturating_add(file_reused),
-                        1,
-                        installer.files.len(),
-                    );
-
-                    let mut stream_err = None;
-                    loop {
-                        let next_chunk = tokio::select! {
-                            biased;
-                            _ = &mut *cancel => {
-                                let _ = out.flush().await;
-                                return Err(NebulaError::Cancelled);
-                            }
-                            c = resp.chunk() => c,
-                        };
-                        let bytes = match next_chunk {
-                            Ok(Some(bytes)) => bytes,
-                            Ok(None) => break,
-                            Err(e) => {
-                                stream_err = Some(e);
-                                break;
-                            }
-                        };
-                        out.write_all(&bytes).await?;
-                        let len = bytes.len() as u64;
-                        offset = offset.saturating_add(len);
-                        total_downloaded = total_downloaded.saturating_add(len);
-
-                        file_progress.downloading(offset, 0, 1);
-                    }
-                    out.flush().await?;
-                    drop(out);
-                    if let Some(e) = stream_err {
-                        // Keep what we have on disk and resume it with a Range request
-                        if transient_retries < MAX_INSTALLER_TRANSIENT_RETRIES {
-                            transient_retries += 1;
-                            warn!(
-                                transient_retries,
-                                "MojoSetup installer stream interrupted; resuming: {}",
-                                e.without_url()
-                            );
-                            installer_retry_backoff(transient_retries, cancel).await?;
-                            continue;
-                        }
-                        return Err(NebulaError::Http(e.without_url()));
-                    }
-                } else {
-                    return Err(NebulaError::Download(format!(
-                        "MojoSetup installer download returned HTTP {}",
-                        status.as_u16()
-                    )));
-                }
-            } else {
-                resumed = true;
-                file_reused = current_len;
-            }
-
-            if let Some(exp_md5) = expected_md5 {
-                let actual_md5 = verify_file_md5_async(&part_path, cancel).await?;
-                if !actual_md5.eq_ignore_ascii_case(exp_md5) {
-                    let _ = fs::remove_file(&part_path).await;
-                    if resumed && !clean_restart_used {
-                        warn!("resumed MojoSetup installer MD5 mismatch; retrying clean download");
-                        clean_restart_used = true;
-                        file_reused = 0;
-                        continue;
-                    }
-                    return Err(NebulaError::ChecksumMismatch {
-                        path: part_path.clone(),
-                        expected: exp_md5.to_string(),
-                        actual: actual_md5,
-                    });
-                }
-            }
-            break;
-        }
-        total_reused = total_reused.saturating_add(file_reused);
+        let part_path = prepare_part_file(
+            install_dir,
+            installer,
+            &file_item.id,
+            resolved.expected_size,
+        )
+        .await?;
+        let target = DownloadTarget {
+            part_path: &part_path,
+            file: &resolved,
+            total_reused_before: total_reused,
+            total_files: installer.files.len(),
+        };
+        let dl =
+            download_with_resume(library_client.http_client(), &target, progress, cancel).await?;
+        total_downloaded = total_downloaded.saturating_add(dl.bytes_downloaded);
+        total_reused = total_reused.saturating_add(dl.bytes_reused);
 
         progress.phase(DownloadPhase::ExtractingSmallFiles);
         let extracted = extract_mojosetup_archive_async(&part_path, install_dir, cancel).await?;
