@@ -432,6 +432,335 @@ fn decompress_chunk_bytes(comp_bytes: &[u8], chunk: &DepotChunk) -> Result<Vec<u
     }
 }
 
+struct ConcurrencyBounds {
+    initial_target: usize,
+    max_workers: usize,
+    adaptive: Option<(usize, usize, usize)>,
+}
+
+fn download_totals(plan: &DeltaPlan, sfc: Option<(&str, &SmallFilesContainer)>) -> (usize, u64) {
+    let sfc_chunk_count = if !plan.sfc_files_needed.is_empty() {
+        sfc.map(|(_, c)| c.chunks.len()).unwrap_or(0)
+    } else {
+        0
+    };
+    let sfc_bytes: u64 = if !plan.sfc_files_needed.is_empty() {
+        sfc.map(|(_, c)| c.chunks.iter().map(|ch| ch.compressed_size).sum())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    (
+        plan.chunks_to_download.len() + sfc_chunk_count,
+        plan.bytes_to_download.saturating_add(sfc_bytes),
+    )
+}
+
+fn concurrency_bounds(mode: ConcurrencyMode) -> ConcurrencyBounds {
+    match mode {
+        ConcurrencyMode::Fixed(n) => {
+            let n = n.max(1);
+            ConcurrencyBounds {
+                initial_target: n,
+                max_workers: n,
+                adaptive: None,
+            }
+        }
+        ConcurrencyMode::Adaptive { min, initial, max } => {
+            let min = min.max(1);
+            let max = max.max(min);
+            let initial = initial.clamp(min, max);
+            ConcurrencyBounds {
+                initial_target: initial,
+                max_workers: max,
+                adaptive: Some((min, initial, max)),
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct TransferCounters {
+    downloaded_bytes: Arc<AtomicU64>,
+    completed_chunks: Arc<AtomicUsize>,
+    active_concurrency: Arc<AtomicUsize>,
+}
+
+#[derive(Clone)]
+struct DeltaTransfer {
+    counters: TransferCounters,
+    progress: ProgressReporter,
+}
+
+#[derive(Clone)]
+struct ChunkRunState {
+    chunks: Arc<Vec<PlannedChunk>>,
+    next_idx: Arc<AtomicUsize>,
+    window_bytes: Arc<AtomicU64>,
+    window_errors: Arc<AtomicUsize>,
+    stop_tx: watch::Sender<bool>,
+    stop_rx: watch::Receiver<bool>,
+    target_tx: watch::Sender<usize>,
+    target_rx: watch::Receiver<usize>,
+    worker_pool_size: usize,
+    http: reqwest::Client,
+    secure_links: SecureLinkCache,
+    install_dir: PathBuf,
+    transfer: DeltaTransfer,
+}
+
+async fn download_chunks<F: Future<Output = ()> + Unpin>(
+    install_dir: &Path,
+    chunks: &[PlannedChunk],
+    bounds: ConcurrencyBounds,
+    http: &reqwest::Client,
+    secure_links: &SecureLinkCache,
+    transfer: &DeltaTransfer,
+    cancel: &mut F,
+) -> Result<(), NebulaError> {
+    if chunks.is_empty() {
+        return Ok(());
+    }
+
+    let chunks = Arc::new(chunks.to_vec());
+    let worker_pool_size = bounds.max_workers.min(chunks.len());
+    let initial_clamped = bounds.initial_target.min(worker_pool_size).max(1);
+    transfer
+        .counters
+        .active_concurrency
+        .store(initial_clamped, Ordering::Relaxed);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (target_tx, target_rx) = watch::channel(initial_clamped);
+
+    let state = ChunkRunState {
+        chunks,
+        next_idx: Arc::new(AtomicUsize::new(0)),
+        window_bytes: Arc::new(AtomicU64::new(0)),
+        window_errors: Arc::new(AtomicUsize::new(0)),
+        stop_tx,
+        stop_rx,
+        target_tx,
+        target_rx,
+        worker_pool_size,
+        http: http.clone(),
+        secure_links: secure_links.clone(),
+        install_dir: install_dir.to_path_buf(),
+        transfer: transfer.clone(),
+    };
+
+    let mut join_set = spawn_chunk_workers(&state);
+    let adjuster_handle = spawn_concurrency_adjuster(bounds.adaptive, &state);
+    await_workers(&mut join_set, &state.stop_tx, adjuster_handle, cancel).await
+}
+
+fn spawn_chunk_workers(state: &ChunkRunState) -> JoinSet<Result<(), NebulaError>> {
+    let mut join_set: JoinSet<Result<(), NebulaError>> = JoinSet::new();
+    for worker_id in 0..state.worker_pool_size {
+        join_set.spawn(run_chunk_worker(worker_id, state.clone()));
+    }
+    join_set
+}
+
+async fn run_chunk_worker(worker_id: usize, mut state: ChunkRunState) -> Result<(), NebulaError> {
+    loop {
+        // Gate worker against current target concurrency without busy-looping
+        loop {
+            if *state.stop_rx.borrow() {
+                return Ok(());
+            }
+            if state.next_idx.load(Ordering::Relaxed) >= state.chunks.len() {
+                let _ = state.target_tx.send(state.worker_pool_size);
+                return Ok(());
+            }
+            if worker_id < *state.target_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = state.stop_rx.changed() => return Ok(()),
+                res = state.target_rx.changed() => {
+                    if res.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        let idx = state.next_idx.fetch_add(1, Ordering::Relaxed);
+        let Some(planned) = state.chunks.get(idx) else {
+            // Wake any sleeping idle workers so they exit immediately
+            let _ = state.target_tx.send(state.worker_pool_size);
+            return Ok(());
+        };
+
+        let raw = tokio::select! {
+            biased;
+            _ = state.stop_rx.changed() => return Ok(()),
+            res = download_and_decompress_chunk(
+                &state.http,
+                &state.secure_links,
+                &planned.product_id,
+                &planned.chunk,
+                &planned.rel_path,
+                Some(state.window_errors.as_ref()),
+            ) => match res {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    let _ = state.stop_tx.send(true);
+                    return Err(e);
+                }
+            }
+        };
+
+        if *state.stop_rx.borrow() {
+            return Ok(());
+        }
+
+        let abs_path = state.install_dir.join(&planned.rel_path);
+        let offset = planned.offset;
+        let write_res = tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
+            let file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&abs_path)?;
+            file.write_all_at(&raw, offset)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| NebulaError::Download(format!("chunk write task failed: {e}")))?;
+
+        if let Err(e) = write_res {
+            let _ = state.stop_tx.send(true);
+            return Err(e);
+        }
+
+        state
+            .window_bytes
+            .fetch_add(planned.chunk.compressed_size, Ordering::Relaxed);
+        let dl = state
+            .transfer
+            .counters
+            .downloaded_bytes
+            .fetch_add(planned.chunk.compressed_size, Ordering::Relaxed)
+            + planned.chunk.compressed_size;
+        let done = state
+            .transfer
+            .counters
+            .completed_chunks
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        state.transfer.progress.downloading(
+            dl,
+            done,
+            state
+                .transfer
+                .counters
+                .active_concurrency
+                .load(Ordering::Relaxed),
+        );
+    }
+}
+
+fn spawn_concurrency_adjuster(
+    adaptive_bounds: Option<(usize, usize, usize)>,
+    state: &ChunkRunState,
+) -> Option<tokio::task::JoinHandle<()>> {
+    // Adaptive concurrency adjuster task (exits automatically when workers finish or stop)
+    adaptive_bounds.map(|(min, initial, max)| {
+        let mut ctrl = AdaptiveConcurrency::new(
+            min,
+            initial.min(state.worker_pool_size),
+            max.min(state.worker_pool_size),
+        );
+        let mut state = state.clone();
+
+        tokio::spawn(async move {
+            let window = Duration::from_secs(ADAPTIVE_WINDOW_SECS);
+            let mut ticker = tokio::time::interval(window);
+            ticker.tick().await; // skip immediate first tick
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = state.stop_rx.changed() => break,
+                    _ = ticker.tick() => {
+                        let b = state.window_bytes.swap(0, Ordering::Relaxed);
+                        let errs = state.window_errors.swap(0, Ordering::Relaxed);
+                        let prev = ctrl.current();
+                        let next = ctrl.record_window(b, window, errs);
+                        if next != prev {
+                            debug!(prev, next, bytes = b, errors = errs, "adjusted download concurrency");
+                            state.transfer.counters.active_concurrency.store(next, Ordering::Relaxed);
+                            let _ = state.target_tx.send(next);
+                            state.transfer.progress.downloading(
+                                state.transfer.counters.downloaded_bytes.load(Ordering::Relaxed),
+                                state.transfer.counters.completed_chunks.load(Ordering::Relaxed),
+                                next,
+                            );
+                        }
+                    }
+                }
+            }
+        })
+    })
+}
+
+async fn await_workers<F: Future<Output = ()> + Unpin>(
+    join_set: &mut JoinSet<Result<(), NebulaError>>,
+    stop_tx: &watch::Sender<bool>,
+    adjuster_handle: Option<tokio::task::JoinHandle<()>>,
+    cancel: &mut F,
+) -> Result<(), NebulaError> {
+    let mut first_err: Option<NebulaError> = None;
+    let mut cancelled = false;
+
+    while !join_set.is_empty() {
+        tokio::select! {
+            biased;
+            _ = &mut *cancel, if !cancelled => {
+                cancelled = true;
+                let _ = stop_tx.send(true);
+                join_set.abort_all();
+            }
+            res = join_set.join_next() => {
+                if let Some(res) = res {
+                    match res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                            let _ = stop_tx.send(true);
+                            join_set.abort_all();
+                        }
+                        Err(e) if !e.is_cancelled() => {
+                            if first_err.is_none() {
+                                first_err = Some(NebulaError::Download(format!("worker panicked: {e}")));
+                            }
+                            let _ = stop_tx.send(true);
+                            join_set.abort_all();
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = stop_tx.send(true);
+    if let Some(h) = adjuster_handle {
+        let _ = h.await;
+    }
+
+    if cancelled {
+        return Err(NebulaError::Cancelled);
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_delta_plan<F: Future<Output = ()>>(
     install_dir: &Path,
@@ -467,35 +796,10 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
         .await?;
     }
 
-    let sfc_chunk_count = if !plan.sfc_files_needed.is_empty() {
-        sfc.map(|(_, c)| c.chunks.len()).unwrap_or(0)
-    } else {
-        0
-    };
-    let sfc_bytes: u64 = if !plan.sfc_files_needed.is_empty() {
-        sfc.map(|(_, c)| c.chunks.iter().map(|ch| ch.compressed_size).sum())
-            .unwrap_or(0)
-    } else {
-        0
-    };
+    let (total_chunks, total_bytes_to_download) = download_totals(plan, sfc);
+    let bounds = concurrency_bounds(concurrency_mode);
 
-    let total_chunks = plan.chunks_to_download.len() + sfc_chunk_count;
-    let total_bytes_to_download = plan.bytes_to_download.saturating_add(sfc_bytes);
-
-    let (initial_target, max_workers, adaptive_bounds) = match concurrency_mode {
-        ConcurrencyMode::Fixed(n) => {
-            let n = n.max(1);
-            (n, n, None)
-        }
-        ConcurrencyMode::Adaptive { min, initial, max } => {
-            let min = min.max(1);
-            let max = max.max(min);
-            let initial = initial.clamp(min, max);
-            (initial, max, Some((min, initial, max)))
-        }
-    };
-
-    let active_concurrency = Arc::new(AtomicUsize::new(initial_target));
+    let active_concurrency = Arc::new(AtomicUsize::new(bounds.initial_target));
     let progress = ProgressReporter::new(progress_tx).with_totals(
         total_bytes_to_download,
         plan.bytes_reused,
@@ -503,369 +807,42 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
         plan.files.len(),
     );
 
-    progress.downloading(0, 0, initial_target);
+    progress.downloading(0, 0, bounds.initial_target);
 
     let downloaded_bytes = Arc::new(AtomicU64::new(0));
     let completed_chunks = Arc::new(AtomicUsize::new(0));
+    let transfer = DeltaTransfer {
+        counters: TransferCounters {
+            downloaded_bytes: downloaded_bytes.clone(),
+            completed_chunks: completed_chunks.clone(),
+            active_concurrency: active_concurrency.clone(),
+        },
+        progress: progress.clone(),
+    };
 
-    if !plan.chunks_to_download.is_empty() {
-        let chunks = Arc::new(plan.chunks_to_download.clone());
-        let next_idx = Arc::new(AtomicUsize::new(0));
-        let window_bytes = Arc::new(AtomicU64::new(0));
-        let window_errors = Arc::new(AtomicUsize::new(0));
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let worker_pool_size = max_workers.min(chunks.len());
-        let initial_clamped = initial_target.min(worker_pool_size).max(1);
-        active_concurrency.store(initial_clamped, Ordering::Relaxed);
-        let (target_tx, target_rx) = watch::channel(initial_clamped);
-        let mut join_set: JoinSet<Result<(), NebulaError>> = JoinSet::new();
+    download_chunks(
+        install_dir,
+        &plan.chunks_to_download,
+        bounds,
+        http,
+        secure_links,
+        &transfer,
+        &mut cancel,
+    )
+    .await?;
 
-        for worker_id in 0..worker_pool_size {
-            let chunks = chunks.clone();
-            let next_idx = next_idx.clone();
-            let window_bytes = window_bytes.clone();
-            let window_errors = window_errors.clone();
-            let stop_tx = stop_tx.clone();
-            let mut stop_rx = stop_rx.clone();
-            let target_tx_done = target_tx.clone();
-            let mut target_rx = target_rx.clone();
-            let http = http.clone();
-            let secure_links = secure_links.clone();
-            let install_dir = install_dir.to_path_buf();
-            let downloaded_bytes = downloaded_bytes.clone();
-            let completed_chunks = completed_chunks.clone();
-            let active_concurrency = active_concurrency.clone();
-            let progress = progress.clone();
+    finalize_file_sizes_and_modes(install_dir, &plan.files).await?;
 
-            join_set.spawn(async move {
-                loop {
-                    // Gate worker against current target concurrency without busy-looping
-                    loop {
-                        if *stop_rx.borrow() {
-                            return Ok(());
-                        }
-                        if next_idx.load(Ordering::Relaxed) >= chunks.len() {
-                            let _ = target_tx_done.send(worker_pool_size);
-                            return Ok(());
-                        }
-                        if worker_id < *target_rx.borrow() {
-                            break;
-                        }
-                        tokio::select! {
-                            biased;
-                            _ = stop_rx.changed() => return Ok(()),
-                            res = target_rx.changed() => {
-                                if res.is_err() {
-                                    return Ok(());
-                                }
-                            }
-                        }
-                    }
-
-                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    let Some(planned) = chunks.get(idx) else {
-                        // Wake any sleeping idle workers so they exit immediately
-                        let _ = target_tx_done.send(worker_pool_size);
-                        return Ok(());
-                    };
-
-                    let raw = tokio::select! {
-                        biased;
-                        _ = stop_rx.changed() => return Ok(()),
-                        res = download_and_decompress_chunk(
-                            &http,
-                            &secure_links,
-                            &planned.product_id,
-                            &planned.chunk,
-                            &planned.rel_path,
-                            Some(window_errors.as_ref()),
-                        ) => match res {
-                            Ok(bytes) => bytes,
-                            Err(e) => {
-                                let _ = stop_tx.send(true);
-                                return Err(e);
-                            }
-                        }
-                    };
-
-                    if *stop_rx.borrow() {
-                        return Ok(());
-                    }
-
-                    let abs_path = install_dir.join(&planned.rel_path);
-                    let offset = planned.offset;
-                    let write_res =
-                        tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
-                            let file = OpenOptions::new()
-                                .write(true)
-                                .create(true)
-                                .truncate(false)
-                                .open(&abs_path)?;
-                            file.write_all_at(&raw, offset)?;
-                            Ok(())
-                        })
-                        .await
-                        .map_err(|e| {
-                            NebulaError::Download(format!("chunk write task failed: {e}"))
-                        })?;
-
-                    if let Err(e) = write_res {
-                        let _ = stop_tx.send(true);
-                        return Err(e);
-                    }
-
-                    window_bytes.fetch_add(planned.chunk.compressed_size, Ordering::Relaxed);
-                    let dl = downloaded_bytes
-                        .fetch_add(planned.chunk.compressed_size, Ordering::Relaxed)
-                        + planned.chunk.compressed_size;
-                    let done = completed_chunks.fetch_add(1, Ordering::Relaxed) + 1;
-                    progress.downloading(dl, done, active_concurrency.load(Ordering::Relaxed));
-                }
-            });
-        }
-
-        // Adaptive concurrency adjuster task (exits automatically when workers finish or stop)
-        let adjuster_handle = adaptive_bounds.map(|(min, initial, max)| {
-            let mut ctrl = AdaptiveConcurrency::new(min, initial.min(worker_pool_size), max.min(worker_pool_size));
-            let mut stop_rx = stop_rx.clone();
-            let target_tx = target_tx.clone();
-            let window_bytes = window_bytes.clone();
-            let window_errors = window_errors.clone();
-            let active_concurrency = active_concurrency.clone();
-            let downloaded_bytes = downloaded_bytes.clone();
-            let completed_chunks = completed_chunks.clone();
-            let progress = progress.clone();
-
-            tokio::spawn(async move {
-                let window = Duration::from_secs(ADAPTIVE_WINDOW_SECS);
-                let mut ticker = tokio::time::interval(window);
-                ticker.tick().await; // skip immediate first tick
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = stop_rx.changed() => break,
-                        _ = ticker.tick() => {
-                            let b = window_bytes.swap(0, Ordering::Relaxed);
-                            let errs = window_errors.swap(0, Ordering::Relaxed);
-                            let prev = ctrl.current();
-                            let next = ctrl.record_window(b, window, errs);
-                            if next != prev {
-                                debug!(prev, next, bytes = b, errors = errs, "adjusted download concurrency");
-                                active_concurrency.store(next, Ordering::Relaxed);
-                                let _ = target_tx.send(next);
-                                progress.downloading(
-                                    downloaded_bytes.load(Ordering::Relaxed),
-                                    completed_chunks.load(Ordering::Relaxed),
-                                    next,
-                                );
-                            }
-                        }
-                    }
-                }
-            })
-        });
-
-        let mut first_err: Option<NebulaError> = None;
-        let mut cancelled = false;
-
-        while !join_set.is_empty() {
-            tokio::select! {
-                biased;
-                _ = &mut cancel, if !cancelled => {
-                    cancelled = true;
-                    let _ = stop_tx.send(true);
-                    join_set.abort_all();
-                }
-                res = join_set.join_next() => {
-                    if let Some(res) = res {
-                        match res {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => {
-                                if first_err.is_none() {
-                                    first_err = Some(e);
-                                }
-                                let _ = stop_tx.send(true);
-                                join_set.abort_all();
-                            }
-                            Err(e) if !e.is_cancelled() => {
-                                if first_err.is_none() {
-                                    first_err = Some(NebulaError::Download(format!("worker panicked: {e}")));
-                                }
-                                let _ = stop_tx.send(true);
-                                join_set.abort_all();
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                }
-            }
-        }
-
-        let _ = stop_tx.send(true);
-        if let Some(h) = adjuster_handle {
-            let _ = h.await;
-        }
-
-        if cancelled {
-            return Err(NebulaError::Cancelled);
-        }
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-    }
-
-    // Truncate modified regular files to exact target size and ensure executable permissions
-    // without touching intact read-only (0444) files or blocking Tokio async worker threads.
-    {
-        let install_dir_owned = install_dir.to_path_buf();
-        let files_owned = plan.files.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
-            for file in &files_owned {
-                if file.is_sfc {
-                    continue;
-                }
-                let abs = install_dir_owned.join(&file.rel_path);
-                let Ok(meta) = fs::metadata(&abs) else {
-                    continue;
-                };
-                if meta.len() != file.expected_size {
-                    let f = OpenOptions::new().write(true).open(&abs)?;
-                    f.set_len(file.expected_size)?;
-                }
-                if file.flags.iter().any(|fl| fl == "executable")
-                    && (meta.permissions().mode() & 0o111) != 0o111
-                {
-                    fs::set_permissions(&abs, fs::Permissions::from_mode(0o755))?;
-                }
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|e| NebulaError::Download(format!("post-download finalize task failed: {e}")))??;
-    }
-
-    // Extract needed smallFilesContainer files without holding all FDs open (avoids EMFILE)
-    if !plan.sfc_files_needed.is_empty() {
-        let Some((sfc_product_id, container)) = sfc else {
-            return Err(NebulaError::Download(
-                "depot references smallFilesContainer but build manifest has none".into(),
-            ));
-        };
-
-        progress.report(
-            DownloadPhase::ExtractingSmallFiles,
-            downloaded_bytes.load(Ordering::Relaxed),
-            completed_chunks.load(Ordering::Relaxed),
-            1,
-        );
-
-        let mut needed = plan.sfc_files_needed.clone();
-        needed.sort_by_key(|sf| sf.sfc_ref.offset);
-        let needed = Arc::new(needed);
-        {
-            let install_dir_owned = install_dir.to_path_buf();
-            let needed_prep = needed.clone();
-            tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
-                for sf in needed_prep.iter() {
-                    let abs = install_dir_owned.join(&sf.rel_path);
-                    if let Some(parent) = abs.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    if sf.sfc_ref.size == 0 {
-                        File::create(&abs)?;
-                    }
-                }
-                Ok(())
-            })
-            .await
-            .map_err(|e| NebulaError::Download(format!("SFC directory prep failed: {e}")))??;
-        }
-        let created = Arc::new(std::sync::Mutex::new(vec![false; needed.len()]));
-
-        let mut stream_offset = 0u64;
-        for chunk in &container.chunks {
-            let raw = tokio::select! {
-                biased;
-                _ = &mut cancel => return Err(NebulaError::Cancelled),
-                res = download_and_decompress_chunk(
-                    http,
-                    secure_links,
-                    sfc_product_id,
-                    chunk,
-                    Path::new("smallFilesContainer"),
-                    None,
-                ) => res?,
-            };
-
-            let chunk_start = stream_offset;
-            let chunk_end = stream_offset.saturating_add(raw.len() as u64);
-
-            let install_dir_owned = install_dir.to_path_buf();
-            let needed_chunk = needed.clone();
-            let created_chunk = created.clone();
-            tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
-                let mut created_guard = created_chunk.lock().unwrap();
-                for (idx, sf) in needed_chunk.iter().enumerate() {
-                    let file_start = sf.sfc_ref.offset;
-                    let file_end = file_start.saturating_add(sf.sfc_ref.size);
-                    if file_start >= chunk_end {
-                        break;
-                    }
-                    let overlap_start = chunk_start.max(file_start);
-                    let overlap_end = chunk_end.min(file_end);
-                    if overlap_start < overlap_end {
-                        let src_start = (overlap_start - chunk_start) as usize;
-                        let src_end = (overlap_end - chunk_start) as usize;
-                        let abs = install_dir_owned.join(&sf.rel_path);
-                        let file = if !created_guard[idx] {
-                            created_guard[idx] = true;
-                            OpenOptions::new()
-                                .write(true)
-                                .create(true)
-                                .truncate(true)
-                                .open(&abs)?
-                        } else {
-                            OpenOptions::new().write(true).open(&abs)?
-                        };
-                        file.write_all_at(&raw[src_start..src_end], overlap_start - file_start)?;
-                    }
-                }
-                Ok(())
-            })
-            .await
-            .map_err(|e| NebulaError::Download(format!("SFC write task failed: {e}")))??;
-
-            stream_offset = chunk_end;
-            let dl = downloaded_bytes.fetch_add(chunk.compressed_size, Ordering::Relaxed)
-                + chunk.compressed_size;
-            let done = completed_chunks.fetch_add(1, Ordering::Relaxed) + 1;
-            progress.report(DownloadPhase::ExtractingSmallFiles, dl, done, 1);
-        }
-
-        let install_dir_owned = install_dir.to_path_buf();
-        let needed_verify = needed.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
-            for sf in needed_verify.iter() {
-                let abs = install_dir_owned.join(&sf.rel_path);
-                if let Some(ref expected) = sf.expected_md5 {
-                    let actual = hash_file_md5(&abs, None)?;
-                    if !actual.eq_ignore_ascii_case(expected) {
-                        return Err(NebulaError::ChecksumMismatch {
-                            path: sf.rel_path.clone(),
-                            expected: expected.clone(),
-                            actual,
-                        });
-                    }
-                }
-                if sf.flags.iter().any(|fl| fl == "executable") {
-                    fs::set_permissions(&abs, fs::Permissions::from_mode(0o755))?;
-                }
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|e| NebulaError::Download(format!("SFC verify task failed: {e}")))??;
-    }
+    extract_small_files(
+        install_dir,
+        &plan.sfc_files_needed,
+        sfc,
+        http,
+        secure_links,
+        &transfer,
+        &mut cancel,
+    )
+    .await?;
 
     // Create symlinks last, so no file of this plan is ever written through one of them
     if !plan.links.is_empty() {
@@ -895,6 +872,189 @@ pub(super) async fn plan_delta_async<F: Future<Output = ()> + Unpin>(
         plan_delta_cancellable(&dir_owned, &depots, flag)
     })
     .await
+}
+
+/// Truncate modified regular files to exact target size and ensure executable permissions
+/// without touching intact read-only (0444) files or blocking Tokio async worker threads.
+async fn finalize_file_sizes_and_modes(
+    install_dir: &Path,
+    files: &[PlannedFile],
+) -> Result<(), NebulaError> {
+    let install_dir_owned = install_dir.to_path_buf();
+    let files_owned = files.to_vec();
+    tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
+        for file in &files_owned {
+            if file.is_sfc {
+                continue;
+            }
+            let abs = install_dir_owned.join(&file.rel_path);
+            let Ok(meta) = fs::metadata(&abs) else {
+                continue;
+            };
+            if meta.len() != file.expected_size {
+                let f = OpenOptions::new().write(true).open(&abs)?;
+                f.set_len(file.expected_size)?;
+            }
+            if file.flags.iter().any(|fl| fl == "executable")
+                && (meta.permissions().mode() & 0o111) != 0o111
+            {
+                fs::set_permissions(&abs, fs::Permissions::from_mode(0o755))?;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| NebulaError::Download(format!("post-download finalize task failed: {e}")))?
+}
+
+/// Extract needed `smallFilesContainer` files without holding all FDs open (avoids EMFILE).
+async fn extract_small_files<F: Future<Output = ()> + Unpin>(
+    install_dir: &Path,
+    sfc_files_needed: &[PlannedSfcFile],
+    sfc: Option<(&str, &SmallFilesContainer)>,
+    http: &reqwest::Client,
+    secure_links: &SecureLinkCache,
+    transfer: &DeltaTransfer,
+    cancel: &mut F,
+) -> Result<(), NebulaError> {
+    if sfc_files_needed.is_empty() {
+        return Ok(());
+    }
+
+    let Some((sfc_product_id, container)) = sfc else {
+        return Err(NebulaError::Download(
+            "depot references smallFilesContainer but build manifest has none".into(),
+        ));
+    };
+
+    transfer.progress.report(
+        DownloadPhase::ExtractingSmallFiles,
+        transfer.counters.downloaded_bytes.load(Ordering::Relaxed),
+        transfer.counters.completed_chunks.load(Ordering::Relaxed),
+        1,
+    );
+
+    let mut needed = sfc_files_needed.to_vec();
+    needed.sort_by_key(|sf| sf.sfc_ref.offset);
+    let needed = Arc::new(needed);
+    {
+        let install_dir_owned = install_dir.to_path_buf();
+        let needed_prep = needed.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
+            for sf in needed_prep.iter() {
+                let abs = install_dir_owned.join(&sf.rel_path);
+                if let Some(parent) = abs.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if sf.sfc_ref.size == 0 {
+                    File::create(&abs)?;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| NebulaError::Download(format!("SFC directory prep failed: {e}")))??;
+    }
+    let created = Arc::new(std::sync::Mutex::new(vec![false; needed.len()]));
+
+    let mut stream_offset = 0u64;
+    for chunk in &container.chunks {
+        let raw = tokio::select! {
+            biased;
+            _ = &mut *cancel => return Err(NebulaError::Cancelled),
+            res = download_and_decompress_chunk(
+                http,
+                secure_links,
+                sfc_product_id,
+                chunk,
+                Path::new("smallFilesContainer"),
+                None,
+            ) => res?,
+        };
+
+        let chunk_start = stream_offset;
+        let chunk_end = stream_offset.saturating_add(raw.len() as u64);
+
+        let install_dir_owned = install_dir.to_path_buf();
+        let needed_chunk = needed.clone();
+        let created_chunk = created.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
+            let mut created_guard = created_chunk.lock().unwrap();
+            for (idx, sf) in needed_chunk.iter().enumerate() {
+                let file_start = sf.sfc_ref.offset;
+                let file_end = file_start.saturating_add(sf.sfc_ref.size);
+                if file_start >= chunk_end {
+                    break;
+                }
+                let overlap_start = chunk_start.max(file_start);
+                let overlap_end = chunk_end.min(file_end);
+                if overlap_start < overlap_end {
+                    let src_start = (overlap_start - chunk_start) as usize;
+                    let src_end = (overlap_end - chunk_start) as usize;
+                    let abs = install_dir_owned.join(&sf.rel_path);
+                    let file = if !created_guard[idx] {
+                        created_guard[idx] = true;
+                        OpenOptions::new()
+                            .write(true)
+                            .create(true)
+                            .truncate(true)
+                            .open(&abs)?
+                    } else {
+                        OpenOptions::new().write(true).open(&abs)?
+                    };
+                    file.write_all_at(&raw[src_start..src_end], overlap_start - file_start)?;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| NebulaError::Download(format!("SFC write task failed: {e}")))??;
+
+        stream_offset = chunk_end;
+        let dl = transfer
+            .counters
+            .downloaded_bytes
+            .fetch_add(chunk.compressed_size, Ordering::Relaxed)
+            + chunk.compressed_size;
+        let done = transfer
+            .counters
+            .completed_chunks
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        transfer
+            .progress
+            .report(DownloadPhase::ExtractingSmallFiles, dl, done, 1);
+    }
+
+    verify_small_files(install_dir, needed).await
+}
+
+async fn verify_small_files(
+    install_dir: &Path,
+    needed: Arc<Vec<PlannedSfcFile>>,
+) -> Result<(), NebulaError> {
+    let install_dir_owned = install_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
+        for sf in needed.iter() {
+            let abs = install_dir_owned.join(&sf.rel_path);
+            if let Some(ref expected) = sf.expected_md5 {
+                let actual = hash_file_md5(&abs, None)?;
+                if !actual.eq_ignore_ascii_case(expected) {
+                    return Err(NebulaError::ChecksumMismatch {
+                        path: sf.rel_path.clone(),
+                        expected: expected.clone(),
+                        actual,
+                    });
+                }
+            }
+            if sf.flags.iter().any(|fl| fl == "executable") {
+                fs::set_permissions(&abs, fs::Permissions::from_mode(0o755))?;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| NebulaError::Download(format!("SFC verify task failed: {e}")))?
 }
 
 fn prepare_install_tree_cancellable(
