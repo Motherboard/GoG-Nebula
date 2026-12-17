@@ -585,3 +585,73 @@ fn test_cli_add_failure_on_fresh_config_dir_does_not_create_config_toml() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_offline_play_works_without_system_ca_certificates() {
+    // With no CA certificates on the system, the HTTP clients must still build:
+    // `play --offline` never goes online and must not fail at startup.
+    let dir = unique_test_dir("no_system_certs");
+    let script = dir.join("stub.sh");
+    std::fs::write(&script, "exit 0\n").unwrap();
+    let empty_ca_file = dir.join("empty-ca.pem");
+    std::fs::write(&empty_ca_file, "").unwrap();
+
+    let out = cli()
+        .args([
+            "--config-dir",
+            dir.to_str().unwrap(),
+            "add",
+            "--slug",
+            "stub",
+            "--name",
+            "Stub",
+            "--exe",
+            script.to_str().unwrap(),
+            "--prefix",
+            dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let cfg_path = dir.join("config.toml");
+    let raw = std::fs::read_to_string(&cfg_path).unwrap();
+    let updated = raw
+        .lines()
+        .map(|line| {
+            if line.starts_with("umu_path =") {
+                "umu_path = \"/bin/sh\"".to_string()
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&cfg_path, updated).unwrap();
+
+    // SSL_CERT_FILE replaces the system certificate locations, so an empty
+    // file leaves the platform certificate store empty for this process only.
+    let out = cli()
+        .env("SSL_CERT_FILE", &empty_ca_file)
+        .env_remove("SSL_CERT_DIR")
+        .args([
+            "--config-dir",
+            dir.to_str().unwrap(),
+            "play",
+            "stub",
+            "--offline",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

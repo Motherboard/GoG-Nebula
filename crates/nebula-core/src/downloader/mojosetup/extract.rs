@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::future::Future;
@@ -34,6 +35,18 @@ fn strip_mojosetup_prefix(name: &str, has_x86_64: bool) -> Option<&str> {
     None
 }
 
+/// The entry's name: UTF-8 if the stored bytes are valid UTF-8, otherwise CP437,
+/// whatever the entry's UTF-8 flag says. zip 9's `name()` returns a `Result`, but
+/// every byte sequence decodes as one or the other, so the error is not expected.
+fn entry_name<'a, R: Read>(
+    entry: &'a zip::read::ZipFile<'_, R>,
+    index: usize,
+) -> Result<Cow<'a, str>, NebulaError> {
+    entry
+        .name()
+        .map_err(|e| NebulaError::Download(format!("failed reading ZIP entry {index} name: {e}")))
+}
+
 fn extract_mojosetup_archive_cancellable(
     archive_path: &Path,
     install_dir: &Path,
@@ -49,8 +62,7 @@ fn extract_mojosetup_archive_cancellable(
         let entry = archive
             .by_index(i)
             .map_err(|e| NebulaError::Download(format!("failed reading ZIP entry {i}: {e}")))?;
-        if entry
-            .name()
+        if entry_name(&entry, i)?
             .trim_start_matches("./")
             .starts_with("data/x86_64/")
         {
@@ -67,7 +79,7 @@ fn extract_mojosetup_archive_cancellable(
         let entry = archive
             .by_index(i)
             .map_err(|e| NebulaError::Download(format!("failed reading ZIP entry {i}: {e}")))?;
-        if strip_mojosetup_prefix(entry.name(), has_x86_64).is_some() {
+        if strip_mojosetup_prefix(&entry_name(&entry, i)?, has_x86_64).is_some() {
             total_extracted_bytes = total_extracted_bytes.saturating_add(entry.size());
         }
     }
@@ -87,7 +99,8 @@ fn extract_mojosetup_archive_cancellable(
         let mut entry = archive
             .by_index(i)
             .map_err(|e| NebulaError::Download(format!("failed reading ZIP entry {i}: {e}")))?;
-        let Some(stripped) = strip_mojosetup_prefix(entry.name(), has_x86_64) else {
+        let name = entry_name(&entry, i)?;
+        let Some(stripped) = strip_mojosetup_prefix(&name, has_x86_64) else {
             continue;
         };
         let stripped = stripped.trim_end_matches('/');
@@ -184,6 +197,78 @@ pub(super) async fn extract_mojosetup_archive_async<F: Future<Output = ()> + Unp
 mod tests {
     use super::*;
     use crate::downloader::test_support::{build_fake_mojosetup_sh, unique_test_dir};
+
+    /// Clears the "names are UTF-8" flag (general purpose bit 11) in every local and
+    /// central directory header, as older Linux zip tools write archives. Entries must
+    /// be stored (not compressed), so the header signatures cannot appear in file data.
+    fn clear_utf8_name_flags(zip_bytes: &mut [u8]) {
+        let mut i = 0;
+        while i + 10 <= zip_bytes.len() {
+            let flags_at = match &zip_bytes[i..i + 4] {
+                b"PK\x03\x04" => Some(i + 6),
+                b"PK\x01\x02" => Some(i + 8),
+                _ => None,
+            };
+            if let Some(at) = flags_at {
+                zip_bytes[at + 1] &= !0x08;
+            }
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn test_mojosetup_extractor_decodes_unflagged_names_as_utf8_then_cp437() {
+        let dir = unique_test_dir("mojosetup_names");
+        let cancel = AtomicBool::new(false);
+
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            // Valid UTF-8 bytes, with the UTF-8 flag cleared below.
+            writer.start_file("data/noarch/café.txt", opts).unwrap();
+            writer.write_all(b"utf8").unwrap();
+            // Placeholder bytes, replaced below by CP437 0x82 ("é"), which is not UTF-8.
+            writer.start_file("data/noarch/rQsumQ.txt", opts).unwrap();
+            writer.write_all(b"cp437").unwrap();
+            writer.finish().unwrap();
+        }
+        let mut bytes = cursor.into_inner();
+        clear_utf8_name_flags(&mut bytes);
+        let mut replaced = 0;
+        for window_start in 0..bytes.len() - 6 {
+            if &bytes[window_start..window_start + 6] == b"rQsumQ" {
+                bytes[window_start + 1] = 0x82;
+                bytes[window_start + 5] = 0x82;
+                replaced += 1;
+            }
+        }
+        assert_eq!(replaced, 2, "name appears in the local and central headers");
+
+        let archive = dir.join("names.zip");
+        fs::write(&archive, &bytes).unwrap();
+        let out_dir = dir.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let result = extract_mojosetup_archive_cancellable(&archive, &out_dir, &cancel).unwrap();
+
+        // zip 2 decoded every unflagged name as CP437, which turned "café" into "caf├⌐".
+        // zip 9 tries UTF-8 first and falls back to CP437.
+        assert_eq!(
+            fs::read(out_dir.join("café.txt")).unwrap(),
+            b"utf8",
+            "unflagged UTF-8 name is decoded as UTF-8"
+        );
+        assert_eq!(
+            fs::read(out_dir.join("résumé.txt")).unwrap(),
+            b"cp437",
+            "unflagged non-UTF-8 name is decoded as CP437"
+        );
+        assert!(result.tracked_files.contains(&"café.txt".to_string()));
+        assert!(result.tracked_files.contains(&"résumé.txt".to_string()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn test_mojosetup_extractor_rejects_zip_slip_and_escaping_symlinks() {
