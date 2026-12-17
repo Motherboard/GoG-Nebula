@@ -10,7 +10,9 @@ use tracing::{debug, warn};
 
 use crate::auth::{refresh_and_persist, AuthClient, AuthTokens};
 use crate::error::NebulaError;
-use crate::library::{installer_version_key, LibraryClient, ProductInstaller};
+use crate::library::{
+    installer_version_key, LibraryClient, ProductInstaller, ProductInstallerFile,
+};
 
 use super::extract::extract_mojosetup_archive_async;
 use super::{verify_file_md5_async, MojoSetupExtractResult};
@@ -87,6 +89,56 @@ async fn installer_retry_backoff<F: Future<Output = ()> + Unpin>(
     }
 }
 
+struct ResolvedInstallerFile {
+    downlink: String,
+    expected_size: u64,
+    expected_md5: Option<String>,
+}
+
+async fn resolve_installer_file(
+    library_client: &LibraryClient,
+    file_item: &ProductInstallerFile,
+    tokens: &mut AuthTokens,
+    auth_refresher: Option<(&AuthClient, Option<&Path>)>,
+) -> Result<ResolvedInstallerFile, NebulaError> {
+    let resolved = match library_client
+        .resolve_downlink(&file_item.downlink, &tokens.access_token)
+        .await
+    {
+        Ok(r) => r,
+        Err(NebulaError::AuthHttp { status: 401, .. }) => {
+            if let Some((auth_client, auth_path)) = auth_refresher {
+                *tokens = refresh_and_persist(auth_client, tokens, auth_path).await?;
+                library_client
+                    .resolve_downlink(&file_item.downlink, &tokens.access_token)
+                    .await?
+            } else {
+                return Err(NebulaError::AuthHttp {
+                    status: 401,
+                    message: "Unauthorized".into(),
+                });
+            }
+        }
+        Err(e) => return Err(e),
+    };
+
+    let checksum_info = match resolved.checksum.as_deref() {
+        Some(url) if !url.is_empty() => library_client.fetch_checksum_xml(url).await.ok().flatten(),
+        _ => None,
+    };
+    let expected_size = checksum_info
+        .as_ref()
+        .and_then(|c| c.total_size)
+        .unwrap_or(file_item.size);
+    let expected_md5 = checksum_info.map(|c| c.md5);
+
+    Ok(ResolvedInstallerFile {
+        downlink: resolved.downlink,
+        expected_size,
+        expected_md5,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::downloader) async fn download_and_extract_mojosetup_installer<
     F: Future<Output = ()> + Unpin,
@@ -105,38 +157,10 @@ pub(in crate::downloader) async fn download_and_extract_mojosetup_installer<
     let mut merged_md5s = BTreeMap::new();
 
     for file_item in &installer.files {
-        let resolved = match library_client
-            .resolve_downlink(&file_item.downlink, &tokens.access_token)
-            .await
-        {
-            Ok(r) => r,
-            Err(NebulaError::AuthHttp { status: 401, .. }) => {
-                if let Some((auth_client, auth_path)) = auth_refresher {
-                    *tokens = refresh_and_persist(auth_client, tokens, auth_path).await?;
-                    library_client
-                        .resolve_downlink(&file_item.downlink, &tokens.access_token)
-                        .await?
-                } else {
-                    return Err(NebulaError::AuthHttp {
-                        status: 401,
-                        message: "Unauthorized".into(),
-                    });
-                }
-            }
-            Err(e) => return Err(e),
-        };
-
-        let checksum_info = match resolved.checksum.as_deref() {
-            Some(url) if !url.is_empty() => {
-                library_client.fetch_checksum_xml(url).await.ok().flatten()
-            }
-            _ => None,
-        };
-        let expected_size = checksum_info
-            .as_ref()
-            .and_then(|c| c.total_size)
-            .unwrap_or(file_item.size);
-        let expected_md5 = checksum_info.as_ref().map(|c| c.md5.as_str());
+        let resolved =
+            resolve_installer_file(library_client, file_item, tokens, auth_refresher).await?;
+        let expected_size = resolved.expected_size;
+        let expected_md5 = resolved.expected_md5.as_deref();
 
         // Key the partial download on installer file id *and* version: GOG reuses file ids
         // (e.g. `en3installer0`) across versions, so a leftover from an older version must
