@@ -277,16 +277,8 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             Ok(0)
         }
         Commands::Add(add_args) => {
-            if let Some(ref d) = add_args.dir {
-                if !d.is_dir() {
-                    return Err(NebulaError::InvalidPath {
-                        field: "dir",
-                        path: d.clone(),
-                    });
-                }
-            }
-            let mut cfg = AppConfig::load_or_init(&cfg_path)?;
-            let (resolved_slug, game) = resolve_add_args(&cfg, add_args)?;
+            let (mut cfg, resolved_slug, game) =
+                resolve_add_args(add_args, || AppConfig::load_or_init(&cfg_path))?;
             let resolved_name = game.name.clone();
             let resolved_os = game.os;
             let resolved_gog_id = game.gog_id.clone();
@@ -616,9 +608,9 @@ fn concurrency_mode(concurrency: Option<usize>) -> ConcurrencyMode {
 }
 
 fn resolve_add_args(
-    cfg: &AppConfig,
     add_args: AddArgs,
-) -> Result<(String, GameConfig), NebulaError> {
+    load_cfg: impl FnOnce() -> Result<AppConfig, NebulaError>,
+) -> Result<(AppConfig, String, GameConfig), NebulaError> {
     let AddArgs {
         slug,
         name,
@@ -663,6 +655,7 @@ fn resolve_add_args(
             })?,
     };
 
+    let cfg = load_cfg()?;
     let existing_by_slug = slug.as_ref().and_then(|s| cfg.games.get(s).cloned());
 
     let resolved_name = name
@@ -769,7 +762,7 @@ fn resolve_add_args(
         env: existing.map(|g| g.env).unwrap_or_default(),
     };
 
-    Ok((resolved_slug, game))
+    Ok((cfg, resolved_slug, game))
 }
 
 fn absolutize(path: PathBuf) -> PathBuf {
@@ -908,13 +901,13 @@ mod tests {
         cfg.games.clear();
 
         // First add: auto-detects name, slug, os, gog_id, exe from --dir
-        let (slug, game) = resolve_add_args(
-            &cfg,
+        let (_, slug, game) = resolve_add_args(
             AddArgs {
                 dir: Some(dir.clone()),
                 args: vec!["--fullscreen".into()],
                 ..Default::default()
             },
+            || Ok(cfg.clone()),
         )
         .unwrap();
         assert_eq!(slug, "hollow-knight");
@@ -929,13 +922,13 @@ mod tests {
         stored.env = BTreeMap::from([("SDL_VIDEODRIVER".into(), "wayland".into())]);
         cfg.add_game(slug.clone(), stored);
 
-        let (slug2, updated) = resolve_add_args(
-            &cfg,
+        let (_, slug2, updated) = resolve_add_args(
             AddArgs {
                 slug: Some(slug.clone()),
                 exe: Some(exe.clone()),
                 ..Default::default()
             },
+            || Ok(cfg.clone()),
         )
         .unwrap();
         assert_eq!(slug2, slug);
@@ -954,11 +947,11 @@ mod tests {
         let cfg = AppConfig::default_for_host();
 
         let missing_dir = resolve_add_args(
-            &cfg,
             AddArgs {
                 dir: Some(dir.join("does_not_exist")),
                 ..Default::default()
             },
+            || Ok(cfg.clone()),
         );
         assert!(matches!(
             missing_dir,
@@ -968,12 +961,12 @@ mod tests {
         let win_exe = dir.join("game.exe");
         std::fs::write(&win_exe, "MZ").unwrap();
         let missing_prefix = resolve_add_args(
-            &cfg,
             AddArgs {
                 name: Some("Win Game".into()),
                 exe: Some(win_exe),
                 ..Default::default()
             },
+            || Ok(cfg.clone()),
         );
         assert!(matches!(missing_prefix, Err(NebulaError::Config(_))));
 
