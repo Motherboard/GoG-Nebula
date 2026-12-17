@@ -1,0 +1,39 @@
+name: Dependabot auto-merge
+
+# Turns on auto-merge for Dependabot's patch and minor update PRs. GitHub then
+# merges a PR only once the required checks on main ("fmt, clippy, test") pass;
+# if they fail, the PR stays open. Major updates are left for manual review.
+#
+# Needs, in the repo settings: "Allow auto-merge", and a ruleset on main that
+# requires the "fmt, clippy, test" check (without it, a PR would merge at once).
+
+on: pull_request
+
+permissions: {}
+
+jobs:
+  auto-merge:
+    # Only PRs that Dependabot opened; every other PR is left alone.
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Read Dependabot metadata
+        id: meta
+        # Third-party action pinned to a commit SHA; Dependabot bumps it with the comment.
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # update-type is the largest bump in the PR, so a grouped PR qualifies
+      # only if every update in it is a patch or minor one.
+      - name: Enable auto-merge for patch and minor updates
+        if: >-
+          steps.meta.outputs.update-type == 'version-update:semver-patch' ||
+          steps.meta.outputs.update-type == 'version-update:semver-minor'
+        run: gh pr merge --auto --squash "$PR_URL"
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
