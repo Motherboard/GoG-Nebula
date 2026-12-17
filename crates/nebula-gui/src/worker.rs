@@ -158,6 +158,7 @@ struct ActiveJobHandle {
 
 enum InternalEvent {
     LoginFinished(Result<AuthTokens, String>),
+    TokenWarmed,
     SyncFinished(Result<LibraryCache, String>),
     UpdatesFinished(Vec<(String, Result<UpdateCheckStatus, String>)>),
     LaunchProgress {
@@ -458,6 +459,20 @@ impl WorkerState {
                 self.refresh_local_builds();
                 self.tab = default_tab(&self.config);
                 self.push_snapshot_and_maybe_cover();
+                // Quietly refresh an expired/near-expiry token in the background on GUI startup
+                // so the token is already valid before the user clicks Play or Sync.
+                if let Ok(tokens) = load_tokens(&self.auth_path()) {
+                    if tokens.is_expired_or_near(current_unix_secs()) {
+                        let auth_client = self.auth_client.clone();
+                        let auth_path = self.auth_path();
+                        let ev_tx = self.ev_tx.clone();
+                        tokio::spawn(async move {
+                            if auth_client.ensure_fresh_tokens(&auth_path).await.is_ok() {
+                                let _ = ev_tx.send(InternalEvent::TokenWarmed);
+                            }
+                        });
+                    }
+                }
             }
             UiCommand::SetTab(tab) => {
                 self.tab = tab;
@@ -1301,6 +1316,10 @@ impl WorkerState {
                 self.sink.push_login_busy(false);
                 self.sink
                     .push_modal_error(ModalKind::Login, format!("Sign-in failed: {msg}"));
+            }
+            InternalEvent::TokenWarmed => {
+                self.reload_auth_view();
+                self.push_snapshot_and_maybe_cover();
             }
             InternalEvent::SyncFinished(Ok(cache)) => {
                 let count = cache.games.len();

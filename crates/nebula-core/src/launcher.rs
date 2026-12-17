@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ use tokio::sync::{broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use crate::auth::AuthClient;
+use crate::auth::{current_unix_secs, load_tokens, refresh_and_persist, AuthClient};
 use crate::comm::{CommEvent, CommServer, DEFAULT_COMM_ADDR};
 use crate::config::{AppConfig, GameConfig, GameOs, RunnerConfig};
 use crate::error::NebulaError;
@@ -160,7 +160,84 @@ impl Default for LaunchOptions {
     }
 }
 
+pub fn default_proton_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".local/share"))
+        });
+    if let Some(base) = data_home {
+        dirs.push(base.join("Steam/compatibilitytools.d"));
+        dirs.push(base.join("umu/compatibilitytools"));
+    }
+    dirs
+}
+
+fn parse_proton_version_key(name: &str) -> Vec<u32> {
+    let mut nums = Vec::new();
+    let mut cur: Option<u32> = None;
+    for ch in name.chars() {
+        if let Some(d) = ch.to_digit(10) {
+            cur = Some(cur.unwrap_or(0).saturating_mul(10).saturating_add(d));
+        } else if let Some(n) = cur.take() {
+            nums.push(n);
+        }
+    }
+    if let Some(n) = cur {
+        nums.push(n);
+    }
+    nums
+}
+
+/// Resolve `"GE-Proton"` to the newest locally installed `GE-Proton*` directory
+/// containing `toolmanifest.vdf` and `proton`, allowing `umu-run` to skip its
+/// synchronous GitHub API release checks on every launch.
+pub fn resolve_local_ge_proton(search_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let mut best: Option<(Vec<u32>, String, PathBuf)> = None;
+    for dir in search_dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(ToString::to_string) else {
+                continue;
+            };
+            if !name.starts_with("GE-Proton") {
+                continue;
+            }
+            if !path.join("toolmanifest.vdf").is_file() || !path.join("proton").is_file() {
+                continue;
+            }
+            let key = parse_proton_version_key(&name);
+            let is_newer = match &best {
+                None => true,
+                Some((best_key, best_name, _)) => (&key, &name) > (best_key, best_name),
+            };
+            if is_newer {
+                best = Some((key, name, path));
+            }
+        }
+    }
+    best.map(|(_, _, path)| path)
+}
+
 pub fn build_launch_env(runner: &RunnerConfig, game: &GameConfig) -> BTreeMap<String, String> {
+    build_launch_env_with_proton_dirs(runner, game, &[])
+}
+
+pub fn build_launch_env_with_proton_dirs(
+    runner: &RunnerConfig,
+    game: &GameConfig,
+    proton_search_dirs: &[PathBuf],
+) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     env.insert(
         "WINEPREFIX".to_string(),
@@ -174,6 +251,9 @@ pub fn build_launch_env(runner: &RunnerConfig, game: &GameConfig) -> BTreeMap<St
     env.insert("WINEFSYNC".to_string(), "1".to_string());
     env.insert("DXVK_ENABLE_NVAPI".to_string(), "1".to_string());
     env.insert("DXVK_NVAPIHACK".to_string(), "0".to_string());
+    // Skip redundant online steamrt update checks on every launch (still installs
+    // automatically if missing; users can opt back in with UMU_RUNTIME_UPDATE=1).
+    env.insert("UMU_RUNTIME_UPDATE".to_string(), "0".to_string());
 
     for (k, v) in &runner.env {
         env.insert(k.clone(), v.clone());
@@ -181,6 +261,22 @@ pub fn build_launch_env(runner: &RunnerConfig, game: &GameConfig) -> BTreeMap<St
     for (k, v) in &game.env {
         env.insert(k.clone(), v.clone());
     }
+
+    if env.get("PROTONPATH").map(String::as_str) == Some("GE-Proton")
+        && env.get("UMU_RUNTIME_UPDATE").map(String::as_str) != Some("1")
+    {
+        if let Some(local_proton) = resolve_local_ge_proton(proton_search_dirs) {
+            debug!(
+                proton = %local_proton.display(),
+                "resolved local GE-Proton to skip GitHub update check"
+            );
+            env.insert(
+                "PROTONPATH".to_string(),
+                local_proton.to_string_lossy().into_owned(),
+            );
+        }
+    }
+
     env
 }
 
@@ -196,7 +292,11 @@ pub fn build_launch_command(runner: &RunnerConfig, game: &GameConfig) -> Command
             let mut c = Command::new(&runner.umu_path);
             c.arg(&resolved_exe);
             c.args(&game.args);
-            c.envs(build_launch_env(runner, game));
+            c.envs(build_launch_env_with_proton_dirs(
+                runner,
+                game,
+                &default_proton_search_dirs(),
+            ));
             c
         }
         GameOs::Linux => {
@@ -281,22 +381,29 @@ async fn launch_game_inner<F: Future<Output = ()>>(
     let mut comm_handle = None;
     let mut comm_shutdown_tx = None;
     let mut comm_events_rx = None;
+    let mut background_handles: Vec<JoinHandle<()>> = Vec::new();
 
     if !options.offline {
         if let Some(ref tx) = progress_tx {
             advance_phase(tx, LaunchPhase::Authenticating, None);
         }
-        let tokens = auth_client.ensure_fresh_tokens(auth_path).await?;
+        // Load stored tokens from disk immediately (fails fast with NotLoggedIn if missing).
+        // If expired/near-expiry, refresh in parallel with game/Proton startup rather than
+        // blocking child process spawn on a network round-trip.
+        let tokens = load_tokens(auth_path)?;
+        let needs_refresh = tokens.is_expired_or_near(current_unix_secs());
+
         if let Some(ref tx) = progress_tx {
             advance_phase(tx, LaunchPhase::StartingGalaxyService, None);
         }
         let server = CommServer::bind(
             options.comm_addr,
             auth_client.clone(),
-            tokens,
+            tokens.clone(),
             Some(auth_path.to_path_buf()),
         )
         .await?;
+        let tokens_handle = server.tokens_handle();
         if progress_tx.is_some() {
             comm_events_rx = Some(server.event_sender().subscribe());
         }
@@ -313,6 +420,24 @@ async fn launch_game_inner<F: Future<Output = ()>>(
         });
         comm_shutdown_tx = Some(tx);
         comm_handle = Some(handle);
+
+        if needs_refresh {
+            let bg_auth = auth_client.clone();
+            let bg_auth_path = auth_path.to_path_buf();
+            background_handles.push(tokio::spawn(async move {
+                debug!("refreshing expired Galaxy token in parallel with game launch");
+                match refresh_and_persist(&bg_auth, &tokens, Some(bg_auth_path.as_path())).await {
+                    Ok(refreshed) => {
+                        let mut guard = tokens_handle.lock().await;
+                        *guard = refreshed;
+                        debug!("background Galaxy token refresh succeeded");
+                    }
+                    Err(e) => {
+                        warn!("background Galaxy token refresh failed (will retry on game auth): {e}");
+                    }
+                }
+            }));
+        }
     } else {
         info!(game = %game.name, "launching in offline mode (skipping GOG auth and comm server)");
     }
@@ -346,22 +471,24 @@ async fn launch_game_inner<F: Future<Output = ()>>(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            for h in background_handles {
+                h.abort();
+            }
             stop_comm(comm_shutdown_tx, comm_handle).await;
             return Err(NebulaError::Io(e));
         }
     };
 
-    let mut monitor_handles: Vec<JoinHandle<()>> = Vec::new();
     if let Some(tx) = progress_tx {
         if pipe_runtime_output {
             if let Some(stdout) = child.stdout.take() {
-                monitor_handles.push(tokio::spawn(monitor_runtime_stream(stdout, tx.clone())));
+                background_handles.push(tokio::spawn(monitor_runtime_stream(stdout, tx.clone())));
             }
             if let Some(stderr) = child.stderr.take() {
-                monitor_handles.push(tokio::spawn(monitor_runtime_stream(stderr, tx.clone())));
+                background_handles.push(tokio::spawn(monitor_runtime_stream(stderr, tx.clone())));
             }
         }
-        monitor_handles.push(tokio::spawn(monitor_launch_completion(
+        background_handles.push(tokio::spawn(monitor_launch_completion(
             tx,
             comm_events_rx,
             game.os == GameOs::Windows,
@@ -376,7 +503,7 @@ async fn launch_game_inner<F: Future<Output = ()>>(
             match wait_res {
                 Ok(status) => status.code().unwrap_or(1),
                 Err(e) => {
-                    for h in monitor_handles {
+                    for h in background_handles {
                         h.abort();
                     }
                     stop_comm(comm_shutdown_tx, comm_handle).await;
@@ -391,7 +518,7 @@ async fn launch_game_inner<F: Future<Output = ()>>(
         }
     };
 
-    for h in monitor_handles {
+    for h in background_handles {
         h.abort();
     }
     stop_comm(comm_shutdown_tx, comm_handle).await;
@@ -1135,6 +1262,318 @@ mod tests {
             !seen.contains(&LaunchPhase::Authenticating),
             "offline launch must skip Authenticating: {seen:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_build_launch_env_skips_umu_network_checks_and_resolves_local_ge_proton() {
+        let dir = unique_test_dir("local_ge_proton");
+        let p_old = dir.join("GE-Proton11-9-x86_64");
+        let p_new = dir.join("GE-Proton11-19-x86_64");
+        let p_broken = dir.join("GE-Proton12-0-x86_64");
+        for p in [&p_old, &p_new, &p_broken] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        for p in [&p_old, &p_new] {
+            std::fs::write(p.join("toolmanifest.vdf"), "ok").unwrap();
+            std::fs::write(p.join("proton"), "#!/bin/sh\n").unwrap();
+        }
+        // p_broken intentionally lacks toolmanifest.vdf and proton
+
+        let game = GameConfig {
+            name: "BG3".into(),
+            gog_id: Some("1456460669".into()),
+            os: GameOs::Windows,
+            exe: PathBuf::from("/games/bg3.exe"),
+            prefix: PathBuf::from("/games/pfx"),
+            install_dir: None,
+            working_dir: None,
+            args: vec![],
+            env: BTreeMap::new(),
+        };
+        let mut runner = RunnerConfig {
+            umu_path: PathBuf::from("/usr/bin/umu-run"),
+            proton_path: "GE-Proton".into(),
+            install_root: PathBuf::from("/games"),
+            env: BTreeMap::new(),
+        };
+
+        // 1. Default skips umu runtime update and resolves newest valid local GE-Proton
+        let env = build_launch_env_with_proton_dirs(&runner, &game, std::slice::from_ref(&dir));
+        assert_eq!(env.get("UMU_RUNTIME_UPDATE").map(String::as_str), Some("0"));
+        assert_eq!(
+            env.get("PROTONPATH").map(String::as_str),
+            Some(p_new.to_string_lossy().as_ref())
+        );
+
+        // 2. Empty search dirs keeps "GE-Proton" so umu-run downloads on first run
+        let env_empty = build_launch_env_with_proton_dirs(&runner, &game, &[]);
+        assert_eq!(
+            env_empty.get("PROTONPATH").map(String::as_str),
+            Some("GE-Proton")
+        );
+
+        // 3. Opting into UMU_RUNTIME_UPDATE=1 keeps "GE-Proton" for online update check
+        runner.env.insert("UMU_RUNTIME_UPDATE".into(), "1".into());
+        let env_opt_in =
+            build_launch_env_with_proton_dirs(&runner, &game, std::slice::from_ref(&dir));
+        assert_eq!(
+            env_opt_in.get("UMU_RUNTIME_UPDATE").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            env_opt_in.get("PROTONPATH").map(String::as_str),
+            Some("GE-Proton")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_launch_game_reuses_fresh_token_without_any_refresh_http_call() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = unique_test_dir("reuse_fresh_token");
+        let auth_path = dir.join("auth.json");
+        save_tokens_atomic(&auth_path, &valid_tokens()).unwrap();
+
+        let http_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = http_hits.clone();
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = mock_listener.accept().await {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let comm_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let script = dir.join("quick.sh");
+        std::fs::write(&script, "exit 0\n").unwrap();
+        let cfg = make_stub_config(script, dir.clone());
+        let auth_client = AuthClient::with_base_urls(
+            format!("http://{mock_addr}"),
+            format!("http://{mock_addr}"),
+        )
+        .unwrap();
+
+        let code = launch_game(
+            &cfg,
+            "stub",
+            &auth_client,
+            &auth_path,
+            LaunchOptions {
+                offline: false,
+                comm_addr,
+            },
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+
+        mock_task.abort();
+        assert_eq!(code, 0);
+        assert_eq!(
+            http_hits.load(Ordering::SeqCst),
+            0,
+            "fresh token must be reused with zero HTTP calls"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_launch_game_runs_expired_token_refresh_in_parallel_with_game_spawn() {
+        use crate::auth::GALAXY_CLIENT_ID;
+        use crate::comm::framing::{read_frame, write_frame};
+        use crate::proto::{comm_service, pb};
+        use prost::Message;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = unique_test_dir("parallel_refresh_and_spawn");
+        let auth_path = dir.join("auth.json");
+        let spawned_marker = dir.join("game_has_spawned");
+        let expired = AuthTokens {
+            user_id: "46988776515139971".into(),
+            username: "cantfind".into(),
+            access_token: "old_acc".into(),
+            refresh_token: "old_ref".into(),
+            expires_at: 1000, // expired
+        };
+        save_tokens_atomic(&auth_path, &expired).unwrap();
+
+        let galaxy_refresh_hits = Arc::new(AtomicUsize::new(0));
+        let game_exchange_hits = Arc::new(AtomicUsize::new(0));
+        let refresh_saw_spawned_game = Arc::new(AtomicUsize::new(0));
+        let game_exchange_used_fresh_token = Arc::new(AtomicUsize::new(0));
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+
+        let marker_for_srv = spawned_marker.clone();
+        let refresh_hits_srv = galaxy_refresh_hits.clone();
+        let game_hits_srv = game_exchange_hits.clone();
+        let saw_spawned_srv = refresh_saw_spawned_game.clone();
+        let used_fresh_srv = game_exchange_used_fresh_token.clone();
+
+        let mock_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = mock_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+
+                let body = if req.contains(&format!("client_id={GALAXY_CLIENT_ID}")) {
+                    refresh_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    // Barrier: DO NOT finish refreshing until the game process proves it
+                    // has already spawned! If launch_game waited serially for token refresh
+                    // before spawning the child, this barrier would time out and fail.
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                    while tokio::time::Instant::now() < deadline {
+                        if marker_for_srv.exists() {
+                            saw_spawned_srv.store(1, Ordering::SeqCst);
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    r#"{"access_token":"fresh_acc","refresh_token":"fresh_ref","expires_in":3600,"user_id":"46988776515139971"}"#
+                } else {
+                    game_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    if req.contains("refresh_token=fresh_ref") {
+                        used_fresh_srv.store(1, Ordering::SeqCst);
+                    }
+                    r#"{"access_token":"game_acc","refresh_token":"game_ref","expires_in":3600}"#
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let comm_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        // Game script immediately signals it spawned, then stays alive until stopped
+        let script = dir.join("parallel_game.sh");
+        std::fs::write(
+            &script,
+            format!("touch \"{}\"\nsleep 5\n", spawned_marker.display()),
+        )
+        .unwrap();
+        let cfg = make_stub_config(script, dir.clone());
+        let auth_client = AuthClient::with_base_urls(
+            format!("http://{mock_addr}"),
+            format!("http://{mock_addr}"),
+        )
+        .unwrap();
+
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let marker_wait = spawned_marker.clone();
+        let game_client_task = tokio::spawn(async move {
+            // Wait until the game has spawned
+            for _ in 0..200 {
+                if marker_wait.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                marker_wait.exists(),
+                "game process did not spawn while token refresh was blocked"
+            );
+
+            // Connect to CommServer as Galaxy64.dll and send AuthInfoRequest
+            let mut stream = tokio::net::TcpStream::connect(comm_addr).await.unwrap();
+            let payload = comm_service::AuthInfoRequest {
+                client_id: Some("52906781386098560".into()),
+                client_secret: Some("game_secret".into()),
+                game_pid: Some(4242),
+                openid: Some(false),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let header = pb::Header {
+                sort: 1,
+                r#type: comm_service::MessageType::AuthInfoRequest as u32,
+                size: Some(payload.len() as u32),
+                oseq: Some(1),
+                rseq: None,
+                code: None,
+                description: None,
+                retry_after: None,
+            };
+            write_frame(&mut stream, &header, &payload).await.unwrap();
+            let resp = read_frame(&mut stream).await.unwrap().unwrap();
+            assert_eq!(resp.header.code, Some(pb::ResponseStatus::Ok as i32));
+            let body = comm_service::AuthInfoResponse::decode(resp.payload.as_slice()).unwrap();
+            assert_eq!(body.refresh_token.as_deref(), Some("game_ref"));
+
+            let _ = stop_tx.send(());
+        });
+
+        let code = tokio::time::timeout(
+            Duration::from_secs(6),
+            launch_game(
+                &cfg,
+                "stub",
+                &auth_client,
+                &auth_path,
+                LaunchOptions {
+                    offline: false,
+                    comm_addr,
+                },
+                async {
+                    let _ = stop_rx.await;
+                },
+            ),
+        )
+        .await
+        .expect("launch_game deadlocked instead of running refresh in parallel with spawn")
+        .unwrap();
+
+        game_client_task.await.unwrap();
+        mock_server.abort();
+
+        assert_eq!(code, 130);
+        assert_eq!(
+            refresh_saw_spawned_game.load(Ordering::SeqCst),
+            1,
+            "game must already be spawned before token refresh completes"
+        );
+        assert_eq!(
+            galaxy_refresh_hits.load(Ordering::SeqCst),
+            1,
+            "expired Galaxy token must be refreshed exactly once (deduplicated)"
+        );
+        assert_eq!(game_exchange_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            game_exchange_used_fresh_token.load(Ordering::SeqCst),
+            1,
+            "game token exchange must use the background-refreshed Galaxy token"
+        );
+
+        let persisted = load_tokens(&auth_path).unwrap();
+        assert_eq!(persisted.refresh_token, "fresh_ref");
+        assert!(!persisted.is_expired_or_near(current_unix_secs()));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
