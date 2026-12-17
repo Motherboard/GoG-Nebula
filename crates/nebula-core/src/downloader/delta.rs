@@ -833,128 +833,16 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
 
     finalize_file_sizes_and_modes(install_dir, &plan.files).await?;
 
-    // Extract needed smallFilesContainer files without holding all FDs open (avoids EMFILE)
-    if !plan.sfc_files_needed.is_empty() {
-        let Some((sfc_product_id, container)) = sfc else {
-            return Err(NebulaError::Download(
-                "depot references smallFilesContainer but build manifest has none".into(),
-            ));
-        };
-
-        progress.report(
-            DownloadPhase::ExtractingSmallFiles,
-            downloaded_bytes.load(Ordering::Relaxed),
-            completed_chunks.load(Ordering::Relaxed),
-            1,
-        );
-
-        let mut needed = plan.sfc_files_needed.clone();
-        needed.sort_by_key(|sf| sf.sfc_ref.offset);
-        let needed = Arc::new(needed);
-        {
-            let install_dir_owned = install_dir.to_path_buf();
-            let needed_prep = needed.clone();
-            tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
-                for sf in needed_prep.iter() {
-                    let abs = install_dir_owned.join(&sf.rel_path);
-                    if let Some(parent) = abs.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    if sf.sfc_ref.size == 0 {
-                        File::create(&abs)?;
-                    }
-                }
-                Ok(())
-            })
-            .await
-            .map_err(|e| NebulaError::Download(format!("SFC directory prep failed: {e}")))??;
-        }
-        let created = Arc::new(std::sync::Mutex::new(vec![false; needed.len()]));
-
-        let mut stream_offset = 0u64;
-        for chunk in &container.chunks {
-            let raw = tokio::select! {
-                biased;
-                _ = &mut cancel => return Err(NebulaError::Cancelled),
-                res = download_and_decompress_chunk(
-                    http,
-                    secure_links,
-                    sfc_product_id,
-                    chunk,
-                    Path::new("smallFilesContainer"),
-                    None,
-                ) => res?,
-            };
-
-            let chunk_start = stream_offset;
-            let chunk_end = stream_offset.saturating_add(raw.len() as u64);
-
-            let install_dir_owned = install_dir.to_path_buf();
-            let needed_chunk = needed.clone();
-            let created_chunk = created.clone();
-            tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
-                let mut created_guard = created_chunk.lock().unwrap();
-                for (idx, sf) in needed_chunk.iter().enumerate() {
-                    let file_start = sf.sfc_ref.offset;
-                    let file_end = file_start.saturating_add(sf.sfc_ref.size);
-                    if file_start >= chunk_end {
-                        break;
-                    }
-                    let overlap_start = chunk_start.max(file_start);
-                    let overlap_end = chunk_end.min(file_end);
-                    if overlap_start < overlap_end {
-                        let src_start = (overlap_start - chunk_start) as usize;
-                        let src_end = (overlap_end - chunk_start) as usize;
-                        let abs = install_dir_owned.join(&sf.rel_path);
-                        let file = if !created_guard[idx] {
-                            created_guard[idx] = true;
-                            OpenOptions::new()
-                                .write(true)
-                                .create(true)
-                                .truncate(true)
-                                .open(&abs)?
-                        } else {
-                            OpenOptions::new().write(true).open(&abs)?
-                        };
-                        file.write_all_at(&raw[src_start..src_end], overlap_start - file_start)?;
-                    }
-                }
-                Ok(())
-            })
-            .await
-            .map_err(|e| NebulaError::Download(format!("SFC write task failed: {e}")))??;
-
-            stream_offset = chunk_end;
-            let dl = downloaded_bytes.fetch_add(chunk.compressed_size, Ordering::Relaxed)
-                + chunk.compressed_size;
-            let done = completed_chunks.fetch_add(1, Ordering::Relaxed) + 1;
-            progress.report(DownloadPhase::ExtractingSmallFiles, dl, done, 1);
-        }
-
-        let install_dir_owned = install_dir.to_path_buf();
-        let needed_verify = needed.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
-            for sf in needed_verify.iter() {
-                let abs = install_dir_owned.join(&sf.rel_path);
-                if let Some(ref expected) = sf.expected_md5 {
-                    let actual = hash_file_md5(&abs, None)?;
-                    if !actual.eq_ignore_ascii_case(expected) {
-                        return Err(NebulaError::ChecksumMismatch {
-                            path: sf.rel_path.clone(),
-                            expected: expected.clone(),
-                            actual,
-                        });
-                    }
-                }
-                if sf.flags.iter().any(|fl| fl == "executable") {
-                    fs::set_permissions(&abs, fs::Permissions::from_mode(0o755))?;
-                }
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|e| NebulaError::Download(format!("SFC verify task failed: {e}")))??;
-    }
+    extract_small_files(
+        install_dir,
+        &plan.sfc_files_needed,
+        sfc,
+        http,
+        secure_links,
+        &transfer,
+        &mut cancel,
+    )
+    .await?;
 
     // Create symlinks last, so no file of this plan is ever written through one of them
     if !plan.links.is_empty() {
@@ -1017,6 +905,156 @@ async fn finalize_file_sizes_and_modes(
     })
     .await
     .map_err(|e| NebulaError::Download(format!("post-download finalize task failed: {e}")))?
+}
+
+/// Extract needed `smallFilesContainer` files without holding all FDs open (avoids EMFILE).
+async fn extract_small_files<F: Future<Output = ()> + Unpin>(
+    install_dir: &Path,
+    sfc_files_needed: &[PlannedSfcFile],
+    sfc: Option<(&str, &SmallFilesContainer)>,
+    http: &reqwest::Client,
+    secure_links: &SecureLinkCache,
+    transfer: &DeltaTransfer,
+    cancel: &mut F,
+) -> Result<(), NebulaError> {
+    if sfc_files_needed.is_empty() {
+        return Ok(());
+    }
+
+    let Some((sfc_product_id, container)) = sfc else {
+        return Err(NebulaError::Download(
+            "depot references smallFilesContainer but build manifest has none".into(),
+        ));
+    };
+
+    transfer.progress.report(
+        DownloadPhase::ExtractingSmallFiles,
+        transfer.counters.downloaded_bytes.load(Ordering::Relaxed),
+        transfer.counters.completed_chunks.load(Ordering::Relaxed),
+        1,
+    );
+
+    let mut needed = sfc_files_needed.to_vec();
+    needed.sort_by_key(|sf| sf.sfc_ref.offset);
+    let needed = Arc::new(needed);
+    {
+        let install_dir_owned = install_dir.to_path_buf();
+        let needed_prep = needed.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
+            for sf in needed_prep.iter() {
+                let abs = install_dir_owned.join(&sf.rel_path);
+                if let Some(parent) = abs.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if sf.sfc_ref.size == 0 {
+                    File::create(&abs)?;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| NebulaError::Download(format!("SFC directory prep failed: {e}")))??;
+    }
+    let created = Arc::new(std::sync::Mutex::new(vec![false; needed.len()]));
+
+    let mut stream_offset = 0u64;
+    for chunk in &container.chunks {
+        let raw = tokio::select! {
+            biased;
+            _ = &mut *cancel => return Err(NebulaError::Cancelled),
+            res = download_and_decompress_chunk(
+                http,
+                secure_links,
+                sfc_product_id,
+                chunk,
+                Path::new("smallFilesContainer"),
+                None,
+            ) => res?,
+        };
+
+        let chunk_start = stream_offset;
+        let chunk_end = stream_offset.saturating_add(raw.len() as u64);
+
+        let install_dir_owned = install_dir.to_path_buf();
+        let needed_chunk = needed.clone();
+        let created_chunk = created.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
+            let mut created_guard = created_chunk.lock().unwrap();
+            for (idx, sf) in needed_chunk.iter().enumerate() {
+                let file_start = sf.sfc_ref.offset;
+                let file_end = file_start.saturating_add(sf.sfc_ref.size);
+                if file_start >= chunk_end {
+                    break;
+                }
+                let overlap_start = chunk_start.max(file_start);
+                let overlap_end = chunk_end.min(file_end);
+                if overlap_start < overlap_end {
+                    let src_start = (overlap_start - chunk_start) as usize;
+                    let src_end = (overlap_end - chunk_start) as usize;
+                    let abs = install_dir_owned.join(&sf.rel_path);
+                    let file = if !created_guard[idx] {
+                        created_guard[idx] = true;
+                        OpenOptions::new()
+                            .write(true)
+                            .create(true)
+                            .truncate(true)
+                            .open(&abs)?
+                    } else {
+                        OpenOptions::new().write(true).open(&abs)?
+                    };
+                    file.write_all_at(&raw[src_start..src_end], overlap_start - file_start)?;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| NebulaError::Download(format!("SFC write task failed: {e}")))??;
+
+        stream_offset = chunk_end;
+        let dl = transfer
+            .counters
+            .downloaded_bytes
+            .fetch_add(chunk.compressed_size, Ordering::Relaxed)
+            + chunk.compressed_size;
+        let done = transfer
+            .counters
+            .completed_chunks
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        transfer
+            .progress
+            .report(DownloadPhase::ExtractingSmallFiles, dl, done, 1);
+    }
+
+    verify_small_files(install_dir, needed).await
+}
+
+async fn verify_small_files(
+    install_dir: &Path,
+    needed: Arc<Vec<PlannedSfcFile>>,
+) -> Result<(), NebulaError> {
+    let install_dir_owned = install_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
+        for sf in needed.iter() {
+            let abs = install_dir_owned.join(&sf.rel_path);
+            if let Some(ref expected) = sf.expected_md5 {
+                let actual = hash_file_md5(&abs, None)?;
+                if !actual.eq_ignore_ascii_case(expected) {
+                    return Err(NebulaError::ChecksumMismatch {
+                        path: sf.rel_path.clone(),
+                        expected: expected.clone(),
+                        actual,
+                    });
+                }
+            }
+            if sf.flags.iter().any(|fl| fl == "executable") {
+                fs::set_permissions(&abs, fs::Permissions::from_mode(0o755))?;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| NebulaError::Download(format!("SFC verify task failed: {e}")))?
 }
 
 fn prepare_install_tree_cancellable(
