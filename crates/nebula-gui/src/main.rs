@@ -1,5 +1,6 @@
 mod covers;
 mod state;
+mod worker;
 
 slint::include_modules!();
 
