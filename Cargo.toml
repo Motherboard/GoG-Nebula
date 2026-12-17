@@ -9,3 +9,13 @@ resolver = "2"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
+
+# Smaller, faster release binary. `panic = "abort"` is deliberately left out:
+# the Galaxy comm server isolates a panicking connection task and logs it, and
+# aborting would instead kill the launcher in the middle of a game session.
+# `strip = "debuginfo"` (not `true`) keeps the symbol table, so a panic
+# backtrace from a release build still names its functions.
+[profile.release]
+strip = "debuginfo"
+lto = true
+codegen-units = 1

@@ -172,7 +172,7 @@ pub(crate) async fn refresh_and_persist(
 ) -> Result<AuthTokens, NebulaError> {
     let refreshed = auth.refresh_galaxy_token(tokens).await?;
     if let Some(path) = path {
-        if let Err(e) = save_tokens_atomic(path, &refreshed) {
+        if let Err(e) = save_tokens_atomic_off_runtime(path, &refreshed).await {
             warn!("failed to persist refreshed auth tokens: {e}");
         }
     }
@@ -180,6 +180,9 @@ pub(crate) async fn refresh_and_persist(
 }
 
 pub fn save_tokens_atomic(path: &Path, tokens: &AuthTokens) -> Result<(), NebulaError> {
+    #[cfg(test)]
+    save_delay_hook::apply(path);
+
     let parent = path
         .parent()
         .ok_or_else(|| NebulaError::Auth("auth file path has no parent directory".into()))?;
@@ -211,6 +214,47 @@ pub fn save_tokens_atomic(path: &Path, tokens: &AuthTokens) -> Result<(), Nebula
 
     fs::rename(&tmp_path, path)?;
     Ok(())
+}
+
+/// Runs `save_tokens_atomic` (a write plus fsync) on the blocking pool, so a
+/// slow disk cannot stall a single-thread runtime such as the one `play` and
+/// `daemon` use.
+async fn save_tokens_atomic_off_runtime(
+    path: &Path,
+    tokens: &AuthTokens,
+) -> Result<(), NebulaError> {
+    let path = path.to_path_buf();
+    let tokens = tokens.clone();
+    tokio::task::spawn_blocking(move || save_tokens_atomic(&path, &tokens))
+        .await
+        .map_err(|e| NebulaError::Auth(format!("token save task failed: {e}")))?
+}
+
+/// Test-only seam: makes `save_tokens_atomic` sleep for one specific path, so a
+/// test can tell whether the save blocks the async runtime thread.
+#[cfg(test)]
+pub(crate) mod save_delay_hook {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    static SLOW_PATHS: Mutex<Vec<(PathBuf, Duration)>> = Mutex::new(Vec::new());
+
+    pub(crate) fn set(path: &Path, delay: Duration) {
+        SLOW_PATHS.lock().unwrap().push((path.to_path_buf(), delay));
+    }
+
+    pub(crate) fn apply(path: &Path) {
+        let delay = SLOW_PATHS
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, d)| *d);
+        if let Some(delay) = delay {
+            std::thread::sleep(delay);
+        }
+    }
 }
 
 pub fn current_unix_secs() -> u64 {
@@ -308,7 +352,7 @@ impl AuthClient {
             return Ok(tokens);
         }
         let refreshed = self.refresh_galaxy_token(&tokens).await?;
-        save_tokens_atomic(path, &refreshed)?;
+        save_tokens_atomic_off_runtime(path, &refreshed).await?;
         Ok(refreshed)
     }
 
@@ -562,6 +606,91 @@ mod tests {
         assert_eq!(loaded.user_id, t.user_id);
         assert_eq!(loaded.refresh_token, t.refresh_token);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Runs `op` on a single-thread runtime next to a 5 ms ticker and returns
+    /// the longest gap the ticker saw, i.e. how long `op` starved the runtime.
+    fn max_ticker_gap_during<F, Fut>(op: F) -> Duration
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let max_gap = Arc::new(Mutex::new(Duration::ZERO));
+            let gap = max_gap.clone();
+            let ticker = tokio::spawn(async move {
+                let mut last = std::time::Instant::now();
+                loop {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let now = std::time::Instant::now();
+                    let mut g = gap.lock().unwrap();
+                    *g = (*g).max(now - last);
+                    last = now;
+                }
+            });
+            tokio::task::yield_now().await;
+            op().await;
+            // Let the ticker wake once more so it records a gap that ended
+            // only when `op` finished.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            ticker.abort();
+            let gap = *max_gap.lock().unwrap();
+            gap
+        })
+    }
+
+    #[test]
+    fn test_token_refresh_save_does_not_block_current_thread_runtime() {
+        const SAVE_DELAY: Duration = Duration::from_millis(400);
+        let refresh_body: String =
+            r#"{"access_token":"acc2","refresh_token":"ref2","expires_in":3600,"user_id":"46988776515139971"}"#
+                .into();
+        let tokens = AuthTokens {
+            user_id: "46988776515139971".into(),
+            username: "cantfind".into(),
+            access_token: "acc1".into(),
+            refresh_token: "ref1".into(),
+            expires_at: current_unix_secs() + 60,
+        };
+
+        // refresh_and_persist: the path the comm server takes mid-game.
+        let dir = unique_test_dir("refresh_nonblocking");
+        let path = dir.join("auth.json");
+        save_delay_hook::set(&path, SAVE_DELAY);
+        let (body, toks, p) = (refresh_body.clone(), tokens.clone(), path.clone());
+        let gap = max_ticker_gap_during(|| async move {
+            let (base, _) = spawn_mock_http(vec![(200, body)]).await;
+            let client = AuthClient::with_base_urls(base.clone(), base).unwrap();
+            let refreshed = refresh_and_persist(&client, &toks, Some(&p)).await.unwrap();
+            assert_eq!(refreshed.refresh_token, "ref2");
+        });
+        assert_eq!(load_tokens(&path).unwrap().refresh_token, "ref2");
+        assert!(
+            gap < SAVE_DELAY / 2,
+            "refresh_and_persist blocked the runtime for {gap:?}"
+        );
+
+        // ensure_fresh_tokens: same save, used at launch and by `daemon`.
+        let dir = unique_test_dir("ensure_fresh_nonblocking");
+        let path = dir.join("auth.json");
+        save_tokens_atomic(&path, &tokens).unwrap();
+        save_delay_hook::set(&path, SAVE_DELAY);
+        let (body, p) = (refresh_body, path.clone());
+        let gap = max_ticker_gap_during(|| async move {
+            let (base, _) = spawn_mock_http(vec![(200, body)]).await;
+            let client = AuthClient::with_base_urls(base.clone(), base).unwrap();
+            let refreshed = client.ensure_fresh_tokens(&p).await.unwrap();
+            assert_eq!(refreshed.refresh_token, "ref2");
+        });
+        assert_eq!(load_tokens(&path).unwrap().refresh_token, "ref2");
+        assert!(
+            gap < SAVE_DELAY / 2,
+            "ensure_fresh_tokens blocked the runtime for {gap:?}"
+        );
     }
 
     #[tokio::test]

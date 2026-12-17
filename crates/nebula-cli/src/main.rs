@@ -183,18 +183,40 @@ enum Commands {
     },
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     init_tracing();
     let cli = Cli::parse();
 
-    match run(cli).await {
+    let runtime = if uses_current_thread_runtime(&cli.command) {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+    }
+    .enable_all()
+    .build();
+    let runtime = match runtime {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("error: failed to start async runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match runtime.block_on(run(cli)) {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// Long-lived commands (`play`, `daemon`) stay resident for the whole game
+/// session but only run the light, I/O-bound Galaxy comm server, so one thread
+/// is enough. Everything else keeps the multi-thread runtime so parallel
+/// downloads and hashing are not serialized.
+fn uses_current_thread_runtime(command: &Commands) -> bool {
+    matches!(command, Commands::Play { .. } | Commands::Daemon { .. })
 }
 
 fn init_tracing() {
@@ -884,6 +906,30 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn test_long_lived_commands_use_current_thread_runtime() {
+        let play = Cli::parse_from(["gog-nebula", "play", "some-game"]);
+        let daemon = Cli::parse_from(["gog-nebula", "daemon"]);
+        assert!(uses_current_thread_runtime(&play.command));
+        assert!(uses_current_thread_runtime(&daemon.command));
+    }
+
+    #[test]
+    fn test_download_commands_use_multi_thread_runtime() {
+        for args in [
+            vec!["gog-nebula", "install", "some-game"],
+            vec!["gog-nebula", "update", "some-game"],
+            vec!["gog-nebula", "verify", "some-game"],
+            vec!["gog-nebula", "status"],
+        ] {
+            let cli = Cli::parse_from(&args);
+            assert!(
+                !uses_current_thread_runtime(&cli.command),
+                "expected multi-thread runtime for {args:?}"
+            );
+        }
     }
 
     #[test]
