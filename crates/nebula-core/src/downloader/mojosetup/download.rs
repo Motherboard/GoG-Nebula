@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io::SeekFrom;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tokio::fs::{self, File, OpenOptions};
@@ -139,6 +139,39 @@ async fn resolve_installer_file(
     })
 }
 
+async fn prepare_part_file(
+    install_dir: &Path,
+    installer: &ProductInstaller,
+    file_id: &str,
+    expected_size: u64,
+) -> Result<PathBuf, NebulaError> {
+    // Key the partial download on installer file id *and* version: GOG reuses file ids
+    // (e.g. `en3installer0`) across versions, so a leftover from an older version must
+    // never be resumed with the new version's bytes.
+    let file_tag = sanitize_part_id(file_id);
+    let part_name = installer_part_name(file_id, &installer_version_key(installer).0);
+    let part_path = install_dir.join(&part_name);
+    remove_stale_installer_parts(install_dir, &file_tag, &part_name).await;
+
+    let mut existing_len = fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0);
+    if expected_size > 0 && existing_len > expected_size {
+        warn!(
+            existing_len,
+            expected_size, "partial installer download is larger than the installer; discarding it"
+        );
+        let _ = fs::remove_file(&part_path).await;
+        existing_len = 0;
+    }
+    // Reserve ~2x installer size (remaining installer bytes + extracted payload headroom)
+    let remaining_installer = expected_size.saturating_sub(existing_len);
+    check_available_space(
+        install_dir,
+        remaining_installer.saturating_add(expected_size),
+    )?;
+    fs::create_dir_all(install_dir).await?;
+    Ok(part_path)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::downloader) async fn download_and_extract_mojosetup_installer<
     F: Future<Output = ()> + Unpin,
@@ -162,31 +195,8 @@ pub(in crate::downloader) async fn download_and_extract_mojosetup_installer<
         let expected_size = resolved.expected_size;
         let expected_md5 = resolved.expected_md5.as_deref();
 
-        // Key the partial download on installer file id *and* version: GOG reuses file ids
-        // (e.g. `en3installer0`) across versions, so a leftover from an older version must
-        // never be resumed with the new version's bytes.
-        let file_tag = sanitize_part_id(&file_item.id);
-        let part_name = installer_part_name(&file_item.id, &installer_version_key(installer).0);
-        let part_path = install_dir.join(&part_name);
-        remove_stale_installer_parts(install_dir, &file_tag, &part_name).await;
-
-        let mut existing_len = fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0);
-        if expected_size > 0 && existing_len > expected_size {
-            warn!(
-                existing_len,
-                expected_size,
-                "partial installer download is larger than the installer; discarding it"
-            );
-            let _ = fs::remove_file(&part_path).await;
-            existing_len = 0;
-        }
-        // Reserve ~2x installer size (remaining installer bytes + extracted payload headroom)
-        let remaining_installer = expected_size.saturating_sub(existing_len);
-        check_available_space(
-            install_dir,
-            remaining_installer.saturating_add(expected_size),
-        )?;
-        fs::create_dir_all(install_dir).await?;
+        let part_path =
+            prepare_part_file(install_dir, installer, &file_item.id, expected_size).await?;
 
         let mut transient_retries = 0usize;
         // One restart from scratch is allowed when a resumed file turns out to be unusable
