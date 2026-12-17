@@ -79,11 +79,17 @@ struct FileSpec {
     sfc_ref: Option<SfcRef>,
 }
 
-fn streaming_file_md5(path: &Path) -> Result<String, NebulaError> {
+pub(super) fn hash_file_md5(
+    path: &Path,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<String, NebulaError> {
     let mut file = File::open(path)?;
     let mut hasher = Md5::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
+        if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(NebulaError::Cancelled);
+        }
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
@@ -192,7 +198,7 @@ pub fn plan_delta_cancellable(
 
             let already_valid = match fs::symlink_metadata(&abs_path) {
                 Ok(meta) if meta.is_file() && meta.len() == sfc_ref.size => match spec.md5 {
-                    Some(ref expected) => streaming_file_md5(&abs_path)
+                    Some(ref expected) => hash_file_md5(&abs_path, None)
                         .map(|actual| actual.eq_ignore_ascii_case(expected))
                         .unwrap_or(false),
                     None => true,
@@ -226,7 +232,7 @@ pub fn plan_delta_cancellable(
         if let Some(ref meta) = existing_meta {
             if meta.len() == expected_size {
                 if let Some(ref expected_md5) = spec.md5 {
-                    if let Ok(actual) = streaming_file_md5(&abs_path) {
+                    if let Ok(actual) = hash_file_md5(&abs_path, None) {
                         if actual.eq_ignore_ascii_case(expected_md5) {
                             bytes_reused = bytes_reused.saturating_add(expected_size);
                             continue;
@@ -897,7 +903,7 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
             for sf in needed_verify.iter() {
                 let abs = install_dir_owned.join(&sf.rel_path);
                 if let Some(ref expected) = sf.expected_md5 {
-                    let actual = streaming_file_md5(&abs)?;
+                    let actual = hash_file_md5(&abs, None)?;
                     if !actual.eq_ignore_ascii_case(expected) {
                         return Err(NebulaError::ChecksumMismatch {
                             path: sf.rel_path.clone(),

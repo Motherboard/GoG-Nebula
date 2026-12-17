@@ -2,13 +2,11 @@ mod download;
 mod extract;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs::{self, File};
+use std::fs;
 use std::future::Future;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use md5::{Digest, Md5};
 use tokio::sync::watch;
 
 use crate::auth::{save_tokens_atomic, AuthClient, AuthTokens};
@@ -19,8 +17,8 @@ use crate::library::{
     ProductInstaller,
 };
 use crate::manifest::{
-    detect_primary_executable_for_os, hex_encode, sanitize_depot_path, InstallRecord,
-    InstallSource, LocalBuildInfo,
+    detect_primary_executable_for_os, sanitize_depot_path, InstallRecord, InstallSource,
+    LocalBuildInfo,
 };
 
 use download::download_and_extract_mojosetup_installer;
@@ -28,6 +26,7 @@ use download::download_and_extract_mojosetup_installer;
 pub(super) use download::installer_part_name;
 
 use super::blocking::run_blocking_cancellable;
+use super::delta::hash_file_md5;
 use super::{
     emit_phase, ensure_product_owned, DownloadOptions, DownloadPhase, DownloadProgress,
     InstallOutcome, UpdateOutcome, VerifyOutcome,
@@ -38,30 +37,13 @@ pub(super) struct MojoSetupExtractResult {
     pub(super) file_md5s: BTreeMap<String, String>,
 }
 
-fn hash_file_md5_cancellable(path: &Path, cancel_flag: &AtomicBool) -> Result<String, NebulaError> {
-    let mut f = File::open(path)?;
-    let mut hasher = Md5::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        if cancel_flag.load(Ordering::Relaxed) {
-            return Err(NebulaError::Cancelled);
-        }
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex_encode(&hasher.finalize()))
-}
-
 async fn verify_file_md5_async<F: Future<Output = ()> + Unpin>(
     path: &Path,
     cancel: &mut F,
 ) -> Result<String, NebulaError> {
     let path_owned = path.to_path_buf();
     run_blocking_cancellable(cancel, "MD5 verification", move |flag| {
-        hash_file_md5_cancellable(&path_owned, flag)
+        hash_file_md5(&path_owned, Some(flag))
     })
     .await
 }
@@ -175,7 +157,7 @@ fn verify_mojosetup_files_cancellable(
         if !meta.is_file() {
             return Ok((false, verified_bytes));
         }
-        let actual = hash_file_md5_cancellable(&abs, cancel_flag)?;
+        let actual = hash_file_md5(&abs, Some(cancel_flag))?;
         if !actual.eq_ignore_ascii_case(expected_md5) {
             return Ok((false, verified_bytes));
         }
