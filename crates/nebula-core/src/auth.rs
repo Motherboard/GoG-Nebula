@@ -631,11 +631,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Runs `op` on a single-thread runtime next to a 5 ms ticker and returns
-    /// the longest gap the ticker saw, i.e. how long `op` starved the runtime.
-    fn max_ticker_gap_during<F, Fut>(op: F) -> Duration
+    /// Runs `setup`, then runs `op` on a single-thread runtime next to a 5 ms
+    /// ticker and returns the longest gap the ticker saw, i.e. how long `op`
+    /// starved the runtime.
+    fn max_ticker_gap_during<S, SFut, T, F, Fut>(setup: S, op: F) -> Duration
     where
-        F: FnOnce() -> Fut,
+        S: FnOnce() -> SFut,
+        SFut: std::future::Future<Output = T>,
+        F: FnOnce(T) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -643,6 +646,7 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
+            let state = setup().await;
             let max_gap = Arc::new(Mutex::new(Duration::ZERO));
             let gap = max_gap.clone();
             let ticker = tokio::spawn(async move {
@@ -656,7 +660,7 @@ mod tests {
                 }
             });
             tokio::task::yield_now().await;
-            op().await;
+            op(state).await;
             // Let the ticker wake once more so it records a gap that ended
             // only when `op` finished.
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -685,12 +689,16 @@ mod tests {
         let path = dir.join("auth.json");
         save_delay_hook::set(&path, SAVE_DELAY);
         let (body, toks, p) = (refresh_body.clone(), tokens.clone(), path.clone());
-        let gap = max_ticker_gap_during(|| async move {
-            let (base, _) = spawn_mock_http(vec![(200, body)]).await;
-            let client = AuthClient::with_base_urls(base.clone(), base).unwrap();
-            let refreshed = refresh_and_persist(&client, &toks, Some(&p)).await.unwrap();
-            assert_eq!(refreshed.refresh_token, "ref2");
-        });
+        let gap = max_ticker_gap_during(
+            || async move {
+                let (base, _) = spawn_mock_http(vec![(200, body)]).await;
+                AuthClient::with_base_urls(base.clone(), base).unwrap()
+            },
+            |client| async move {
+                let refreshed = refresh_and_persist(&client, &toks, Some(&p)).await.unwrap();
+                assert_eq!(refreshed.refresh_token, "ref2");
+            },
+        );
         assert_eq!(load_tokens(&path).unwrap().refresh_token, "ref2");
         assert!(
             gap < SAVE_DELAY / 2,
@@ -703,12 +711,16 @@ mod tests {
         save_tokens_atomic(&path, &tokens).unwrap();
         save_delay_hook::set(&path, SAVE_DELAY);
         let (body, p) = (refresh_body, path.clone());
-        let gap = max_ticker_gap_during(|| async move {
-            let (base, _) = spawn_mock_http(vec![(200, body)]).await;
-            let client = AuthClient::with_base_urls(base.clone(), base).unwrap();
-            let refreshed = client.ensure_fresh_tokens(&p).await.unwrap();
-            assert_eq!(refreshed.refresh_token, "ref2");
-        });
+        let gap = max_ticker_gap_during(
+            || async move {
+                let (base, _) = spawn_mock_http(vec![(200, body)]).await;
+                AuthClient::with_base_urls(base.clone(), base).unwrap()
+            },
+            |client| async move {
+                let refreshed = client.ensure_fresh_tokens(&p).await.unwrap();
+                assert_eq!(refreshed.refresh_token, "ref2");
+            },
+        );
         assert_eq!(load_tokens(&path).unwrap().refresh_token, "ref2");
         assert!(
             gap < SAVE_DELAY / 2,

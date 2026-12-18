@@ -23,7 +23,7 @@ fn bundled_root_certs() -> &'static [reqwest::Certificate] {
 }
 
 /// A client builder with the user agent and the bundled root certificates set.
-pub(crate) fn client_builder() -> reqwest::ClientBuilder {
+pub fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(concat!("gog-nebula/", env!("CARGO_PKG_VERSION")))
         .tls_certs_merge(bundled_root_certs().iter().cloned())

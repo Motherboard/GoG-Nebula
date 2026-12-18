@@ -677,7 +677,7 @@ impl WorkerState {
             }
             UiCommand::SignOut => {
                 let path = self.auth_path();
-                if let Err(e) = std::fs::remove_file(&path) {
+                if let Err(e) = tokio::fs::remove_file(&path).await {
                     if e.kind() != std::io::ErrorKind::NotFound {
                         self.banner_err(format!("Failed to remove auth.json: {e}"));
                         return true;
@@ -1818,12 +1818,12 @@ async fn run_worker_loop_with_clients(
     auto_update_interval: Duration,
 ) {
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-    let cover_http = reqwest::Client::builder()
+    let cover_http = nebula_core::http::client_builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(15))
         .user_agent(concat!("gog-nebula-gui/", env!("CARGO_PKG_VERSION")))
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+        .expect("cover HTTP client builder with bundled root certs should not fail");
 
     let mut state = WorkerState {
         covers_dir: covers_cache_dir(&cache_dir),
