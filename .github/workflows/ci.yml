@@ -23,9 +23,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # nebula-core's build.rs runs prost-build, which needs protoc.
-      - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      # nebula-core's build.rs runs prost-build (protoc), and nebula-gui's
+      # software-renderer-systemfonts links against system fontconfig.
+      - name: Install system build dependencies
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler pkg-config libfontconfig1-dev
 
       # rustup is preinstalled on GitHub's Ubuntu runners.
       - name: Install Rust

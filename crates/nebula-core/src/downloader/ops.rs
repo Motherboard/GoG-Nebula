@@ -133,8 +133,14 @@ pub async fn install_game<F: Future<Output = ()>>(
     } else {
         PathBuf::new()
     };
-    let (existing_env, existing_args) = existing_launch_overrides(config, &owned.slug, &product_id);
-    config.add_game(
+    let mut fresh_config = if config_path.is_file() {
+        AppConfig::load_or_init(config_path)?
+    } else {
+        config.clone()
+    };
+    let (existing_env, existing_args) =
+        existing_launch_overrides(&fresh_config, &owned.slug, &product_id);
+    fresh_config.add_game(
         owned.slug.clone(),
         GameConfig {
             name: owned.title.clone(),
@@ -148,7 +154,8 @@ pub async fn install_game<F: Future<Output = ()>>(
             env: existing_env,
         },
     );
-    config.save_atomic(config_path)?;
+    fresh_config.save_atomic(config_path)?;
+    *config = fresh_config;
     progress.phase(DownloadPhase::Completed);
 
     Ok(InstallSummary {

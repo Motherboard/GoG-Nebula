@@ -1,0 +1,39 @@
+export global Theme {
+    out property <color> bg: #12141a;
+    out property <color> surface: #1a1d26;
+    out property <color> surface-alt: #202431;
+    out property <color> surface-hover: #252a38;
+    out property <color> surface-selected: #2a2742;
+    out property <color> border: #2a2f3d;
+    out property <color> border-focus: #7c5cff;
+
+    out property <color> text: #eef1f6;
+    out property <color> text-muted: #9aa3b2;
+    out property <color> text-dim: #6e7787;
+
+    out property <color> accent: #7c5cff;
+    out property <color> accent-hover: #8f73ff;
+    out property <color> accent-text: #ffffff;
+
+    out property <color> emerald: #2ecc71;
+    out property <color> emerald-bg: #173324;
+    out property <color> amber: #f5a623;
+    out property <color> amber-bg: #362812;
+    out property <color> crimson: #e74c3c;
+    out property <color> crimson-hover: #f25e4f;
+    out property <color> crimson-bg: #38181a;
+    out property <color> overlay: #000000b8;
+}
+
+export struct SlintGameRow {
+    key: string,
+    title: string,
+    slug: string,
+    gog-id: string,
+    os-badge: string,
+    is-installed: bool,
+    is-running: bool,
+    has-update: bool,
+    update-failed: bool,
+    status-label: string,
+}

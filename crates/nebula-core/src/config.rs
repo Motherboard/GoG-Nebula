@@ -35,6 +35,43 @@ pub fn default_install_root() -> PathBuf {
     home_dir().join("Games").join("gog")
 }
 
+pub const DEFAULT_AUTO_CHECK_UPDATES: bool = true;
+pub const DEFAULT_MAX_PARALLEL_UPDATE_CHECKS: usize = 4;
+pub const MIN_PARALLEL_UPDATE_CHECKS: usize = 1;
+pub const MAX_PARALLEL_UPDATE_CHECKS: usize = 16;
+
+fn default_auto_check_updates() -> bool {
+    DEFAULT_AUTO_CHECK_UPDATES
+}
+
+fn default_max_parallel_update_checks() -> usize {
+    DEFAULT_MAX_PARALLEL_UPDATE_CHECKS
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateConfig {
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+    #[serde(default = "default_max_parallel_update_checks")]
+    pub max_parallel_checks: usize,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            auto_check_updates: DEFAULT_AUTO_CHECK_UPDATES,
+            max_parallel_checks: DEFAULT_MAX_PARALLEL_UPDATE_CHECKS,
+        }
+    }
+}
+
+impl UpdateConfig {
+    pub fn effective_max_parallel_checks(&self) -> usize {
+        self.max_parallel_checks
+            .clamp(MIN_PARALLEL_UPDATE_CHECKS, MAX_PARALLEL_UPDATE_CHECKS)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunnerConfig {
     pub umu_path: PathBuf,
@@ -117,6 +154,8 @@ fn has_any_goggame_info(dir: &Path) -> bool {
 pub struct AppConfig {
     pub runner: RunnerConfig,
     #[serde(default)]
+    pub updates: UpdateConfig,
+    #[serde(default)]
     pub games: BTreeMap<String, GameConfig>,
 }
 
@@ -127,6 +166,19 @@ pub fn default_config_dir() -> PathBuf {
         }
     }
     home_dir().join(".config").join("gog-nebula")
+}
+
+pub fn default_cache_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("gog-nebula");
+        }
+    }
+    home_dir().join(".cache").join("gog-nebula")
+}
+
+pub fn covers_cache_dir(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("covers")
 }
 
 pub fn config_file_path(config_dir: &Path) -> PathBuf {
@@ -177,6 +229,7 @@ impl AppConfig {
                 install_root: default_install_root(),
                 env: BTreeMap::new(),
             },
+            updates: UpdateConfig::default(),
             games,
         }
     }
@@ -223,6 +276,10 @@ impl AppConfig {
 
     pub fn add_game(&mut self, slug: String, game: GameConfig) {
         self.games.insert(slug, game);
+    }
+
+    pub fn remove_game(&mut self, slug: &str) -> Option<GameConfig> {
+        self.games.remove(slug)
     }
 
     pub fn resolve_install_container(&self, slug: &str, dir_override: Option<&Path>) -> PathBuf {
@@ -547,5 +604,49 @@ prefix = "{}"
         };
         assert_eq!(game.resolve_install_dir(), Some(game_root));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cache_dirs_and_remove_game() {
+        let dir = unique_test_dir("cache_remove");
+        assert!(default_cache_dir().ends_with("gog-nebula"));
+        assert_eq!(covers_cache_dir(&dir), dir.join("covers"));
+
+        let mut cfg = AppConfig::default_for_host();
+        let removed = cfg.remove_game("bg3");
+        assert!(removed.is_some());
+        assert!(cfg.remove_game("bg3").is_none());
+        assert!(cfg.get_game("bg3").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_update_config_defaults_clamping_and_backward_compat() {
+        let cfg = AppConfig::default_for_host();
+        assert!(cfg.updates.auto_check_updates);
+        assert_eq!(cfg.updates.max_parallel_checks, 4);
+        assert_eq!(cfg.updates.effective_max_parallel_checks(), 4);
+
+        // Legacy config without [updates] section deserializes with defaults
+        let legacy = r#"
+[runner]
+umu_path = "/usr/bin/umu-run"
+proton_path = "GE-Proton"
+"#;
+        let parsed: AppConfig = toml::from_str(legacy).unwrap();
+        assert!(parsed.updates.auto_check_updates);
+        assert_eq!(parsed.updates.max_parallel_checks, 4);
+
+        // Clamping bounds
+        let zero = UpdateConfig {
+            auto_check_updates: false,
+            max_parallel_checks: 0,
+        };
+        assert_eq!(zero.effective_max_parallel_checks(), 1);
+        let huge = UpdateConfig {
+            auto_check_updates: true,
+            max_parallel_checks: 999,
+        };
+        assert_eq!(huge.effective_max_parallel_checks(), 16);
     }
 }

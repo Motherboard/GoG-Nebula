@@ -1342,3 +1342,203 @@ async fn test_gen2_update_cleans_obsolete_dangling_symlink_and_replaces_symlink_
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_install_game_preserves_concurrent_config_edits() {
+    let exe_raw = b"MZ-concurrent-config-exe";
+    let (exe_chunk, exe_comp) = make_chunk(exe_raw);
+    let depot_hash = "cc330000000000000000000000000003";
+
+    let depot = serde_json::json!({
+        "version": 2,
+        "depot": {
+            "items": [{
+                "type": "DepotFile",
+                "path": "bin\\demo.exe",
+                "flags": ["executable"],
+                "md5": md5_hex(exe_raw),
+                "chunks": [exe_chunk]
+            }]
+        }
+    });
+    let manifest = serde_json::json!({
+        "version": 2,
+        "baseProductId": "6001",
+        "buildId": "2001",
+        "installDirectory": "ConcurrentGame",
+        "products": [{"name": "Concurrent Game", "productId": "6001"}],
+        "depots": [{
+            "manifest": depot_hash,
+            "size": exe_raw.len(),
+            "compressedSize": exe_comp.len(),
+            "productId": "6001",
+            "languages": ["en-US"],
+            "osBitness": ["64"]
+        }]
+    });
+
+    let dir = unique_test_dir("install_concurrent_cfg");
+    let cfg_path = dir.join("config.toml");
+    let mut cfg = AppConfig::default_for_host();
+    cfg.games.clear();
+    cfg.save_atomic(&cfg_path).unwrap();
+
+    let cfg_path_for_server = cfg_path.clone();
+    let other_exe = dir.join("other.exe");
+    fs::write(&other_exe, b"other").unwrap();
+    let other_exe_for_server = other_exe.clone();
+    let dir_for_server = dir.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let base_c = base.clone();
+    let manifest_zlib = zlib_compress(manifest.to_string().as_bytes());
+    let depot_zlib = zlib_compress(depot.to_string().as_bytes());
+    let chunk_path = format!(
+        "/store/6001/{}/{}/{}",
+        &exe_chunk.compressed_md5[0..2],
+        &exe_chunk.compressed_md5[2..4],
+        exe_chunk.compressed_md5
+    );
+    let chunk_path_c = chunk_path.clone();
+    let mutated = Arc::new(AtomicUsize::new(0));
+    let mutated_c = mutated.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let base = base_c.clone();
+            let mz = manifest_zlib.clone();
+            let dz = depot_zlib.clone();
+            let ec = exe_comp.clone();
+            let cp = chunk_path_c.clone();
+            let cfg_p = cfg_path_for_server.clone();
+            let o_exe = other_exe_for_server.clone();
+            let d_srv = dir_for_server.clone();
+            let mut_flag = mutated_c.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let line = req.lines().next().unwrap_or("");
+                if line.contains("/products/6001/os/windows/builds") {
+                    let body = format!(
+                        r#"{{"items":[{{"build_id":"2001","product_id":"6001","os":"windows","version_name":"1.0","generation":2,"link":"{base}/meta/m"}}]}}"#
+                    );
+                    write_http(&mut stream, "200 OK", body.as_bytes()).await;
+                } else if line.contains("/meta/m") {
+                    write_http(&mut stream, "200 OK", &mz).await;
+                } else if line.contains(depot_hash) {
+                    write_http(&mut stream, "200 OK", &dz).await;
+                } else if line.contains("/secure_link") {
+                    let body = format!(
+                        r#"{{"urls":[{{"url_format":"{base}/store/6001/{{path}}","parameters":{{"path":""}},"priority":1,"supports_generation":[2],"fallback_only":false}}]}}"#
+                    );
+                    write_http(&mut stream, "200 OK", body.as_bytes()).await;
+                } else if line.contains(&cp) {
+                    if mut_flag.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let mut live = AppConfig::load_or_init(&cfg_p).unwrap();
+                        live.runner.proton_path = "GE-Proton-Custom".into();
+                        live.add_game(
+                            "other".into(),
+                            GameConfig {
+                                name: "Other Game".into(),
+                                gog_id: Some("9999".into()),
+                                os: GameOs::Windows,
+                                exe: o_exe,
+                                prefix: d_srv.clone(),
+                                install_dir: Some(d_srv.clone()),
+                                working_dir: None,
+                                args: vec![],
+                                env: BTreeMap::new(),
+                            },
+                        );
+                        let mut env = BTreeMap::new();
+                        env.insert("MANGOHUD".into(), "1".into());
+                        live.add_game(
+                            "concurrent_game".into(),
+                            GameConfig {
+                                name: "Concurrent Game".into(),
+                                gog_id: Some("6001".into()),
+                                os: GameOs::Windows,
+                                exe: d_srv.join("placeholder.exe"),
+                                prefix: d_srv,
+                                install_dir: None,
+                                working_dir: None,
+                                args: vec!["--skip-launcher".into()],
+                                env,
+                            },
+                        );
+                        live.save_atomic(&cfg_p).unwrap();
+                    }
+                    write_http(&mut stream, "200 OK", &ec).await;
+                } else {
+                    write_http(&mut stream, "404 Not Found", b"").await;
+                }
+            });
+        }
+    });
+
+    let lib_client = LibraryClient::with_base_urls(base.clone(), base.clone(), base).unwrap();
+    let cache = LibraryCache {
+        synced_at: 1,
+        games: vec![crate::library::OwnedGame {
+            id: 6001,
+            title: "Concurrent Game".into(),
+            slug: "concurrent_game".into(),
+            image: None,
+            works_on: crate::library::WorksOn {
+                windows: true,
+                mac: false,
+                linux: false,
+            },
+            dlc_count: 0,
+        }],
+        owned_ids: vec![6001],
+    };
+
+    install_game(
+        &mut cfg,
+        &cfg_path,
+        &lib_client,
+        &cache,
+        &mock_tokens(),
+        None,
+        "6001",
+        Some(&dir.join("install_container")),
+        DownloadOptions {
+            os: GameOs::Windows,
+            lang: "en-US".into(),
+            include_dlcs: true,
+            concurrency: ConcurrencyMode::Fixed(1),
+        },
+        None,
+        std::future::pending(),
+    )
+    .await
+    .unwrap();
+
+    let reloaded = AppConfig::load_or_init(&cfg_path).unwrap();
+    assert_eq!(reloaded.runner.proton_path, "GE-Proton-Custom");
+    assert!(
+        reloaded.get_game("other").is_ok(),
+        "unrelated game edit lost"
+    );
+    let installed = reloaded.get_game("concurrent_game").unwrap();
+    assert_eq!(
+        installed.env.get("MANGOHUD").map(String::as_str),
+        Some("1"),
+        "concurrent env edit on installing slug lost"
+    );
+    assert_eq!(
+        installed.args,
+        vec!["--skip-launcher"],
+        "concurrent args edit on installing slug lost"
+    );
+    assert_eq!(cfg.runner.proton_path, "GE-Proton-Custom");
+
+    let _ = fs::remove_dir_all(&dir);
+}

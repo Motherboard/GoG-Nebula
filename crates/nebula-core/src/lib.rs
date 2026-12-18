@@ -3,7 +3,7 @@ pub mod comm;
 pub mod config;
 pub mod downloader;
 pub mod error;
-mod http;
+pub mod http;
 pub mod launcher;
 pub mod library;
 pub mod manifest;

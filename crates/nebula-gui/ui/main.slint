@@ -1,0 +1,986 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Theme, SlintGameRow } from "theme.slint";
+import { PillBadge, NebulaButton, DarkInput, NebulaCheckBox, OsToggle, ProgressCard, LaunchProgressCard } from "widgets.slint";
+import { LoginModal, AccountModal, AddExistingModal, LaunchOptionsModal, RunnerSettingsModal, ConfirmCloseModal } from "dialogs.slint";
+
+export { SlintGameRow }
+
+export component MainWindow inherits Window {
+    title: "GoG-Nebula";
+    preferred-width: 1040px;
+    preferred-height: 680px;
+    min-width: 820px;
+    min-height: 520px;
+    background: Theme.bg;
+
+    // Navigation & sidebar state
+    in-out property <int> active-tab: 0; // 0 = Installed, 1 = Library
+    in property <int> installed-count: 0;
+    in property <int> library-count: 0;
+    in-out property <string> search-query: "";
+    in property <[SlintGameRow]> game-rows: [];
+    in property <string> selected-key: "";
+
+    // Header actions & account
+    in property <bool> logged-in: false;
+    in property <string> auth-username: "";
+    in property <string> auth-user-id: "";
+    in property <string> auth-token-status: "";
+    in property <string> auth-url: "";
+    in property <bool> syncing-library: false;
+    in property <bool> checking-updates: false;
+
+    // Selected game detail state
+    in property <bool> has-selection: false;
+    in property <string> detail-title: "";
+    in property <string> detail-monogram: "GOG";
+    in property <string> detail-slug: "";
+    in property <string> detail-gog-id: "";
+    in property <bool> detail-is-installed: false;
+    in property <bool> detail-is-running: false;
+    in property <bool> detail-running-online: false;
+    in property <bool> detail-is-launching: false;
+    in property <string> detail-launch-phase: "";
+    in property <int> detail-launch-fraction-milli: 0;
+    in property <string> detail-runner-label: "";
+    in property <string> detail-build-label: "";
+    in property <string> detail-update-label: "";
+    in property <bool> detail-has-update: false;
+    in property <bool> detail-update-failed: false;
+    in property <string> detail-install-dir: "";
+    in property <bool> detail-supports-windows: true;
+    in property <bool> detail-supports-linux: false;
+
+    // Cover image (only 1 decoded image held in RAM at a time)
+    in property <bool> has-cover: false;
+    in property <image> cover-image;
+
+    // Bidirectional action guards
+    in property <bool> can-play-online: false;
+    in property <bool> can-play-offline: false;
+    in property <bool> can-stop: false;
+    in property <bool> can-update: false;
+    in property <bool> can-verify: false;
+    in property <bool> can-install: false;
+    in property <bool> can-edit-launch-options: false;
+
+    // Install options inline form
+    in-out property <bool> install-is-linux: false;
+    in-out property <string> install-lang: "en-US";
+    in-out property <bool> install-include-dlcs: true;
+    in-out property <string> install-dir-override: "";
+
+    // Active download/verify job
+    in property <bool> has-active-job: false;
+    in property <string> job-heading: "";
+    in property <string> job-phase: "";
+    in property <int> job-fraction-milli: 0;
+    in property <string> job-bytes-label: "";
+    in property <string> job-speed-label: "";
+    in property <string> job-eta-label: "";
+    in property <string> job-concurrency-label: "";
+
+    // Banner & footer
+    in-out property <bool> banner-visible: false;
+    in property <bool> banner-is-error: false;
+    in property <string> banner-text: "";
+    in property <bool> has-active-work: false;
+    in property <string> footer-status: "Ready";
+
+    // Modal visibility & fields
+    in-out property <bool> login-modal-open: false;
+    in-out property <string> login-code-input: "";
+    in property <bool> login-submitting: false;
+    in-out property <string> login-error-text: "";
+    in-out property <bool> account-modal-open: false;
+
+    in-out property <bool> add-modal-open: false;
+    in-out property <string> add-dir: "";
+    in-out property <string> add-exe: "";
+    in-out property <string> add-slug: "";
+    in-out property <string> add-name: "";
+    in-out property <string> add-gog-id: "";
+    in-out property <bool> add-is-linux: false;
+    in-out property <string> add-prefix: "";
+    in-out property <string> add-working-dir: "";
+    in-out property <string> add-args: "";
+    in property <string> add-detected-summary: "";
+    in-out property <string> add-error-text: "";
+
+    in-out property <bool> launch-modal-open: false;
+    in-out property <string> launch-slug: "";
+    in-out property <string> launch-name: "";
+    in-out property <string> launch-gog-id: "";
+    in-out property <bool> launch-is-linux: false;
+    in-out property <string> launch-exe: "";
+    in-out property <string> launch-prefix: "";
+    in-out property <string> launch-install-dir: "";
+    in-out property <string> launch-working-dir: "";
+    in-out property <string> launch-args: "";
+    in-out property <string> launch-env: "";
+    in-out property <string> launch-error-text: "";
+
+    in-out property <bool> runner-modal-open: false;
+    in-out property <string> runner-umu-path: "";
+    in-out property <string> runner-proton-path: "";
+    in-out property <string> runner-install-root: "";
+    in-out property <string> runner-env: "";
+    in-out property <bool> runner-auto-check-updates: true;
+    in-out property <string> runner-max-parallel-update-checks: "4";
+    in-out property <string> runner-error-text: "";
+
+    in-out property <bool> confirm-close-open: false;
+
+    // Callbacks into Rust controller
+    callback tab-changed(int);
+    callback search-changed(string);
+    callback game-selected(string);
+    callback sync-library();
+    callback check-updates-all();
+    callback check-update-selected();
+    callback open-browser-login();
+    callback submit-login-code(string);
+    callback sign-out();
+    callback play-game(bool);
+    callback stop-game();
+    callback update-game();
+    callback verify-game();
+    callback install-game();
+    callback cancel-job();
+    callback browse-install-dir();
+    callback open-add-existing();
+    callback browse-add-dir();
+    callback browse-add-exe();
+    callback browse-add-prefix();
+    callback detect-add-dir(string);
+    callback detect-add-exe(string);
+    callback save-added-game();
+    callback open-launch-options();
+    callback browse-launch-exe();
+    callback browse-launch-prefix();
+    callback browse-launch-working-dir();
+    callback save-launch-options();
+    callback remove-game();
+    callback open-runner-settings();
+    callback browse-runner-umu();
+    callback browse-runner-install-root();
+    callback save-runner-settings();
+    callback confirm-stop-and-quit();
+
+    VerticalLayout {
+        spacing: 0px;
+
+        // 1. Top Header Bar (52px)
+        Rectangle {
+            height: 52px;
+            background: Theme.surface;
+            border-width: 0px;
+
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 10px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+
+                    Text {
+                        text: "GoG-Nebula";
+                        color: Theme.text;
+                        font-size: 16px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle { width: 1px; height: 22px; y: 15px; background: Theme.border; }
+
+                    NebulaButton {
+                        label: "Installed (" + root.installed-count + ")";
+                        compact: true;
+                        primary: root.active-tab == 0;
+                        y: 12px;
+                        clicked => {
+                            root.active-tab = 0;
+                            root.tab-changed(0);
+                        }
+                    }
+
+                    NebulaButton {
+                        label: "Library (" + root.library-count + ")";
+                        compact: true;
+                        primary: root.active-tab == 1;
+                        y: 12px;
+                        clicked => {
+                            root.active-tab = 1;
+                            root.tab-changed(1);
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    NebulaButton {
+                        label: root.syncing-library ? "Syncing..." : "↻ Sync";
+                        compact: true;
+                        enabled: !root.syncing-library && root.logged-in;
+                        y: 12px;
+                        clicked => { root.sync-library(); }
+                    }
+
+                    NebulaButton {
+                        label: root.checking-updates ? "Checking..." : "↑ Updates";
+                        compact: true;
+                        enabled: !root.checking-updates && root.installed-count > 0;
+                        y: 12px;
+                        clicked => { root.check-updates-all(); }
+                    }
+
+                    NebulaButton {
+                        label: root.logged-in ? "● " + root.auth-username : "Sign In";
+                        compact: true;
+                        primary: !root.logged-in;
+                        y: 12px;
+                        clicked => {
+                            if (root.logged-in) {
+                                root.account-modal-open = true;
+                            } else {
+                                root.login-code-input = "";
+                                root.login-error-text = "";
+                                root.login-modal-open = true;
+                            }
+                        }
+                    }
+
+                    NebulaButton {
+                        label: "⚙";
+                        compact: true;
+                        y: 12px;
+                        clicked => { root.open-runner-settings(); }
+                    }
+                }
+            }
+        }
+
+        Rectangle { height: 1px; background: Theme.border; }
+
+        // 2. Main Split Content Area
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 0px;
+
+            // Left Sidebar (300px)
+            Rectangle {
+                width: 300px;
+                background: Theme.surface;
+
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        DarkInput {
+                            text <=> root.search-query;
+                            placeholder: "Search games...";
+                            horizontal-stretch: 1;
+                            edited(val) => { root.search-changed(val); }
+                        }
+                        NebulaButton {
+                            visible: root.search-query != "";
+                            label: "×";
+                            compact: true;
+                            clicked => {
+                                root.search-query = "";
+                                root.search-changed("");
+                            }
+                        }
+                    }
+
+                    ListView {
+                        vertical-stretch: 1;
+                        for row in root.game-rows: Rectangle {
+                            height: 54px;
+                            border-radius: 7px;
+                            background: row.key == root.selected-key
+                                ? Theme.surface-selected
+                                : (row-ta.has-hover ? Theme.surface-hover : transparent);
+                            border-width: row.key == root.selected-key ? 1px : 0px;
+                            border-color: Theme.accent;
+
+                            VerticalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                padding-top: 7px;
+                                padding-bottom: 7px;
+                                spacing: 3px;
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Text {
+                                        text: row.title;
+                                        color: Theme.text;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                        vertical-alignment: center;
+                                    }
+                                    PillBadge {
+                                        label: row.os-badge;
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Text {
+                                        text: row.status-label;
+                                        color: row.is-running ? Theme.emerald
+                                            : row.has-update ? Theme.amber
+                                            : row.update-failed ? Theme.crimson
+                                            : row.is-installed ? Theme.text-muted
+                                            : Theme.text-dim;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                            }
+
+                            row-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.game-selected(row.key); }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border; }
+
+                    NebulaButton {
+                        label: "+ Add Existing Game";
+                        clicked => { root.open-add-existing(); }
+                    }
+                }
+            }
+
+            Rectangle { width: 1px; background: Theme.border; }
+
+            // Right Detail Pane
+            detail-pane := Rectangle {
+                horizontal-stretch: 1;
+                background: Theme.bg;
+
+                detail-sv := ScrollView {
+                    width: 100%;
+                    height: 100%;
+                    content-width: self.visible-width;
+
+                    VerticalLayout {
+                        width: detail-sv.visible-width;
+                        padding: 22px;
+                        spacing: 16px;
+                        alignment: start;
+
+                        // Dismissible inline banner
+                        if root.banner-visible: Rectangle {
+                            border-radius: 7px;
+                            background: root.banner-is-error ? Theme.crimson-bg : Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: root.banner-is-error ? Theme.crimson : Theme.border;
+
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 8px;
+                                padding-top: 8px;
+                                padding-bottom: 8px;
+                                spacing: 8px;
+                                Text {
+                                    text: root.banner-text;
+                                    color: Theme.text;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                }
+                                NebulaButton {
+                                    label: "×";
+                                    compact: true;
+                                    clicked => { root.banner-visible = false; }
+                                }
+                            }
+                        }
+
+                        if !root.has-selection: Rectangle {
+                            height: 280px;
+                            border-radius: 10px;
+                            background: Theme.surface;
+                            border-width: 1px;
+                            border-color: Theme.border;
+
+                            VerticalLayout {
+                                padding: 28px;
+                                spacing: 12px;
+                                alignment: center;
+
+                                Text {
+                                    text: root.logged-in ? "No games to display" : "Welcome to GoG-Nebula";
+                                    color: Theme.text;
+                                    font-size: 20px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                }
+                                Text {
+                                    text: root.logged-in
+                                        ? "Sync your GOG library or add an existing game folder to get started."
+                                        : "Sign in to your GOG account to browse, install, and update games, or add an existing local game.";
+                                    color: Theme.text-muted;
+                                    font-size: 13px;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    alignment: center;
+                                    if !root.logged-in: NebulaButton {
+                                        label: "Sign In to GOG";
+                                        primary: true;
+                                        clicked => {
+                                            root.login-code-input = "";
+                                            root.login-error-text = "";
+                                            root.login-modal-open = true;
+                                        }
+                                    }
+                                    if root.logged-in: NebulaButton {
+                                        label: "↻ Sync Library";
+                                        primary: true;
+                                        enabled: !root.syncing-library;
+                                        clicked => { root.sync-library(); }
+                                    }
+                                    NebulaButton {
+                                        label: "+ Add Existing Game";
+                                        clicked => { root.open-add-existing(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.has-selection: VerticalLayout {
+                            spacing: 14px;
+
+                            // Selected Game Cover Banner (side-by-side when wide, stacked cleanly on narrow/820px windows)
+                            if detail-pane.width >= 620px: HorizontalLayout {
+                                spacing: 18px;
+                                alignment: start;
+
+                                Rectangle {
+                                    width: 300px;
+                                    height: 142px;
+                                    border-radius: 10px;
+                                    background: Theme.surface;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    clip: true;
+
+                                    if root.has-cover: Image {
+                                        width: 100%;
+                                        height: 100%;
+                                        source: root.cover-image;
+                                        image-fit: cover;
+                                    }
+
+                                    if !root.has-cover: VerticalLayout {
+                                        alignment: center;
+                                        Text {
+                                            text: root.detail-monogram;
+                                            color: Theme.accent;
+                                            font-size: 36px;
+                                            font-weight: 800;
+                                            horizontal-alignment: center;
+                                        }
+                                        Text {
+                                            text: root.detail-gog-id != "" ? "GOG #" + root.detail-gog-id : "Local Game";
+                                            color: Theme.text-dim;
+                                            font-size: 11px;
+                                            horizontal-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 8px;
+                                    alignment: start;
+
+                                    Text {
+                                        text: root.detail-title;
+                                        color: Theme.text;
+                                        font-size: 22px;
+                                        font-weight: 700;
+                                        wrap: word-wrap;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        PillBadge { label: root.detail-runner-label; }
+                                        if root.detail-gog-id != "": PillBadge { label: "GOG #" + root.detail-gog-id; }
+                                    }
+
+                                    if root.detail-is-running || root.detail-has-update || root.detail-update-failed: HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        if root.detail-is-running: PillBadge {
+                                            label: root.detail-is-launching
+                                                ? "● Starting..."
+                                                : (root.detail-running-online ? "● Running (Online)" : "● Running (Offline)");
+                                            bg-color: root.detail-is-launching ? Theme.surface-selected : Theme.emerald-bg;
+                                            fg-color: root.detail-is-launching ? Theme.accent-hover : Theme.emerald;
+                                            stroke-color: root.detail-is-launching ? Theme.accent : Theme.emerald;
+                                        }
+                                        if root.detail-has-update && !root.detail-is-running: PillBadge {
+                                            label: "Update Available";
+                                            bg-color: Theme.amber-bg;
+                                            fg-color: Theme.amber;
+                                            stroke-color: Theme.amber;
+                                        }
+                                        if root.detail-update-failed && !root.detail-is-running && !root.detail-has-update: PillBadge {
+                                            label: "Update Check Failed";
+                                            bg-color: Theme.crimson-bg;
+                                            fg-color: Theme.crimson;
+                                            stroke-color: Theme.crimson;
+                                        }
+                                    }
+
+                                    if root.detail-build-label != "": Text {
+                                        text: root.detail-build-label;
+                                        color: Theme.text-muted;
+                                        font-size: 12px;
+                                    }
+
+                                    if root.detail-update-label != "": Text {
+                                        text: root.detail-update-label;
+                                        color: root.detail-has-update ? Theme.amber
+                                            : root.detail-update-failed ? Theme.crimson
+                                            : Theme.text-muted;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    if root.detail-install-dir != "": Text {
+                                        text: root.detail-install-dir;
+                                        color: Theme.text-dim;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+
+                            if detail-pane.width < 620px: VerticalLayout {
+                                spacing: 10px;
+                                alignment: start;
+
+                                Rectangle {
+                                    width: Math.min(320px, detail-pane.width - 44px);
+                                    height: 136px;
+                                    border-radius: 10px;
+                                    background: Theme.surface;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    clip: true;
+
+                                    if root.has-cover: Image {
+                                        width: 100%;
+                                        height: 100%;
+                                        source: root.cover-image;
+                                        image-fit: cover;
+                                    }
+
+                                    if !root.has-cover: VerticalLayout {
+                                        alignment: center;
+                                        Text {
+                                            text: root.detail-monogram;
+                                            color: Theme.accent;
+                                            font-size: 32px;
+                                            font-weight: 800;
+                                            horizontal-alignment: center;
+                                        }
+                                        Text {
+                                            text: root.detail-gog-id != "" ? "GOG #" + root.detail-gog-id : "Local Game";
+                                            color: Theme.text-dim;
+                                            font-size: 11px;
+                                            horizontal-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    text: root.detail-title;
+                                    color: Theme.text;
+                                    font-size: 20px;
+                                    font-weight: 700;
+                                    wrap: word-wrap;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: start;
+                                    PillBadge { label: root.detail-runner-label; }
+                                    if root.detail-gog-id != "": PillBadge { label: "GOG #" + root.detail-gog-id; }
+                                    if root.detail-is-running: PillBadge {
+                                        label: root.detail-is-launching
+                                            ? "● Starting..."
+                                            : (root.detail-running-online ? "● Running" : "● Offline");
+                                        bg-color: root.detail-is-launching ? Theme.surface-selected : Theme.emerald-bg;
+                                        fg-color: root.detail-is-launching ? Theme.accent-hover : Theme.emerald;
+                                        stroke-color: root.detail-is-launching ? Theme.accent : Theme.emerald;
+                                    }
+                                    if root.detail-has-update && !root.detail-is-running: PillBadge {
+                                        label: "Update";
+                                        bg-color: Theme.amber-bg;
+                                        fg-color: Theme.amber;
+                                        stroke-color: Theme.amber;
+                                    }
+                                    if root.detail-update-failed && !root.detail-is-running && !root.detail-has-update: PillBadge {
+                                        label: "Check Failed";
+                                        bg-color: Theme.crimson-bg;
+                                        fg-color: Theme.crimson;
+                                        stroke-color: Theme.crimson;
+                                    }
+                                }
+
+                                if root.detail-build-label != "": Text {
+                                    text: root.detail-build-label;
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
+                                }
+
+                                if root.detail-update-label != "": Text {
+                                    text: root.detail-update-label;
+                                    color: root.detail-has-update ? Theme.amber
+                                        : root.detail-update-failed ? Theme.crimson
+                                        : Theme.text-muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+
+                                if root.detail-install-dir != "": Text {
+                                    text: root.detail-install-dir;
+                                    color: Theme.text-dim;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                            }
+
+                            // Primary & Secondary Action Rows (fits cleanly down to 820px width)
+                            if root.detail-is-installed: VerticalLayout {
+                                spacing: 8px;
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    alignment: start;
+
+                                    if !root.detail-is-running: NebulaButton {
+                                        label: "▶  Play";
+                                        primary: true;
+                                        enabled: root.can-play-online;
+                                        clicked => { root.play-game(false); }
+                                    }
+                                    if !root.detail-is-running: NebulaButton {
+                                        label: "Play Offline";
+                                        enabled: root.can-play-offline;
+                                        clicked => { root.play-game(true); }
+                                    }
+                                    if root.detail-is-running: NebulaButton {
+                                        label: "■  Stop Game";
+                                        danger: true;
+                                        enabled: root.can-stop;
+                                        clicked => { root.stop-game(); }
+                                    }
+                                    NebulaButton {
+                                        label: "Launch Options";
+                                        enabled: root.can-edit-launch-options;
+                                        clicked => { root.open-launch-options(); }
+                                    }
+                                }
+
+                                if root.detail-gog-id != "": HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+
+                                    NebulaButton {
+                                        label: "Check Update";
+                                        compact: true;
+                                        clicked => { root.check-update-selected(); }
+                                    }
+                                    NebulaButton {
+                                        label: "Update";
+                                        compact: true;
+                                        warning: root.detail-has-update;
+                                        enabled: root.can-update;
+                                        clicked => { root.update-game(); }
+                                    }
+                                    NebulaButton {
+                                        label: "Verify";
+                                        compact: true;
+                                        enabled: root.can-verify;
+                                        clicked => { root.verify-game(); }
+                                    }
+                                }
+                            }
+
+                            // Launch progress card (auto-hides once the game reaches Running)
+                            if root.detail-is-running && root.detail-is-launching: LaunchProgressCard {
+                                heading: "Launching " + root.detail-title;
+                                phase: root.detail-launch-phase;
+                                fraction-milli: root.detail-launch-fraction-milli;
+                                stop-clicked => { root.stop-game(); }
+                            }
+
+                            // Install Card (Uninstalled library game)
+                            if !root.detail-is-installed: Rectangle {
+                                border-radius: 8px;
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+
+                                VerticalLayout {
+                                    padding: 16px;
+                                    spacing: 12px;
+
+                                    Text {
+                                        text: "Install Game";
+                                        color: Theme.text;
+                                        font-size: 15px;
+                                        font-weight: 700;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        alignment: start;
+                                        Text { text: "Platform:"; color: Theme.text-muted; font-size: 12px; vertical-alignment: center; }
+                                        OsToggle {
+                                            is-linux <=> root.install-is-linux;
+                                            allow-windows: root.detail-supports-windows;
+                                            allow-linux: root.detail-supports-linux;
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 14px;
+                                        VerticalLayout {
+                                            width: 140px;
+                                            spacing: 4px;
+                                            Text { text: "Language"; color: Theme.text-muted; font-size: 11px; }
+                                            DarkInput { text <=> root.install-lang; placeholder: "en-US"; }
+                                        }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text { text: "Install Folder"; color: Theme.text-muted; font-size: 11px; }
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                DarkInput { text <=> root.install-dir-override; horizontal-stretch: 1; }
+                                                NebulaButton {
+                                                    label: "Browse...";
+                                                    compact: true;
+                                                    clicked => { root.browse-install-dir(); }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    NebulaCheckBox {
+                                        label: "Include owned DLCs";
+                                        checked <=> root.install-include-dlcs;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        alignment: start;
+                                        NebulaButton {
+                                            label: "Download & Install";
+                                            primary: true;
+                                            enabled: root.can-install && root.logged-in;
+                                            clicked => { root.install-game(); }
+                                        }
+                                        if !root.can-install && root.has-active-job: Text {
+                                            text: "Finish or cancel the active job first.";
+                                            color: Theme.text-dim;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Active Job Card (shown whenever any install/update/verify job is running)
+                        if root.has-active-job: ProgressCard {
+                            heading: root.job-heading;
+                            phase: root.job-phase;
+                            fraction-milli: root.job-fraction-milli;
+                            bytes-label: root.job-bytes-label;
+                            speed-label: root.job-speed-label;
+                            eta-label: root.job-eta-label;
+                            concurrency-label: root.job-concurrency-label;
+                            cancel-clicked => { root.cancel-job(); }
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle { height: 1px; background: Theme.border; }
+
+        // 3. Bottom Status Bar (30px)
+        Rectangle {
+            height: 30px;
+            background: Theme.surface;
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 12px;
+                alignment: space-between;
+
+                Text {
+                    text: root.footer-status;
+                    color: Theme.text-muted;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+
+                Text {
+                    text: "Friends (Coming in 2C)";
+                    color: Theme.text-dim;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+
+    // Modals (stay open on save until worker confirms validation & atomic save)
+    if root.login-modal-open: LoginModal {
+        width: 100%;
+        height: 100%;
+        auth-url: root.auth-url;
+        code-input <=> root.login-code-input;
+        submitting: root.login-submitting;
+        error-text: root.login-error-text;
+        open-browser => { root.open-browser-login(); }
+        submit(code) => { root.submit-login-code(code); }
+        close => {
+            root.login-error-text = "";
+            root.login-modal-open = false;
+        }
+    }
+
+    if root.account-modal-open: AccountModal {
+        width: 100%;
+        height: 100%;
+        username: root.auth-username;
+        user-id: root.auth-user-id;
+        token-status: root.auth-token-status;
+        sign-out => {
+            root.account-modal-open = false;
+            root.sign-out();
+        }
+        close => { root.account-modal-open = false; }
+    }
+
+    if root.add-modal-open: AddExistingModal {
+        width: 100%;
+        height: 100%;
+        dir <=> root.add-dir;
+        exe <=> root.add-exe;
+        slug <=> root.add-slug;
+        name <=> root.add-name;
+        gog-id <=> root.add-gog-id;
+        is-linux <=> root.add-is-linux;
+        prefix <=> root.add-prefix;
+        working-dir <=> root.add-working-dir;
+        args <=> root.add-args;
+        detected-summary: root.add-detected-summary;
+        error-text: root.add-error-text;
+        browse-dir => { root.browse-add-dir(); }
+        browse-exe => { root.browse-add-exe(); }
+        browse-prefix => { root.browse-add-prefix(); }
+        detect-dir(d) => { root.detect-add-dir(d); }
+        detect-exe(e) => { root.detect-add-exe(e); }
+        save => {
+            root.add-error-text = "";
+            root.save-added-game();
+        }
+        close => {
+            root.add-error-text = "";
+            root.add-modal-open = false;
+        }
+    }
+
+    if root.launch-modal-open: LaunchOptionsModal {
+        width: 100%;
+        height: 100%;
+        slug: root.launch-slug;
+        name <=> root.launch-name;
+        gog-id <=> root.launch-gog-id;
+        is-linux <=> root.launch-is-linux;
+        exe <=> root.launch-exe;
+        prefix <=> root.launch-prefix;
+        install-dir <=> root.launch-install-dir;
+        working-dir <=> root.launch-working-dir;
+        args <=> root.launch-args;
+        env <=> root.launch-env;
+        error-text: root.launch-error-text;
+        browse-exe => { root.browse-launch-exe(); }
+        browse-prefix => { root.browse-launch-prefix(); }
+        browse-working-dir => { root.browse-launch-working-dir(); }
+        save => {
+            root.launch-error-text = "";
+            root.save-launch-options();
+        }
+        remove-game => { root.remove-game(); }
+        close => {
+            root.launch-error-text = "";
+            root.launch-modal-open = false;
+        }
+    }
+
+    if root.runner-modal-open: RunnerSettingsModal {
+        width: 100%;
+        height: 100%;
+        umu-path <=> root.runner-umu-path;
+        proton-path <=> root.runner-proton-path;
+        install-root <=> root.runner-install-root;
+        env <=> root.runner-env;
+        auto-check-updates <=> root.runner-auto-check-updates;
+        max-parallel-update-checks <=> root.runner-max-parallel-update-checks;
+        error-text: root.runner-error-text;
+        browse-umu => { root.browse-runner-umu(); }
+        browse-install-root => { root.browse-runner-install-root(); }
+        save => {
+            root.runner-error-text = "";
+            root.save-runner-settings();
+        }
+        close => {
+            root.runner-error-text = "";
+            root.runner-modal-open = false;
+        }
+    }
+
+    if root.confirm-close-open: ConfirmCloseModal {
+        width: 100%;
+        height: 100%;
+        status-summary: root.footer-status;
+        keep-open => { root.confirm-close-open = false; }
+        stop-and-quit => {
+            root.confirm-close-open = false;
+            root.confirm-stop-and-quit();
+        }
+    }
+}
