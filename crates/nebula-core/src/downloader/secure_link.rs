@@ -358,6 +358,7 @@ mod tests {
             refresh_token: "old_ref".into(),
             expires_at: u64::MAX, // force 401 path even when local clock thinks unexpired
         };
+        crate::auth::save_tokens_atomic(&auth_path, &stale_tokens).unwrap();
         let sl = SecureLinkCache::with_auth_refresh(
             reqwest::Client::new(),
             base,

@@ -388,10 +388,6 @@ impl AuthClient {
         let handle = tokio::spawn(async move {
             let _guard = auth.refresh_lock.lock().await;
             let gen_at_start = auth.auth_generation.load(Ordering::SeqCst);
-            let existed_before = match path.as_deref() {
-                Some(p) => tokio::fs::try_exists(p).await.unwrap_or(false),
-                None => false,
-            };
 
             let effective = match (path.as_deref(), caller_tokens) {
                 (Some(p), None) => {
@@ -402,22 +398,24 @@ impl AuthClient {
                     current
                 }
                 (Some(p), Some(caller)) => {
-                    if !existed_before && gen_at_start > 0 {
+                    // Treat a missing auth.json as signed out regardless of which
+                    // process/client removed it, and never switch a running session
+                    // to a different GOG user's tokens.
+                    let saved = load_tokens(p)?;
+                    if saved.user_id != caller.user_id {
                         return Err(NebulaError::NotLoggedIn);
                     }
-                    let mut eff = caller.clone();
-                    if let Ok(saved) = load_tokens(p) {
-                        let now = current_unix_secs();
-                        let changed = saved.refresh_token != caller.refresh_token
-                            || saved.access_token != caller.access_token;
-                        if changed && !saved.is_expired_or_near(now) {
-                            return Ok(saved);
-                        }
-                        if saved.refresh_token != caller.refresh_token {
-                            eff = saved;
-                        }
+                    let now = current_unix_secs();
+                    let changed = saved.refresh_token != caller.refresh_token
+                        || saved.access_token != caller.access_token;
+                    if changed && !saved.is_expired_or_near(now) {
+                        return Ok(saved);
                     }
-                    eff
+                    if saved.refresh_token != caller.refresh_token {
+                        saved
+                    } else {
+                        caller
+                    }
                 }
                 (None, Some(caller)) => caller,
                 (None, None) => return Err(NebulaError::NotLoggedIn),
@@ -427,11 +425,18 @@ impl AuthClient {
 
             if let Some(p) = path.as_deref() {
                 let _save_guard = auth.save_lock.lock().await;
-                let signed_out_during_refresh = auth.auth_generation.load(Ordering::SeqCst)
-                    != gen_at_start
-                    || (existed_before && !tokio::fs::try_exists(p).await.unwrap_or(false));
-                if signed_out_during_refresh {
+                if auth.auth_generation.load(Ordering::SeqCst) != gen_at_start {
                     return Err(NebulaError::NotLoggedIn);
+                }
+                // Re-check disk state under save_lock so a sign-out or account
+                // switch from another process mid-refresh is never overwritten.
+                let on_disk = match tokio::fs::read_to_string(p).await {
+                    Ok(raw) => serde_json::from_str::<AuthTokens>(&raw).ok(),
+                    Err(_) => None,
+                };
+                match on_disk {
+                    Some(saved) if saved.user_id == effective.user_id => {}
+                    _ => return Err(NebulaError::NotLoggedIn),
                 }
                 if let Err(e) = save_tokens_atomic_off_runtime(p, &refreshed).await {
                     if propagate_save_error {
@@ -756,6 +761,7 @@ mod tests {
         // refresh_and_persist: the path the comm server takes mid-game.
         let dir = unique_test_dir("refresh_nonblocking");
         let path = dir.join("auth.json");
+        save_tokens_atomic(&path, &tokens).unwrap();
         save_delay_hook::set(&path, SAVE_DELAY);
         let (body, toks, p) = (refresh_body.clone(), tokens.clone(), path.clone());
         let gap = max_ticker_gap_during(
@@ -1159,6 +1165,157 @@ mod tests {
             Some("ref_rotated".to_string()),
             "rotated refresh token must still be persisted even when caller is cancelled"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_refresh_and_persist_refuses_to_recreate_auth_json_removed_by_another_process() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let dir = unique_test_dir("cross_process_signout");
+        let auth_path = dir.join("auth.json");
+        let caller_tokens = AuthTokens {
+            user_id: "111".into(),
+            username: "acct_a".into(),
+            access_token: "acc_a".into(),
+            refresh_token: "ref_a".into(),
+            expires_at: 1,
+        };
+
+        // Case 1: auth.json was already deleted by another process before refresh starts
+        let client_before =
+            AuthClient::with_base_urls("http://127.0.0.1:1".into(), "http://127.0.0.1:1".into())
+                .unwrap();
+        let err = refresh_and_persist(&client_before, &caller_tokens, Some(&auth_path))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NebulaError::NotLoggedIn));
+        assert!(!auth_path.exists());
+
+        // Case 2: auth.json exists at start, then another process deletes it mid-refresh
+        save_tokens_atomic(&auth_path, &caller_tokens).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let req_started = Arc::new(Notify::new());
+        let release_resp = Arc::new(Notify::new());
+        let started_srv = req_started.clone();
+        let release_srv = release_resp.clone();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                started_srv.notify_one();
+                release_srv.notified().await;
+                let body = r#"{"access_token":"acc_a2","refresh_token":"ref_a2","expires_in":3600,"user_id":"111"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let client_mid = AuthClient::with_base_urls(base.clone(), base).unwrap();
+        let p = auth_path.clone();
+        let tok = caller_tokens.clone();
+        let task =
+            tokio::spawn(async move { refresh_and_persist(&client_mid, &tok, Some(&p)).await });
+
+        req_started.notified().await;
+        // Another process deletes auth.json directly (never touching client_mid)
+        std::fs::remove_file(&auth_path).unwrap();
+        release_resp.notify_one();
+
+        let res = task.await.unwrap();
+        assert!(matches!(res, Err(NebulaError::NotLoggedIn)));
+        assert!(
+            !auth_path.exists(),
+            "cross-process sign-out must not be undone by an in-flight refresh"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_refresh_and_persist_does_not_switch_running_session_to_different_account() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let dir = unique_test_dir("account_switch_guard");
+        let auth_path = dir.join("auth.json");
+        let acct_a = AuthTokens {
+            user_id: "111".into(),
+            username: "acct_a".into(),
+            access_token: "acc_a".into(),
+            refresh_token: "ref_a".into(),
+            expires_at: 1,
+        };
+        let acct_b = AuthTokens {
+            user_id: "222".into(),
+            username: "acct_b".into(),
+            access_token: "acc_b".into(),
+            refresh_token: "ref_b".into(),
+            expires_at: current_unix_secs() + 3600,
+        };
+
+        // Case 1: Account B already replaced Account A on disk before refresh
+        save_tokens_atomic(&auth_path, &acct_b).unwrap();
+        let client_before =
+            AuthClient::with_base_urls("http://127.0.0.1:1".into(), "http://127.0.0.1:1".into())
+                .unwrap();
+        let err = refresh_and_persist(&client_before, &acct_a, Some(&auth_path))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NebulaError::NotLoggedIn));
+        assert_eq!(load_tokens(&auth_path).unwrap().user_id, "222");
+
+        // Case 2: Account B replaces Account A on disk while Account A's refresh is in flight
+        save_tokens_atomic(&auth_path, &acct_a).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let req_started = Arc::new(Notify::new());
+        let release_resp = Arc::new(Notify::new());
+        let started_srv = req_started.clone();
+        let release_srv = release_resp.clone();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                started_srv.notify_one();
+                release_srv.notified().await;
+                let body = r#"{"access_token":"acc_a2","refresh_token":"ref_a2","expires_in":3600,"user_id":"111"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let client_mid = AuthClient::with_base_urls(base.clone(), base).unwrap();
+        let p = auth_path.clone();
+        let tok_a = acct_a.clone();
+        let task =
+            tokio::spawn(async move { refresh_and_persist(&client_mid, &tok_a, Some(&p)).await });
+
+        req_started.notified().await;
+        save_tokens_atomic(&auth_path, &acct_b).unwrap();
+        release_resp.notify_one();
+
+        let res = task.await.unwrap();
+        assert!(matches!(res, Err(NebulaError::NotLoggedIn)));
+        let disk_after = load_tokens(&auth_path).unwrap();
+        assert_eq!(
+            disk_after.user_id, "222",
+            "Account A's refresh must not overwrite Account B's auth.json"
+        );
+        assert_eq!(disk_after.refresh_token, "ref_b");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

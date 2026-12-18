@@ -758,7 +758,9 @@ fn main() {
         });
     }
 
-    // Window close guard: return KeepWindowShown when games or jobs are active
+    // Window close guard: always keep the window shown until the worker
+    // completes shutdown (including awaiting any in-flight token refresh) and
+    // exits the Slint event loop via `push_quit_ready`.
     {
         let tx = cmd_tx.clone();
         let weak = ui.as_weak();
@@ -769,8 +771,13 @@ fn main() {
                     return CloseRequestResponse::KeepWindowShown;
                 }
             }
-            let _ = tx.send(UiCommand::RequestQuit { force_stop: false });
-            CloseRequestResponse::HideWindow
+            if tx
+                .send(UiCommand::RequestQuit { force_stop: false })
+                .is_err()
+            {
+                return CloseRequestResponse::HideWindow;
+            }
+            CloseRequestResponse::KeepWindowShown
         });
     }
 

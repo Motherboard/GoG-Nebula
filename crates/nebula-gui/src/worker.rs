@@ -3048,4 +3048,93 @@ mod tests {
         mock_srv.abort();
         let _ = std::fs::remove_dir_all(&cfg_dir);
     }
+
+    #[tokio::test]
+    async fn test_worker_request_quit_waits_for_startup_token_warm_before_quit_ready() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let cfg_dir = temp_dir("quit_waits_token_warm");
+        let cache_dir = cfg_dir.join("cache");
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.updates.auto_check_updates = false;
+        cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+
+        let auth_path = auth_file_path(&cfg_dir);
+        save_tokens_atomic(
+            &auth_path,
+            &AuthTokens {
+                user_id: "42".into(),
+                username: "cantfind".into(),
+                access_token: "acc_old".into(),
+                refresh_token: "ref_old".into(),
+                expires_at: 1,
+            },
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let req_started = Arc::new(Notify::new());
+        let release_resp = Arc::new(Notify::new());
+        let started_srv = req_started.clone();
+        let release_srv = release_resp.clone();
+        let mock_srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                started_srv.notify_one();
+                release_srv.notified().await;
+                let body = r#"{"access_token":"acc_warm","refresh_token":"ref_warm","expires_in":3600,"user_id":"42"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let auth_client = AuthClient::with_base_urls(base.clone(), base.clone()).unwrap();
+        let lib_client =
+            LibraryClient::with_base_urls(base.clone(), base.clone(), base.clone()).unwrap();
+        let sink = Arc::new(MockSink::default());
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let worker_task = tokio::spawn(run_worker_loop_with_clients(
+            cfg_dir.clone(),
+            cache_dir,
+            sink.clone(),
+            cmd_rx,
+            auth_client,
+            lib_client,
+            Duration::from_secs(3600),
+        ));
+
+        cmd_tx.send(UiCommand::Init).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), req_started.notified())
+            .await
+            .expect("startup token warm refresh did not start");
+
+        // User closes window while startup token refresh is still in flight
+        cmd_tx
+            .send(UiCommand::RequestQuit { force_stop: false })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !*sink.quit_ready.lock().unwrap(),
+            "worker must not signal quit_ready while startup token refresh is in flight"
+        );
+
+        // Once GOG responds, rotated token is saved and THEN quit_ready fires
+        release_resp.notify_one();
+        wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
+        let _ = worker_task.await;
+        mock_srv.abort();
+
+        let saved = load_tokens(&auth_path).unwrap();
+        assert_eq!(saved.refresh_token, "ref_warm");
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
 }
