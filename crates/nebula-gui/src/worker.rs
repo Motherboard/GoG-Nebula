@@ -151,9 +151,11 @@ struct RunningGameHandle {
 }
 
 struct ActiveJobHandle {
+    id: u64,
     slug: String,
     kind: JobKind,
     cancel_tx: Option<oneshot::Sender<()>>,
+    progress_task: JoinHandle<()>,
     join: JoinHandle<()>,
     latest_view: JobView,
 }
@@ -173,6 +175,7 @@ struct QueuedUpdateCheck {
 #[derive(Debug, Default)]
 struct ManualUpdateBatch {
     remaining: HashSet<String>,
+    completed_count: usize,
     avail: usize,
     errs: Vec<String>,
 }
@@ -271,6 +274,15 @@ impl UpdateScheduler {
             .unwrap_or(false)
     }
 
+    fn cancel_slug(&mut self, slug: &str) {
+        self.high_queue.retain(|q| q.slug != slug);
+        self.low_queue.retain(|q| q.slug != slug);
+        self.in_flight_high.remove(slug);
+        if let Some((_, handle)) = self.in_flight.remove(slug) {
+            handle.abort();
+        }
+    }
+
     fn abort_all(&mut self) {
         self.high_queue.clear();
         self.low_queue.clear();
@@ -307,8 +319,13 @@ enum InternalEvent {
         slug: String,
         result: Result<i32, String>,
     },
-    JobProgress(JobView),
+    JobProgress {
+        job_id: u64,
+        view: JobView,
+        update_snapshot: bool,
+    },
     JobFinished {
+        job_id: u64,
         kind: JobKind,
         slug: String,
         result: Result<InstallSummary, String>,
@@ -357,6 +374,8 @@ struct WorkerState {
     manual_update_batch: Option<ManualUpdateBatch>,
     running_games: HashMap<String, RunningGameHandle>,
     active_job: Option<ActiveJobHandle>,
+    next_job_id: u64,
+    token_warm_task: Option<JoinHandle<()>>,
     cover_gen: u64,
     cover_task: Option<JoinHandle<()>>,
     last_cover_key: Option<String>,
@@ -586,6 +605,37 @@ impl WorkerState {
         });
     }
 
+    fn load_fresh_config_for_mutation(&self) -> Result<AppConfig, String> {
+        AppConfig::load_or_init(&self.cfg_path())
+            .map_err(|e| format!("Cannot save while config.toml is unreadable or invalid: {e}"))
+    }
+
+    fn alloc_job_id(&mut self) -> u64 {
+        self.next_job_id = self.next_job_id.wrapping_add(1);
+        self.next_job_id
+    }
+
+    fn finish_manual_batch_if_complete(&mut self) {
+        let done = self
+            .manual_update_batch
+            .as_ref()
+            .is_some_and(|b| b.remaining.is_empty());
+        if !done {
+            return;
+        }
+        let finished = self.manual_update_batch.take().unwrap();
+        if finished.completed_count == 0 {
+            return;
+        }
+        if !finished.errs.is_empty() {
+            self.banner_err(format!("Update check error: {}", finished.errs.join("; ")));
+        } else if finished.avail > 0 {
+            self.banner_ok(format!("{} game update(s) available.", finished.avail));
+        } else {
+            self.banner_ok("All checked games are up to date.");
+        }
+    }
+
     fn banner_err(&self, text: impl Into<String>) {
         self.sink.push_banner(BannerMessage {
             is_error: true,
@@ -598,7 +648,10 @@ impl WorkerState {
             UiCommand::Init => {
                 match AppConfig::load_or_init(&self.cfg_path()) {
                     Ok(cfg) => self.config = cfg,
-                    Err(e) => self.banner_err(format!("Failed to load config.toml: {e}")),
+                    Err(e) => {
+                        self.config.games.clear();
+                        self.banner_err(format!("Failed to load config.toml: {e}"));
+                    }
                 }
                 self.library_cache = load_library_cache(&self.cache_path()).ok().flatten();
                 self.reload_auth_view();
@@ -612,11 +665,11 @@ impl WorkerState {
                         let auth_client = self.auth_client.clone();
                         let auth_path = self.auth_path();
                         let ev_tx = self.ev_tx.clone();
-                        tokio::spawn(async move {
+                        self.token_warm_task = Some(tokio::spawn(async move {
                             if auth_client.ensure_fresh_tokens(&auth_path).await.is_ok() {
                                 let _ = ev_tx.send(InternalEvent::TokenWarmed);
                             }
-                        });
+                        }));
                     }
                 }
                 if self.config.updates.auto_check_updates {
@@ -677,11 +730,9 @@ impl WorkerState {
             }
             UiCommand::SignOut => {
                 let path = self.auth_path();
-                if let Err(e) = tokio::fs::remove_file(&path).await {
-                    if e.kind() != std::io::ErrorKind::NotFound {
-                        self.banner_err(format!("Failed to remove auth.json: {e}"));
-                        return true;
-                    }
+                if let Err(e) = self.auth_client.sign_out(&path).await {
+                    self.banner_err(format!("Failed to remove auth.json: {e}"));
+                    return true;
                 }
                 self.reload_auth_view();
                 self.banner_ok("Signed out of GOG.");
@@ -881,6 +932,7 @@ impl WorkerState {
                     return true;
                 }
 
+                let job_id = self.alloc_job_id();
                 let (cancel_tx, cancel_rx) = oneshot::channel();
                 let (prog_tx, prog_rx) = watch::channel(DownloadProgress::default());
                 let initial_view = JobView::from_progress(
@@ -891,13 +943,13 @@ impl WorkerState {
                     &DownloadProgress::default(),
                     0,
                 );
-                spawn_progress_forwarder(
+                let progress_task = spawn_progress_forwarder(
+                    job_id,
                     owned.slug.clone(),
                     Some(id_str.clone()),
                     owned.title.clone(),
                     JobKind::Install,
                     prog_rx,
-                    self.sink.clone(),
                     self.ev_tx.clone(),
                 );
 
@@ -936,6 +988,7 @@ impl WorkerState {
                     .await
                     .map_err(|e| e.to_string());
                     let _ = ev_tx.send(InternalEvent::JobFinished {
+                        job_id,
                         kind: JobKind::Install,
                         slug: slug_for_ev,
                         result: res,
@@ -944,9 +997,11 @@ impl WorkerState {
 
                 self.sink.push_job(Some(initial_view.clone()));
                 self.active_job = Some(ActiveJobHandle {
+                    id: job_id,
                     slug: owned.slug,
                     kind: JobKind::Install,
                     cancel_tx: Some(cancel_tx),
+                    progress_task,
                     join,
                     latest_view: initial_view,
                 });
@@ -1069,7 +1124,13 @@ impl WorkerState {
                     .then(|| PathBuf::from(draft.working_dir.trim()));
                 let args = parse_args_lines(&draft.args);
 
-                let mut candidate = self.config.clone();
+                let mut candidate = match self.load_fresh_config_for_mutation() {
+                    Ok(cfg) => cfg,
+                    Err(msg) => {
+                        self.sink.push_modal_error(ModalKind::AddExisting, msg);
+                        return true;
+                    }
+                };
                 let existing_env = candidate
                     .games
                     .get(&slug)
@@ -1147,7 +1208,13 @@ impl WorkerState {
                     );
                     return true;
                 }
-                let mut candidate = self.config.clone();
+                let mut candidate = match self.load_fresh_config_for_mutation() {
+                    Ok(cfg) => cfg,
+                    Err(msg) => {
+                        self.sink.push_modal_error(ModalKind::LaunchOptions, msg);
+                        return true;
+                    }
+                };
                 candidate.add_game(
                     slug.clone(),
                     GameConfig {
@@ -1194,7 +1261,13 @@ impl WorkerState {
                     ));
                     return true;
                 }
-                let mut candidate = self.config.clone();
+                let mut candidate = match self.load_fresh_config_for_mutation() {
+                    Ok(cfg) => cfg,
+                    Err(msg) => {
+                        self.banner_err(msg);
+                        return true;
+                    }
+                };
                 let Some(removed) = candidate.remove_game(&slug) else {
                     self.banner_err(format!("Game `{slug}` not found in config."));
                     return true;
@@ -1204,13 +1277,20 @@ impl WorkerState {
                     return true;
                 }
                 self.config = candidate;
+                self.update_scheduler.cancel_slug(&slug);
                 self.updates.remove(&slug);
                 self.local_builds.remove(&slug);
+                self.refresh_local_builds();
                 self.sink.push_modal_closed(ModalKind::LaunchOptions);
                 self.banner_ok(format!(
                     "Removed `{}` from Nebula (game files on disk were not deleted).",
                     removed.name
                 ));
+                if let Some(ref mut batch) = self.manual_update_batch {
+                    batch.remaining.remove(&slug);
+                }
+                self.finish_manual_batch_if_complete();
+                self.drain_update_queue();
                 self.push_snapshot_and_maybe_cover();
             }
             UiCommand::OpenRunnerSettings => {
@@ -1234,7 +1314,13 @@ impl WorkerState {
                         }
                     };
                 let was_auto = self.config.updates.auto_check_updates;
-                let mut candidate = self.config.clone();
+                let mut candidate = match self.load_fresh_config_for_mutation() {
+                    Ok(cfg) => cfg,
+                    Err(msg) => {
+                        self.sink.push_modal_error(ModalKind::RunnerSettings, msg);
+                        return true;
+                    }
+                };
                 candidate.runner.umu_path = PathBuf::from(draft.umu_path.trim());
                 candidate.runner.proton_path = draft.proton_path.trim().to_string();
                 candidate.runner.install_root = PathBuf::from(draft.install_root.trim());
@@ -1249,6 +1335,7 @@ impl WorkerState {
                     return true;
                 }
                 self.config = candidate;
+                self.refresh_local_builds();
                 self.sink.push_modal_closed(ModalKind::RunnerSettings);
                 self.banner_ok("Saved settings.");
                 if !was_auto && self.config.updates.auto_check_updates {
@@ -1320,10 +1407,14 @@ impl WorkerState {
                     joins.push(g.join);
                 }
                 if let Some(mut job) = self.active_job.take() {
+                    job.progress_task.abort();
                     if let Some(tx) = job.cancel_tx.take() {
                         let _ = tx.send(());
                     }
                     joins.push(job.join);
+                }
+                if let Some(warm) = self.token_warm_task.take() {
+                    joins.push(warm);
                 }
                 if !joins.is_empty() {
                     let _ = tokio::time::timeout(
@@ -1366,6 +1457,10 @@ impl WorkerState {
         let max_parallel = self.config.updates.effective_max_parallel_checks();
         while let Some((item, priority)) = self.update_scheduler.pop_next_runnable(max_parallel) {
             let Some(game) = self.config.games.get(&item.slug).cloned() else {
+                if let Some(ref mut batch) = self.manual_update_batch {
+                    batch.remaining.remove(&item.slug);
+                }
+                self.finish_manual_batch_if_complete();
                 continue;
             };
             let lib_client = self.library_client.clone();
@@ -1416,6 +1511,7 @@ impl WorkerState {
             .map(LibraryCache::owned_id_set)
             .unwrap_or_default();
 
+        let job_id = self.alloc_job_id();
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let (prog_tx, prog_rx) = watch::channel(DownloadProgress::default());
         let initial_view = JobView::from_progress(
@@ -1426,13 +1522,13 @@ impl WorkerState {
             &DownloadProgress::default(),
             0,
         );
-        spawn_progress_forwarder(
+        let progress_task = spawn_progress_forwarder(
+            job_id,
             slug.clone(),
             game.gog_id.clone(),
             game.name.clone(),
             kind,
             prog_rx,
-            self.sink.clone(),
             self.ev_tx.clone(),
         );
 
@@ -1484,6 +1580,7 @@ impl WorkerState {
             .await
             .map_err(|e| e.to_string());
             let _ = ev_tx.send(InternalEvent::JobFinished {
+                job_id,
                 kind,
                 slug: slug_clone,
                 result: res,
@@ -1492,9 +1589,11 @@ impl WorkerState {
 
         self.sink.push_job(Some(initial_view.clone()));
         self.active_job = Some(ActiveJobHandle {
+            id: job_id,
             slug,
             kind,
             cancel_tx: Some(cancel_tx),
+            progress_task,
             join,
             latest_view: initial_view,
         });
@@ -1521,6 +1620,7 @@ impl WorkerState {
                     .push_modal_error(ModalKind::Login, format!("Sign-in failed: {msg}"));
             }
             InternalEvent::TokenWarmed => {
+                self.token_warm_task = None;
                 self.reload_auth_view();
                 self.push_snapshot_and_maybe_cover();
             }
@@ -1555,29 +1655,15 @@ impl WorkerState {
                 if let Some(ref mut batch) = self.manual_update_batch {
                     if batch.remaining.remove(&slug) {
                         handled_by_batch = true;
+                        batch.completed_count += 1;
                         match &result {
                             Ok(UpdateCheckStatus::UpdateAvailable { .. }) => batch.avail += 1,
                             Err(e) => batch.errs.push(format!("{slug}: {e}")),
                             Ok(_) => {}
                         }
-                        if batch.remaining.is_empty() {
-                            let finished = self.manual_update_batch.take().unwrap();
-                            if !finished.errs.is_empty() {
-                                self.banner_err(format!(
-                                    "Update check error: {}",
-                                    finished.errs.join("; ")
-                                ));
-                            } else if finished.avail > 0 {
-                                self.banner_ok(format!(
-                                    "{} game update(s) available.",
-                                    finished.avail
-                                ));
-                            } else {
-                                self.banner_ok("All checked games are up to date.");
-                            }
-                        }
                     }
                 }
+                self.finish_manual_batch_if_complete();
 
                 // Single-game manual Check Update reports immediately via banner;
                 // automatic background checks stay completely silent (badge only).
@@ -1632,14 +1718,35 @@ impl WorkerState {
                 }
                 self.push_snapshot_and_maybe_cover();
             }
-            InternalEvent::JobProgress(view) => {
+            InternalEvent::JobProgress {
+                job_id,
+                view,
+                update_snapshot,
+            } => {
                 if let Some(ref mut job) = self.active_job {
-                    job.latest_view = view;
-                    self.push_snapshot_and_maybe_cover();
+                    if job.id != job_id {
+                        return;
+                    }
+                    self.sink.push_job(Some(view.clone()));
+                    if update_snapshot {
+                        job.latest_view = view;
+                        self.push_snapshot_and_maybe_cover();
+                    }
                 }
             }
-            InternalEvent::JobFinished { kind, slug, result } => {
-                self.active_job = None;
+            InternalEvent::JobFinished {
+                job_id,
+                kind,
+                slug,
+                result,
+            } => {
+                if let Some(job) = self.active_job.take() {
+                    if job.id != job_id {
+                        self.active_job = Some(job);
+                        return;
+                    }
+                    job.progress_task.abort();
+                }
                 self.sink.push_job(None);
                 match result {
                     Ok(summary) => {
@@ -1720,14 +1827,14 @@ impl WorkerState {
 }
 
 fn spawn_progress_forwarder(
+    job_id: u64,
     slug: String,
     gog_id: Option<String>,
     title: String,
     kind: JobKind,
     mut rx: watch::Receiver<DownloadProgress>,
-    sink: Arc<dyn UiSink>,
     ev_tx: mpsc::UnboundedSender<InternalEvent>,
-) {
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut last_emit = Instant::now()
             .checked_sub(Duration::from_millis(PROGRESS_THROTTLE_MS))
@@ -1763,17 +1870,25 @@ fn spawn_progress_forwarder(
                     current_bps,
                 );
                 let pct = view.progress_fraction_milli / 10;
-                sink.push_job(Some(view.clone()));
-                if phase_changed
+                let update_snapshot = phase_changed
                     || pct != last_emitted_pct
-                    || snap.phase == DownloadPhase::Completed
-                {
+                    || snap.phase == DownloadPhase::Completed;
+                if update_snapshot {
                     last_emitted_pct = pct;
-                    let _ = ev_tx.send(InternalEvent::JobProgress(view));
+                }
+                if ev_tx
+                    .send(InternalEvent::JobProgress {
+                        job_id,
+                        view,
+                        update_snapshot,
+                    })
+                    .is_err()
+                {
+                    break;
                 }
             }
         }
-    });
+    })
 }
 
 async fn run_worker_loop(
@@ -1842,6 +1957,8 @@ async fn run_worker_loop_with_clients(
         manual_update_batch: None,
         running_games: HashMap::new(),
         active_job: None,
+        next_job_id: 0,
+        token_warm_task: None,
         cover_gen: 0,
         cover_task: None,
         last_cover_key: None,
@@ -1917,6 +2034,7 @@ mod tests {
     #[derive(Default)]
     struct MockSink {
         snapshots: Mutex<Vec<UiSnapshot>>,
+        jobs: Mutex<Vec<Option<JobView>>>,
         banners: Mutex<Vec<BannerMessage>>,
         drafts: Mutex<Vec<AddExistingDraft>>,
         covers: Mutex<Vec<(u64, bool)>>,
@@ -1938,7 +2056,8 @@ mod tests {
                 .push((generation, cover.is_some()));
             self.notify.notify_waiters();
         }
-        fn push_job(&self, _job: Option<JobView>) {
+        fn push_job(&self, job: Option<JobView>) {
+            self.jobs.lock().unwrap().push(job);
             self.notify.notify_waiters();
         }
         fn push_banner(&self, banner: BannerMessage) {
@@ -2268,20 +2387,19 @@ mod tests {
     async fn test_progress_forwarder_throttles_internal_events_to_integer_percent_changes() {
         let (prog_tx, prog_rx) = watch::channel(DownloadProgress::default());
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-        let sink = Arc::new(MockSink::default());
 
-        spawn_progress_forwarder(
+        let _handle = spawn_progress_forwarder(
+            7,
             "bg3".into(),
             Some("1456460669".into()),
             "Baldur's Gate 3".into(),
             JobKind::Update,
             prog_rx,
-            sink,
             ev_tx,
         );
 
         // Send 5 updates all within 10% (100..104 out of 1000) spaced >100ms apart:
-        // only ONE InternalEvent::JobProgress should be emitted for 10%!
+        // only ONE snapshot-updating JobProgress should be emitted for 10%!
         for bytes in [100u64, 101, 102, 103, 104] {
             prog_tx
                 .send(DownloadProgress {
@@ -2293,7 +2411,7 @@ mod tests {
                 .unwrap();
             tokio::time::sleep(Duration::from_millis(115)).await;
         }
-        // Now advance to 11% (112/1000) -> emits a second InternalEvent::JobProgress
+        // Now advance to 11% (112/1000) -> emits a second snapshot-updating JobProgress
         prog_tx
             .send(DownloadProgress {
                 phase: DownloadPhase::Downloading,
@@ -2307,14 +2425,22 @@ mod tests {
 
         let mut events = Vec::new();
         while let Ok(ev) = ev_rx.try_recv() {
-            if let InternalEvent::JobProgress(v) = ev {
-                events.push(v.progress_fraction_milli / 10);
+            if let InternalEvent::JobProgress {
+                job_id,
+                view,
+                update_snapshot,
+            } = ev
+            {
+                assert_eq!(job_id, 7);
+                if update_snapshot {
+                    events.push(view.progress_fraction_milli / 10);
+                }
             }
         }
         assert_eq!(
             events,
             vec![10, 11],
-            "expected one JobProgress snapshot event per integer percent, got: {events:?}"
+            "expected one snapshot-updating JobProgress event per integer percent, got: {events:?}"
         );
     }
 
@@ -2597,6 +2723,322 @@ mod tests {
             !banners.iter().any(|b| b.is_error),
             "automatic update failure must not show an error banner: {banners:?}"
         );
+
+        cmd_tx
+            .send(UiCommand::RequestQuit { force_stop: true })
+            .unwrap();
+        wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
+        let _ = worker_task.await;
+        mock_srv.abort();
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[tokio::test]
+    async fn test_worker_corrupt_config_refuses_save_without_wiping_and_preserves_cli_edits() {
+        // Part A: Corrupt config.toml must NEVER be overwritten with defaults on save
+        let corrupt_dir = temp_dir("corrupt_config_no_wipe");
+        let corrupt_path = config_file_path(&corrupt_dir);
+        let broken_toml = "[runner]\numu_path = \"/usr/bin/true\"\n[games.mygame\nbroken syntax";
+        std::fs::write(&corrupt_path, broken_toml).unwrap();
+
+        let sink = Arc::new(MockSink::default());
+        let tx = spawn_worker(corrupt_dir.clone(), corrupt_dir.join("cache"), sink.clone());
+        tx.send(UiCommand::Init).unwrap();
+        wait_until(&sink, || {
+            sink.banners.lock().unwrap().iter().any(|b| b.is_error)
+        })
+        .await;
+
+        tx.send(UiCommand::SaveRunnerSettings(RunnerSettingsDraft {
+            umu_path: "/usr/bin/true".into(),
+            proton_path: "GE-Proton".into(),
+            install_root: corrupt_dir.to_string_lossy().into_owned(),
+            env: String::new(),
+            auto_check_updates: true,
+            max_parallel_update_checks: "4".into(),
+        }))
+        .unwrap();
+        wait_until(&sink, || {
+            sink.modal_errors
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, _)| *m == ModalKind::RunnerSettings)
+        })
+        .await;
+        assert_eq!(
+            std::fs::read_to_string(&corrupt_path).unwrap(),
+            broken_toml,
+            "corrupt config.toml must remain untouched when save fails"
+        );
+        tx.send(UiCommand::RequestQuit { force_stop: true })
+            .unwrap();
+        wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
+        let _ = std::fs::remove_dir_all(&corrupt_dir);
+
+        // Part B: GUI save reloads disk config first, preserving external CLI additions
+        let cli_dir = temp_dir("preserve_cli_config_edits");
+        let cfg_path = config_file_path(&cli_dir);
+        let mut initial_cfg = AppConfig::default_for_host();
+        initial_cfg.games.clear();
+        initial_cfg.updates.auto_check_updates = false;
+        initial_cfg.save_atomic(&cfg_path).unwrap();
+
+        let sink2 = Arc::new(MockSink::default());
+        let tx2 = spawn_worker(cli_dir.clone(), cli_dir.join("cache"), sink2.clone());
+        tx2.send(UiCommand::Init).unwrap();
+        wait_until(&sink2, || !sink2.snapshots.lock().unwrap().is_empty()).await;
+
+        // Simulate CLI installing a new game into config.toml while GUI is running
+        let exe = cli_dir.join("cli_game.sh");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        let mut disk_cfg = AppConfig::load_or_init(&cfg_path).unwrap();
+        disk_cfg.add_game(
+            "cli-game".into(),
+            GameConfig {
+                name: "CLI Installed Game".into(),
+                gog_id: Some("9999".into()),
+                os: GameOs::Linux,
+                exe,
+                prefix: PathBuf::new(),
+                install_dir: Some(cli_dir.clone()),
+                working_dir: None,
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+        );
+        disk_cfg.save_atomic(&cfg_path).unwrap();
+
+        // Save Runner Settings from the GUI
+        tx2.send(UiCommand::SaveRunnerSettings(RunnerSettingsDraft {
+            umu_path: "/usr/bin/true".into(),
+            proton_path: "GE-Proton-Custom".into(),
+            install_root: cli_dir.to_string_lossy().into_owned(),
+            env: String::new(),
+            auto_check_updates: false,
+            max_parallel_update_checks: "6".into(),
+        }))
+        .unwrap();
+        wait_until(&sink2, || {
+            sink2
+                .modals_closed
+                .lock()
+                .unwrap()
+                .contains(&ModalKind::RunnerSettings)
+        })
+        .await;
+
+        let reloaded = AppConfig::load_or_init(&cfg_path).unwrap();
+        assert_eq!(reloaded.runner.proton_path, "GE-Proton-Custom");
+        assert_eq!(reloaded.updates.max_parallel_checks, 6);
+        assert!(
+            reloaded.get_game("cli-game").is_ok(),
+            "GUI save must preserve games added externally via CLI"
+        );
+
+        tx2.send(UiCommand::RequestQuit { force_stop: true })
+            .unwrap();
+        wait_until(&sink2, || *sink2.quit_ready.lock().unwrap()).await;
+        let _ = std::fs::remove_dir_all(&cli_dir);
+    }
+
+    #[tokio::test]
+    async fn test_worker_drops_late_job_progress_after_job_finished() {
+        let cfg_dir = temp_dir("late_job_progress");
+        let sink = Arc::new(MockSink::default());
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut state = WorkerState {
+            covers_dir: covers_cache_dir(&cfg_dir),
+            config_dir: cfg_dir.clone(),
+            config: AppConfig::default_for_host(),
+            library_cache: None,
+            updates: HashMap::new(),
+            local_builds: HashMap::new(),
+            tab: TabKind::Installed,
+            search: String::new(),
+            selected_key: None,
+            auth_view: AuthView::default(),
+            login_in_flight: false,
+            syncing_library: false,
+            update_scheduler: UpdateScheduler::default(),
+            manual_update_batch: None,
+            running_games: HashMap::new(),
+            active_job: None,
+            next_job_id: 1,
+            token_warm_task: None,
+            cover_gen: 0,
+            cover_task: None,
+            last_cover_key: None,
+            auth_client: AuthClient::new().unwrap(),
+            library_client: LibraryClient::new().unwrap(),
+            cover_http: nebula_core::http::client_builder().build().unwrap(),
+            sink: sink.clone(),
+            ev_tx,
+        };
+
+        let view_done = JobView::from_progress(
+            "bg3".into(),
+            Some("1456460669".into()),
+            "Baldur's Gate 3".into(),
+            JobKind::Update,
+            &DownloadProgress {
+                phase: DownloadPhase::Completed,
+                bytes_downloaded: 100,
+                bytes_to_download: 100,
+                ..DownloadProgress::default()
+            },
+            0,
+        );
+        state.active_job = Some(ActiveJobHandle {
+            id: 1,
+            slug: "bg3".into(),
+            kind: JobKind::Update,
+            cancel_tx: None,
+            progress_task: tokio::spawn(async {}),
+            join: tokio::spawn(async {}),
+            latest_view: view_done.clone(),
+        });
+
+        // Job finishes -> clears panel (push_job(None))
+        state.handle_internal(InternalEvent::JobFinished {
+            job_id: 1,
+            kind: JobKind::Update,
+            slug: "bg3".into(),
+            result: Err("cancelled".into()),
+        });
+        assert!(sink.jobs.lock().unwrap().last().unwrap().is_none());
+
+        // Late 100% progress event arrives afterwards -> must be ignored!
+        state.handle_internal(InternalEvent::JobProgress {
+            job_id: 1,
+            view: view_done,
+            update_snapshot: true,
+        });
+        assert!(
+            sink.jobs.lock().unwrap().last().unwrap().is_none(),
+            "late JobProgress after JobFinished must not re-open progress panel"
+        );
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[tokio::test]
+    async fn test_worker_removing_queued_game_during_update_all_still_emits_summary() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let cfg_dir = temp_dir("remove_during_update_all");
+        let cache_dir = cfg_dir.join("cache");
+        let exe = cfg_dir.join("game.exe");
+        std::fs::write(&exe, b"pe").unwrap();
+
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.updates.auto_check_updates = false;
+        cfg.updates.max_parallel_checks = 1;
+        for (slug, id) in [("g1", "2001"), ("g2", "2002")] {
+            cfg.add_game(
+                slug.into(),
+                GameConfig {
+                    name: format!("Game {slug}"),
+                    gog_id: Some(id.into()),
+                    os: GameOs::Windows,
+                    exe: exe.clone(),
+                    prefix: cfg_dir.clone(),
+                    install_dir: Some(cfg_dir.clone()),
+                    working_dir: None,
+                    args: vec![],
+                    env: BTreeMap::new(),
+                },
+            );
+        }
+        cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let g1_started = Arc::new(Notify::new());
+        let g1_release = Arc::new(Notify::new());
+        let g1_started_srv = g1_started.clone();
+        let g1_release_srv = g1_release.clone();
+
+        let mock_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let started_c = g1_started_srv.clone();
+                let release_c = g1_release_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let pid = if req.contains("/2001/") {
+                        started_c.notify_one();
+                        release_c.notified().await;
+                        "2001"
+                    } else {
+                        "2002"
+                    };
+                    let body = format!(
+                        r#"{{"items":[{{"build_id":"b1","product_id":"{pid}","version_name":"v1.0","os":"windows","public":true,"generation":2,"link":"https://cdn/meta"}}]}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let auth_client = AuthClient::with_base_urls(base.clone(), base.clone()).unwrap();
+        let lib_client =
+            LibraryClient::with_base_urls(base.clone(), base.clone(), base.clone()).unwrap();
+        let sink = Arc::new(MockSink::default());
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let worker_task = tokio::spawn(run_worker_loop_with_clients(
+            cfg_dir.clone(),
+            cache_dir,
+            sink.clone(),
+            cmd_rx,
+            auth_client,
+            lib_client,
+            Duration::from_secs(3600),
+        ));
+
+        cmd_tx.send(UiCommand::Init).unwrap();
+        wait_until(&sink, || !sink.snapshots.lock().unwrap().is_empty()).await;
+
+        // Start bulk CheckUpdatesAll -> g1 runs, g2 sits queued
+        cmd_tx.send(UiCommand::CheckUpdatesAll).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), g1_started.notified())
+            .await
+            .expect("g1 update check did not start");
+
+        // Remove g2 while it is still queued in the batch
+        cmd_tx
+            .send(UiCommand::RemoveGame { slug: "g2".into() })
+            .unwrap();
+        wait_until(&sink, || {
+            sink.banners
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|b| b.text.contains("Removed"))
+        })
+        .await;
+
+        // Release g1 -> batch summary must still appear!
+        g1_release.notify_one();
+        wait_until(&sink, || {
+            sink.banners
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|b| b.text.contains("All checked games are up to date."))
+        })
+        .await;
 
         cmd_tx
             .send(UiCommand::RequestQuit { force_stop: true })

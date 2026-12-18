@@ -102,10 +102,6 @@ impl CommServer {
         self.tracked_connections.clone()
     }
 
-    pub fn tokens_handle(&self) -> Arc<Mutex<AuthTokens>> {
-        self.state.tokens.clone()
-    }
-
     pub async fn run_until<F: Future<Output = ()>>(self, shutdown: F) -> Result<(), NebulaError> {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut connections = JoinSet::new();
