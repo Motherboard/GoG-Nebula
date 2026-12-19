@@ -101,6 +101,21 @@ pub fn plan_delta(
     plan_delta_cancellable(install_dir, depots, &never_cancel)
 }
 
+/// Whether the whole-file MD5 of `path` equals `expected`. A read error counts
+/// as "no match"; a cancel during the hash (which can take a long time for a
+/// multi-GB file) returns `Cancelled`.
+fn file_md5_matches(
+    path: &Path,
+    expected: &str,
+    cancel_flag: &AtomicBool,
+) -> Result<bool, NebulaError> {
+    match hash_file_md5(path, Some(cancel_flag)) {
+        Ok(actual) => Ok(actual.eq_ignore_ascii_case(expected)),
+        Err(NebulaError::Cancelled) => Err(NebulaError::Cancelled),
+        Err(_) => Ok(false),
+    }
+}
+
 pub fn plan_delta_cancellable(
     install_dir: &Path,
     depots: &[(String, DepotManifestEnvelope)],
@@ -178,9 +193,7 @@ pub fn plan_delta_cancellable(
 
             let already_valid = match fs::symlink_metadata(&abs_path) {
                 Ok(meta) if meta.is_file() && meta.len() == sfc_ref.size => match spec.md5 {
-                    Some(ref expected) => hash_file_md5(&abs_path, None)
-                        .map(|actual| actual.eq_ignore_ascii_case(expected))
-                        .unwrap_or(false),
+                    Some(ref expected) => file_md5_matches(&abs_path, expected, cancel_flag)?,
                     None => true,
                 },
                 _ => false,
@@ -212,11 +225,9 @@ pub fn plan_delta_cancellable(
         if let Some(ref meta) = existing_meta {
             if meta.len() == expected_size {
                 if let Some(ref expected_md5) = spec.md5 {
-                    if let Ok(actual) = hash_file_md5(&abs_path, None) {
-                        if actual.eq_ignore_ascii_case(expected_md5) {
-                            bytes_reused = bytes_reused.saturating_add(expected_size);
-                            continue;
-                        }
+                    if file_md5_matches(&abs_path, expected_md5, cancel_flag)? {
+                        bytes_reused = bytes_reused.saturating_add(expected_size);
+                        continue;
                     }
                 }
             }
@@ -1151,6 +1162,90 @@ mod tests {
         let err = plan_delta_cancellable(&dir, &[("100".into(), depot)], &flag).unwrap_err();
         assert!(matches!(err, NebulaError::Cancelled));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Plans one 2 GiB sparse file (no real disk or RAM use) whose MD5 doesn't
+    /// match, sets the cancel flag from a plain thread after 200 ms, and returns
+    /// the result and how long planning took.
+    fn plan_big_file_cancelled_after_200ms(
+        tag: &str,
+        sfc: bool,
+    ) -> (Result<DeltaPlan, NebulaError>, Duration) {
+        const SIZE: u64 = 2 * 1024 * 1024 * 1024;
+        let dir = unique_test_dir(tag);
+        File::create(dir.join("big.bin"))
+            .unwrap()
+            .set_len(SIZE)
+            .unwrap();
+        let zero = "00000000000000000000000000000000".to_string();
+        let (chunks, sfc_ref) = if sfc {
+            (
+                vec![],
+                Some(crate::manifest::SfcRef {
+                    offset: 0,
+                    size: SIZE,
+                }),
+            )
+        } else {
+            (
+                vec![DepotChunk {
+                    md5: zero.clone(),
+                    size: SIZE,
+                    compressed_md5: zero.clone(),
+                    compressed_size: 1,
+                }],
+                None,
+            )
+        };
+        let depot = DepotManifestEnvelope {
+            version: 2,
+            depot: DepotBody {
+                items: vec![DepotItem::DepotFile {
+                    path: "big.bin".into(),
+                    chunks,
+                    flags: vec![],
+                    md5: Some(zero),
+                    sha256: None,
+                    sfc_ref,
+                }],
+            },
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        let setter_flag = flag.clone();
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            setter_flag.store(true, Ordering::Relaxed);
+        });
+        let start = std::time::Instant::now();
+        let res = plan_delta_cancellable(&dir, &[("100".into(), depot)], &flag);
+        let elapsed = start.elapsed();
+        setter.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        (res, elapsed)
+    }
+
+    #[test]
+    fn test_plan_delta_cancel_interrupts_whole_file_hash() {
+        let (res, elapsed) = plan_big_file_cancelled_after_200ms("plan_cancel_bigfile", false);
+        assert!(
+            matches!(res, Err(NebulaError::Cancelled)),
+            "{:?}",
+            res.err()
+        );
+        assert!(elapsed < Duration::from_secs(1), "cancel took {elapsed:?}");
+    }
+
+    #[test]
+    fn test_plan_delta_cancel_interrupts_small_file_hash() {
+        // Small files (SFC) are hashed whole too; this one is also the last file,
+        // so the cancel must come from the hash itself, not the next loop check.
+        let (res, elapsed) = plan_big_file_cancelled_after_200ms("plan_cancel_sfc", true);
+        assert!(
+            matches!(res, Err(NebulaError::Cancelled)),
+            "{:?}",
+            res.err()
+        );
+        assert!(elapsed < Duration::from_secs(1), "cancel took {elapsed:?}");
     }
 
     #[test]
