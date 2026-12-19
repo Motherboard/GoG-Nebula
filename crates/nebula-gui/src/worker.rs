@@ -220,6 +220,25 @@ struct ManualUpdateBatch {
     errs: Vec<String>,
 }
 
+/// How a job ended. Cancellation is decided from the error type, never from the
+/// message text.
+#[derive(Debug)]
+enum JobOutcome {
+    Done(InstallSummary),
+    Cancelled,
+    Failed(String),
+}
+
+impl From<Result<InstallSummary, NebulaError>> for JobOutcome {
+    fn from(res: Result<InstallSummary, NebulaError>) -> Self {
+        match res {
+            Ok(summary) => JobOutcome::Done(summary),
+            Err(NebulaError::Cancelled) => JobOutcome::Cancelled,
+            Err(e) => JobOutcome::Failed(e.to_string()),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct UpdateScheduler {
     next_check_id: u64,
@@ -383,7 +402,7 @@ enum InternalEvent {
         job_id: u64,
         kind: JobKind,
         slug: String,
-        result: Result<InstallSummary, String>,
+        outcome: JobOutcome,
     },
     CoverReady {
         generation: u64,
@@ -1129,13 +1148,12 @@ impl WorkerState {
                         )
                         .await
                     }
-                    .await
-                    .map_err(|e| e.to_string());
+                    .await;
                     let _ = ev_tx.send(InternalEvent::JobFinished {
                         job_id,
                         kind: JobKind::Install,
                         slug: slug_for_ev,
-                        result: res,
+                        outcome: res.into(),
                     });
                 });
 
@@ -1726,13 +1744,12 @@ impl WorkerState {
                     JobKind::Install => unreachable!(),
                 }
             }
-            .await
-            .map_err(|e| e.to_string());
+            .await;
             let _ = ev_tx.send(InternalEvent::JobFinished {
                 job_id,
                 kind,
                 slug: slug_clone,
-                result: res,
+                outcome: res.into(),
             });
         });
 
@@ -1931,7 +1948,7 @@ impl WorkerState {
                 job_id,
                 kind,
                 slug,
-                result,
+                outcome,
             } => {
                 if let Some(job) = self.active_job.take() {
                     if job.id != job_id {
@@ -1941,8 +1958,8 @@ impl WorkerState {
                     job.progress_task.abort();
                 }
                 self.sink.push_job(None);
-                match result {
-                    Ok(summary) => {
+                match outcome {
+                    JobOutcome::Done(summary) => {
                         if let Ok(reloaded) = AppConfig::load_or_init(&self.cfg_path()) {
                             self.config = reloaded;
                         }
@@ -1970,12 +1987,11 @@ impl WorkerState {
                             format_bytes(summary.bytes_reused)
                         ));
                     }
-                    Err(msg) => {
-                        if msg.to_ascii_lowercase().contains("cancelled") {
-                            self.banner_ok(format!("{} `{slug}` cancelled.", kind.verb()));
-                        } else {
-                            self.banner_err(format!("{} `{slug}` failed: {msg}", kind.verb()));
-                        }
+                    JobOutcome::Cancelled => {
+                        self.banner_ok(format!("{} `{slug}` cancelled.", kind.verb()));
+                    }
+                    JobOutcome::Failed(msg) => {
+                        self.banner_err(format!("{} `{slug}` failed: {msg}", kind.verb()));
                     }
                 }
                 self.push_snapshot_and_maybe_cover();
@@ -3234,6 +3250,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(&cli_dir);
     }
 
+    /// A `WorkerState` with default config and no tasks, for driving
+    /// `handle_internal` directly.
+    fn bare_state(cfg_dir: &std::path::Path, sink: Arc<MockSink>) -> WorkerState {
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        WorkerState {
+            covers_dir: covers_cache_dir(cfg_dir),
+            config_dir: cfg_dir.to_path_buf(),
+            config: AppConfig::default_for_host(),
+            library_cache: None,
+            updates: HashMap::new(),
+            local_builds: HashMap::new(),
+            tab: TabKind::Installed,
+            search: String::new(),
+            selected_key: None,
+            auth_view: AuthView::default(),
+            login_in_flight: false,
+            syncing_library: false,
+            sync_gen: 0,
+            sync_task: None,
+            update_scheduler: UpdateScheduler::default(),
+            manual_update_batch: None,
+            running_games: HashMap::new(),
+            active_job: None,
+            next_job_id: 1,
+            token_warm_task: None,
+            cover_gen: 0,
+            cover_task: None,
+            last_cover_key: None,
+            auth_client: AuthClient::new().unwrap(),
+            library_client: LibraryClient::new().unwrap(),
+            cover_http: nebula_core::http::client_builder().build().unwrap(),
+            sink,
+            ev_tx,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_job_failure_mentioning_cancelled_shows_error_banner() {
+        let cfg_dir = temp_dir("job_outcome_banner");
+        let sink = Arc::new(MockSink::default());
+        let mut state = bare_state(&cfg_dir, sink.clone());
+
+        state.handle_internal(InternalEvent::JobFinished {
+            job_id: 1,
+            kind: JobKind::Verify,
+            slug: "bg3".into(),
+            outcome: JobOutcome::Failed("blocking task failed: task 12 was cancelled".into()),
+        });
+        let last = sink.banners.lock().unwrap().last().cloned().unwrap();
+        assert!(
+            last.is_error,
+            "a failure must show an error banner: {last:?}"
+        );
+        assert!(last.text.contains("failed"), "{last:?}");
+
+        state.handle_internal(InternalEvent::JobFinished {
+            job_id: 2,
+            kind: JobKind::Verify,
+            slug: "bg3".into(),
+            outcome: JobOutcome::from(Err(NebulaError::Cancelled)),
+        });
+        let last = sink.banners.lock().unwrap().last().cloned().unwrap();
+        assert!(!last.is_error, "{last:?}");
+        assert_eq!(last.text, "Verifying `bg3` cancelled.");
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
     #[tokio::test]
     async fn test_worker_drops_late_job_progress_after_job_finished() {
         let cfg_dir = temp_dir("late_job_progress");
@@ -3299,7 +3382,7 @@ mod tests {
             job_id: 1,
             kind: JobKind::Update,
             slug: "bg3".into(),
-            result: Err("cancelled".into()),
+            outcome: JobOutcome::Cancelled,
         });
         assert!(sink.jobs.lock().unwrap().last().unwrap().is_none());
 
@@ -4240,7 +4323,7 @@ mod tests {
             job_id: 1,
             kind: JobKind::Update,
             slug: "bg3".into(),
-            result: Ok(InstallSummary {
+            outcome: JobOutcome::Done(InstallSummary {
                 slug: "bg3".into(),
                 name: "Baldur's Gate 3".into(),
                 build_id: "200".into(),
