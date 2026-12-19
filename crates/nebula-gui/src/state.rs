@@ -360,7 +360,7 @@ pub fn title_monogram(title: &str) -> String {
     }
 }
 
-fn job_matches_game(job: &JobRef, slug: Option<&str>, gog_id: Option<&str>) -> bool {
+pub(crate) fn job_matches_game(job: &JobRef, slug: Option<&str>, gog_id: Option<&str>) -> bool {
     if let Some(s) = slug {
         if job.slug == s {
             return true;

@@ -31,9 +31,10 @@ use tracing::{debug, info, warn};
 use crate::covers::{load_or_fetch_cover, DecodedCover};
 use crate::state::{
     default_tab, detect_add_existing, format_args_lines, format_bytes, format_env_lines,
-    parse_args_lines, parse_env_lines, parse_parallel_update_checks, project_detail, project_rows,
-    AddExistingDraft, AuthView, BannerMessage, DetectSource, GameDetailView, GameKey, GameRowView,
-    JobKind, JobView, LaunchOptionsDraft, RunnerSettingsDraft, TabKind, UpdateCheckRecord,
+    job_matches_game, parse_args_lines, parse_env_lines, parse_parallel_update_checks,
+    project_detail, project_rows, AddExistingDraft, AuthView, BannerMessage, DetectSource,
+    GameDetailView, GameKey, GameRowView, JobKind, JobRef, JobView, LaunchOptionsDraft,
+    RunnerSettingsDraft, TabKind, UpdateCheckRecord,
 };
 
 const PROGRESS_THROTTLE_MS: u64 = 100;
@@ -524,18 +525,14 @@ impl WorkerState {
     }
 
     fn is_job_on_game(&self, slug: &str, gog_id: Option<&str>) -> bool {
-        let Some(ref job) = self.active_job else {
-            return false;
-        };
-        if job.slug == slug {
-            return true;
-        }
-        if let (Some(j_id), Some(g_id)) = (job.gog_id.as_deref(), gog_id) {
-            if !g_id.is_empty() && j_id == g_id {
-                return true;
-            }
-        }
-        false
+        self.active_job.as_ref().is_some_and(|job| {
+            let job_ref = JobRef {
+                slug: job.slug.clone(),
+                gog_id: job.gog_id.clone(),
+                kind: job.kind,
+            };
+            job_matches_game(&job_ref, Some(slug), gog_id)
+        })
     }
 
     fn is_job_on_configured_slug(&self, slug: &str) -> bool {
@@ -3284,6 +3281,35 @@ mod tests {
             sink,
             ev_tx,
         }
+    }
+
+    #[tokio::test]
+    async fn test_is_job_on_game_matches_slug_or_same_non_empty_gog_id() {
+        let cfg_dir = temp_dir("job_on_game");
+        let mut state = bare_state(&cfg_dir, Arc::new(MockSink::default()));
+        assert!(!state.is_job_on_game("bg3", Some("1456460669")));
+        state.active_job = Some(ActiveJobHandle {
+            id: 1,
+            slug: "bg3".into(),
+            gog_id: Some("1456460669".into()),
+            kind: JobKind::Update,
+            cancel_tx: None,
+            progress_task: tokio::spawn(async {}),
+            join: tokio::spawn(async {}),
+            latest_view: JobView::from_progress(
+                "bg3".into(),
+                Some("1456460669".into()),
+                "Baldur's Gate 3".into(),
+                JobKind::Update,
+                &DownloadProgress::default(),
+                0,
+            ),
+        });
+        assert!(state.is_job_on_game("bg3", None));
+        assert!(state.is_job_on_game("bg3-copy", Some("1456460669")));
+        assert!(!state.is_job_on_game("other", Some("42")));
+        assert!(!state.is_job_on_game("other", None));
+        let _ = std::fs::remove_dir_all(&cfg_dir);
     }
 
     #[tokio::test]
