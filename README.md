@@ -80,8 +80,9 @@ gog-nebula games
 gog-nebula add --dir "/path/to/prefix/drive_c/.../Baldurs Gate 3" [--slug bg3]
 gog-nebula add --exe "/path/to/prefix/drive_c/.../Baldurs Gate 3/bin/bg3_dx11.exe" [--slug bg3]
 
-# Or specify every field explicitly (e.g. non-GOG installs or custom overrides)
+# Or override detected fields explicitly (the game must still have GOG metadata)
 gog-nebula add \
+  --dir "/path/to/prefix/drive_c/.../Baldurs Gate 3" \
   --slug bg3 \
   --name "Baldur's Gate 3" \
   --exe "/path/to/bin/bg3_dx11.exe" \
@@ -102,7 +103,7 @@ gog-nebula daemon --port 9977
 
 When you run `gog-nebula add --dir <game-dir>` or `gog-nebula add --exe <game-exe>`, GoG-Nebula scans the game directory (walking up from `--exe` when needed) for `nebula-install.json`, `goggame-<id>.info` (selecting the base `rootGameId` rather than DLC `.info` files), or Linux `gameinfo` (`start.sh`) and inspects any enclosing `drive_c` path to auto-detect `gog_id`, `name`, `slug`, `install_dir`, `os`, primary `exe`, and Wine `prefix`. Explicit flags always override detected values.
 
-If a game lacks GOG metadata files, you can pass `--gog-id` manually using the numeric ID from `gog-nebula library --search "<title>"`. `--gog-id` is optional for `gog-nebula play`, but required for `updates`, `update`, `verify`, and `library --installed`. Games installed via `gog-nebula install` have `gog_id` populated automatically.
+Only GOG games can be added: if no GOG metadata is found in `--dir` (or near `--exe` when no `--dir` is given), `add` fails with "This isn't a GOG game", even when `--gog-id` is passed. With `--dir`, `--exe` may point anywhere, e.g. a wrapper script. The GUI's Add Existing dialog follows the same rule. Games already in `config.toml` keep working. `gog_id` is optional for `gog-nebula play`, but required for `updates`, `update`, `verify`, and `library --installed`. Games installed via `gog-nebula install` have `gog_id` populated automatically.
 
 ## Configuration
 
