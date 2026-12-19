@@ -242,6 +242,27 @@ impl WorkerState {
         }
     }
 
+    pub(super) fn cancel_update_checks_for_active_job(&mut self) {
+        let matching_slugs: Vec<String> = self
+            .config
+            .games
+            .iter()
+            .filter(|(s, g)| self.is_job_on_game(s, g.gog_id.as_deref()))
+            .map(|(s, _)| s.clone())
+            .collect();
+        if matching_slugs.is_empty() {
+            return;
+        }
+        for slug in matching_slugs {
+            self.update_scheduler.cancel_slug(&slug);
+            if let Some(ref mut batch) = self.manual_update_batch {
+                batch.remaining.remove(&slug);
+            }
+        }
+        self.finish_manual_batch_if_complete();
+        self.drain_update_queue();
+    }
+
     pub(super) fn invalidate_update_state_for_slug(&mut self, slug: &str) {
         self.update_scheduler.cancel_slug(slug);
         self.updates.remove(slug);

@@ -3602,3 +3602,89 @@ async fn test_worker_save_added_game_stores_detected_install_dir_when_dir_empty(
 
     let _ = std::fs::remove_dir_all(&cfg_dir);
 }
+
+#[tokio::test]
+async fn test_worker_update_or_verify_cancels_inflight_update_check_for_same_game() {
+    for kind in [JobKind::Update, JobKind::Verify] {
+        let cfg_dir = temp_dir("job_cancels_update_check");
+        let exe = cfg_dir.join("start.sh");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.add_game(
+            "bg3".into(),
+            GameConfig {
+                install_dir: Some(cfg_dir.clone()),
+                ..sample_game("Baldur's Gate 3", Some("1456460669"), GameOs::Linux, exe)
+            },
+        );
+        let cache = LibraryCache {
+            synced_at: 1,
+            user_id: Some("111".into()),
+            games: Vec::new(),
+            owned_ids: vec![1456460669],
+        };
+
+        let sink = Arc::new(MockSink::default());
+        let mut state = WorkerState {
+            config: cfg,
+            library_cache: Some(cache),
+            auth_client: AuthClient::with_base_urls(
+                "http://127.0.0.1:1".into(),
+                "http://127.0.0.1:1".into(),
+            )
+            .unwrap(),
+            library_client: LibraryClient::with_base_urls(
+                "http://127.0.0.1:1".into(),
+                "http://127.0.0.1:1".into(),
+                "http://127.0.0.1:1".into(),
+            )
+            .unwrap(),
+            ..test_state(&cfg_dir, sink.clone())
+        };
+
+        let check_id = state.update_scheduler.alloc_check_id();
+        state.update_scheduler.mark_started(
+            check_id,
+            "bg3".into(),
+            UpdatePriority::High,
+            true,
+            tokio::spawn(std::future::pending()),
+        );
+        assert!(state.update_scheduler.in_flight.contains_key("bg3"));
+
+        state.start_existing_game_job("bg3".into(), kind);
+
+        assert!(
+            !state.update_scheduler.in_flight.contains_key("bg3"),
+            "{kind:?} must cancel the in-flight update check for the same game"
+        );
+
+        // Even if an UpdateCheckFinished event was already queued before abort, it must be ignored.
+        sink.banners.lock().unwrap().clear();
+        state.handle_internal(InternalEvent::UpdateCheckFinished {
+            check_id,
+            slug: "bg3".into(),
+            result: Ok(UpdateCheckStatus::UpdateAvailable {
+                installed_build_id: "b1".into(),
+                latest_build_id: "b2".into(),
+                latest_version_name: "v2.0".into(),
+            }),
+        });
+        assert!(
+            !state.updates.contains_key("bg3"),
+            "cancelled update check must not overwrite badge mid-{kind:?}"
+        );
+        assert!(
+            sink.banners.lock().unwrap().is_empty(),
+            "cancelled update check must not emit banner mid-{kind:?}"
+        );
+
+        if let Some(job) = state.active_job.take() {
+            job.progress_task.abort();
+            job.join.abort();
+        }
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+}
