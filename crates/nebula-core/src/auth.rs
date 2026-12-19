@@ -23,10 +23,8 @@ pub const AUTH_HTTP_TIMEOUT_SECS: u64 = 10;
 
 const DEFAULT_AUTH_BASE_URL: &str = "https://auth.gog.com";
 const DEFAULT_USERS_BASE_URL: &str = "https://users.gog.com";
-#[cfg(unix)]
 const AUTH_SAVE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
-#[cfg(unix)]
-const AUTH_REFRESH_LOCK_TIMEOUT: Duration = Duration::from_secs(AUTH_HTTP_TIMEOUT_SECS + 2);
+const AUTH_LOCK_TIMEOUT_MARGIN: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const AUTH_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
@@ -263,8 +261,42 @@ fn acquire_sibling_file_lock(
 }
 
 #[cfg(unix)]
-fn acquire_auth_file_lock(auth_path: &Path) -> Result<AuthFileLock, NebulaError> {
-    acquire_sibling_file_lock(auth_path, "lock", AUTH_SAVE_LOCK_TIMEOUT, None)
+fn acquire_auth_file_lock(
+    auth_path: &Path,
+    timeout: Duration,
+) -> Result<AuthFileLock, NebulaError> {
+    acquire_sibling_file_lock(auth_path, "lock", timeout, None)
+}
+
+/// How long to wait for the cross-process auth locks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AuthLockTimeouts {
+    /// `.auth.json.lock`, held only around a read-check-write of `auth.json`.
+    save_lock: Duration,
+    /// `.auth.json.refresh.lock`. Its holder keeps it through the HTTP refresh
+    /// (up to `http`) and then waits for `.auth.json.lock` (up to `save_lock`)
+    /// before saving, so a waiter allows for both plus `margin`. A shorter wait
+    /// could give up just before the holder writes a token it could reuse.
+    refresh_lock: Duration,
+}
+
+impl AuthLockTimeouts {
+    fn new(http: Duration, save_lock: Duration, margin: Duration) -> Self {
+        Self {
+            save_lock,
+            refresh_lock: http + save_lock + margin,
+        }
+    }
+}
+
+impl Default for AuthLockTimeouts {
+    fn default() -> Self {
+        Self::new(
+            Duration::from_secs(AUTH_HTTP_TIMEOUT_SECS),
+            AUTH_SAVE_LOCK_TIMEOUT,
+            AUTH_LOCK_TIMEOUT_MARGIN,
+        )
+    }
 }
 
 /// Acquires the cross-process refresh lock (`.auth.json.refresh.lock`) on the
@@ -274,6 +306,7 @@ fn acquire_auth_file_lock(auth_path: &Path) -> Result<AuthFileLock, NebulaError>
 #[cfg(unix)]
 async fn acquire_refresh_file_lock_off_runtime(
     auth_path: &Path,
+    timeout: Duration,
     shutting_down: Arc<AtomicBool>,
 ) -> Result<Option<AuthFileLock>, NebulaError> {
     let path = auth_path.to_path_buf();
@@ -281,13 +314,7 @@ async fn acquire_refresh_file_lock_off_runtime(
         if !path.exists() {
             return Ok(None);
         }
-        acquire_sibling_file_lock(
-            &path,
-            "refresh.lock",
-            AUTH_REFRESH_LOCK_TIMEOUT,
-            Some(&shutting_down),
-        )
-        .map(Some)
+        acquire_sibling_file_lock(&path, "refresh.lock", timeout, Some(&shutting_down)).map(Some)
     })
     .await
     .map_err(|e| NebulaError::Auth(format!("refresh lock task failed: {e}")))?
@@ -346,7 +373,7 @@ pub fn save_tokens_atomic(path: &Path, tokens: &AuthTokens) -> Result<(), Nebula
             .create(parent)?;
     }
     #[cfg(unix)]
-    let _file_lock = acquire_auth_file_lock(path)?;
+    let _file_lock = acquire_auth_file_lock(path, AUTH_SAVE_LOCK_TIMEOUT)?;
     save_tokens_atomic_unlocked(path, tokens)
 }
 
@@ -366,6 +393,7 @@ async fn persist_refreshed_tokens_off_runtime(
     expected_user_id: &str,
     expected_refresh_token: &str,
     tokens: &AuthTokens,
+    #[cfg_attr(not(unix), allow(unused_variables))] save_lock_timeout: Duration,
 ) -> Result<PersistRefreshOutcome, NebulaError> {
     let path = path.to_path_buf();
     let expected_user_id = expected_user_id.to_string();
@@ -379,7 +407,7 @@ async fn persist_refreshed_tokens_off_runtime(
             return PersistRefreshOutcome::SignedOutOrAccountChanged;
         }
         #[cfg(unix)]
-        let _file_lock = match acquire_auth_file_lock(&path) {
+        let _file_lock = match acquire_auth_file_lock(&path, save_lock_timeout) {
             Ok(l) => l,
             Err(e) => return PersistRefreshOutcome::SaveError(e),
         };
@@ -498,6 +526,7 @@ pub struct AuthClient {
     auth_generation: Arc<AtomicU64>,
     shutting_down: Arc<AtomicBool>,
     inflight_tx: Arc<watch::Sender<usize>>,
+    lock_timeouts: AuthLockTimeouts,
 }
 
 impl AuthClient {
@@ -525,7 +554,14 @@ impl AuthClient {
             auth_generation: Arc::new(AtomicU64::new(0)),
             shutting_down: Arc::new(AtomicBool::new(false)),
             inflight_tx: Arc::new(inflight_tx),
+            lock_timeouts: AuthLockTimeouts::default(),
         })
+    }
+
+    #[cfg(test)]
+    fn with_lock_timeouts(mut self, lock_timeouts: AuthLockTimeouts) -> Self {
+        self.lock_timeouts = lock_timeouts;
+        self
     }
 
     /// Prevent any new token refreshes from starting (including refreshes still
@@ -551,11 +587,8 @@ impl AuthClient {
     /// process re-reads `auth.json` under the file lock, so neither can recreate
     /// `auth.json` after sign-out.
     pub async fn sign_out(&self, path: &Path) -> Result<(), NebulaError> {
-        #[cfg(unix)]
-        let timeout = AUTH_SAVE_LOCK_TIMEOUT;
-        #[cfg(not(unix))]
-        let timeout = Duration::from_secs(5);
-        self.sign_out_with_lock_timeout(path, timeout).await
+        self.sign_out_with_lock_timeout(path, self.lock_timeouts.save_lock)
+            .await
     }
 
     async fn sign_out_with_lock_timeout(
@@ -676,7 +709,12 @@ impl AuthClient {
             let _guard = guard;
             #[cfg(unix)]
             let _refresh_file_lock = if let Some(p) = path.as_deref() {
-                acquire_refresh_file_lock_off_runtime(p, auth.shutting_down.clone()).await?
+                acquire_refresh_file_lock_off_runtime(
+                    p,
+                    auth.lock_timeouts.refresh_lock,
+                    auth.shutting_down.clone(),
+                )
+                .await?
             } else {
                 None
             };
@@ -729,6 +767,7 @@ impl AuthClient {
                     &effective.user_id,
                     &effective.refresh_token,
                     &refreshed,
+                    auth.lock_timeouts.save_lock,
                 )
                 .await?
                 {
@@ -1542,6 +1581,74 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn test_default_refresh_lock_wait_covers_http_and_save_lock_wait() {
+        let t = AuthLockTimeouts::default();
+        assert_eq!(t.save_lock, Duration::from_secs(5));
+        assert_eq!(t.refresh_lock, Duration::from_secs(17));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_refresh_lock_waiter_outlasts_holder_http_and_save_lock_wait() {
+        // Timeouts scaled to milliseconds: HTTP 150 ms, save lock 150 ms, margin 50 ms.
+        let ms = Duration::from_millis;
+        let timeouts = AuthLockTimeouts::new(ms(150), ms(150), ms(50));
+        let (base, requests) = spawn_mock_http(vec![(
+            200,
+            r#"{"access_token":"acc_mine","refresh_token":"ref_mine","expires_in":3600,"user_id":"42"}"#
+                .into(),
+        )])
+        .await;
+        let dir = unique_test_dir("auth_refresh_lock_wait");
+        let auth_path = dir.join("auth.json");
+        let expired = AuthTokens {
+            user_id: "42".into(),
+            username: "user".into(),
+            access_token: "acc_old".into(),
+            refresh_token: "ref_old".into(),
+            expires_at: 1,
+        };
+        save_tokens_atomic(&auth_path, &expired).unwrap();
+
+        // Another process holds the refresh lock through its HTTP call and a
+        // contended save-lock wait (250 ms, within HTTP + save-lock timeouts),
+        // then saves its rotated tokens and releases the lock.
+        let holder_path = auth_path.clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let lock =
+                acquire_sibling_file_lock(&holder_path, "refresh.lock", ms(1000), None).unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(ms(250));
+            let rotated = AuthTokens {
+                user_id: "42".into(),
+                username: "user".into(),
+                access_token: "acc_other".into(),
+                refresh_token: "ref_other".into(),
+                expires_at: current_unix_secs() + 3600,
+            };
+            save_tokens_atomic(&holder_path, &rotated).unwrap();
+            drop(lock);
+        });
+        locked_rx.recv().unwrap();
+
+        let client = AuthClient::with_base_urls(base.clone(), base)
+            .unwrap()
+            .with_lock_timeouts(timeouts);
+        let got = client
+            .ensure_fresh_tokens(&auth_path)
+            .await
+            .expect("the waiter must outlast a holder within HTTP + save-lock time");
+        assert_eq!(got.refresh_token, "ref_other", "reuse the holder's token");
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "no second HTTP refresh"
+        );
+        holder.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn test_refresh_keeps_rotated_tokens_when_reread_under_lock_fails() {
         let (base, _) = spawn_mock_http(vec![(
@@ -1693,7 +1800,7 @@ mod tests {
 
         // Simulate another process holding the cross-process auth file lock
         // while signing out right as the refresh response returns.
-        let external_lock = acquire_auth_file_lock(&auth_path).unwrap();
+        let external_lock = acquire_auth_file_lock(&auth_path, AUTH_SAVE_LOCK_TIMEOUT).unwrap();
 
         let base = format!("http://{addr}");
         let client = AuthClient::with_base_urls(base.clone(), base).unwrap();
