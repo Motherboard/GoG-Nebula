@@ -31,7 +31,7 @@ pub enum NebulaError {
     CorruptAuthFile { path: PathBuf, reason: String },
 
     #[error(
-        "could not find the install directory for `{slug}`: no nebula-install.json, gameinfo or goggame-*.info within {depth} levels of {}; set the game's folder",
+        "could not find the install directory for {slug}: no nebula-install.json, gameinfo or goggame-*.info within {depth} levels of {}; set the game's folder",
         exe.display()
     )]
     InstallDirNotFound {
@@ -46,7 +46,7 @@ pub enum NebulaError {
     #[error("unknown game slug: {0}")]
     GameNotFound(String),
 
-    #[error("invalid path for `{field}`: {}", path.display())]
+    #[error("invalid path for {field}: {}", path.display())]
     InvalidPath { field: &'static str, path: PathBuf },
 
     #[error("address {0} is already in use (is GOG Galaxy running?)")]
@@ -98,7 +98,7 @@ pub enum NebulaError {
 
     /// The game isn't owned by the signed-in account. Frontends append how to
     /// sync, in case it was bought recently.
-    #[error("`{name}` isn't in your GOG library")]
+    #[error("{name} isn't in your GOG library")]
     NotOwned { name: String },
 
     #[error("operation cancelled")]

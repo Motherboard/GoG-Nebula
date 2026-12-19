@@ -588,7 +588,7 @@ impl LibraryClient {
         Fut: std::future::Future<Output = Option<String>>,
     {
         let gog_id = game.gog_id.as_deref().ok_or_else(|| {
-            NebulaError::Config(format!("game `{}` has no `gog_id` configured", game.name))
+            NebulaError::Config(format!("game {} has no gog_id configured", game.name))
         })?;
         let local_info = match game.resolve_install_dir() {
             Some(dir) => read_local_build_info(&dir, gog_id)?,

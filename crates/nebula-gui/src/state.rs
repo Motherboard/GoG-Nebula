@@ -788,7 +788,7 @@ pub fn parse_env_lines(text: &str) -> Result<BTreeMap<String, String>, String> {
         }
         let Some((k, v)) = line.split_once('=') else {
             return Err(format!(
-                "invalid env line {}: expected KEY=VALUE, got `{line}`",
+                "invalid env line {}: expected KEY=VALUE, got '{line}'",
                 idx + 1
             ));
         };

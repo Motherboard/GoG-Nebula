@@ -417,7 +417,7 @@ async fn test_worker_modal_errors_stay_inline_and_only_close_on_valid_save() {
             .lock()
             .unwrap()
             .iter()
-            .any(|(m, msg)| *m == ModalKind::AddExisting && msg.contains("invalid path for `exe`"))
+            .any(|(m, msg)| *m == ModalKind::AddExisting && msg.contains("invalid path for exe"))
     })
     .await;
     assert!(!sink
@@ -1107,7 +1107,7 @@ async fn test_job_failure_mentioning_cancelled_shows_error_banner() {
     });
     let last = sink.banners.lock().unwrap().last().cloned().unwrap();
     assert!(!last.is_error, "{last:?}");
-    assert_eq!(last.text, "Verifying `bg3` cancelled.");
+    assert_eq!(last.text, "Verifying bg3 cancelled.");
     let _ = std::fs::remove_dir_all(&cfg_dir);
 }
 
@@ -1896,7 +1896,7 @@ async fn test_worker_save_added_game_needs_an_owned_game_and_stores_its_detected
     sign_in_owning(&cfg_dir, &[1456460669]);
     tx.send(UiCommand::SaveAddedGame(draft.clone())).unwrap();
     refused(
-        "`Unreal Gold` isn't in your GOG library. If you bought it recently, use Sync Library and try again.",
+        "Unreal Gold isn't in your GOG library. If you bought it recently, use Sync Library and try again.",
     )
     .await;
     assert_eq!(
@@ -3187,7 +3187,7 @@ async fn test_save_launch_options_of_a_removed_game_doesnt_re_add_it() {
     let errors = sink.modal_errors.lock().unwrap().clone();
     assert!(
         errors.iter().any(|(m, msg)| *m == ModalKind::LaunchOptions
-            && msg == "Game `g1` is no longer in config.toml."),
+            && msg == "Game g1 is no longer in config.toml."),
         "{errors:?}"
     );
     assert!(!sink
@@ -3387,7 +3387,7 @@ fn test_detect_add_existing_shows_ownership_refusals_and_fills_nothing() {
     refused("Sign in and sync your GOG library first: use Sign In, then Sync Library.");
     sign_in_owning(&cfg_dir, &[1456460669]);
     refused(
-        "`Unreal Gold` isn't in your GOG library. If you bought it recently, use Sync Library and try again.",
+        "Unreal Gold isn't in your GOG library. If you bought it recently, use Sync Library and try again.",
     );
     sign_in_owning(&cfg_dir, &[1207658924]);
     let detection = detect_add_existing(&cfg_dir, DetectSource::Dir, &game);

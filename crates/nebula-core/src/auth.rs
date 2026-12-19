@@ -143,7 +143,7 @@ pub fn extract_auth_code(input: &str) -> Result<String, NebulaError> {
             .filter(|v| !v.is_empty())
             .ok_or_else(|| {
                 NebulaError::InvalidAuthCode(
-                    "redirect URL does not contain a `code` parameter".into(),
+                    "redirect URL does not contain a code parameter".into(),
                 )
             })?;
         return Ok(code);

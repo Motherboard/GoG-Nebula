@@ -1253,7 +1253,7 @@ mod tests {
             matches!(err, NebulaError::NotOwned { ref name } if name == "Unreal Gold"),
             "{err:?}"
         );
-        assert_eq!(err.to_string(), "`Unreal Gold` isn't in your GOG library");
+        assert_eq!(err.to_string(), "Unreal Gold isn't in your GOG library");
         // Owned.
         write_library(&cfg, Some("111"), &[1456460669, 1207658924]);
         let ok = require_addable_gog_game(&cfg, Some(&game), None).unwrap();

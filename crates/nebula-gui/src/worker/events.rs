@@ -204,9 +204,9 @@ impl WorkerState {
                         self.banner_ok(format!("Stopped {display}."));
                     }
                     Ok(code) => {
-                        self.banner_err(format!("Game `{display}` exited with status {code}."))
+                        self.banner_err(format!("Game {display} exited with status {code}."))
                     }
-                    Err(e) => self.banner_err(format!("Game `{display}` failed: {e}")),
+                    Err(e) => self.banner_err(format!("Game {display} failed: {e}")),
                 }
                 self.push_snapshot_and_maybe_cover();
             }
@@ -262,7 +262,7 @@ impl WorkerState {
                             );
                         }
                         self.banner_ok(format!(
-                            "{} `{}` finished ({} downloaded, {} reused).",
+                            "{} {} finished ({} downloaded, {} reused).",
                             kind.verb(),
                             summary.name,
                             format_bytes(summary.bytes_downloaded),
@@ -270,10 +270,10 @@ impl WorkerState {
                         ));
                     }
                     JobOutcome::Cancelled => {
-                        self.banner_ok(format!("{} `{slug}` cancelled.", kind.verb()));
+                        self.banner_ok(format!("{} {slug} cancelled.", kind.verb()));
                     }
                     JobOutcome::Failed(msg) => {
-                        self.banner_err(format!("{} `{slug}` failed: {msg}", kind.verb()));
+                        self.banner_err(format!("{} {slug} failed: {msg}", kind.verb()));
                     }
                 }
                 self.push_snapshot_and_maybe_cover();

@@ -288,7 +288,7 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
             })
             .ok_or_else(|| {
                 NebulaError::Download(format!(
-                    "MojoSetup installer for `{title}` contained no extractable files"
+                    "MojoSetup installer for {title} contained no extractable files"
                 ))
             })?;
 
@@ -467,7 +467,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
     if !installer_matches_local(&local, &build_key) {
         let installed = local.version_name.as_deref().unwrap_or(&local.build_id);
         return Err(NebulaError::BuildNotFound(format!(
-            "installed version {installed} of `{slug}` is no longer offered by GOG (latest installer: {version_name}) — update the game to upgrade and repair"
+            "installed version {installed} of {slug} is no longer offered by GOG (latest installer: {version_name}) — update the game to upgrade and repair"
         )));
     }
 

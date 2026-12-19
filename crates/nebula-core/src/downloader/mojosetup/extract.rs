@@ -129,7 +129,7 @@ fn extract_mojosetup_archive_cancellable(
             let mut target_bytes = Vec::new();
             entry.by_ref().take(4096).read_to_end(&mut target_bytes)?;
             let target = String::from_utf8(target_bytes).map_err(|_| {
-                NebulaError::Protocol(format!("non-UTF8 symlink target for `{rel_str}`"))
+                NebulaError::Protocol(format!("non-UTF8 symlink target for {rel_str}"))
             })?;
             validate_relative_symlink_target(&canon_root, &canon_parent, &target)?;
             if fs::symlink_metadata(&dest).is_ok() {
