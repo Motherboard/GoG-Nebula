@@ -6175,6 +6175,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&cfg_dir);
     }
 
+    #[test]
+    fn test_detect_add_existing_marks_only_an_exe_without_gog_metadata_as_a_possible_wrapper() {
+        // After an owned folder, an exe without GOG metadata may be a wrapper
+        // script; the exe of another GOG game the account doesn't own is not.
+        let cfg_dir = temp_dir("detect_wrapper_flag");
+        let game_b = cfg_dir.join("bg3");
+        std::fs::create_dir_all(&game_b).unwrap();
+        std::fs::write(
+            game_b.join("goggame-1456460669.info"),
+            r#"{"gameId":"1456460669","rootGameId":"1456460669","name":"Baldur's Gate 3"}"#,
+        )
+        .unwrap();
+        let exe_b = game_b.join("bg3.sh");
+        std::fs::write(&exe_b, "#!/bin/sh\n").unwrap();
+        let wrapper_dir = cfg_dir.join("scripts");
+        std::fs::create_dir_all(&wrapper_dir).unwrap();
+        let wrapper = wrapper_dir.join("run.sh");
+        std::fs::write(&wrapper, "#!/bin/sh\n").unwrap();
+        sign_in_owning(&cfg_dir, &[1207658924]);
+
+        let unowned = detect_add_existing(&cfg_dir, DetectSource::Exe, &exe_b);
+        assert!(
+            matches!(
+                unowned,
+                AddDetection::Refused {
+                    exe_without_metadata: false,
+                    ..
+                }
+            ),
+            "{unowned:?}"
+        );
+        let no_metadata = detect_add_existing(&cfg_dir, DetectSource::Exe, &wrapper);
+        assert!(
+            matches!(
+                no_metadata,
+                AddDetection::Refused {
+                    exe_without_metadata: true,
+                    ..
+                }
+            ),
+            "{no_metadata:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
     #[tokio::test]
     async fn test_no_metadata_exe_detect_sends_not_a_gog_game_message_and_fills_nothing() {
         let cfg_dir = temp_dir("detect_no_meta_exe");
