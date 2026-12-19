@@ -50,6 +50,8 @@ pub struct OwnedGame {
 pub struct LibraryCache {
     pub synced_at: u64,
     #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
     pub games: Vec<OwnedGame>,
     #[serde(default)]
     pub owned_ids: Vec<u64>,
@@ -448,6 +450,7 @@ impl LibraryClient {
 
         Ok(LibraryCache {
             synced_at: current_unix_secs(),
+            user_id: None,
             games,
             owned_ids: owned_resp.owned,
         })
@@ -1212,5 +1215,32 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[test]
+    fn test_library_cache_user_id_roundtrip_and_legacy_compat() {
+        let dir = unique_test_dir("cache_user_id");
+        let path = dir.join("library_cache.json");
+
+        // New cache with user_id round-trips cleanly
+        let cache = LibraryCache {
+            synced_at: 12345,
+            user_id: Some("46988776515139971".into()),
+            games: vec![],
+            owned_ids: vec![1, 2],
+        };
+        save_library_cache_atomic(&path, &cache).unwrap();
+        let reloaded = load_library_cache(&path).unwrap().unwrap();
+        assert_eq!(reloaded.user_id.as_deref(), Some("46988776515139971"));
+        assert_eq!(reloaded.owned_ids, vec![1, 2]);
+
+        // Legacy cache JSON without `user_id` field loads with user_id == None
+        let legacy_json = r#"{"synced_at":999,"games":[],"owned_ids":[42]}"#;
+        std::fs::write(&path, legacy_json).unwrap();
+        let legacy = load_library_cache(&path).unwrap().unwrap();
+        assert_eq!(legacy.user_id, None);
+        assert_eq!(legacy.owned_ids, vec![42]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

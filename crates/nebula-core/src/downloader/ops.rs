@@ -148,34 +148,45 @@ pub async fn install_game<F: Future<Output = ()>>(
     } else {
         PathBuf::new()
     };
-    let mut fresh_config = if tokio::fs::try_exists(config_path).await? {
-        AppConfig::load_or_init(config_path).map_err(|e| {
+    let cfg_path_owned = config_path.to_path_buf();
+    let fallback_cfg = config.clone();
+    let slug_owned = owned.slug.clone();
+    let title_owned = owned.title.clone();
+    let product_id_owned = product_id.clone();
+    let install_dir_for_cfg = outcome.install_dir.clone();
+    let exe_for_cfg = outcome.exe.clone();
+    let working_dir_for_cfg = outcome.working_dir;
+    let os_for_cfg = options.os;
+    let (fresh_config, ()) = tokio::task::spawn_blocking(move || {
+        AppConfig::update_locked_with_fallback(&cfg_path_owned, fallback_cfg, |fresh_config| {
+            let (existing_env, existing_args) =
+                existing_launch_overrides(fresh_config, &slug_owned, &product_id_owned);
+            fresh_config.add_game(
+                slug_owned,
+                GameConfig {
+                    name: title_owned,
+                    gog_id: Some(product_id_owned),
+                    os: os_for_cfg,
+                    exe: exe_for_cfg,
+                    prefix,
+                    install_dir: Some(install_dir_for_cfg.clone()),
+                    working_dir: working_dir_for_cfg,
+                    args: existing_args,
+                    env: existing_env,
+                },
+            );
+            Ok(())
+        })
+        .map_err(|e| {
             NebulaError::Config(format!(
-                "game files were installed to {}, but {} could not be read to register the game ({e}); fix config.toml and add the folder without re-downloading",
-                outcome.install_dir.display(),
-                config_path.display()
+                "game files were installed to {}, but {} could not be updated to register the game ({e}); fix config.toml and add the folder without re-downloading",
+                install_dir_for_cfg.display(),
+                cfg_path_owned.display()
             ))
-        })?
-    } else {
-        config.clone()
-    };
-    let (existing_env, existing_args) =
-        existing_launch_overrides(&fresh_config, &owned.slug, &product_id);
-    fresh_config.add_game(
-        owned.slug.clone(),
-        GameConfig {
-            name: owned.title.clone(),
-            gog_id: Some(product_id),
-            os: options.os,
-            exe: outcome.exe.clone(),
-            prefix,
-            install_dir: Some(outcome.install_dir.clone()),
-            working_dir: outcome.working_dir,
-            args: existing_args,
-            env: existing_env,
-        },
-    );
-    fresh_config.save_atomic(config_path)?;
+        })
+    })
+    .await
+    .map_err(|e| NebulaError::Config(format!("config update task failed: {e}")))??;
     *config = fresh_config;
     progress.phase(DownloadPhase::Completed);
 

@@ -375,6 +375,7 @@ pub fn compute_action_guards(
     slug: Option<&str>,
     gog_id: Option<&str>,
     is_installed: bool,
+    logged_in: bool,
     running_games: &HashMap<String, bool>,
     active_job: Option<&JobRef>,
 ) -> ActionGuards {
@@ -387,9 +388,9 @@ pub fn compute_action_guards(
         can_play_online: is_installed && !is_this_running && !is_this_job && !any_online_running,
         can_play_offline: is_installed && !is_this_running && !is_this_job,
         can_stop: is_this_running,
-        can_update: is_installed && !is_this_running && !any_job_active,
-        can_verify: is_installed && !is_this_running && !any_job_active,
-        can_install: !is_installed && !is_this_running && !any_job_active,
+        can_update: is_installed && logged_in && !is_this_running && !any_job_active,
+        can_verify: is_installed && logged_in && !is_this_running && !any_job_active,
+        can_install: !is_installed && logged_in && !is_this_running && !any_job_active,
         can_edit_launch_options: is_installed && !is_this_running && !is_this_job,
         can_remove: is_installed && !is_this_running && !is_this_job,
     }
@@ -601,6 +602,7 @@ pub fn project_detail(
     running_games: &HashMap<String, bool>,
     launching: &HashMap<String, LaunchProgress>,
     active_job: Option<&JobView>,
+    logged_in: bool,
 ) -> Option<GameDetailView> {
     let key = selected?;
     let job_ref = active_job.map(|j| JobRef {
@@ -631,6 +633,7 @@ pub fn project_detail(
                 Some(slug),
                 game.gog_id.as_deref(),
                 true,
+                logged_in,
                 running_games,
                 job_ref.as_ref(),
             );
@@ -722,6 +725,7 @@ pub fn project_detail(
                     running_games,
                     launching,
                     active_job,
+                    logged_in,
                 );
             }
             let preferred_os = if owned.works_on.windows || !owned.works_on.linux {
@@ -733,6 +737,7 @@ pub fn project_detail(
                 Some(&owned.slug),
                 Some(id_str),
                 false,
+                logged_in,
                 running_games,
                 job_ref.as_ref(),
             );
@@ -952,6 +957,7 @@ mod tests {
     fn sample_cache() -> LibraryCache {
         LibraryCache {
             synced_at: 1000,
+            user_id: None,
             games: vec![
                 OwnedGame {
                     id: 1456460669,
@@ -1140,6 +1146,7 @@ mod tests {
             &running,
             &launching,
             None,
+            true,
         )
         .unwrap();
         assert!(detail.is_running);
@@ -1170,6 +1177,7 @@ mod tests {
             &running,
             &launching,
             None,
+            true,
         )
         .unwrap();
         assert!(detail_live.is_running);
@@ -1218,6 +1226,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             None,
+            true,
         )
         .unwrap();
         assert!(detail.update_failed);
@@ -1237,7 +1246,7 @@ mod tests {
         running.insert("bg3".into(), true);
 
         let g_running =
-            compute_action_guards(Some("bg3"), Some("1456460669"), true, &running, None);
+            compute_action_guards(Some("bg3"), Some("1456460669"), true, true, &running, None);
         assert!(!g_running.can_play_online);
         assert!(!g_running.can_play_offline);
         assert!(g_running.can_stop);
@@ -1247,7 +1256,7 @@ mod tests {
         assert!(!g_running.can_edit_launch_options);
         assert!(!g_running.can_remove);
 
-        let g_other = compute_action_guards(Some("bg2"), None, true, &running, None);
+        let g_other = compute_action_guards(Some("bg2"), None, true, true, &running, None);
         assert!(!g_other.can_play_online);
         assert!(g_other.can_play_offline);
         assert!(g_other.can_update);
@@ -1263,6 +1272,7 @@ mod tests {
             Some("bg3"),
             Some("1456460669"),
             true,
+            true,
             &empty_running,
             Some(&job),
         );
@@ -1274,13 +1284,37 @@ mod tests {
         assert!(!g_busy.can_remove);
 
         let g_other_busy =
-            compute_action_guards(Some("bg2"), None, true, &empty_running, Some(&job));
+            compute_action_guards(Some("bg2"), None, true, true, &empty_running, Some(&job));
         assert!(g_other_busy.can_play_online);
         assert!(g_other_busy.can_play_offline);
         assert!(!g_other_busy.can_update);
         assert!(!g_other_busy.can_verify);
         assert!(!g_other_busy.can_install);
         assert!(g_other_busy.can_edit_launch_options);
+
+        // Signed out: Install, Update, and Verify are disabled while offline play & options stay enabled
+        let g_signed_out_inst = compute_action_guards(
+            Some("bg3"),
+            Some("1456460669"),
+            true,
+            false,
+            &empty_running,
+            None,
+        );
+        assert!(!g_signed_out_inst.can_update);
+        assert!(!g_signed_out_inst.can_verify);
+        assert!(g_signed_out_inst.can_play_offline);
+        assert!(g_signed_out_inst.can_edit_launch_options);
+
+        let g_signed_out_lib = compute_action_guards(
+            Some("bg2"),
+            Some("1207666373"),
+            false,
+            false,
+            &empty_running,
+            None,
+        );
+        assert!(!g_signed_out_lib.can_install);
     }
 
     #[test]

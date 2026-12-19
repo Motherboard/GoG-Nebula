@@ -104,6 +104,7 @@ fn lib_client(base: &str) -> LibraryClient {
 fn owned_cache(os: GameOs) -> LibraryCache {
     LibraryCache {
         synced_at: 1,
+        user_id: None,
         games: vec![OwnedGame {
             id: PID.parse().unwrap(),
             title: "Cancel Game".into(),

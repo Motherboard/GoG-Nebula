@@ -217,6 +217,7 @@ async fn test_install_game_registers_windows_and_linux_games_in_config() {
             .unwrap();
     let cache = LibraryCache {
         synced_at: 1,
+        user_id: None,
         games: vec![crate::library::OwnedGame {
             id: 5001,
             title: "Demo Game".into(),
@@ -1485,6 +1486,7 @@ async fn test_install_game_preserves_concurrent_config_edits() {
     let lib_client = LibraryClient::with_base_urls(base.clone(), base.clone(), base).unwrap();
     let cache = LibraryCache {
         synced_at: 1,
+        user_id: None,
         games: vec![crate::library::OwnedGame {
             id: 6001,
             title: "Concurrent Game".into(),
@@ -1556,6 +1558,7 @@ async fn test_install_game_fails_preflight_on_invalid_config_toml_without_downlo
 
     let cache = LibraryCache {
         synced_at: 1,
+        user_id: None,
         games: vec![crate::library::OwnedGame {
             id: 6002,
             title: "Preflight Test".into(),

@@ -398,6 +398,7 @@ impl UiSink for SlintUiSink {
         let weak = self.weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = weak.upgrade() {
+                ui.set_shutting_down(false);
                 ui.set_confirm_close_open(true);
             }
         });
@@ -494,8 +495,8 @@ fn main() {
     }
     {
         let tx = cmd_tx.clone();
-        ui.on_sign_out(move || {
-            let _ = tx.send(UiCommand::SignOut);
+        ui.on_sign_out(move |remove_library| {
+            let _ = tx.send(UiCommand::SignOut { remove_library });
         });
     }
     {
@@ -784,7 +785,12 @@ fn main() {
     }
     {
         let tx = cmd_tx.clone();
+        let weak = ui.as_weak();
         ui.on_confirm_stop_and_quit(move || {
+            if let Some(u) = weak.upgrade() {
+                u.set_confirm_close_open(false);
+                u.set_shutting_down(true);
+            }
             let _ = tx.send(UiCommand::RequestQuit { force_stop: true });
         });
     }
@@ -797,10 +803,14 @@ fn main() {
         let weak = ui.as_weak();
         ui.window().on_close_requested(move || {
             if let Some(u) = weak.upgrade() {
+                if u.get_shutting_down() {
+                    return CloseRequestResponse::KeepWindowShown;
+                }
                 if u.get_has_active_work() {
                     u.set_confirm_close_open(true);
                     return CloseRequestResponse::KeepWindowShown;
                 }
+                u.set_shutting_down(true);
             }
             if tx
                 .send(UiCommand::RequestQuit { force_stop: false })

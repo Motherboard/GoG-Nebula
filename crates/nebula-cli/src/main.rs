@@ -61,7 +61,7 @@ struct Cli {
     command: Commands,
 }
 
-#[derive(Args, Default)]
+#[derive(Args, Clone, Default)]
 struct AddArgs {
     /// Game slug in config.toml (auto-derived from game name if omitted)
     #[arg(long)]
@@ -300,15 +300,29 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             Ok(0)
         }
         Commands::Add(add_args) => {
-            let (mut cfg, resolved_slug, game) =
-                resolve_add_args(add_args, || AppConfig::load_or_init(&cfg_path))?;
-            let resolved_name = game.name.clone();
-            let resolved_os = game.os;
-            let resolved_gog_id = game.gog_id.clone();
+            // Validate paths and resolve metadata before acquiring the config
+            // lock so invalid inputs on a fresh config dir never create files.
+            let (_, preview_slug, preview_game) = resolve_add_args(add_args.clone(), || {
+                if cfg_path.exists() {
+                    AppConfig::load_or_init(&cfg_path)
+                } else {
+                    Ok(AppConfig::default_for_host())
+                }
+            })?;
+            let mut probe = AppConfig::default_for_host();
+            probe.add_game(preview_slug.clone(), preview_game);
+            probe.validate_game(&preview_slug)?;
 
-            cfg.add_game(resolved_slug.clone(), game);
-            cfg.validate_game(&resolved_slug)?;
-            cfg.save_atomic(&cfg_path)?;
+            let (_, (resolved_slug, resolved_name, resolved_os, resolved_gog_id)) =
+                AppConfig::update_locked(&cfg_path, |cfg| {
+                    let (_, slug, game) = resolve_add_args(add_args, || Ok(cfg.clone()))?;
+                    let name = game.name.clone();
+                    let os = game.os;
+                    let gog_id = game.gog_id.clone();
+                    cfg.add_game(slug.clone(), game);
+                    cfg.validate_game(&slug)?;
+                    Ok((slug, name, os, gog_id))
+                })?;
             match resolved_gog_id {
                 Some(id) => println!(
                     "Saved game `{resolved_slug}` ({resolved_name}, {}, gog_id: {id}) to {}",
@@ -827,7 +841,8 @@ async fn load_or_sync_library(
     let auth_client = AuthClient::new()?;
     let tokens = auth_client.ensure_fresh_tokens(auth_path).await?;
     let lib_client = LibraryClient::new()?;
-    let cache = lib_client.sync_library(&tokens.access_token).await?;
+    let mut cache = lib_client.sync_library(&tokens.access_token).await?;
+    cache.user_id = Some(tokens.user_id.clone());
     save_library_cache_atomic(cache_path, &cache)?;
     Ok(cache)
 }

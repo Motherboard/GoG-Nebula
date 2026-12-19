@@ -440,6 +440,7 @@ pub(super) async fn spawn_mock_mojosetup_server(
 pub(super) fn mock_owned_linux_cache(product_id: u64, slug: &str) -> LibraryCache {
     LibraryCache {
         synced_at: 1,
+        user_id: None,
         games: vec![crate::library::OwnedGame {
             id: product_id,
             title: "Mock Linux Game".into(),

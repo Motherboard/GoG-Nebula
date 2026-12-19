@@ -551,3 +551,86 @@ export component ConfirmCloseModal inherits Rectangle {
         }
     }
 }
+
+export component SignOutModal inherits Rectangle {
+    in property <string> username;
+    in property <int> library-count: 0;
+    in-out property <bool> remove-library: false;
+    callback confirm(bool);
+    callback close();
+
+    ModalBackdrop { width: 100%; height: 100%; }
+
+    Rectangle {
+        width: Math.min(440px, parent.width - 24px);
+        height: Math.min(220px, parent.height - 24px);
+        border-radius: 10px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border;
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            Text {
+                text: "Sign out of GOG (" + root.username + ")?";
+                color: Theme.text;
+                font-size: 17px;
+                font-weight: 700;
+                wrap: word-wrap;
+            }
+            NebulaCheckBox {
+                label: "Also remove the cached game library (" + root.library-count + " games)";
+                checked <=> root.remove-library;
+            }
+            Text {
+                text: "Keep it to see your library instantly when you sign back in.";
+                color: Theme.text-muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            Rectangle { vertical-stretch: 1; }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                NebulaButton { label: "Cancel"; clicked => { root.close(); } }
+                NebulaButton { label: "Sign Out"; danger: true; clicked => { root.confirm(root.remove-library); } }
+            }
+        }
+    }
+}
+
+export component ShuttingDownOverlay inherits Rectangle {
+    ModalBackdrop { width: 100%; height: 100%; }
+
+    Rectangle {
+        width: Math.min(360px, parent.width - 24px);
+        height: 112px;
+        border-radius: 10px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border;
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 8px;
+            alignment: center;
+
+            Text {
+                text: "Shutting down…";
+                color: Theme.text;
+                font-size: 16px;
+                font-weight: 700;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: "Stopping active sessions and finishing auth state.";
+                color: Theme.text-muted;
+                font-size: 12px;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+    }
+}

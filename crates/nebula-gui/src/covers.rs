@@ -1,13 +1,16 @@
 use std::fs;
-use std::io::Write;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use image::imageops::FilterType;
+use image::{ImageReader, Limits};
 use nebula_core::library::cover_image_urls;
 
 pub const MAX_COVER_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_COVER_WIDTH: u32 = 640;
+const MAX_DECODE_DIMENSION: u32 = 4096;
+const MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
 
 static COVER_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -31,7 +34,15 @@ fn cache_file_path(covers_dir: &Path, gog_id: &str) -> Option<PathBuf> {
 }
 
 fn decode_bytes(raw: &[u8]) -> Option<DecodedCover> {
-    let img = image::load_from_memory(raw).ok()?;
+    let mut reader = ImageReader::new(Cursor::new(raw))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_DIMENSION);
+    limits.max_image_height = Some(MAX_DECODE_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
     let img = if img.width() > MAX_COVER_WIDTH && img.width() > 0 {
         let new_h =
             ((img.height() as u64 * MAX_COVER_WIDTH as u64) / img.width() as u64).max(1) as u32;
@@ -346,5 +357,16 @@ mod tests {
             "truncated cover must not be written to disk cache"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cover_rejects_oversized_dimensions() {
+        // Tiny valid JPEG declaring width > 4096 px (4200x16 is only a few KB compressed)
+        let wide_jpeg = tiny_jpeg_bytes(4200, 16);
+        assert!(wide_jpeg.len() < 64 * 1024);
+        assert!(
+            decode_bytes(&wide_jpeg).is_none(),
+            "image declaring dimensions > 4096 must be rejected before full decode"
+        );
     }
 }

@@ -138,6 +138,7 @@ fn test_cli_games_add_status_and_offline_play() {
 #[test]
 fn test_cli_add_rejects_missing_exe_and_prefix_without_mutating_config() {
     let dir = unique_test_dir("add_validate");
+    nebula_core::config::AppConfig::load_or_init(&dir.join("config.toml")).unwrap();
     let valid_exe = dir.join("valid.exe");
     std::fs::write(&valid_exe, b"stub").unwrap();
     let missing_exe = dir.join("does_not_exist.exe");

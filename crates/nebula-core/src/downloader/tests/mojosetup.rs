@@ -216,6 +216,7 @@ async fn test_mojosetup_linux_install_resume_symlinks_verify_and_update() {
             .with_api_base_url(base_url);
     let cache = LibraryCache {
         synced_at: 1,
+        user_id: None,
         games: vec![crate::library::OwnedGame {
             id: 9001,
             title: "Linux Quest".into(),
