@@ -13,7 +13,7 @@ use tokio::sync::{watch, Notify};
 
 use crate::covers::DecodedCover;
 use crate::state::{
-    detect_add_existing, AddExistingDraft, BannerMessage, GameKey, JobKind, JobView,
+    detect_add_existing, sample_game, AddExistingDraft, BannerMessage, GameKey, JobKind, JobView,
     LaunchOptionsDraft, RunnerSettingsDraft,
 };
 
@@ -123,6 +123,29 @@ async fn wait_until<F: Fn() -> bool>(sink: &MockSink, pred: F) {
     }
 }
 
+/// A `WorkerState` with default config and no tasks, for driving
+/// `handle_command` / `handle_internal` directly.
+fn test_state(cfg_dir: &Path, sink: Arc<MockSink>) -> WorkerState {
+    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+    WorkerState::new(
+        cfg_dir.to_path_buf(),
+        covers_cache_dir(cfg_dir),
+        AuthClient::new().unwrap(),
+        LibraryClient::new().unwrap(),
+        nebula_core::http::client_builder().build().unwrap(),
+        sink,
+        ev_tx,
+    )
+}
+
+async fn write_http(stream: &mut tokio::net::TcpStream, status: &str, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = tokio::io::AsyncWriteExt::write_all(stream, resp.as_bytes()).await;
+}
+
 #[tokio::test]
 async fn test_worker_add_existing_autodetects_validates_and_saves_and_removes() {
     let cfg_dir = temp_dir("add_remove");
@@ -210,29 +233,15 @@ async fn test_worker_rapid_selection_discards_stale_cover_generation_and_guards_
     cfg.add_game(
         "g1".into(),
         GameConfig {
-            name: "Game One".into(),
-            gog_id: Some("1001".into()),
-            os: GameOs::Linux,
-            exe: script.clone(),
-            prefix: PathBuf::new(),
             install_dir: Some(cfg_dir.clone()),
-            working_dir: None,
-            args: vec![],
-            env: BTreeMap::new(),
+            ..sample_game("Game One", Some("1001"), GameOs::Linux, script.clone())
         },
     );
     cfg.add_game(
         "g2".into(),
         GameConfig {
-            name: "Game Two".into(),
-            gog_id: Some("1002".into()),
-            os: GameOs::Linux,
-            exe: script,
-            prefix: PathBuf::new(),
             install_dir: Some(cfg_dir.clone()),
-            working_dir: None,
-            args: vec![],
-            env: BTreeMap::new(),
+            ..sample_game("Game Two", Some("1002"), GameOs::Linux, script)
         },
     );
     cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
@@ -508,15 +517,9 @@ async fn test_worker_launch_emits_launch_progress_and_transitions_to_running() {
     cfg.add_game(
         "demo".into(),
         GameConfig {
-            name: "Demo Linux Game".into(),
-            gog_id: None,
-            os: GameOs::Linux,
-            exe: script,
-            prefix: PathBuf::new(),
             install_dir: Some(cfg_dir.clone()),
             working_dir: Some(cfg_dir.clone()),
-            args: Vec::new(),
-            env: std::collections::BTreeMap::new(),
+            ..sample_game("Demo Linux Game", None, GameOs::Linux, script)
         },
     );
     cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
@@ -643,15 +646,8 @@ async fn test_play_online_while_signed_out_shows_no_cli_hint() {
     cfg.add_game(
         "g1".into(),
         GameConfig {
-            name: "Game One".into(),
-            gog_id: Some("1207658924".into()),
-            os: GameOs::Linux,
-            exe: script,
-            prefix: PathBuf::new(),
             install_dir: Some(cfg_dir.clone()),
-            working_dir: None,
-            args: vec![],
-            env: BTreeMap::new(),
+            ..sample_game("Game One", Some("1207658924"), GameOs::Linux, script)
         },
     );
     cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
@@ -692,7 +688,7 @@ async fn test_play_online_while_signed_out_shows_no_cli_hint() {
 
 #[tokio::test]
 async fn test_update_check_failure_shows_no_gog_id_or_cli_hint() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
     let cfg_dir = temp_dir("update_fail_text");
@@ -705,15 +701,9 @@ async fn test_update_check_failure_shows_no_gog_id_or_cli_hint() {
     cfg.add_game(
         "g1".into(),
         GameConfig {
-            name: "Game One".into(),
-            gog_id: Some("1207658924".into()),
-            os: GameOs::Windows,
-            exe,
             prefix: cfg_dir.clone(),
             install_dir: Some(cfg_dir.clone()),
-            working_dir: None,
-            args: vec![],
-            env: BTreeMap::new(),
+            ..sample_game("Game One", Some("1207658924"), GameOs::Windows, exe)
         },
     );
     cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
@@ -727,11 +717,7 @@ async fn test_update_check_failure_shows_no_gog_id_or_cli_hint() {
                 let mut buf = [0u8; 2048];
                 let _ = stream.read(&mut buf).await;
                 let body = r#"{"items":[]}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
+                write_http(&mut stream, "200 OK", body).await;
             });
         }
     });
@@ -797,7 +783,7 @@ async fn test_update_check_failure_shows_no_gog_id_or_cli_hint() {
 
 #[tokio::test]
 async fn test_worker_auto_updates_respect_max_parallel_prioritize_manual_and_fail_silently() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
     use tokio::sync::Notify;
 
@@ -814,15 +800,14 @@ async fn test_worker_auto_updates_respect_max_parallel_prioritize_manual_and_fai
         cfg.add_game(
             slug.into(),
             GameConfig {
-                name: format!("Game {slug}"),
-                gog_id: Some(id.into()),
-                os: GameOs::Windows,
-                exe: exe.clone(),
                 prefix: cfg_dir.clone(),
                 install_dir: Some(cfg_dir.clone()),
-                working_dir: None,
-                args: vec![],
-                env: BTreeMap::new(),
+                ..sample_game(
+                    &format!("Game {slug}"),
+                    Some(id),
+                    GameOs::Windows,
+                    exe.clone(),
+                )
             },
         );
     }
@@ -878,12 +863,7 @@ async fn test_worker_auto_updates_respect_max_parallel_prioritize_manual_and_fai
                         ),
                     )
                 };
-                let resp = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
+                write_http(&mut stream, status, &body).await;
             });
         }
     });
@@ -1032,15 +1012,8 @@ async fn test_worker_corrupt_config_refuses_save_without_wiping_and_preserves_cl
     disk_cfg.add_game(
         "cli-game".into(),
         GameConfig {
-            name: "CLI Installed Game".into(),
-            gog_id: Some("9999".into()),
-            os: GameOs::Linux,
-            exe,
-            prefix: PathBuf::new(),
             install_dir: Some(cli_dir.clone()),
-            working_dir: None,
-            args: vec![],
-            env: BTreeMap::new(),
+            ..sample_game("CLI Installed Game", Some("9999"), GameOs::Linux, exe)
         },
     );
     disk_cfg.save_atomic(&cfg_path).unwrap();
@@ -1078,46 +1051,10 @@ async fn test_worker_corrupt_config_refuses_save_without_wiping_and_preserves_cl
     let _ = std::fs::remove_dir_all(&cli_dir);
 }
 
-/// A `WorkerState` with default config and no tasks, for driving
-/// `handle_internal` directly.
-fn bare_state(cfg_dir: &std::path::Path, sink: Arc<MockSink>) -> WorkerState {
-    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
-    WorkerState {
-        covers_dir: covers_cache_dir(cfg_dir),
-        config_dir: cfg_dir.to_path_buf(),
-        config: AppConfig::default_for_host(),
-        library_cache: None,
-        updates: HashMap::new(),
-        local_builds: HashMap::new(),
-        tab: TabKind::Installed,
-        search: String::new(),
-        selected_key: None,
-        auth_view: AuthView::default(),
-        login_in_flight: false,
-        syncing_library: false,
-        sync_gen: 0,
-        sync_task: None,
-        update_scheduler: UpdateScheduler::default(),
-        manual_update_batch: None,
-        running_games: HashMap::new(),
-        active_job: None,
-        next_job_id: 1,
-        token_warm_task: None,
-        cover_gen: 0,
-        cover_task: None,
-        last_cover_key: None,
-        auth_client: AuthClient::new().unwrap(),
-        library_client: LibraryClient::new().unwrap(),
-        cover_http: nebula_core::http::client_builder().build().unwrap(),
-        sink,
-        ev_tx,
-    }
-}
-
 #[tokio::test]
 async fn test_is_job_on_game_matches_slug_or_same_non_empty_gog_id() {
     let cfg_dir = temp_dir("job_on_game");
-    let mut state = bare_state(&cfg_dir, Arc::new(MockSink::default()));
+    let mut state = test_state(&cfg_dir, Arc::new(MockSink::default()));
     assert!(!state.is_job_on_game("bg3", Some("1456460669")));
     state.active_job = Some(ActiveJobHandle {
         id: 1,
@@ -1147,7 +1084,7 @@ async fn test_is_job_on_game_matches_slug_or_same_non_empty_gog_id() {
 async fn test_job_failure_mentioning_cancelled_shows_error_banner() {
     let cfg_dir = temp_dir("job_outcome_banner");
     let sink = Arc::new(MockSink::default());
-    let mut state = bare_state(&cfg_dir, sink.clone());
+    let mut state = test_state(&cfg_dir, sink.clone());
 
     state.handle_internal(InternalEvent::JobFinished {
         job_id: 1,
@@ -1178,36 +1115,9 @@ async fn test_job_failure_mentioning_cancelled_shows_error_banner() {
 async fn test_worker_drops_late_job_progress_after_job_finished() {
     let cfg_dir = temp_dir("late_job_progress");
     let sink = Arc::new(MockSink::default());
-    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
     let mut state = WorkerState {
-        covers_dir: covers_cache_dir(&cfg_dir),
-        config_dir: cfg_dir.clone(),
-        config: AppConfig::default_for_host(),
-        library_cache: None,
-        updates: HashMap::new(),
-        local_builds: HashMap::new(),
-        tab: TabKind::Installed,
-        search: String::new(),
-        selected_key: None,
-        auth_view: AuthView::default(),
-        login_in_flight: false,
-        syncing_library: false,
-        sync_gen: 0,
-        sync_task: None,
-        update_scheduler: UpdateScheduler::default(),
-        manual_update_batch: None,
-        running_games: HashMap::new(),
-        active_job: None,
         next_job_id: 1,
-        token_warm_task: None,
-        cover_gen: 0,
-        cover_task: None,
-        last_cover_key: None,
-        auth_client: AuthClient::new().unwrap(),
-        library_client: LibraryClient::new().unwrap(),
-        cover_http: nebula_core::http::client_builder().build().unwrap(),
-        sink: sink.clone(),
-        ev_tx,
+        ..test_state(&cfg_dir, sink.clone())
     };
 
     let view_done = JobView::from_progress(
@@ -1258,7 +1168,7 @@ async fn test_worker_drops_late_job_progress_after_job_finished() {
 
 #[tokio::test]
 async fn test_worker_removing_queued_game_during_update_all_still_emits_summary() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
     use tokio::sync::Notify;
 
@@ -1275,15 +1185,14 @@ async fn test_worker_removing_queued_game_during_update_all_still_emits_summary(
         cfg.add_game(
             slug.into(),
             GameConfig {
-                name: format!("Game {slug}"),
-                gog_id: Some(id.into()),
-                os: GameOs::Windows,
-                exe: exe.clone(),
                 prefix: cfg_dir.clone(),
                 install_dir: Some(cfg_dir.clone()),
-                working_dir: None,
-                args: vec![],
-                env: BTreeMap::new(),
+                ..sample_game(
+                    &format!("Game {slug}"),
+                    Some(id),
+                    GameOs::Windows,
+                    exe.clone(),
+                )
             },
         );
     }
@@ -1317,11 +1226,7 @@ async fn test_worker_removing_queued_game_during_update_all_still_emits_summary(
                 let body = format!(
                     r#"{{"items":[{{"build_id":"b1","product_id":"{pid}","version_name":"v1.0","os":"windows","public":true,"generation":2,"link":"https://cdn/meta"}}]}}"#
                 );
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
+                write_http(&mut stream, "200 OK", &body).await;
             });
         }
     });
@@ -1386,7 +1291,7 @@ async fn test_worker_removing_queued_game_during_update_all_still_emits_summary(
 
 #[tokio::test]
 async fn test_worker_request_quit_waits_for_startup_token_warm_before_quit_ready() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
     use tokio::sync::Notify;
 
@@ -1423,11 +1328,7 @@ async fn test_worker_request_quit_waits_for_startup_token_warm_before_quit_ready
             started_srv.notify_one();
             release_srv.notified().await;
             let body = r#"{"access_token":"acc_warm","refresh_token":"ref_warm","expires_in":3600,"user_id":"42"}"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(resp.as_bytes()).await;
+            write_http(&mut stream, "200 OK", body).await;
         }
     });
 
@@ -1475,7 +1376,7 @@ async fn test_worker_request_quit_waits_for_startup_token_warm_before_quit_ready
 
 #[tokio::test]
 async fn test_worker_request_quit_waits_for_sync_token_refresh_before_quit_ready() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
     use tokio::sync::Notify;
 
@@ -1513,11 +1414,7 @@ async fn test_worker_request_quit_waits_for_sync_token_refresh_before_quit_ready
             started_srv.notify_one();
             release_srv.notified().await;
             let body = r#"{"access_token":"acc_from_sync","refresh_token":"ref_from_sync","expires_in":3600,"user_id":"42"}"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(resp.as_bytes()).await;
+            write_http(&mut stream, "200 OK", body).await;
         }
     });
 
@@ -1581,38 +1478,11 @@ async fn test_worker_request_quit_waits_for_sync_token_refresh_before_quit_ready
 async fn test_worker_stale_update_result_after_remove_does_not_resurrect_badge_or_slot() {
     let cfg_dir = temp_dir("stale_update_after_remove");
     let sink = Arc::new(MockSink::default());
-    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
     let mut cfg = AppConfig::default_for_host();
     cfg.games.clear();
     let mut state = WorkerState {
-        covers_dir: covers_cache_dir(&cfg_dir),
-        config_dir: cfg_dir.clone(),
         config: cfg,
-        library_cache: None,
-        updates: HashMap::new(),
-        local_builds: HashMap::new(),
-        tab: TabKind::Installed,
-        search: String::new(),
-        selected_key: None,
-        auth_view: AuthView::default(),
-        login_in_flight: false,
-        syncing_library: false,
-        sync_gen: 0,
-        sync_task: None,
-        update_scheduler: UpdateScheduler::default(),
-        manual_update_batch: None,
-        running_games: HashMap::new(),
-        active_job: None,
-        next_job_id: 0,
-        token_warm_task: None,
-        cover_gen: 0,
-        cover_task: None,
-        last_cover_key: None,
-        auth_client: AuthClient::new().unwrap(),
-        library_client: LibraryClient::new().unwrap(),
-        cover_http: nebula_core::http::client_builder().build().unwrap(),
-        sink,
-        ev_tx,
+        ..test_state(&cfg_dir, sink)
     };
 
     // Simulate check_id=1 started, then cancelled by RemoveGame
@@ -1660,15 +1530,8 @@ async fn test_worker_request_quit_while_busy_pushes_confirm_close() {
     cfg.add_game(
         "g1".into(),
         GameConfig {
-            name: "Game One".into(),
-            gog_id: None,
-            os: GameOs::Linux,
-            exe: script,
-            prefix: PathBuf::new(),
             install_dir: Some(cfg_dir.clone()),
-            working_dir: None,
-            args: vec![],
-            env: BTreeMap::new(),
+            ..sample_game("Game One", None, GameOs::Linux, script)
         },
     );
     cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
@@ -1702,7 +1565,7 @@ async fn test_worker_request_quit_while_busy_pushes_confirm_close() {
 
 #[tokio::test]
 async fn test_worker_sign_out_clears_library_cache_and_cancels_inflight_sync() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
     let cfg_dir = temp_dir("signout_clears_cache");
@@ -1764,11 +1627,7 @@ async fn test_worker_sign_out_clears_library_cache_and_cancels_inflight_sync() {
             } else {
                 r#"{"totalPages":1,"products":[{"id":9001,"title":"Account A Game","slug":"acct_a_game","worksOn":{"Windows":true}}]}"#
             };
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(resp.as_bytes()).await;
+            write_http(&mut stream, "200 OK", body).await;
         }
     });
 
@@ -1850,50 +1709,17 @@ async fn test_worker_save_launch_options_clears_stale_update_badge() {
     cfg.add_game(
         "g1".into(),
         GameConfig {
-            name: "Game One".into(),
-            gog_id: Some("1001".into()),
-            os: GameOs::Linux,
-            exe: exe.clone(),
-            prefix: PathBuf::new(),
             install_dir: Some(cfg_dir.clone()),
-            working_dir: None,
-            args: vec![],
-            env: BTreeMap::new(),
+            ..sample_game("Game One", Some("1001"), GameOs::Linux, exe.clone())
         },
     );
     cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
 
     let sink = Arc::new(MockSink::default());
-    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
     let mut state = WorkerState {
-        covers_dir: covers_cache_dir(&cfg_dir),
-        config_dir: cfg_dir.clone(),
         config: cfg,
-        library_cache: None,
-        updates: HashMap::new(),
-        local_builds: HashMap::new(),
-        tab: TabKind::Installed,
-        search: String::new(),
         selected_key: Some(GameKey::Installed("g1".into())),
-        auth_view: AuthView::default(),
-        login_in_flight: false,
-        syncing_library: false,
-        sync_gen: 0,
-        sync_task: None,
-        update_scheduler: UpdateScheduler::default(),
-        manual_update_batch: None,
-        running_games: HashMap::new(),
-        active_job: None,
-        next_job_id: 0,
-        token_warm_task: None,
-        cover_gen: 0,
-        cover_task: None,
-        last_cover_key: None,
-        auth_client: AuthClient::new().unwrap(),
-        library_client: LibraryClient::new().unwrap(),
-        cover_http: nebula_core::http::client_builder().build().unwrap(),
-        sink,
-        ev_tx,
+        ..test_state(&cfg_dir, sink)
     };
 
     // Seed an update badge and an in-flight check for g1
@@ -2118,15 +1944,14 @@ async fn test_worker_save_added_game_refuses_existing_slug_without_overwriting()
     cfg.add_game(
         "bg3".into(),
         GameConfig {
-            name: "Baldur's Gate 3".into(),
-            gog_id: Some("1456460669".into()),
-            os: GameOs::Linux,
-            exe: exe1.clone(),
-            prefix: PathBuf::new(),
             install_dir: Some(cfg_dir.clone()),
-            working_dir: None,
             args: vec!["--skip-launcher".into()],
-            env: BTreeMap::new(),
+            ..sample_game(
+                "Baldur's Gate 3",
+                Some("1456460669"),
+                GameOs::Linux,
+                exe1.clone(),
+            )
         },
     );
     cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
@@ -2182,15 +2007,8 @@ async fn test_worker_open_launch_options_and_runner_settings_reload_fresh_config
     cfg.add_game(
         "g1".into(),
         GameConfig {
-            name: "Old Name".into(),
-            gog_id: Some("1001".into()),
-            os: GameOs::Linux,
-            exe: exe.clone(),
-            prefix: PathBuf::new(),
             install_dir: Some(cfg_dir.clone()),
-            working_dir: None,
-            args: vec![],
-            env: BTreeMap::new(),
+            ..sample_game("Old Name", Some("1001"), GameOs::Linux, exe.clone())
         },
     );
     cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
@@ -2276,50 +2094,22 @@ async fn test_worker_job_finished_keeps_up_to_date_against_late_update_check() {
     cfg.add_game(
         "bg3".into(),
         GameConfig {
-            name: "Baldur's Gate 3".into(),
-            gog_id: Some("1456460669".into()),
-            os: GameOs::Linux,
-            exe: exe.clone(),
-            prefix: PathBuf::new(),
             install_dir: Some(cfg_dir.clone()),
-            working_dir: None,
-            args: vec![],
-            env: BTreeMap::new(),
+            ..sample_game(
+                "Baldur's Gate 3",
+                Some("1456460669"),
+                GameOs::Linux,
+                exe.clone(),
+            )
         },
     );
     cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
 
     let sink = Arc::new(MockSink::default());
-    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
     let mut state = WorkerState {
-        covers_dir: covers_cache_dir(&cfg_dir),
-        config_dir: cfg_dir.clone(),
         config: cfg,
-        library_cache: None,
-        updates: HashMap::new(),
-        local_builds: HashMap::new(),
-        tab: TabKind::Installed,
-        search: String::new(),
         selected_key: Some(GameKey::Installed("bg3".into())),
-        auth_view: AuthView::default(),
-        login_in_flight: false,
-        syncing_library: false,
-        sync_gen: 0,
-        sync_task: None,
-        update_scheduler: UpdateScheduler::default(),
-        manual_update_batch: None,
-        running_games: HashMap::new(),
-        active_job: None,
-        next_job_id: 0,
-        token_warm_task: None,
-        cover_gen: 0,
-        cover_task: None,
-        last_cover_key: None,
-        auth_client: AuthClient::new().unwrap(),
-        library_client: LibraryClient::new().unwrap(),
-        cover_http: nebula_core::http::client_builder().build().unwrap(),
-        sink,
-        ev_tx,
+        ..test_state(&cfg_dir, sink)
     };
 
     // Start an update check before the Update job completes
@@ -2383,39 +2173,16 @@ async fn test_worker_job_guard_blocks_same_gog_id_under_different_slug() {
     cfg.add_game(
         "slug_b".into(),
         GameConfig {
-            name: "Game Under Custom Slug".into(),
-            gog_id: Some("9999".into()),
-            os: GameOs::Linux,
-            exe,
-            prefix: PathBuf::new(),
             install_dir: Some(cfg_dir.clone()),
-            working_dir: None,
-            args: vec![],
-            env: BTreeMap::new(),
+            ..sample_game("Game Under Custom Slug", Some("9999"), GameOs::Linux, exe)
         },
     );
     cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
 
     let sink = Arc::new(MockSink::default());
-    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
     let mut state = WorkerState {
-        covers_dir: covers_cache_dir(&cfg_dir),
-        config_dir: cfg_dir.clone(),
         config: cfg,
-        library_cache: None,
-        updates: HashMap::new(),
-        local_builds: HashMap::new(),
-        tab: TabKind::Installed,
-        search: String::new(),
         selected_key: Some(GameKey::Installed("slug_b".into())),
-        auth_view: AuthView::default(),
-        login_in_flight: false,
-        syncing_library: false,
-        sync_gen: 0,
-        sync_task: None,
-        update_scheduler: UpdateScheduler::default(),
-        manual_update_batch: None,
-        running_games: HashMap::new(),
         active_job: Some(ActiveJobHandle {
             id: 1,
             slug: "slug_a".into(),
@@ -2434,15 +2201,7 @@ async fn test_worker_job_guard_blocks_same_gog_id_under_different_slug() {
             ),
         }),
         next_job_id: 1,
-        token_warm_task: None,
-        cover_gen: 0,
-        cover_task: None,
-        last_cover_key: None,
-        auth_client: AuthClient::new().unwrap(),
-        library_client: LibraryClient::new().unwrap(),
-        cover_http: nebula_core::http::client_builder().build().unwrap(),
-        sink: sink.clone(),
-        ev_tx,
+        ..test_state(&cfg_dir, sink.clone())
     };
 
     // Launching slug_b (same gog_id "9999" as active install under slug_a) must be refused
@@ -2653,15 +2412,8 @@ async fn test_worker_sign_out_kept_preserves_library_and_disables_install_update
     cfg.add_game(
         "inst".into(),
         GameConfig {
-            name: "Installed Game".into(),
-            gog_id: Some("1001".into()),
-            os: GameOs::Linux,
-            exe,
-            prefix: PathBuf::new(),
             install_dir: Some(cfg_dir.clone()),
-            working_dir: None,
-            args: vec![],
-            env: BTreeMap::new(),
+            ..sample_game("Installed Game", Some("1001"), GameOs::Linux, exe)
         },
     );
     cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
@@ -2793,31 +2545,12 @@ async fn test_worker_login_account_switch_clears_library_while_same_or_unknown_k
     };
 
     let sink = Arc::new(MockSink::default());
-    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
     let mut state = WorkerState {
-        covers_dir: covers_cache_dir(&cfg_dir),
-        config_dir: cfg_dir.clone(),
         config: cfg,
         library_cache: Some(make_cache(Some("111"))),
-        updates: HashMap::new(),
-        local_builds: HashMap::new(),
         tab: TabKind::Library,
-        search: String::new(),
         selected_key: Some(GameKey::Library("9001".into())),
-        auth_view: AuthView::default(),
         login_in_flight: true,
-        syncing_library: false,
-        sync_gen: 0,
-        sync_task: None,
-        update_scheduler: UpdateScheduler::default(),
-        manual_update_batch: None,
-        running_games: HashMap::new(),
-        active_job: None,
-        next_job_id: 0,
-        token_warm_task: None,
-        cover_gen: 0,
-        cover_task: None,
-        last_cover_key: None,
         auth_client: AuthClient::with_base_urls(
             "http://127.0.0.1:1".into(),
             "http://127.0.0.1:1".into(),
@@ -2829,9 +2562,7 @@ async fn test_worker_login_account_switch_clears_library_while_same_or_unknown_k
             "http://127.0.0.1:1".into(),
         )
         .unwrap(),
-        cover_http: nebula_core::http::client_builder().build().unwrap(),
-        sink: sink.clone(),
-        ev_tx,
+        ..test_state(&cfg_dir, sink.clone())
     };
     save_library_cache_atomic(&cache_path, state.library_cache.as_ref().unwrap()).unwrap();
 
@@ -2908,10 +2639,7 @@ async fn test_worker_sign_out_resets_cover_and_discards_late_cover_for_local_gam
     let mut cfg = AppConfig::default_for_host();
     cfg.games.clear();
     let sink = Arc::new(MockSink::default());
-    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
     let mut state = WorkerState {
-        covers_dir: covers_cache_dir(&cfg_dir),
-        config_dir: cfg_dir.clone(),
         config: cfg,
         library_cache: Some(LibraryCache {
             synced_at: 1,
@@ -2930,30 +2658,12 @@ async fn test_worker_sign_out_resets_cover_and_discards_late_cover_for_local_gam
             }],
             owned_ids: vec![9001],
         }),
-        updates: HashMap::new(),
-        local_builds: HashMap::new(),
         tab: TabKind::Library,
-        search: String::new(),
         selected_key: Some(GameKey::Library("9001".into())),
-        auth_view: AuthView::default(),
-        login_in_flight: false,
-        syncing_library: false,
-        sync_gen: 0,
-        sync_task: None,
-        update_scheduler: UpdateScheduler::default(),
-        manual_update_batch: None,
-        running_games: HashMap::new(),
-        active_job: None,
-        next_job_id: 0,
-        token_warm_task: None,
         cover_gen: 5,
         cover_task: Some(tokio::spawn(std::future::pending())),
         last_cover_key: Some("9001".into()),
-        auth_client: AuthClient::new().unwrap(),
-        library_client: LibraryClient::new().unwrap(),
-        cover_http: nebula_core::http::client_builder().build().unwrap(),
-        sink: sink.clone(),
-        ev_tx,
+        ..test_state(&cfg_dir, sink.clone())
     };
 
     let gen_before = state.cover_gen;
@@ -3160,31 +2870,8 @@ async fn test_worker_init_clears_mismatched_account_library_cache_and_syncs() {
     .unwrap();
 
     let sink = Arc::new(MockSink::default());
-    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
     let mut state = WorkerState {
-        covers_dir: covers_cache_dir(&cfg_dir),
-        config_dir: cfg_dir.clone(),
         config: cfg,
-        library_cache: None,
-        updates: HashMap::new(),
-        local_builds: HashMap::new(),
-        tab: TabKind::Installed,
-        search: String::new(),
-        selected_key: None,
-        auth_view: AuthView::default(),
-        login_in_flight: false,
-        syncing_library: false,
-        sync_gen: 0,
-        sync_task: None,
-        update_scheduler: UpdateScheduler::default(),
-        manual_update_batch: None,
-        running_games: HashMap::new(),
-        active_job: None,
-        next_job_id: 0,
-        token_warm_task: None,
-        cover_gen: 0,
-        cover_task: None,
-        last_cover_key: None,
         auth_client: AuthClient::with_base_urls(
             "http://127.0.0.1:1".into(),
             "http://127.0.0.1:1".into(),
@@ -3196,9 +2883,7 @@ async fn test_worker_init_clears_mismatched_account_library_cache_and_syncs() {
             "http://127.0.0.1:1".into(),
         )
         .unwrap(),
-        cover_http: nebula_core::http::client_builder().build().unwrap(),
-        sink,
-        ev_tx,
+        ..test_state(&cfg_dir, sink)
     };
 
     state.handle_command(UiCommand::Init).await;
@@ -3231,39 +2916,16 @@ async fn test_worker_check_updates_rejects_or_skips_game_with_active_job() {
     cfg.add_game(
         "bg3".into(),
         GameConfig {
-            name: "Baldur's Gate 3".into(),
-            gog_id: Some("1456460669".into()),
-            os: GameOs::Linux,
-            exe,
-            prefix: PathBuf::new(),
             install_dir: Some(cfg_dir.clone()),
-            working_dir: None,
-            args: vec![],
-            env: BTreeMap::new(),
+            ..sample_game("Baldur's Gate 3", Some("1456460669"), GameOs::Linux, exe)
         },
     );
     cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
 
     let sink = Arc::new(MockSink::default());
-    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
     let mut state = WorkerState {
-        covers_dir: covers_cache_dir(&cfg_dir),
-        config_dir: cfg_dir.clone(),
         config: cfg,
-        library_cache: None,
-        updates: HashMap::new(),
-        local_builds: HashMap::new(),
-        tab: TabKind::Installed,
-        search: String::new(),
         selected_key: Some(GameKey::Installed("bg3".into())),
-        auth_view: AuthView::default(),
-        login_in_flight: false,
-        syncing_library: false,
-        sync_gen: 0,
-        sync_task: None,
-        update_scheduler: UpdateScheduler::default(),
-        manual_update_batch: None,
-        running_games: HashMap::new(),
         active_job: Some(ActiveJobHandle {
             id: 1,
             slug: "bg3".into(),
@@ -3282,15 +2944,7 @@ async fn test_worker_check_updates_rejects_or_skips_game_with_active_job() {
             ),
         }),
         next_job_id: 1,
-        token_warm_task: None,
-        cover_gen: 0,
-        cover_task: None,
-        last_cover_key: None,
-        auth_client: AuthClient::new().unwrap(),
-        library_client: LibraryClient::new().unwrap(),
-        cover_http: nebula_core::http::client_builder().build().unwrap(),
-        sink: sink.clone(),
-        ev_tx,
+        ..test_state(&cfg_dir, sink.clone())
     };
 
     state
@@ -3359,36 +3013,13 @@ async fn test_worker_sync_finished_stale_generation_does_not_recreate_library_ca
     let mut cfg = AppConfig::default_for_host();
     cfg.games.clear();
     let sink = Arc::new(MockSink::default());
-    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
     let mut state = WorkerState {
-        covers_dir: covers_cache_dir(&cfg_dir),
-        config_dir: cfg_dir.clone(),
         config: cfg,
         library_cache: Some(cache.clone()),
-        updates: HashMap::new(),
-        local_builds: HashMap::new(),
         tab: TabKind::Library,
-        search: String::new(),
-        selected_key: None,
-        auth_view: AuthView::default(),
-        login_in_flight: false,
         syncing_library: true,
         sync_gen: 1,
-        sync_task: None,
-        update_scheduler: UpdateScheduler::default(),
-        manual_update_batch: None,
-        running_games: HashMap::new(),
-        active_job: None,
-        next_job_id: 0,
-        token_warm_task: None,
-        cover_gen: 0,
-        cover_task: None,
-        last_cover_key: None,
-        auth_client: AuthClient::new().unwrap(),
-        library_client: LibraryClient::new().unwrap(),
-        cover_http: nebula_core::http::client_builder().build().unwrap(),
-        sink,
-        ev_tx,
+        ..test_state(&cfg_dir, sink)
     };
 
     let gen_before_signout = state.sync_gen;
@@ -3433,50 +3064,19 @@ async fn test_worker_save_launch_options_preserves_unchanged_args_and_env_verbat
     cfg.add_game(
         "g1".into(),
         GameConfig {
-            name: "Old Name".into(),
-            gog_id: None,
-            os: GameOs::Linux,
-            exe: exe.clone(),
-            prefix: PathBuf::new(),
             install_dir: Some(cfg_dir.clone()),
-            working_dir: None,
             args: args.clone(),
             env: env.clone(),
+            ..sample_game("Old Name", None, GameOs::Linux, exe.clone())
         },
     );
     cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
 
     let sink = Arc::new(MockSink::default());
-    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
     let mut state = WorkerState {
-        covers_dir: covers_cache_dir(&cfg_dir),
-        config_dir: cfg_dir.clone(),
         config: cfg.clone(),
-        library_cache: None,
-        updates: HashMap::new(),
-        local_builds: HashMap::new(),
-        tab: TabKind::Installed,
-        search: String::new(),
         selected_key: Some(GameKey::Installed("g1".into())),
-        auth_view: AuthView::default(),
-        login_in_flight: false,
-        syncing_library: false,
-        sync_gen: 0,
-        sync_task: None,
-        update_scheduler: UpdateScheduler::default(),
-        manual_update_batch: None,
-        running_games: HashMap::new(),
-        active_job: None,
-        next_job_id: 0,
-        token_warm_task: None,
-        cover_gen: 0,
-        cover_task: None,
-        last_cover_key: None,
-        auth_client: AuthClient::new().unwrap(),
-        library_client: LibraryClient::new().unwrap(),
-        cover_http: nebula_core::http::client_builder().build().unwrap(),
-        sink,
-        ev_tx,
+        ..test_state(&cfg_dir, sink)
     };
 
     // Open form -> change ONLY display name, leave formatted args & env untouched
@@ -3499,7 +3099,7 @@ async fn test_worker_save_launch_options_preserves_unchanged_args_and_env_verbat
 async fn test_install_of_a_game_gone_from_the_library_names_no_gog_id() {
     let cfg_dir = temp_dir("install_gone");
     let sink = Arc::new(MockSink::default());
-    let mut state = bare_state(&cfg_dir, sink.clone());
+    let mut state = test_state(&cfg_dir, sink.clone());
     state.library_cache = Some(LibraryCache::default());
     // The UI sends the selected game's GOG ID; the cache changed meanwhile.
     state
@@ -3528,19 +3128,12 @@ async fn test_save_launch_options_keeps_the_stored_gog_id() {
     cfg.add_game(
         "g1".into(),
         GameConfig {
-            name: "Game One".into(),
-            gog_id: Some("1207658924".into()),
-            os: GameOs::Linux,
-            exe,
-            prefix: PathBuf::new(),
             install_dir: Some(cfg_dir.clone()),
-            working_dir: None,
-            args: Vec::new(),
-            env: BTreeMap::new(),
+            ..sample_game("Game One", Some("1207658924"), GameOs::Linux, exe)
         },
     );
     cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
-    let mut state = bare_state(&cfg_dir, Arc::new(MockSink::default()));
+    let mut state = test_state(&cfg_dir, Arc::new(MockSink::default()));
     state.config = cfg.clone();
 
     // The GOG ID isn't shown, so the form has none to send back: open the
@@ -3570,20 +3163,13 @@ async fn test_save_launch_options_of_a_removed_game_doesnt_re_add_it() {
     cfg.add_game(
         "g1".into(),
         GameConfig {
-            name: "Game One".into(),
-            gog_id: Some("1207658924".into()),
-            os: GameOs::Linux,
-            exe,
-            prefix: PathBuf::new(),
             install_dir: Some(cfg_dir.clone()),
-            working_dir: None,
-            args: Vec::new(),
-            env: BTreeMap::new(),
+            ..sample_game("Game One", Some("1207658924"), GameOs::Linux, exe)
         },
     );
     cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
     let sink = Arc::new(MockSink::default());
-    let mut state = bare_state(&cfg_dir, sink.clone());
+    let mut state = test_state(&cfg_dir, sink.clone());
     state.config = cfg.clone();
     let draft = LaunchOptionsDraft::from_game("g1", cfg.get_game("g1").unwrap());
 
@@ -3644,15 +3230,8 @@ async fn test_worker_shutdown_signal_stops_running_game_and_exits() {
     cfg.add_game(
         "g1".into(),
         GameConfig {
-            name: "Game One".into(),
-            gog_id: None,
-            os: GameOs::Linux,
-            exe: script,
-            prefix: PathBuf::new(),
             install_dir: Some(cfg_dir.clone()),
-            working_dir: None,
-            args: vec![],
-            env: BTreeMap::new(),
+            ..sample_game("Game One", None, GameOs::Linux, script)
         },
     );
     cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
@@ -3940,15 +3519,13 @@ async fn test_update_and_verify_refuse_without_library_cache() {
     cfg.add_game(
         "bg3".into(),
         GameConfig {
-            name: "Baldur's Gate 3".into(),
-            gog_id: Some("1456460669".into()),
-            os: GameOs::Linux,
-            exe: install_dir.join("start.sh"),
-            prefix: PathBuf::new(),
             install_dir: Some(install_dir.clone()),
-            working_dir: None,
-            args: vec![],
-            env: BTreeMap::new(),
+            ..sample_game(
+                "Baldur's Gate 3",
+                Some("1456460669"),
+                GameOs::Linux,
+                install_dir.join("start.sh"),
+            )
         },
     );
     cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();

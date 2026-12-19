@@ -250,6 +250,47 @@ struct WorkerState {
 }
 
 impl WorkerState {
+    fn new(
+        config_dir: PathBuf,
+        covers_dir: PathBuf,
+        auth_client: AuthClient,
+        library_client: LibraryClient,
+        cover_http: reqwest::Client,
+        sink: Arc<dyn UiSink>,
+        ev_tx: mpsc::UnboundedSender<InternalEvent>,
+    ) -> Self {
+        Self {
+            config_dir,
+            covers_dir,
+            config: AppConfig::default_for_host(),
+            library_cache: None,
+            updates: HashMap::new(),
+            local_builds: HashMap::new(),
+            tab: TabKind::Installed,
+            search: String::new(),
+            selected_key: None,
+            auth_view: AuthView::default(),
+            login_in_flight: false,
+            syncing_library: false,
+            sync_gen: 0,
+            sync_task: None,
+            update_scheduler: UpdateScheduler::default(),
+            manual_update_batch: None,
+            running_games: HashMap::new(),
+            active_job: None,
+            next_job_id: 0,
+            token_warm_task: None,
+            cover_gen: 0,
+            cover_task: None,
+            last_cover_key: None,
+            auth_client,
+            library_client,
+            cover_http,
+            sink,
+            ev_tx,
+        }
+    }
+
     fn cfg_path(&self) -> PathBuf {
         config_file_path(&self.config_dir)
     }
@@ -622,36 +663,15 @@ async fn run_worker_loop_with_shutdown<F: Future<Output = ()>>(
         .build()
         .expect("cover HTTP client builder with bundled root certs should not fail");
 
-    let mut state = WorkerState {
-        covers_dir: covers_cache_dir(&cache_dir),
+    let mut state = WorkerState::new(
         config_dir,
-        config: AppConfig::default_for_host(),
-        library_cache: None,
-        updates: HashMap::new(),
-        local_builds: HashMap::new(),
-        tab: TabKind::Installed,
-        search: String::new(),
-        selected_key: None,
-        auth_view: AuthView::default(),
-        login_in_flight: false,
-        syncing_library: false,
-        sync_gen: 0,
-        sync_task: None,
-        update_scheduler: UpdateScheduler::default(),
-        manual_update_batch: None,
-        running_games: HashMap::new(),
-        active_job: None,
-        next_job_id: 0,
-        token_warm_task: None,
-        cover_gen: 0,
-        cover_task: None,
-        last_cover_key: None,
+        covers_cache_dir(&cache_dir),
         auth_client,
         library_client,
         cover_http,
         sink,
         ev_tx,
-    };
+    );
 
     let mut auto_update_tick = tokio::time::interval_at(
         tokio::time::Instant::now() + auto_update_interval,

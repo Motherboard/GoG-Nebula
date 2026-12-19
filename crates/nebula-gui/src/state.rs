@@ -989,30 +989,36 @@ fn draft_from_detected(
 }
 
 #[cfg(test)]
+pub(crate) fn sample_game(
+    name: &str,
+    gog_id: Option<&str>,
+    os: GameOs,
+    exe: PathBuf,
+) -> GameConfig {
+    GameConfig {
+        name: name.into(),
+        gog_id: gog_id.map(str::to_string),
+        os,
+        exe,
+        prefix: PathBuf::new(),
+        install_dir: None,
+        working_dir: None,
+        args: vec![],
+        env: BTreeMap::new(),
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::HashMap;
     use std::path::PathBuf;
 
-    use nebula_core::config::{AppConfig, GameConfig, GameOs};
+    use nebula_core::config::{AppConfig, GameOs};
     use nebula_core::downloader::DownloadPhase;
     use nebula_core::library::{LibraryCache, OwnedGame, UpdateCheckStatus, WorksOn};
     use nebula_core::manifest::DetectedGogInstall;
 
     use super::*;
-
-    fn sample_game(name: &str, gog_id: Option<&str>, os: GameOs, exe: PathBuf) -> GameConfig {
-        GameConfig {
-            name: name.into(),
-            gog_id: gog_id.map(str::to_string),
-            os,
-            exe,
-            prefix: PathBuf::new(),
-            install_dir: None,
-            working_dir: None,
-            args: vec![],
-            env: BTreeMap::new(),
-        }
-    }
 
     fn sample_cache() -> LibraryCache {
         LibraryCache {
