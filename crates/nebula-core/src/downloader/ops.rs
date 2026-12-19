@@ -14,8 +14,9 @@ use crate::manifest::{
 };
 
 use super::{
-    ensure_product_owned, gen2, mojosetup, ConcurrencyMode, DownloadOptions, DownloadPhase,
-    DownloadProgress, InstallSummary, ProgressReporter, UpdateOptions, UpdateOutcome,
+    ensure_product_owned, gen2, mojosetup, until_cancelled, ConcurrencyMode, DownloadOptions,
+    DownloadPhase, DownloadProgress, InstallSummary, ProgressReporter, UpdateOptions,
+    UpdateOutcome,
 };
 
 /// Launch customizations of an existing config entry to carry over on (re)install: `env` is
@@ -83,13 +84,15 @@ pub async fn install_game<F: Future<Output = ()>>(
     let progress = ProgressReporter::new(progress_tx);
 
     progress.phase(DownloadPhase::FetchingManifest);
-    let builds_res = tokio::select! {
-        biased;
-        _ = &mut cancel => return Err(NebulaError::Cancelled),
-        res = library_client.fetch_builds(&product_id, options.os) => res,
-    };
-    let builds = match builds_res {
+    let builds = match until_cancelled(
+        &mut cancel,
+        library_client.fetch_builds(&product_id, options.os),
+    )
+    .await
+    {
         Ok(b) => b,
+        // Checked before the Linux fallback, which would otherwise swallow it.
+        Err(NebulaError::Cancelled) => return Err(NebulaError::Cancelled),
         Err(_) if options.os == GameOs::Linux => Vec::new(),
         Err(e) => return Err(e),
     };
@@ -245,16 +248,14 @@ pub async fn update_game<F: Future<Output = ()>>(
 
     let progress = ProgressReporter::new(progress_tx);
     progress.phase(DownloadPhase::FetchingManifest);
-    let builds_res = tokio::select! {
-        biased;
-        _ = &mut cancel => return Err(NebulaError::Cancelled),
-        res = library_client.fetch_builds(gog_id, game.os) => res,
-    };
-    let builds = match builds_res {
-        Ok(b) => b,
-        Err(_) if game.os == GameOs::Linux => Vec::new(),
-        Err(e) => return Err(e),
-    };
+    let builds =
+        match until_cancelled(&mut cancel, library_client.fetch_builds(gog_id, game.os)).await {
+            Ok(b) => b,
+            // Checked before the Linux fallback, which would otherwise swallow it.
+            Err(NebulaError::Cancelled) => return Err(NebulaError::Cancelled),
+            Err(_) if game.os == GameOs::Linux => Vec::new(),
+            Err(e) => return Err(e),
+        };
     let latest_opt = LibraryClient::select_latest_public_build(&builds);
 
     let outcome = if latest_opt.is_none() && game.os == GameOs::Linux {
