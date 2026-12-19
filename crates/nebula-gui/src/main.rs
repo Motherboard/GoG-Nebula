@@ -88,7 +88,6 @@ fn merge_add_field(current: &str, prev_auto: &str, incoming: &str) -> (String, S
 /// user's own input.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct AddAutoFill {
-    dir: String,
     exe: String,
     slug: String,
     name: String,
@@ -130,7 +129,8 @@ fn reconcile_add_draft(
             return (merged, auto_filled);
         }
     };
-    let (dir, dir_auto) = merge_add_field(&current.dir, &prev.dir, &incoming.dir);
+    // A found game always has its folder, which replaces the field.
+    let dir = incoming.dir.clone();
     let (exe, exe_auto) = merge_add_field(&current.exe, &prev.exe, &incoming.exe);
     let (slug, slug_auto) = merge_add_field(&current.slug, &prev.slug, &incoming.slug);
     let (name, name_auto) = merge_add_field(&current.name, &prev.name, &incoming.name);
@@ -152,7 +152,6 @@ fn reconcile_add_draft(
         detected_summary: incoming.detected_summary.clone(),
     };
     let auto_filled = AddAutoFill {
-        dir: dir_auto,
         exe: exe_auto,
         slug: slug_auto,
         name: name_auto,
