@@ -9,8 +9,8 @@ use nebula_core::error::NebulaError;
 use nebula_core::launcher::LaunchProgress;
 use nebula_core::library::{LibraryCache, OwnedGame, UpdateCheckStatus, WorksOn};
 use nebula_core::manifest::{
-    detect_gog_install_from_exe, detect_gog_install_in_dir, detect_wine_prefix, slugify_game_name,
-    DetectedGogInstall, LocalBuildInfo,
+    detect_gog_install_from_exe, detect_gog_install_in_dir, detect_wine_prefix, require_owned,
+    slugify_game_name, DetectedGogInstall, LocalBuildInfo,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -905,16 +905,29 @@ fn guess_os(has_prefix: bool, exe: Option<&Path>) -> GameOs {
 pub struct AddDetection {
     pub draft: AddExistingDraft,
     pub source: DetectSource,
-    /// Whether GOG metadata was found. Without it the draft holds only the
-    /// "isn't a GOG game" message.
-    pub found_metadata: bool,
+    /// Whether a GOG game the signed-in account owns was found. Otherwise the
+    /// draft holds only the refusal message.
+    pub found_game: bool,
+}
+
+/// The Add Existing message for a refusal from the shared `nebula-core` check,
+/// with how to fix it in the GUI.
+pub fn add_refusal_text(e: &NebulaError) -> String {
+    match e {
+        NebulaError::LibraryNotSynced => format!("{e}: use Sign In, then Sync Library."),
+        NebulaError::NotOwned { .. } => {
+            format!("{e}. If you bought it recently, use Sync Library and try again.")
+        }
+        _ => e.to_string(),
+    }
 }
 
 /// Add Existing auto-detection for a folder or an executable. Blocking (reads the
 /// filesystem). Every entry point (Detect buttons and both Browse pickers) uses
-/// this, so they produce the same draft. GOG games only: without GOG metadata it
-/// fills nothing and says the game isn't a GOG game.
-pub fn detect_add_existing(source: DetectSource, path: &Path) -> AddDetection {
+/// this, so they produce the same draft. GOG games the signed-in account owns
+/// only (checked offline against `config_dir`'s auth and library cache): any other
+/// game fills nothing and gets the refusal message.
+pub fn detect_add_existing(config_dir: &Path, source: DetectSource, path: &Path) -> AddDetection {
     let detected = match source {
         DetectSource::Dir => detect_gog_install_in_dir(path),
         DetectSource::Exe => detect_gog_install_from_exe(path).map(|mut det| {
@@ -922,21 +935,24 @@ pub fn detect_add_existing(source: DetectSource, path: &Path) -> AddDetection {
             det
         }),
     };
-    let found_metadata = detected.is_some();
-    let draft = match detected {
-        Some(det) => draft_from_detected(&det, detect_wine_prefix(path)),
-        None => AddExistingDraft {
-            detected_summary: NebulaError::NotAGogGame {
-                path: path.to_path_buf(),
-            }
-            .to_string(),
+    let checked = match detected {
+        Some(det) => require_owned(config_dir, &det).map(|()| det),
+        None => Err(NebulaError::NotAGogGame {
+            path: path.to_path_buf(),
+        }),
+    };
+    let found_game = checked.is_ok();
+    let draft = match checked {
+        Ok(det) => draft_from_detected(&det, detect_wine_prefix(path)),
+        Err(e) => AddExistingDraft {
+            detected_summary: add_refusal_text(&e),
             ..AddExistingDraft::default()
         },
     };
     AddDetection {
         draft,
         source,
-        found_metadata,
+        found_game,
     }
 }
 

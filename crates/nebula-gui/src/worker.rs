@@ -101,14 +101,16 @@ impl PickerTarget {
 /// Runs Add Existing detection off the worker loop and sends `AutoDetectReady`.
 fn spawn_add_detect(
     ev_tx: mpsc::UnboundedSender<InternalEvent>,
+    config_dir: PathBuf,
     source: DetectSource,
     path: PathBuf,
     generation: u64,
 ) {
     tokio::spawn(async move {
-        let result = tokio::task::spawn_blocking(move || detect_add_existing(source, &path))
-            .await
-            .map_err(|e| format!("auto-detect task failed: {e}"));
+        let result =
+            tokio::task::spawn_blocking(move || detect_add_existing(&config_dir, source, &path))
+                .await
+                .map_err(|e| format!("auto-detect task failed: {e}"));
         let _ = ev_tx.send(InternalEvent::AutoDetectReady { generation, result });
     });
 }
@@ -1207,10 +1209,22 @@ impl WorkerState {
                 }
             }
             UiCommand::DetectExistingDir { generation, path } => {
-                spawn_add_detect(self.ev_tx.clone(), DetectSource::Dir, path, generation);
+                spawn_add_detect(
+                    self.ev_tx.clone(),
+                    self.config_dir.clone(),
+                    DetectSource::Dir,
+                    path,
+                    generation,
+                );
             }
             UiCommand::DetectExistingExe { generation, path } => {
-                spawn_add_detect(self.ev_tx.clone(), DetectSource::Exe, path, generation);
+                spawn_add_detect(
+                    self.ev_tx.clone(),
+                    self.config_dir.clone(),
+                    DetectSource::Exe,
+                    path,
+                    generation,
+                );
             }
             UiCommand::SaveAddedGame(draft) => {
                 let name = draft.name.trim().to_string();
@@ -1527,6 +1541,7 @@ impl WorkerState {
             UiCommand::PickPath { target, context } => {
                 let sink = self.sink.clone();
                 let ev_tx = self.ev_tx.clone();
+                let config_dir = self.config_dir.clone();
                 tokio::spawn(async move {
                     let is_folder = matches!(
                         target,
@@ -1560,7 +1575,7 @@ impl WorkerState {
                         if let (Some(source), Some(generation)) =
                             (target.add_detect_source(), detect_generation)
                         {
-                            spawn_add_detect(ev_tx, source, path, generation);
+                            spawn_add_detect(ev_tx, config_dir, source, path, generation);
                         }
                     }
                 });
@@ -2397,7 +2412,7 @@ async fn run_worker_loop_with_shutdown<F: Future<Output = ()>>(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -2532,6 +2547,7 @@ mod tests {
         )
         .unwrap();
 
+        sign_in_owning(&cfg_dir, &[1456460669]);
         let mut init_cfg = AppConfig::default_for_host();
         init_cfg.games.clear();
         init_cfg.updates.auto_check_updates = false;
@@ -5765,6 +5781,59 @@ mod tests {
         }
     }
 
+    /// Signs the config in `dir` in (offline: expired tokens) with a library
+    /// cache of the same account owning `owned`.
+    fn sign_in_owning(dir: &Path, owned: &[u64]) {
+        std::fs::write(
+            auth_file_path(dir),
+            r#"{"user_id":"111","username":"u","access_token":"a","refresh_token":"r","expires_at":0}"#,
+        )
+        .unwrap();
+        let cache = LibraryCache {
+            synced_at: 1,
+            user_id: Some("111".into()),
+            games: Vec::new(),
+            owned_ids: owned.to_vec(),
+        };
+        save_library_cache_atomic(&library_cache_path(dir), &cache).unwrap();
+    }
+
+    #[test]
+    fn test_detect_add_existing_shows_ownership_refusals_and_fills_nothing() {
+        let cfg_dir = temp_dir("detect_owned");
+        let game = cfg_dir.join("unreal");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(
+            game.join("goggame-1207658924.info"),
+            r#"{"gameId":"1207658924","rootGameId":"1207658924","name":"Unreal Gold"}"#,
+        )
+        .unwrap();
+        let refused = |summary: &str| {
+            let detection = detect_add_existing(&cfg_dir, DetectSource::Dir, &game);
+            assert!(!detection.found_game);
+            assert_eq!(
+                detection.draft,
+                AddExistingDraft {
+                    detected_summary: summary.into(),
+                    ..AddExistingDraft::default()
+                }
+            );
+        };
+
+        refused("Sign in and sync your GOG library first: use Sign In, then Sync Library.");
+        sign_in_owning(&cfg_dir, &[1456460669]);
+        refused(
+            "`Unreal Gold` isn't in your GOG library. If you bought it recently, use Sync Library and try again.",
+        );
+        sign_in_owning(&cfg_dir, &[1207658924]);
+        let detection = detect_add_existing(&cfg_dir, DetectSource::Dir, &game);
+        assert!(detection.found_game);
+        assert_eq!(detection.draft.gog_id, "1207658924");
+        assert_eq!(detection.draft.name, "Unreal Gold");
+
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
     #[tokio::test]
     async fn test_no_metadata_exe_detect_sends_not_a_gog_game_message_and_fills_nothing() {
         let cfg_dir = temp_dir("detect_no_meta_exe");
@@ -5778,8 +5847,8 @@ mod tests {
         // GOG games only: Browse (picker) and Detect both go through
         // `detect_add_existing`; without GOG metadata it fills nothing (no OS or
         // prefix guess) and says the game isn't a GOG game.
-        let detection = detect_add_existing(DetectSource::Exe, &exe);
-        assert!(!detection.found_metadata);
+        let detection = detect_add_existing(&cfg_dir, DetectSource::Exe, &exe);
+        assert!(!detection.found_game);
         let expected = detection.draft;
         assert_eq!(
             expected,

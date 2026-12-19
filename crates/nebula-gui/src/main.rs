@@ -103,18 +103,18 @@ struct AddAutoFill {
 /// Merges a detection result into the Add Existing form. Returns the merged form
 /// and the new auto-fill record to pass as `prev` next time.
 ///
-/// GOG games only: a detection that found GOG metadata merges into every field.
-/// One that found none changes no field and shows its "isn't a GOG game"
-/// message, except an executable after a detection that found the game's
-/// identity (e.g. a wrapper script outside the game folder): the field already
-/// holds it, so the form, summary included, stays as it is.
+/// Owned GOG games only: a detection that found one merges into every field. Any
+/// other changes no field and shows its refusal message ("isn't a GOG game",
+/// "isn't in your GOG library", ...), except an executable without GOG metadata
+/// after a detection that found the game (e.g. a wrapper script outside the game
+/// folder): the field already holds it, so the form, summary included, stays.
 fn reconcile_add_draft(
     current: &AddExistingDraft,
     prev: &AddAutoFill,
     detection: &AddDetection,
 ) -> (AddExistingDraft, AddAutoFill) {
     let incoming = &detection.draft;
-    if !detection.found_metadata {
+    if !detection.found_game {
         let wrapper = detection.source == DetectSource::Exe && prev.identity_from_metadata;
         let mut merged = current.clone();
         if !wrapper {
@@ -1198,14 +1198,14 @@ mod tests {
                 ..AddExistingDraft::default()
             },
             source,
-            found_metadata: false,
+            found_game: false,
         }
     }
 
     fn detected_bg3() -> AddDetection {
         AddDetection {
             source: DetectSource::Dir,
-            found_metadata: true,
+            found_game: true,
             draft: AddExistingDraft {
                 dir: "/games/bg3".into(),
                 exe: "/games/bg3/bin/bg3.exe".into(),
@@ -1225,7 +1225,7 @@ mod tests {
     fn detected_gog_dir_without_exe(dir: &str) -> AddDetection {
         AddDetection {
             source: DetectSource::Dir,
-            found_metadata: true,
+            found_game: true,
             draft: AddExistingDraft {
                 dir: dir.into(),
                 slug: "hollow-knight".into(),
