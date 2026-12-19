@@ -3,12 +3,11 @@ use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use nebula_core::auth::{
     authorization_url, current_unix_secs, extract_auth_code, load_tokens, save_tokens_atomic,
-    AuthClient, AUTH_HTTP_TIMEOUT_SECS,
+    AuthClient,
 };
 use nebula_core::comm::CommServer;
 use nebula_core::config::{
@@ -614,12 +613,13 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
     }
 }
 
-/// Prevent new refreshes and wait up to the auth HTTP timeout for any already
-/// in-flight shielded token refresh to persist its rotated token before exit.
+/// Prevent new refreshes and wait, up to the longest an in-flight refresh can
+/// take, for any already in-flight shielded token refresh to persist its rotated
+/// token before exit.
 async fn finish_auth_shutdown(client: &AuthClient) {
     client.begin_shutdown();
     let _ = tokio::time::timeout(
-        Duration::from_secs(AUTH_HTTP_TIMEOUT_SECS + 2),
+        client.inflight_refresh_wait_limit(),
         client.wait_for_inflight_refresh(),
     )
     .await;

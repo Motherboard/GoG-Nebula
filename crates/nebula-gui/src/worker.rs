@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use nebula_core::auth::{
     authorization_url, current_unix_secs, extract_auth_code, load_tokens, save_tokens_atomic,
-    AuthClient, AuthTokens, AUTH_HTTP_TIMEOUT_SECS,
+    AuthClient, AuthTokens,
 };
 use nebula_core::config::{
     auth_file_path, config_file_path, covers_cache_dir, library_cache_path, AppConfig, GameConfig,
@@ -39,7 +39,6 @@ use crate::state::{
 
 const PROGRESS_THROTTLE_MS: u64 = 100;
 const QUIT_SHUTDOWN_TIMEOUT_SECS: u64 = 5;
-const QUIT_AUTH_REFRESH_TIMEOUT_SECS: u64 = AUTH_HTTP_TIMEOUT_SECS + 2;
 const AUTO_UPDATE_INTERVAL_SECS: u64 = 3600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1605,7 +1604,8 @@ impl WorkerState {
         .await;
         let warm_task = self.token_warm_task.take();
         let auth_client = self.auth_client.clone();
-        let _ = tokio::time::timeout(Duration::from_secs(QUIT_AUTH_REFRESH_TIMEOUT_SECS), async {
+        let refresh_wait = self.auth_client.inflight_refresh_wait_limit();
+        let _ = tokio::time::timeout(refresh_wait, async {
             if let Some(warm) = warm_task {
                 let _ = warm.await;
             }
