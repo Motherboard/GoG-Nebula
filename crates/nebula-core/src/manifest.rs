@@ -605,6 +605,47 @@ struct ParsedGogInfo {
     name: Option<String>,
 }
 
+/// A GOG product id: digits only. Metadata without one isn't GOG metadata.
+fn is_gog_id(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The base game's id and name from the `goggame-<id>.info` files in `dir`
+/// (the game whose `rootGameId` is its own `gameId`, else the root a DLC names).
+fn gog_id_from_info_files(dir: &Path) -> Option<(String, Option<String>)> {
+    let mut info_files: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let file_name = entry.file_name();
+            let name_str = file_name.to_str()?;
+            let id = name_str.strip_prefix("goggame-")?.strip_suffix(".info")?;
+            is_gog_id(id).then(|| (id.to_string(), entry.path()))
+        })
+        .collect();
+    info_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let parsed: Vec<ParsedGogInfo> = info_files
+        .iter()
+        .filter_map(|(id, path)| parse_goggame_info_file(path, id))
+        .collect();
+    if let Some(root) = parsed
+        .iter()
+        .find(|p| p.root_game_id.as_deref() == Some(p.game_id.as_str()))
+    {
+        Some((root.game_id.clone(), root.name.clone()))
+    } else if let Some(with_root) = parsed.iter().find(|p| p.root_game_id.is_some()) {
+        let root_id = with_root.root_game_id.clone().unwrap();
+        let root_name = parsed
+            .iter()
+            .find(|p| p.game_id == root_id)
+            .and_then(|p| p.name.clone());
+        Some((root_id, root_name))
+    } else {
+        parsed.first().map(|p| (p.game_id.clone(), p.name.clone()))
+    }
+}
+
 fn parse_goggame_info_file(path: &Path, fallback_id: &str) -> Option<ParsedGogInfo> {
     let raw = std::fs::read_to_string(path).ok()?;
     let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
@@ -613,17 +654,14 @@ fn parse_goggame_info_file(path: &Path, fallback_id: &str) -> Option<ParsedGogIn
         .get("gameId")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(fallback_id)
+        .filter(|s| is_gog_id(s))
+        .or_else(|| Some(fallback_id).filter(|s| is_gog_id(s)))?
         .to_string();
-    if game_id.is_empty() {
-        return None;
-    }
     let root_game_id = obj
         .get("rootGameId")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_gog_id(s))
         .map(ToString::to_string);
     let name = obj
         .get("name")
@@ -666,7 +704,7 @@ pub(crate) fn detect_gog_install_in_dir(dir: &Path) -> Option<DetectedGogInstall
     // 1. Prefer nebula-install.json if present (has authoritative product_id and os)
     if let Ok(Some(record)) = load_install_record(&abs_dir) {
         let gog_id = record.product_id.trim().to_string();
-        if !gog_id.is_empty() {
+        if is_gog_id(&gog_id) {
             let info_path = abs_dir.join(format!("goggame-{gog_id}.info"));
             let name = parse_goggame_info_file(&info_path, &gog_id)
                 .and_then(|i| i.name)
@@ -685,44 +723,7 @@ pub(crate) fn detect_gog_install_in_dir(dir: &Path) -> Option<DetectedGogInstall
     }
 
     // 2. Scan goggame-<digits>.info files (prefer base game where rootGameId == gameId)
-    let mut info_files: Vec<(String, PathBuf)> = std::fs::read_dir(&abs_dir)
-        .ok()?
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let file_name = entry.file_name();
-            let name_str = file_name.to_str()?;
-            let id = name_str.strip_prefix("goggame-")?.strip_suffix(".info")?;
-            if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
-                Some((id.to_string(), entry.path()))
-            } else {
-                None
-            }
-        })
-        .collect();
-    info_files.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let parsed: Vec<ParsedGogInfo> = info_files
-        .iter()
-        .filter_map(|(id, path)| parse_goggame_info_file(path, id))
-        .collect();
-
-    if !parsed.is_empty() {
-        let (gog_id, name) = if let Some(root) = parsed
-            .iter()
-            .find(|p| p.root_game_id.as_deref() == Some(p.game_id.as_str()))
-        {
-            (root.game_id.clone(), root.name.clone())
-        } else if let Some(with_root) = parsed.iter().find(|p| p.root_game_id.is_some()) {
-            let root_id = with_root.root_game_id.clone().unwrap();
-            let root_name = parsed
-                .iter()
-                .find(|p| p.game_id == root_id)
-                .and_then(|p| p.name.clone());
-            (root_id, root_name)
-        } else {
-            (parsed[0].game_id.clone(), parsed[0].name.clone())
-        };
-
+    if let Some((gog_id, name)) = gog_id_from_info_files(&abs_dir) {
         let (primary_exe, working_dir) = detect_existing_primary_exe(&abs_dir, &gog_id, None);
         return Some(DetectedGogInstall {
             gog_id: Some(gog_id),
@@ -734,8 +735,16 @@ pub(crate) fn detect_gog_install_in_dir(dir: &Path) -> Option<DetectedGogInstall
         });
     }
 
-    // 3. Fallback: GOG Linux MojoSetup plain-text `gameinfo` file
-    if let Some(gi) = read_gameinfo(&abs_dir) {
+    // 3. Fallback: GOG Linux MojoSetup plain-text `gameinfo` file. Without a
+    // product id line (old installers) the id is in game/goggame-<id>.info; with
+    // neither it isn't GOG metadata.
+    if let Some((gi, gog_id)) = read_gameinfo(&abs_dir).and_then(|gi| {
+        let id = gi
+            .product_id
+            .clone()
+            .or_else(|| gog_id_from_info_files(&abs_dir.join("game")).map(|(id, _)| id))?;
+        Some((gi, id))
+    }) {
         let start_sh = abs_dir.join("start.sh");
         let (primary_exe, working_dir) = if start_sh.is_file() {
             (Some(start_sh), Some(abs_dir.clone()))
@@ -743,7 +752,7 @@ pub(crate) fn detect_gog_install_in_dir(dir: &Path) -> Option<DetectedGogInstall
             (None, None)
         };
         return Some(DetectedGogInstall {
-            gog_id: gi.product_id,
+            gog_id: Some(gog_id),
             name: Some(gi.title),
             install_dir: abs_dir,
             os: Some(GameOs::Linux),
@@ -1032,6 +1041,66 @@ mod tests {
         assert_eq!(preferred.installed_dlcs, Some(vec!["1157299235".into()]));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_gog_metadata_needs_a_numeric_gog_id() {
+        let root = unique_test_dir("numeric_gog_id");
+        let not_gog = |dir: &Path| {
+            let err = require_gog_install(Some(dir), None).unwrap_err();
+            assert!(
+                matches!(err, NebulaError::NotAGogGame { ref path } if path == dir),
+                "{}: {err:?}",
+                dir.display()
+            );
+        };
+
+        // A non-GOG folder with a `gameinfo` that has no product id line.
+        let plain = root.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("gameinfo"), "Some Game\n1.0\n").unwrap();
+        not_gog(&plain);
+
+        // A nebula-install.json with a non-numeric product id.
+        let record = root.join("record");
+        std::fs::create_dir_all(&record).unwrap();
+        std::fs::write(
+            record.join(INSTALL_RECORD_FILE),
+            r#"{"product_id":"abc","build_id":"1","version_name":"1","os":"linux","language":"en-US"}"#,
+        )
+        .unwrap();
+        not_gog(&record);
+
+        // goggame-<digits>.info with non-numeric ids inside: the file name's id.
+        let info = root.join("info");
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::write(
+            info.join("goggame-1207658924.info"),
+            r#"{"gameId":"abc","rootGameId":"def","name":"Unreal Gold"}"#,
+        )
+        .unwrap();
+        let found = require_gog_install(Some(&info), None).unwrap();
+        assert_eq!(found.gog_id.as_deref(), Some("1207658924"));
+
+        // Old MojoSetup layout: id-less gameinfo and start.sh at the top, the
+        // id in game/goggame-<id>.info.
+        let mojo = root.join("mojo");
+        std::fs::create_dir_all(mojo.join("game")).unwrap();
+        std::fs::write(mojo.join("gameinfo"), "Old Game\n1.0\n42\nen-US\n").unwrap();
+        std::fs::write(mojo.join("start.sh"), "#!/bin/sh\n").unwrap();
+        std::fs::write(
+            mojo.join("game/goggame-1207666373.info"),
+            r#"{"gameId":"1207666373","rootGameId":"1207666373","name":"Old Game"}"#,
+        )
+        .unwrap();
+        let found = require_gog_install(Some(&mojo), None).unwrap();
+        assert_eq!(found.gog_id.as_deref(), Some("1207666373"));
+        assert_eq!(found.install_dir, mojo);
+        assert_eq!(found.primary_exe, Some(mojo.join("start.sh")));
+        let by_exe = require_gog_install(None, Some(&mojo.join("start.sh"))).unwrap();
+        assert_eq!(by_exe.gog_id.as_deref(), Some("1207666373"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
