@@ -314,11 +314,15 @@ impl AppConfig {
 
     pub fn load_or_init(path: &Path) -> Result<Self, NebulaError> {
         if !path.exists() {
-            let cfg = Self::default_for_host();
-            cfg.save_atomic(path)?;
-            return Ok(cfg);
+            #[cfg(unix)]
+            let _lock = acquire_config_file_lock(path)?;
+            if !path.exists() {
+                let cfg = Self::default_for_host();
+                cfg.save_atomic_unlocked(path)?;
+                return Ok(cfg);
+            }
         }
-        let raw = std::fs::read_to_string(path)?;
+        let raw = fs::read_to_string(path)?;
         let cfg: Self = toml::from_str(&raw)?;
         Ok(cfg)
     }

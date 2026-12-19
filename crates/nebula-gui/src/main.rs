@@ -791,7 +791,12 @@ fn main() {
                 u.set_confirm_close_open(false);
                 u.set_shutting_down(true);
             }
-            let _ = tx.send(UiCommand::RequestQuit { force_stop: true });
+            if tx
+                .send(UiCommand::RequestQuit { force_stop: true })
+                .is_err()
+            {
+                let _ = slint::quit_event_loop();
+            }
         });
     }
 

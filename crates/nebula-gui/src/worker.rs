@@ -658,9 +658,9 @@ impl WorkerState {
         });
     }
 
-    fn load_fresh_config_for_mutation(&self) -> Result<AppConfig, String> {
+    fn load_fresh_config_for_open(&self) -> Result<AppConfig, String> {
         AppConfig::load_or_init(&self.cfg_path())
-            .map_err(|e| format!("Cannot save while config.toml is unreadable or invalid: {e}"))
+            .map_err(|e| format!("Cannot read config.toml: {e}"))
     }
 
     fn alloc_job_id(&mut self) -> u64 {
@@ -708,9 +708,26 @@ impl WorkerState {
                 }
                 self.library_cache = load_library_cache(&self.cache_path()).ok().flatten();
                 self.reload_auth_view();
+                let cache_owner_mismatch = self.auth_view.logged_in
+                    && self
+                        .library_cache
+                        .as_ref()
+                        .and_then(|c| c.user_id.as_deref())
+                        .is_some_and(|uid| uid != self.auth_view.user_id);
+                if cache_owner_mismatch {
+                    self.library_cache = None;
+                    match tokio::fs::remove_file(self.cache_path()).await {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => warn!("failed to remove mismatched library_cache.json: {e}"),
+                    }
+                }
                 self.refresh_local_builds();
                 self.tab = default_tab(&self.config);
                 self.push_snapshot_and_maybe_cover();
+                if cache_owner_mismatch {
+                    let _ = self.start_library_sync();
+                }
                 // Quietly refresh an expired/near-expiry token in the background on GUI startup
                 // so the token is already valid before the user clicks Play or Sync.
                 if let Ok(tokens) = load_tokens(&self.auth_path()) {
@@ -834,15 +851,22 @@ impl WorkerState {
                 let _ = self.start_library_sync();
             }
             UiCommand::CheckUpdatesAll => {
+                let any_gog = self.config.games.values().any(|g| g.gog_id.is_some());
                 let slugs: Vec<String> = self
                     .config
                     .games
                     .iter()
-                    .filter(|(_, g)| g.gog_id.is_some())
+                    .filter(|(s, g)| {
+                        g.gog_id.is_some() && !self.is_job_on_game(s, g.gog_id.as_deref())
+                    })
                     .map(|(s, _)| s.clone())
                     .collect();
                 if slugs.is_empty() {
-                    self.banner_ok("No configured games with a GOG ID to check.");
+                    if any_gog {
+                        self.banner_ok("Skipped update check for games with an active job.");
+                    } else {
+                        self.banner_ok("No configured games with a GOG ID to check.");
+                    }
                     return true;
                 }
                 let mut batch = ManualUpdateBatch::default();
@@ -863,6 +887,12 @@ impl WorkerState {
                     .is_some_and(|g| g.gog_id.is_some())
                 {
                     self.banner_ok("This game has no GOG ID configured to check for updates.");
+                    return true;
+                }
+                if self.is_job_on_configured_slug(&slug) {
+                    self.banner_err(format!(
+                        "Cannot check for updates for `{slug}` while an active job is running on it."
+                    ));
                     return true;
                 }
                 self.update_scheduler
@@ -1255,7 +1285,7 @@ impl WorkerState {
                 self.push_snapshot_and_maybe_cover();
             }
             UiCommand::OpenLaunchOptions(slug) => {
-                let fresh = match self.load_fresh_config_for_mutation() {
+                let fresh = match self.load_fresh_config_for_open() {
                     Ok(cfg) => cfg,
                     Err(msg) => {
                         self.banner_err(msg);
@@ -1264,6 +1294,7 @@ impl WorkerState {
                 };
                 self.config = fresh;
                 self.refresh_local_builds();
+                self.push_snapshot_and_maybe_cover();
                 if self.running_games.contains_key(&slug) || self.is_job_on_configured_slug(&slug) {
                     self.banner_err(format!(
                         "Cannot edit Launch Options for `{slug}` while it is running or has an active job."
@@ -1273,6 +1304,8 @@ impl WorkerState {
                 if let Some(game) = self.config.games.get(&slug) {
                     self.sink
                         .push_launch_options(LaunchOptionsDraft::from_game(&slug, game));
+                } else {
+                    self.banner_err(format!("Game `{slug}` is no longer in config.toml."));
                 }
             }
             UiCommand::SaveLaunchOptions(draft) => {
@@ -1400,7 +1433,7 @@ impl WorkerState {
                 self.push_snapshot_and_maybe_cover();
             }
             UiCommand::OpenRunnerSettings => {
-                let fresh = match self.load_fresh_config_for_mutation() {
+                let fresh = match self.load_fresh_config_for_open() {
                     Ok(cfg) => cfg,
                     Err(msg) => {
                         self.banner_err(msg);
@@ -1409,6 +1442,7 @@ impl WorkerState {
                 };
                 self.config = fresh;
                 self.refresh_local_builds();
+                self.push_snapshot_and_maybe_cover();
                 self.sink
                     .push_runner_settings(RunnerSettingsDraft::from_config(&self.config));
             }
@@ -2099,13 +2133,19 @@ fn spawn_progress_forwarder(
                     }
                     let snap = rx.borrow_and_update().clone();
                     let now = Instant::now();
-                    let dt = now.duration_since(speed_anchor_time).as_secs_f64();
-                    if dt >= 0.5 {
-                        let delta = snap.bytes_downloaded.saturating_sub(speed_anchor_bytes);
-                        current_bps = (delta as f64 / dt) as u64;
+                    if snap.phase != DownloadPhase::Downloading {
+                        current_bps = 0;
                         speed_anchor_time = now;
                         speed_anchor_bytes = snap.bytes_downloaded;
-                        stall_tick.reset();
+                    } else {
+                        let dt = now.duration_since(speed_anchor_time).as_secs_f64();
+                        if dt >= 0.5 {
+                            let delta = snap.bytes_downloaded.saturating_sub(speed_anchor_bytes);
+                            current_bps = (delta as f64 / dt) as u64;
+                            speed_anchor_time = now;
+                            speed_anchor_bytes = snap.bytes_downloaded;
+                            stall_tick.reset();
+                        }
                     }
                     let phase_changed = snap.phase != last_phase;
                     let throttle_ok =
@@ -2144,31 +2184,33 @@ fn spawn_progress_forwarder(
                 _ = stall_tick.tick() => {
                     if let Some(ref snap) = latest_snap {
                         let now = Instant::now();
-                        if snap.phase == DownloadPhase::Downloading
-                            && current_bps > 0
-                            && now.duration_since(speed_anchor_time) >= Duration::from_millis(950)
-                            && snap.bytes_downloaded == speed_anchor_bytes
-                        {
-                            current_bps = 0;
+                        let dt = now.duration_since(speed_anchor_time).as_secs_f64();
+                        if snap.phase == DownloadPhase::Downloading && dt >= 0.95 {
+                            let delta = snap.bytes_downloaded.saturating_sub(speed_anchor_bytes);
+                            let new_bps = (delta as f64 / dt) as u64;
                             speed_anchor_time = now;
-                            last_emit = now;
-                            let view = JobView::from_progress(
-                                slug.clone(),
-                                gog_id.clone(),
-                                title.clone(),
-                                kind,
-                                snap,
-                                0,
-                            );
-                            if ev_tx
-                                .send(InternalEvent::JobProgress {
-                                    job_id,
-                                    view,
-                                    update_snapshot: false,
-                                })
-                                .is_err()
-                            {
-                                break;
+                            speed_anchor_bytes = snap.bytes_downloaded;
+                            if new_bps != current_bps {
+                                current_bps = new_bps;
+                                last_emit = now;
+                                let view = JobView::from_progress(
+                                    slug.clone(),
+                                    gog_id.clone(),
+                                    title.clone(),
+                                    kind,
+                                    snap,
+                                    current_bps,
+                                );
+                                if ev_tx
+                                    .send(InternalEvent::JobProgress {
+                                        job_id,
+                                        view,
+                                        update_snapshot: false,
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -4036,6 +4078,48 @@ mod tests {
         let runner_draft = sink.runner_settings.lock().unwrap().last().unwrap().clone();
         assert_eq!(runner_draft.proton_path, "GE-Proton-New");
 
+        // Externally remove g1 -> OpenLaunchOptions reports error and refreshes snapshot
+        let launch_count_before = sink.launch_options.lock().unwrap().len();
+        cfg.remove_game("g1");
+        cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+        tx.send(UiCommand::OpenLaunchOptions("g1".into())).unwrap();
+        wait_until(&sink, || {
+            sink.banners
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|b| b.is_error && b.text.contains("no longer"))
+        })
+        .await;
+        assert_eq!(
+            sink.launch_options.lock().unwrap().len(),
+            launch_count_before
+        );
+        assert_eq!(
+            sink.snapshots
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .installed_count,
+            0
+        );
+
+        // Corrupt config.toml -> OpenRunnerSettings shows neutral read error without opening modal
+        let runner_count_before = sink.runner_settings.lock().unwrap().len();
+        std::fs::write(config_file_path(&cfg_dir), "[runner\nbroken toml").unwrap();
+        tx.send(UiCommand::OpenRunnerSettings).unwrap();
+        wait_until(&sink, || {
+            sink.banners.lock().unwrap().iter().any(|b| {
+                b.is_error && b.text.contains("config.toml") && !b.text.contains("Cannot save")
+            })
+        })
+        .await;
+        assert_eq!(
+            sink.runner_settings.lock().unwrap().len(),
+            runner_count_before
+        );
+
         tx.send(UiCommand::RequestQuit { force_stop: true })
             .unwrap();
         wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
@@ -4260,28 +4344,22 @@ mod tests {
             ev_tx,
         );
 
-        prog_tx
-            .send(DownloadProgress {
-                phase: DownloadPhase::Downloading,
-                bytes_downloaded: 0,
-                bytes_to_download: 10_000_000,
-                ..DownloadProgress::default()
-            })
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(550)).await;
-        prog_tx
-            .send(DownloadProgress {
-                phase: DownloadPhase::Downloading,
-                bytes_downloaded: 1_000_000,
-                bytes_to_download: 10_000_000,
-                ..DownloadProgress::default()
-            })
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Send realistic updates every 100ms for 900ms so trailing bytes arrive
+        // < 500ms after the last speed anchor update, then stall completely.
+        for i in 0..=9u64 {
+            prog_tx
+                .send(DownloadProgress {
+                    phase: DownloadPhase::Downloading,
+                    bytes_downloaded: i * 200_000,
+                    bytes_to_download: 10_000_000,
+                    ..DownloadProgress::default()
+                })
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
 
-        // Stall for >1.2s with zero new updates -> speed must decay to 0 and ETA clear
-        tokio::time::sleep(Duration::from_millis(1300)).await;
-        drop(prog_tx);
+        // Stall for ~2.3s (first 1s tick decays leftover bytes; second hits 0 B/s)
+        tokio::time::sleep(Duration::from_millis(2300)).await;
 
         let mut last_speed = None;
         let mut saw_nonzero = false;
@@ -4302,6 +4380,51 @@ mod tests {
         assert!(
             eta.is_empty(),
             "expected ETA to clear when speed is 0 during stall, got eta={eta:?}"
+        );
+
+        // Also verify transitioning out of Downloading clears stale speed immediately.
+        prog_tx
+            .send(DownloadProgress {
+                phase: DownloadPhase::Downloading,
+                bytes_downloaded: 3_000_000,
+                bytes_to_download: 10_000_000,
+                ..DownloadProgress::default()
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        prog_tx
+            .send(DownloadProgress {
+                phase: DownloadPhase::Downloading,
+                bytes_downloaded: 4_000_000,
+                bytes_to_download: 10_000_000,
+                ..DownloadProgress::default()
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        prog_tx
+            .send(DownloadProgress {
+                phase: DownloadPhase::ExtractingSmallFiles,
+                bytes_downloaded: 4_000_000,
+                bytes_to_download: 10_000_000,
+                ..DownloadProgress::default()
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        drop(prog_tx);
+
+        let mut last_extract_speed = None;
+        let expected_phase = crate::state::phase_label(DownloadPhase::ExtractingSmallFiles);
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let InternalEvent::JobProgress { view, .. } = ev {
+                if view.phase_label == expected_phase {
+                    last_extract_speed = Some(view.speed_label);
+                }
+            }
+        }
+        let extract_speed = last_extract_speed.expect("expected ExtractingSmallFiles event");
+        assert!(
+            extract_speed.is_empty() || extract_speed == "0 B/s",
+            "non-Downloading phase must not keep stale download speed, got {extract_speed:?}"
         );
     }
 
@@ -4833,6 +4956,211 @@ mod tests {
             .unwrap();
         wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
         srv.abort();
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[tokio::test]
+    async fn test_worker_init_clears_mismatched_account_library_cache_and_syncs() {
+        let cfg_dir = temp_dir("init_mismatched_cache");
+        let auth_path = auth_file_path(&cfg_dir);
+        let cache_path = library_cache_path(&cfg_dir);
+
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+        // Auth belongs to user 222, but library_cache.json belongs to user 111
+        save_tokens_atomic(
+            &auth_path,
+            &AuthTokens {
+                user_id: "222".into(),
+                username: "acct_b".into(),
+                access_token: "tok_b".into(),
+                refresh_token: "ref_b".into(),
+                expires_at: current_unix_secs() + 3600,
+            },
+        )
+        .unwrap();
+        save_library_cache_atomic(
+            &cache_path,
+            &LibraryCache {
+                synced_at: 1,
+                user_id: Some("111".into()),
+                games: vec![nebula_core::library::OwnedGame {
+                    id: 9001,
+                    title: "Account A Game".into(),
+                    slug: "acct_a_game".into(),
+                    image: None,
+                    works_on: nebula_core::library::WorksOn {
+                        windows: true,
+                        mac: false,
+                        linux: false,
+                    },
+                    dlc_count: 0,
+                }],
+                owned_ids: vec![9001],
+            },
+        )
+        .unwrap();
+
+        let sink = Arc::new(MockSink::default());
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut state = WorkerState {
+            covers_dir: covers_cache_dir(&cfg_dir),
+            config_dir: cfg_dir.clone(),
+            config: cfg,
+            library_cache: None,
+            updates: HashMap::new(),
+            local_builds: HashMap::new(),
+            tab: TabKind::Installed,
+            search: String::new(),
+            selected_key: None,
+            auth_view: AuthView::default(),
+            login_in_flight: false,
+            syncing_library: false,
+            sync_gen: 0,
+            sync_task: None,
+            update_scheduler: UpdateScheduler::default(),
+            manual_update_batch: None,
+            running_games: HashMap::new(),
+            active_job: None,
+            next_job_id: 0,
+            token_warm_task: None,
+            cover_gen: 0,
+            cover_task: None,
+            last_cover_key: None,
+            auth_client: AuthClient::with_base_urls(
+                "http://127.0.0.1:1".into(),
+                "http://127.0.0.1:1".into(),
+            )
+            .unwrap(),
+            library_client: LibraryClient::with_base_urls(
+                "http://127.0.0.1:1".into(),
+                "http://127.0.0.1:1".into(),
+                "http://127.0.0.1:1".into(),
+            )
+            .unwrap(),
+            cover_http: nebula_core::http::client_builder().build().unwrap(),
+            sink,
+            ev_tx,
+        };
+
+        state.handle_command(UiCommand::Init).await;
+        assert!(
+            state.library_cache.is_none(),
+            "Init must clear library_cache belonging to a different user"
+        );
+        assert!(
+            !cache_path.exists(),
+            "Init must remove mismatched library_cache.json from disk"
+        );
+        assert!(
+            state.syncing_library,
+            "Init must trigger a fresh library sync after clearing mismatched cache"
+        );
+        if let Some(h) = state.sync_task.take() {
+            h.abort();
+        }
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[tokio::test]
+    async fn test_worker_check_updates_rejects_or_skips_game_with_active_job() {
+        let cfg_dir = temp_dir("check_updates_active_job");
+        let exe = cfg_dir.join("start.sh");
+        std::fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
+
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.add_game(
+            "bg3".into(),
+            GameConfig {
+                name: "Baldur's Gate 3".into(),
+                gog_id: Some("1456460669".into()),
+                os: GameOs::Linux,
+                exe,
+                prefix: PathBuf::new(),
+                install_dir: Some(cfg_dir.clone()),
+                working_dir: None,
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+        );
+        cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+
+        let sink = Arc::new(MockSink::default());
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut state = WorkerState {
+            covers_dir: covers_cache_dir(&cfg_dir),
+            config_dir: cfg_dir.clone(),
+            config: cfg,
+            library_cache: None,
+            updates: HashMap::new(),
+            local_builds: HashMap::new(),
+            tab: TabKind::Installed,
+            search: String::new(),
+            selected_key: Some(GameKey::Installed("bg3".into())),
+            auth_view: AuthView::default(),
+            login_in_flight: false,
+            syncing_library: false,
+            sync_gen: 0,
+            sync_task: None,
+            update_scheduler: UpdateScheduler::default(),
+            manual_update_batch: None,
+            running_games: HashMap::new(),
+            active_job: Some(ActiveJobHandle {
+                id: 1,
+                slug: "bg3".into(),
+                gog_id: Some("1456460669".into()),
+                kind: JobKind::Update,
+                cancel_tx: None,
+                progress_task: tokio::spawn(async {}),
+                join: tokio::spawn(async {}),
+                latest_view: JobView::from_progress(
+                    "bg3".into(),
+                    Some("1456460669".into()),
+                    "Baldur's Gate 3".into(),
+                    JobKind::Update,
+                    &DownloadProgress::default(),
+                    0,
+                ),
+            }),
+            next_job_id: 1,
+            token_warm_task: None,
+            cover_gen: 0,
+            cover_task: None,
+            last_cover_key: None,
+            auth_client: AuthClient::new().unwrap(),
+            library_client: LibraryClient::new().unwrap(),
+            cover_http: nebula_core::http::client_builder().build().unwrap(),
+            sink: sink.clone(),
+            ev_tx,
+        };
+
+        state
+            .handle_command(UiCommand::CheckUpdatesOne("bg3".into()))
+            .await;
+        assert!(!state.update_scheduler.is_busy());
+        assert!(
+            sink.banners
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|b| b.is_error && b.text.contains("active job")),
+            "CheckUpdatesOne must show an error banner when the game has an active job"
+        );
+
+        sink.banners.lock().unwrap().clear();
+        state.handle_command(UiCommand::CheckUpdatesAll).await;
+        assert!(!state.update_scheduler.is_busy());
+        assert!(
+            sink.banners
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|b| b.text.contains("active job")),
+            "CheckUpdatesAll must explain when all eligible games were skipped for an active job"
+        );
+
         let _ = std::fs::remove_dir_all(&cfg_dir);
     }
 }

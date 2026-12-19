@@ -835,7 +835,15 @@ async fn load_or_sync_library(
 ) -> Result<nebula_core::library::LibraryCache, NebulaError> {
     if !force_refresh {
         if let Some(cached) = load_library_cache(cache_path)? {
-            return Ok(cached);
+            let owner_mismatch = load_tokens(auth_path).ok().is_some_and(|tokens| {
+                cached
+                    .user_id
+                    .as_deref()
+                    .is_some_and(|uid| uid != tokens.user_id)
+            });
+            if !owner_mismatch {
+                return Ok(cached);
+            }
         }
     }
     let auth_client = AuthClient::new()?;
