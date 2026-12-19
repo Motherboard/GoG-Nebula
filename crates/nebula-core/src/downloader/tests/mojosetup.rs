@@ -416,7 +416,7 @@ async fn test_mojosetup_verify_refuses_to_repair_with_a_newer_installer() {
     .await
     .expect_err("verify must not repair 1.0.0 with the 1.1.0 installer");
     assert!(
-        err.to_string().contains("gog-nebula update"),
+        err.to_string().contains("update the game"),
         "error should point at `update`: {err}"
     );
     let rec = load_install_record(&install_dir).unwrap().unwrap();

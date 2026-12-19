@@ -3023,6 +3023,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_update_check_failure_shows_no_gog_id_or_cli_hint() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let cfg_dir = temp_dir("update_fail_text");
+        let cache_dir = cfg_dir.join("cache");
+        let exe = cfg_dir.join("game.exe");
+        std::fs::write(&exe, b"pe").unwrap();
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.updates.auto_check_updates = false;
+        cfg.add_game(
+            "g1".into(),
+            GameConfig {
+                name: "Game One".into(),
+                gog_id: Some("1207658924".into()),
+                os: GameOs::Windows,
+                exe,
+                prefix: cfg_dir.clone(),
+                install_dir: Some(cfg_dir.clone()),
+                working_dir: None,
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+        );
+        cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+
+        // GOG has no public Gen 2 build for the game: BuildNotFound.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let body = r#"{"items":[]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let base = format!("http://{addr}");
+        let sink = Arc::new(MockSink::default());
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let worker_task = tokio::spawn(run_worker_loop_with_clients(
+            cfg_dir.clone(),
+            cache_dir,
+            sink.clone(),
+            cmd_rx,
+            AuthClient::with_base_urls(base.clone(), base.clone()).unwrap(),
+            LibraryClient::with_base_urls(base.clone(), base.clone(), base.clone()).unwrap(),
+            Duration::from_secs(3600),
+        ));
+        cmd_tx.send(UiCommand::Init).unwrap();
+        cmd_tx
+            .send(UiCommand::SelectGame(GameKey::Installed("g1".into())))
+            .unwrap();
+        cmd_tx
+            .send(UiCommand::CheckUpdatesOne("g1".into()))
+            .unwrap();
+        wait_until(&sink, || {
+            sink.snapshots
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|s| s.detail.as_ref().is_some_and(|d| d.update_failed))
+        })
+        .await;
+
+        let label = sink
+            .snapshots
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .detail
+            .clone()
+            .unwrap()
+            .update_label;
+        let banners: Vec<String> = sink
+            .banners
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|b| b.text.clone())
+            .collect();
+        for text in std::iter::once(&label).chain(&banners) {
+            assert!(!text.contains("1207658924"), "shows the GOG ID: {text}");
+            assert!(!text.contains("gog-nebula"), "shows a CLI hint: {text}");
+        }
+        assert!(label.starts_with("Update check failed: "), "{label}");
+
+        cmd_tx
+            .send(UiCommand::RequestQuit { force_stop: true })
+            .unwrap();
+        wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
+        let _ = worker_task.await;
+        mock_srv.abort();
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[tokio::test]
     async fn test_worker_auto_updates_respect_max_parallel_prioritize_manual_and_fail_silently() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;

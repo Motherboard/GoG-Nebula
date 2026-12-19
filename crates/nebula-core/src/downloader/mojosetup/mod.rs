@@ -87,9 +87,7 @@ async fn collect_mojosetup_installers(
             .await?;
     let base_installer = select_linux_installer(&base_dl.installers, lang)
         .cloned()
-        .ok_or_else(|| {
-            NebulaError::BuildNotFound(format!("no Linux installer found for product {product_id}"))
-        })?;
+        .ok_or_else(|| NebulaError::BuildNotFound("no Linux installer found".into()))?;
 
     let mut dlc_installers = Vec::new();
     let mut installed_dlcs = Vec::new();
@@ -469,7 +467,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
     if !installer_matches_local(&local, &build_key) {
         let installed = local.version_name.as_deref().unwrap_or(&local.build_id);
         return Err(NebulaError::BuildNotFound(format!(
-            "installed version {installed} of `{slug}` is no longer offered by GOG (latest installer: {version_name}) — run `gog-nebula update {slug}` to upgrade and repair"
+            "installed version {installed} of `{slug}` is no longer offered by GOG (latest installer: {version_name}) — update the game to upgrade and repair"
         )));
     }
 

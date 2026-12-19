@@ -309,7 +309,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
         .find(|b| b.build_id == local.build_id && b.generation == 2)
         .ok_or_else(|| {
             NebulaError::BuildNotFound(format!(
-                "installed build {} for `{slug}` is no longer available on GOG — run `gog-nebula update {slug}` to upgrade",
+                "installed build {} for `{slug}` is no longer available on GOG — update the game to upgrade",
                 local.build_id
             ))
         })?;

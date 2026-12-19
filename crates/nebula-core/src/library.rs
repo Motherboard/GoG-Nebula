@@ -475,7 +475,7 @@ impl LibraryClient {
         let status = resp.status();
         if !status.is_success() {
             return Err(NebulaError::Download(format!(
-                "GOG builds API returned HTTP {} for product {product_id}",
+                "GOG builds API returned HTTP {}",
                 status.as_u16()
             )));
         }
@@ -624,7 +624,7 @@ impl LibraryClient {
         if game.os == GameOs::Linux {
             let Some(token) = token_provider().await else {
                 return Err(NebulaError::BuildNotFound(format!(
-                    "no public Gen 2 linux build found for product {gog_id}; sign in (`gog-nebula login`) to check Gen 1 Linux installer updates"
+                    "no public Gen 2 linux build found; sign in to check Gen 1 Linux installer updates"
                 )));
             };
             let downloads = self.fetch_product_downloads(gog_id, &token).await?;
@@ -632,12 +632,8 @@ impl LibraryClient {
                 .as_ref()
                 .and_then(|l| l.language.as_deref())
                 .unwrap_or("en-US");
-            let installer =
-                select_linux_installer(&downloads.installers, lang).ok_or_else(|| {
-                    NebulaError::BuildNotFound(format!(
-                        "no Linux installer found for product {gog_id}"
-                    ))
-                })?;
+            let installer = select_linux_installer(&downloads.installers, lang)
+                .ok_or_else(|| NebulaError::BuildNotFound("no Linux installer found".into()))?;
             let (latest_key, latest_version) = installer_version_key(installer);
 
             return match local_info {
@@ -664,7 +660,7 @@ impl LibraryClient {
         }
 
         Err(NebulaError::BuildNotFound(format!(
-            "no public Gen 2 {} build found for product {gog_id}",
+            "no public Gen 2 {} build found",
             game.os.as_gog_os()
         )))
     }
