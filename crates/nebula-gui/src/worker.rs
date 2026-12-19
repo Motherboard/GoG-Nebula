@@ -23,7 +23,9 @@ use nebula_core::launcher::{
 use nebula_core::library::{
     load_library_cache, save_library_cache_atomic, LibraryCache, LibraryClient, UpdateCheckStatus,
 };
-use nebula_core::manifest::{read_local_build_info, slugify_game_name, LocalBuildInfo};
+use nebula_core::manifest::{
+    read_local_build_info, require_gog_install, slugify_game_name, LocalBuildInfo,
+};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -1244,6 +1246,15 @@ impl WorkerState {
                         ModalKind::AddExisting,
                         format!("Cannot modify `{slug}` while it is running or has an active job."),
                     );
+                    return true;
+                }
+
+                // GOG games only: the same check as CLI `add`, so a typed gog_id
+                // doesn't make a folder without GOG metadata a GOG game.
+                let exe_given = (!draft.exe.trim().is_empty()).then_some(exe.as_path());
+                if let Err(e) = require_gog_install(install_dir.as_deref(), exe_given) {
+                    self.sink
+                        .push_modal_error(ModalKind::AddExisting, e.to_string());
                     return true;
                 }
 
@@ -2764,7 +2775,7 @@ mod tests {
         })
         .await;
 
-        // 4. Invalid AddExisting (missing exe) -> emits inline AddExisting error, does NOT close modal
+        // 4. Invalid AddExisting (missing exe, no GOG metadata) -> emits inline AddExisting error, does NOT close modal
         tx.send(UiCommand::SaveAddedGame(AddExistingDraft {
             slug: "bad".into(),
             name: "Bad".into(),
@@ -4144,12 +4155,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_worker_save_added_game_refuses_a_game_without_gog_metadata() {
+        let cfg_dir = temp_dir("add_not_gog");
+        let indie = cfg_dir.join("indie");
+        std::fs::create_dir_all(&indie).unwrap();
+        let indie_exe = indie.join("run.sh");
+        std::fs::write(&indie_exe, "#!/bin/sh\n").unwrap();
+        let hk = cfg_dir.join("hk");
+        std::fs::create_dir_all(&hk).unwrap();
+        std::fs::write(
+            hk.join("goggame-1207658924.info"),
+            r#"{"gameId":"1207658924","rootGameId":"1207658924","name":"Hollow Knight"}"#,
+        )
+        .unwrap();
+        let wrapper = cfg_dir.join("hk.sh");
+        std::fs::write(&wrapper, "#!/bin/sh\n").unwrap();
+
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.updates.auto_check_updates = false;
+        cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+        let before = std::fs::read_to_string(config_file_path(&cfg_dir)).unwrap();
+
+        let sink = Arc::new(MockSink::default());
+        let tx = spawn_worker(cfg_dir.clone(), cfg_dir.join("cache"), sink.clone());
+        tx.send(UiCommand::Init).unwrap();
+        wait_until(&sink, || !sink.snapshots.lock().unwrap().is_empty()).await;
+
+        // A typed gog_id doesn't make a folder without metadata a GOG game.
+        tx.send(UiCommand::SaveAddedGame(AddExistingDraft {
+            dir: indie.to_string_lossy().into_owned(),
+            exe: indie_exe.to_string_lossy().into_owned(),
+            name: "Indie".into(),
+            gog_id: "1207658924".into(),
+            os: GameOs::Linux,
+            ..AddExistingDraft::default()
+        }))
+        .unwrap();
+        wait_until(&sink, || {
+            sink.modal_errors.lock().unwrap().iter().any(|(m, msg)| {
+                *m == ModalKind::AddExisting
+                    && msg.starts_with("This isn't a GOG game: no GOG metadata found")
+            })
+        })
+        .await;
+        assert_eq!(
+            std::fs::read_to_string(config_file_path(&cfg_dir)).unwrap(),
+            before
+        );
+
+        // A GOG folder with a wrapper script outside it is a GOG game.
+        tx.send(UiCommand::SaveAddedGame(AddExistingDraft {
+            dir: hk.to_string_lossy().into_owned(),
+            exe: wrapper.to_string_lossy().into_owned(),
+            slug: "hollow-knight".into(),
+            name: "Hollow Knight".into(),
+            gog_id: "1207658924".into(),
+            os: GameOs::Linux,
+            ..AddExistingDraft::default()
+        }))
+        .unwrap();
+        wait_until(&sink, || {
+            AppConfig::load_or_init(&config_file_path(&cfg_dir))
+                .ok()
+                .is_some_and(|c| c.games.contains_key("hollow-knight"))
+        })
+        .await;
+
+        tx.send(UiCommand::RequestQuit { force_stop: true })
+            .unwrap();
+        wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[tokio::test]
     async fn test_worker_save_added_game_refuses_existing_slug_without_overwriting() {
         let cfg_dir = temp_dir("add_no_overwrite");
         let exe1 = cfg_dir.join("bg3_dx11.exe");
         let exe2 = cfg_dir.join("other.exe");
         std::fs::write(&exe1, b"stub1").unwrap();
         std::fs::write(&exe2, b"stub2").unwrap();
+        std::fs::write(
+            cfg_dir.join("goggame-1456460669.info"),
+            r#"{"gameId":"1456460669","rootGameId":"1456460669","name":"Baldur's Gate 3"}"#,
+        )
+        .unwrap();
 
         let mut cfg = AppConfig::default_for_host();
         cfg.games.clear();
