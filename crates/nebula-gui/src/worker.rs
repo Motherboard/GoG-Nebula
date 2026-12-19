@@ -32,9 +32,9 @@ use crate::covers::{load_or_fetch_cover, DecodedCover};
 use crate::state::{
     default_tab, detect_add_existing, format_args_lines, format_bytes, format_env_lines,
     job_matches_game, parse_args_lines, parse_env_lines, parse_parallel_update_checks,
-    project_detail, project_rows, AddExistingDraft, AuthView, BannerMessage, DetectSource,
-    GameDetailView, GameKey, GameRowView, JobKind, JobRef, JobView, LaunchOptionsDraft,
-    RunnerSettingsDraft, TabKind, UpdateCheckRecord,
+    project_detail, project_rows, AddDetection, AddExistingDraft, AuthView, BannerMessage,
+    DetectSource, GameDetailView, GameKey, GameRowView, JobKind, JobRef, JobView,
+    LaunchOptionsDraft, RunnerSettingsDraft, TabKind, UpdateCheckRecord,
 };
 
 const PROGRESS_THROTTLE_MS: u64 = 100;
@@ -131,7 +131,7 @@ pub trait UiSink: Send + Sync + 'static {
     fn push_cover(&self, generation: u64, cover: Option<DecodedCover>);
     fn push_job(&self, job: Option<JobView>);
     fn push_banner(&self, banner: BannerMessage);
-    fn push_add_draft(&self, generation: u64, draft: AddExistingDraft);
+    fn push_add_draft(&self, generation: u64, detection: AddDetection);
     fn push_launch_options(&self, draft: LaunchOptionsDraft);
     fn push_runner_settings(&self, draft: RunnerSettingsDraft);
     fn push_picked_path(&self, target: PickerTarget, context: PickContext, path: String);
@@ -433,7 +433,7 @@ enum InternalEvent {
     },
     AutoDetectReady {
         generation: u64,
-        result: Result<AddExistingDraft, String>,
+        result: Result<AddDetection, String>,
     },
 }
 
@@ -2027,9 +2027,9 @@ impl WorkerState {
             }
             InternalEvent::AutoDetectReady {
                 generation,
-                result: Ok(draft),
+                result: Ok(detection),
             } => {
-                self.sink.push_add_draft(generation, draft);
+                self.sink.push_add_draft(generation, detection);
             }
             InternalEvent::AutoDetectReady {
                 result: Err(msg), ..
@@ -2450,7 +2450,8 @@ mod tests {
             self.banners.lock().unwrap().push(banner);
             self.notify.notify_waiters();
         }
-        fn push_add_draft(&self, _generation: u64, draft: AddExistingDraft) {
+        fn push_add_draft(&self, _generation: u64, detection: AddDetection) {
+            let draft = detection.draft;
             self.drafts.lock().unwrap().push(draft);
             self.notify.notify_waiters();
         }
@@ -5685,7 +5686,9 @@ mod tests {
 
         // Browse (picker) and Detect both go through `detect_add_existing`; a
         // no-metadata executable yields the fallback draft, not nothing.
-        let expected = detect_add_existing(DetectSource::Exe, &exe);
+        let detection = detect_add_existing(DetectSource::Exe, &exe);
+        assert!(detection.exe_without_metadata);
+        let expected = detection.draft;
         assert_eq!(expected.exe, exe.to_string_lossy());
         assert_eq!(expected.os, GameOs::Linux);
         assert!(expected.detected_summary.contains("No GOG metadata"));

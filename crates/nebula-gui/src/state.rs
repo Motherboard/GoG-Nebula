@@ -899,10 +899,20 @@ fn guess_os(has_prefix: bool, exe: Option<&Path>) -> GameOs {
     }
 }
 
+/// An Add Existing detection result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddDetection {
+    pub draft: AddExistingDraft,
+    /// An executable detection that found no GOG metadata. The folder anchors the
+    /// game's identity, so such a result only sets the executable once an earlier
+    /// detection has filled the form.
+    pub exe_without_metadata: bool,
+}
+
 /// Add Existing auto-detection for a folder or an executable. Blocking (reads the
 /// filesystem). Every entry point (Detect buttons and both Browse pickers) uses
 /// this, so they produce the same draft, including the no-metadata fallback.
-pub fn detect_add_existing(source: DetectSource, path: &Path) -> AddExistingDraft {
+pub fn detect_add_existing(source: DetectSource, path: &Path) -> AddDetection {
     let prefix = detect_wine_prefix(path);
     let detected = match source {
         DetectSource::Dir => detect_gog_install_in_dir(path),
@@ -913,7 +923,10 @@ pub fn detect_add_existing(source: DetectSource, path: &Path) -> AddExistingDraf
     };
     let exe = (source == DetectSource::Exe).then(|| path.to_path_buf());
     if let Some(det) = detected {
-        return draft_from_detected(&det, prefix, exe);
+        return AddDetection {
+            draft: draft_from_detected(&det, prefix, exe),
+            exe_without_metadata: false,
+        };
     }
     let path_text = path.to_string_lossy().into_owned();
     let (dir, exe_text, summary) = match source {
@@ -928,15 +941,18 @@ pub fn detect_add_existing(source: DetectSource, path: &Path) -> AddExistingDraf
             "No GOG metadata found near executable — fill in name manually.",
         ),
     };
-    AddExistingDraft {
-        os: guess_os(prefix.is_some(), exe.as_deref()),
-        dir,
-        exe: exe_text,
-        prefix: prefix
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        detected_summary: summary.into(),
-        ..AddExistingDraft::default()
+    AddDetection {
+        draft: AddExistingDraft {
+            os: guess_os(prefix.is_some(), exe.as_deref()),
+            dir,
+            exe: exe_text,
+            prefix: prefix
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            detected_summary: summary.into(),
+            ..AddExistingDraft::default()
+        },
+        exe_without_metadata: source == DetectSource::Exe,
     }
 }
 
