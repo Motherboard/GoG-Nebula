@@ -160,9 +160,14 @@ fn reconcile_add_draft(
 }
 
 /// Indices of rows that differ between `old` and `new`, or `None` if the row
-/// count changed (the caller then replaces the whole model).
-fn changed_rows<T: PartialEq>(old: &[T], new: &[T]) -> Option<Vec<usize>> {
-    if old.len() != new.len() {
+/// count or any row's key changed (the caller then replaces the whole model, so
+/// a press can't be released onto a different game after a reorder).
+fn changed_rows<T: PartialEq, K: PartialEq>(
+    old: &[T],
+    new: &[T],
+    key: impl Fn(&T) -> K,
+) -> Option<Vec<usize>> {
+    if old.len() != new.len() || old.iter().zip(new).any(|(a, b)| key(a) != key(b)) {
         return None;
     }
     Some(
@@ -273,9 +278,9 @@ impl UiSink for SlintUiSink {
             if let Some(vec_model) = existing.as_any().downcast_ref::<VecModel<SlintGameRow>>() {
                 // `set_vec` resets the model, which rebuilds every row instance and
                 // drops a click whose press landed on the old instance. With the same
-                // row count, update only the rows that changed, in place.
+                // rows in the same order, update only the rows that changed, in place.
                 let old_rows: Vec<SlintGameRow> = vec_model.iter().collect();
-                match changed_rows(&old_rows, &rows) {
+                match changed_rows(&old_rows, &rows, |r| r.key.clone()) {
                     Some(changed) => {
                         for i in changed {
                             vec_model.set_row_data(i, rows[i].clone());
@@ -1388,13 +1393,35 @@ mod tests {
     }
 
     #[test]
-    fn test_changed_rows_lists_only_differing_rows_when_count_is_unchanged() {
-        assert_eq!(changed_rows(&[1, 2, 3], &[1, 2]), None);
-        assert_eq!(changed_rows(&[1, 2], &[1, 2, 3]), None);
-        assert_eq!(changed_rows(&[1, 2, 3], &[1, 2, 3]), Some(vec![]));
-        assert_eq!(changed_rows(&[1, 2, 3], &[1, 9, 3]), Some(vec![1]));
-        assert_eq!(changed_rows(&[1, 2, 3], &[0, 2, 4]), Some(vec![0, 2]));
-        assert_eq!(changed_rows::<i32>(&[], &[]), Some(vec![]));
+    fn test_changed_rows_lists_only_differing_rows_when_count_and_keys_are_unchanged() {
+        // Rows are (key, status).
+        let key = |r: &(&str, i32)| r.0.to_string();
+        let rows = [("a", 1), ("b", 2), ("c", 3)];
+        assert_eq!(changed_rows(&rows, &rows[..2], key), None);
+        assert_eq!(changed_rows(&rows[..2], &rows, key), None);
+        assert_eq!(changed_rows(&rows, &rows, key), Some(vec![]));
+        assert_eq!(
+            changed_rows(&rows, &[("a", 1), ("b", 9), ("c", 3)], key),
+            Some(vec![1])
+        );
+        assert_eq!(
+            changed_rows(&rows, &[("a", 0), ("b", 2), ("c", 4)], key),
+            Some(vec![0, 2])
+        );
+        assert_eq!(
+            changed_rows::<(&str, i32), String>(&[], &[], key),
+            Some(vec![])
+        );
+        // Same count but a different game at a row (a reorder): replace the whole
+        // model, so a press can't be released onto another game.
+        assert_eq!(
+            changed_rows(&rows, &[("a", 1), ("c", 3), ("b", 2)], key),
+            None
+        );
+        assert_eq!(
+            changed_rows(&rows, &[("a", 1), ("b", 2), ("d", 3)], key),
+            None
+        );
     }
 
     fn pick_state() -> PickState {
