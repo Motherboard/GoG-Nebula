@@ -24,7 +24,7 @@ use nebula_core::library::{
     load_library_cache, save_library_cache_atomic, LibraryCache, LibraryClient, UpdateCheckStatus,
 };
 use nebula_core::manifest::{
-    read_local_build_info, require_gog_install, slugify_game_name, LocalBuildInfo,
+    read_local_build_info, require_addable_gog_game, slugify_game_name, LocalBuildInfo,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -32,11 +32,11 @@ use tracing::{debug, info, warn};
 
 use crate::covers::{load_or_fetch_cover, DecodedCover};
 use crate::state::{
-    default_tab, detect_add_existing, format_args_lines, format_bytes, format_env_lines,
-    job_matches_game, parse_args_lines, parse_env_lines, parse_parallel_update_checks,
-    project_detail, project_rows, AddDetection, AddExistingDraft, AuthView, BannerMessage,
-    DetectSource, GameDetailView, GameKey, GameRowView, JobKind, JobRef, JobView,
-    LaunchOptionsDraft, RunnerSettingsDraft, TabKind, UpdateCheckRecord,
+    add_refusal_text, default_tab, detect_add_existing, format_args_lines, format_bytes,
+    format_env_lines, job_matches_game, parse_args_lines, parse_env_lines,
+    parse_parallel_update_checks, project_detail, project_rows, AddDetection, AddExistingDraft,
+    AuthView, BannerMessage, DetectSource, GameDetailView, GameKey, GameRowView, JobKind, JobRef,
+    JobView, LaunchOptionsDraft, RunnerSettingsDraft, TabKind, UpdateCheckRecord,
 };
 
 const PROGRESS_THROTTLE_MS: u64 = 100;
@@ -1245,13 +1245,27 @@ impl WorkerState {
                 }
                 let exe = PathBuf::from(draft.exe.trim());
                 let prefix = PathBuf::from(draft.prefix.trim());
-                let gog_id =
-                    (!draft.gog_id.trim().is_empty()).then(|| draft.gog_id.trim().to_string());
                 let install_dir =
                     (!draft.dir.trim().is_empty()).then(|| PathBuf::from(draft.dir.trim()));
                 let working_dir = (!draft.working_dir.trim().is_empty())
                     .then(|| PathBuf::from(draft.working_dir.trim()));
                 let args = parse_args_lines(&draft.args);
+
+                // Owned GOG games only: the same check as CLI `add`. The GOG ID
+                // stored is the one this check finds, not the form's (display-only).
+                let exe_given = (!draft.exe.trim().is_empty()).then_some(exe.as_path());
+                let gog_id = match require_addable_gog_game(
+                    &self.config_dir,
+                    install_dir.as_deref(),
+                    exe_given,
+                ) {
+                    Ok(install) => install.gog_id,
+                    Err(e) => {
+                        self.sink
+                            .push_modal_error(ModalKind::AddExisting, add_refusal_text(&e));
+                        return true;
+                    }
+                };
 
                 if self.running_games.contains_key(&slug)
                     || self.is_job_on_game(&slug, gog_id.as_deref())
@@ -1260,15 +1274,6 @@ impl WorkerState {
                         ModalKind::AddExisting,
                         format!("Cannot modify `{slug}` while it is running or has an active job."),
                     );
-                    return true;
-                }
-
-                // GOG games only: the same check as CLI `add`, so a typed gog_id
-                // doesn't make a folder without GOG metadata a GOG game.
-                let exe_given = (!draft.exe.trim().is_empty()).then_some(exe.as_path());
-                if let Err(e) = require_gog_install(install_dir.as_deref(), exe_given) {
-                    self.sink
-                        .push_modal_error(ModalKind::AddExisting, e.to_string());
                     return true;
                 }
 
@@ -4186,6 +4191,7 @@ mod tests {
         .unwrap();
         let wrapper = cfg_dir.join("hk.sh");
         std::fs::write(&wrapper, "#!/bin/sh\n").unwrap();
+        sign_in_owning(&cfg_dir, &[1207658924]);
 
         let mut cfg = AppConfig::default_for_host();
         cfg.games.clear();
@@ -4245,6 +4251,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_worker_save_added_game_needs_an_owned_game_and_stores_its_detected_gog_id() {
+        let cfg_dir = temp_dir("add_owned");
+        let game = cfg_dir.join("unreal");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(
+            game.join("goggame-1207658924.info"),
+            r#"{"gameId":"1207658924","rootGameId":"1207658924","name":"Unreal Gold"}"#,
+        )
+        .unwrap();
+        let exe = game.join("start.sh");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.updates.auto_check_updates = false;
+        cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+        let before = std::fs::read_to_string(config_file_path(&cfg_dir)).unwrap();
+
+        let sink = Arc::new(MockSink::default());
+        let tx = spawn_worker(cfg_dir.clone(), cfg_dir.join("cache"), sink.clone());
+        tx.send(UiCommand::Init).unwrap();
+        wait_until(&sink, || !sink.snapshots.lock().unwrap().is_empty()).await;
+
+        // The form's GOG ID is display-only: Save ignores it.
+        let draft = AddExistingDraft {
+            dir: game.to_string_lossy().into_owned(),
+            exe: exe.to_string_lossy().into_owned(),
+            slug: "unreal-gold".into(),
+            name: "Unreal Gold".into(),
+            gog_id: "999".into(),
+            os: GameOs::Linux,
+            ..AddExistingDraft::default()
+        };
+        let refused = |expected: &'static str| {
+            let sink = sink.clone();
+            async move {
+                wait_until(&sink, || {
+                    sink.modal_errors
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|(m, msg)| *m == ModalKind::AddExisting && msg == expected)
+                })
+                .await;
+            }
+        };
+
+        tx.send(UiCommand::SaveAddedGame(draft.clone())).unwrap();
+        refused("Sign in and sync your GOG library first: use Sign In, then Sync Library.").await;
+        sign_in_owning(&cfg_dir, &[1456460669]);
+        tx.send(UiCommand::SaveAddedGame(draft.clone())).unwrap();
+        refused(
+            "`Unreal Gold` isn't in your GOG library. If you bought it recently, use Sync Library and try again.",
+        )
+        .await;
+        assert_eq!(
+            std::fs::read_to_string(config_file_path(&cfg_dir)).unwrap(),
+            before
+        );
+
+        sign_in_owning(&cfg_dir, &[1207658924]);
+        tx.send(UiCommand::SaveAddedGame(draft)).unwrap();
+        wait_until(&sink, || {
+            AppConfig::load_or_init(&config_file_path(&cfg_dir))
+                .ok()
+                .is_some_and(|c| c.games.contains_key("unreal-gold"))
+        })
+        .await;
+        let saved = AppConfig::load_or_init(&config_file_path(&cfg_dir)).unwrap();
+        assert_eq!(
+            saved.get_game("unreal-gold").unwrap().gog_id.as_deref(),
+            Some("1207658924")
+        );
+
+        tx.send(UiCommand::RequestQuit { force_stop: true })
+            .unwrap();
+        wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[tokio::test]
     async fn test_worker_save_added_game_refuses_existing_slug_without_overwriting() {
         let cfg_dir = temp_dir("add_no_overwrite");
         let exe1 = cfg_dir.join("bg3_dx11.exe");
@@ -4256,6 +4343,7 @@ mod tests {
             r#"{"gameId":"1456460669","rootGameId":"1456460669","name":"Baldur's Gate 3"}"#,
         )
         .unwrap();
+        sign_in_owning(&cfg_dir, &[1456460669]);
 
         let mut cfg = AppConfig::default_for_host();
         cfg.games.clear();

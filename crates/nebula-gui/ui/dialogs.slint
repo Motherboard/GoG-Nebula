@@ -166,7 +166,8 @@ export component AddExistingModal inherits Rectangle {
     in-out property <string> exe;
     in-out property <string> slug;
     in-out property <string> name;
-    in-out property <string> gog-id;
+    // From the detected GOG metadata; Save stores the id its own check finds.
+    in property <string> gog-id;
     in-out property <bool> is-linux;
     in-out property <string> prefix;
     in-out property <string> working-dir;
@@ -247,8 +248,8 @@ export component AddExistingModal inherits Rectangle {
                         VerticalLayout {
                             horizontal-stretch: 1;
                             spacing: 4px;
-                            Text { text: "GOG ID (optional)"; color: Theme.text-muted; font-size: 11px; }
-                            DarkInput { text <=> root.gog-id; placeholder: "1456460669"; }
+                            Text { text: "GOG ID (detected)"; color: Theme.text-muted; font-size: 11px; }
+                            DarkInput { text: root.gog-id; read-only: true; placeholder: "From GOG metadata"; }
                         }
                     }
 
