@@ -23,6 +23,24 @@ fn write_gog_info(dir: &Path, gog_id: &str, name: &str) {
     .unwrap();
 }
 
+/// Signs `dir`'s config in (offline: expired tokens) with a library cache of the
+/// same account owning `owned`: `add` accepts only games the account owns.
+fn sign_in_owning(dir: &Path, owned: &[u64]) {
+    std::fs::write(
+        dir.join("auth.json"),
+        r#"{"user_id":"111","username":"u","access_token":"a","refresh_token":"r","expires_at":0}"#,
+    )
+    .unwrap();
+    let cache = nebula_core::library::LibraryCache {
+        synced_at: 1,
+        user_id: Some("111".into()),
+        games: Vec::new(),
+        owned_ids: owned.to_vec(),
+    };
+    nebula_core::library::save_library_cache_atomic(&dir.join("library_cache.json"), &cache)
+        .unwrap();
+}
+
 fn cli() -> Command {
     Command::new(env!("CARGO_BIN_EXE_gog-nebula"))
 }
@@ -61,7 +79,8 @@ fn test_cli_games_add_status_and_offline_play() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("Not logged in"), "stdout: {stdout}");
 
-    // 3. `add` adds a game without losing bg3
+    // 3. `add` adds a game the signed-in account owns without losing bg3
+    sign_in_owning(&dir, &[1000000001]);
     let out = cli()
         .args([
             "--config-dir",
@@ -152,6 +171,7 @@ fn test_cli_add_rejects_missing_exe_and_prefix_without_mutating_config() {
     let valid_exe = dir.join("valid.exe");
     std::fs::write(&valid_exe, b"stub").unwrap();
     write_gog_info(&dir, "1000000002", "Valid");
+    sign_in_owning(&dir, &[1000000002]);
     let missing_exe = dir.join("does_not_exist.exe");
     let missing_prefix = dir.join("does_not_exist_prefix");
 
@@ -293,6 +313,7 @@ fn test_cli_add_preserves_existing_env_and_metadata_on_update() {
     std::fs::write(&exe1, b"stub1").unwrap();
     std::fs::write(&exe2, b"stub2").unwrap();
     write_gog_info(&dir, "12345", "Stub");
+    sign_in_owning(&dir, &[12345]);
 
     let out = cli()
         .args([
@@ -307,8 +328,6 @@ fn test_cli_add_preserves_existing_env_and_metadata_on_update() {
             exe1.to_str().unwrap(),
             "--prefix",
             dir.to_str().unwrap(),
-            "--gog-id",
-            "12345",
             "--working-dir",
             dir.to_str().unwrap(),
         ])
@@ -329,7 +348,7 @@ fn test_cli_add_preserves_existing_env_and_metadata_on_update() {
     g.install_dir = Some(dir.clone());
     cfg.save_atomic(&cfg_path).unwrap();
 
-    // Update existing slug via `gog-nebula add` without passing --gog-id or --working-dir
+    // Update existing slug via `gog-nebula add` without passing --working-dir
     let out = cli()
         .args([
             "--config-dir",
@@ -423,6 +442,8 @@ fn test_cli_add_autodetects_from_exe_and_from_dir() {
     )
     .unwrap();
 
+    sign_in_owning(&dir, &[1456460669]);
+
     // 1. Auto-detect everything from ONLY --exe
     let out = cli()
         .args([
@@ -488,6 +509,7 @@ fn test_cli_add_stores_relative_paths_as_absolute() {
     std::fs::create_dir_all(game.join("pfx")).unwrap();
     std::fs::write(game.join("bin/game.exe"), b"stub").unwrap();
     write_gog_info(&game, "1000000003", "Relative");
+    sign_in_owning(&dir, &[1000000003]);
 
     // Run from inside the game folder with relative paths
     let out = cli()
@@ -530,6 +552,7 @@ fn test_cli_add_keeps_existing_args_when_no_arg_flag_is_given() {
     let exe = dir.join("game.exe");
     std::fs::write(&exe, b"stub").unwrap();
     write_gog_info(&dir, "1000000004", "Args");
+    sign_in_owning(&dir, &[1000000004]);
     let base_args = [
         "--config-dir",
         dir.to_str().unwrap(),
@@ -611,6 +634,7 @@ fn test_cli_offline_play_works_without_system_ca_certificates() {
     let empty_ca_file = dir.join("empty-ca.pem");
     std::fs::write(&empty_ca_file, "").unwrap();
     write_gog_info(&dir, "1000000005", "Stub");
+    sign_in_owning(&dir, &[1000000005]);
 
     let out = cli()
         .args([
@@ -673,7 +697,7 @@ fn test_cli_offline_play_works_without_system_ca_certificates() {
 }
 
 #[test]
-fn test_cli_add_refuses_non_gog_game_even_with_gog_id() {
+fn test_cli_add_refuses_non_gog_game() {
     let dir = unique_test_dir("add_not_gog");
     let cfg_path = dir.join("config.toml");
     nebula_core::config::AppConfig::load_or_init(&cfg_path).unwrap();
@@ -683,7 +707,8 @@ fn test_cli_add_refuses_non_gog_game_even_with_gog_id() {
     let exe = game_dir.join("run.sh");
     std::fs::write(&exe, "exit 0\n").unwrap();
 
-    let runs: [Vec<&str>; 3] = [
+    sign_in_owning(&dir, &[1207658924]);
+    let runs: [Vec<&str>; 2] = [
         vec![
             "add",
             "--dir",
@@ -692,15 +717,6 @@ fn test_cli_add_refuses_non_gog_game_even_with_gog_id() {
             "Indie",
         ],
         vec!["add", "--exe", exe.to_str().unwrap(), "--name", "Indie"],
-        vec![
-            "add",
-            "--exe",
-            exe.to_str().unwrap(),
-            "--name",
-            "Indie",
-            "--gog-id",
-            "1207658924",
-        ],
     ];
     for args in runs {
         let out = cli()
@@ -721,5 +737,80 @@ fn test_cli_add_refuses_non_gog_game_even_with_gog_id() {
         );
     }
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cli_add_refuses_unless_signed_in_account_owns_the_game() {
+    let dir = unique_test_dir("add_not_owned");
+    let cfg_path = dir.join("config.toml");
+    nebula_core::config::AppConfig::load_or_init(&cfg_path).unwrap();
+    let before = std::fs::read_to_string(&cfg_path).unwrap();
+    let game_dir = dir.join("unreal");
+    std::fs::create_dir_all(&game_dir).unwrap();
+    write_gog_info(&game_dir, "1207658924", "Unreal Gold");
+    let exe = game_dir.join("start.sh");
+    std::fs::write(&exe, "exit 0\n").unwrap();
+    let add = || {
+        cli()
+            .args(["--config-dir", dir.to_str().unwrap(), "add"])
+            .args(["--dir", game_dir.to_str().unwrap()])
+            .args(["--exe", exe.to_str().unwrap()])
+            .output()
+            .unwrap()
+    };
+
+    // Not signed in.
+    let out = add();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Sign in and sync your GOG library first")
+            && stderr.contains("gog-nebula library --refresh"),
+        "stderr: {stderr}"
+    );
+    // Signed in, game not in the library.
+    sign_in_owning(&dir, &[1456460669]);
+    let out = add();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("`Unreal Gold` isn't in your GOG library")
+            && stderr.contains("gog-nebula library --refresh"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), before);
+
+    // Owned: added, with the gog_id from the metadata.
+    sign_in_owning(&dir, &[1207658924]);
+    let out = add();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cfg = nebula_core::config::AppConfig::load_or_init(&cfg_path).unwrap();
+    assert_eq!(
+        cfg.get_game("unreal-gold").unwrap().gog_id.as_deref(),
+        Some("1207658924")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cli_add_has_no_gog_id_argument() {
+    let dir = unique_test_dir("add_no_gog_id");
+    let out = cli()
+        .args(["--config-dir", dir.to_str().unwrap(), "add"])
+        .args(["--dir", dir.to_str().unwrap(), "--gog-id", "1207658924"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("unexpected argument '--gog-id'"),
+        "stderr: {stderr}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -86,8 +86,7 @@ gog-nebula add \
   --slug bg3 \
   --name "Baldur's Gate 3" \
   --exe "/path/to/bin/bg3_dx11.exe" \
-  --prefix "/path/to/prefix" \
-  --gog-id 1456460669
+  --prefix "/path/to/prefix"
 
 # Launch a game with GOG multiplayer enabled (127.0.0.1:9977 active while game runs)
 gog-nebula play bg3
@@ -99,11 +98,11 @@ gog-nebula play bg3 --offline
 gog-nebula daemon --port 9977
 ```
 
-### Auto-Detection & `--gog-id`
+### Auto-Detection & Ownership
 
 When you run `gog-nebula add --dir <game-dir>` or `gog-nebula add --exe <game-exe>`, GoG-Nebula scans the game directory (walking up from `--exe` when needed) for `nebula-install.json`, `goggame-<id>.info` (selecting the base `rootGameId` rather than DLC `.info` files), or Linux `gameinfo` (`start.sh`) and inspects any enclosing `drive_c` path to auto-detect `gog_id`, `name`, `slug`, `install_dir`, `os`, primary `exe`, and Wine `prefix`. Explicit flags always override detected values.
 
-Only GOG games can be added: if no GOG metadata is found in `--dir` (or near `--exe` when no `--dir` is given), `add` fails with "This isn't a GOG game", even when `--gog-id` is passed. With `--dir`, `--exe` may point anywhere, e.g. a wrapper script. The GUI's Add Existing dialog follows the same rule. Games already in `config.toml` keep working. `gog_id` is optional for `gog-nebula play`, but required for `updates`, `update`, `verify`, and `library --installed`. Games installed via `gog-nebula install` have `gog_id` populated automatically.
+Only GOG games you own can be added. If no GOG metadata is found in `--dir` (or near `--exe` when no `--dir` is given), `add` fails with "This isn't a GOG game". With `--dir`, `--exe` may point anywhere, e.g. a wrapper script. The GOG ID always comes from that metadata, so `add` has no `--gog-id` flag. The game must also be in your library: sign in (`gog-nebula login`) and sync it (`gog-nebula library --refresh`) first; ownership is checked against that local cache, offline. The GUI's Add Existing dialog follows the same rules. Games already in `config.toml` keep working. `gog_id` is optional for `gog-nebula play`, but required for `updates`, `update`, `verify`, and `library --installed`. Games installed via `gog-nebula install` have `gog_id` populated automatically.
 
 ## Configuration
 

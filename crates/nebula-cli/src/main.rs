@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -24,7 +24,7 @@ use nebula_core::launcher::{launch_game, LaunchOptions};
 use nebula_core::library::{
     load_library_cache, save_library_cache_atomic, LibraryClient, UpdateCheckStatus,
 };
-use nebula_core::manifest::{detect_wine_prefix, require_gog_install, slugify_game_name};
+use nebula_core::manifest::{detect_wine_prefix, require_addable_gog_game, slugify_game_name};
 use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -79,9 +79,6 @@ struct AddArgs {
     /// Target OS (auto-detected from metadata or executable if omitted)
     #[arg(long, value_enum)]
     os: Option<CliOs>,
-    /// GOG product ID (auto-detected from goggame-*.info / nebula-install.json if omitted)
-    #[arg(long)]
-    gog_id: Option<String>,
     /// Optional working directory when launching the game
     #[arg(long)]
     working_dir: Option<PathBuf>,
@@ -102,7 +99,7 @@ enum Commands {
     Status,
     /// List configured games
     Games,
-    /// Add or update a game in config.toml (auto-detects GOG metadata from --exe or --dir)
+    /// Add or update a GOG game you own in config.toml (GOG metadata, including the GOG ID, is detected from --dir or --exe)
     Add(AddArgs),
     /// Launch a configured game (with local 127.0.0.1:9977 Galaxy service unless --offline)
     Play {
@@ -300,20 +297,31 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
         Commands::Add(add_args) => {
             // Validate paths and resolve metadata before acquiring the config
             // lock so invalid inputs on a fresh config dir never create files.
-            let (_, preview_slug, preview_game) = resolve_add_args(add_args.clone(), || {
+            let preview = resolve_add_args(&config_dir, add_args.clone(), || {
                 if cfg_path.exists() {
                     AppConfig::load_or_init(&cfg_path)
                 } else {
                     Ok(AppConfig::default_for_host())
                 }
-            })?;
+            });
+            let (_, preview_slug, preview_game) = match preview {
+                Ok(resolved) => resolved,
+                Err(e) => match add_refusal_hint(&e) {
+                    Some(hint) => {
+                        eprintln!("error: {e}{hint}");
+                        return Ok(1);
+                    }
+                    None => return Err(e),
+                },
+            };
             let mut probe = AppConfig::default_for_host();
             probe.add_game(preview_slug.clone(), preview_game);
             probe.validate_game(&preview_slug)?;
 
             let (_, (resolved_slug, resolved_name, resolved_os, resolved_gog_id)) =
                 AppConfig::update_locked(&cfg_path, |cfg| {
-                    let (_, slug, game) = resolve_add_args(add_args, || Ok(cfg.clone()))?;
+                    let (_, slug, game) =
+                        resolve_add_args(&config_dir, add_args, || Ok(cfg.clone()))?;
                     let name = game.name.clone();
                     let os = game.os;
                     let gog_id = game.gog_id.clone();
@@ -660,7 +668,21 @@ fn concurrency_mode(concurrency: Option<usize>) -> ConcurrencyMode {
     concurrency.map(ConcurrencyMode::Fixed).unwrap_or_default()
 }
 
+/// How to fix an ownership refusal from `add`, appended to its message.
+fn add_refusal_hint(e: &NebulaError) -> Option<&'static str> {
+    match e {
+        NebulaError::LibraryNotSynced => {
+            Some(": run `gog-nebula login`, then `gog-nebula library --refresh`.")
+        }
+        NebulaError::NotOwned { .. } => {
+            Some(". If you bought it recently, run `gog-nebula library --refresh` and try again.")
+        }
+        _ => None,
+    }
+}
+
 fn resolve_add_args(
+    config_dir: &Path,
     add_args: AddArgs,
     load_cfg: impl FnOnce() -> Result<AppConfig, NebulaError>,
 ) -> Result<(AppConfig, String, GameConfig), NebulaError> {
@@ -671,7 +693,6 @@ fn resolve_add_args(
         dir,
         prefix,
         os,
-        gog_id,
         working_dir,
         args,
     } = add_args;
@@ -685,9 +706,9 @@ fn resolve_add_args(
         }
     }
 
-    // GOG games only: the game must have GOG metadata in --dir or next to --exe,
-    // even when --gog-id is given.
-    let detected = require_gog_install(dir.as_deref(), exe.as_deref())?;
+    // GOG games owned by the signed-in account only: GOG metadata in --dir (or
+    // next to --exe), and its game in this account's synced library.
+    let detected = require_addable_gog_game(config_dir, dir.as_deref(), exe.as_deref())?;
 
     let exe_was_explicit = exe.is_some();
     // Store paths given on the command line as absolute: `play` may run from any cwd
@@ -770,9 +791,8 @@ fn resolve_add_args(
             .unwrap_or_default(),
     };
 
-    let resolved_gog_id = gog_id
-        .or_else(|| existing.as_ref().and_then(|g| g.gog_id.clone()))
-        .or_else(|| detected.gog_id.clone());
+    // The GOG ID always comes from the detected metadata.
+    let resolved_gog_id = detected.gog_id.clone();
 
     let resolved_install_dir = dir
         .map(absolutize)
@@ -942,6 +962,22 @@ mod tests {
         dir
     }
 
+    /// Signs the config in `dir` in with a library cache owning `owned` (offline).
+    fn sign_in_owning(dir: &Path, owned: &[u64]) {
+        std::fs::write(
+            auth_file_path(dir),
+            r#"{"user_id":"111","username":"u","access_token":"a","refresh_token":"r","expires_at":0}"#,
+        )
+        .unwrap();
+        let cache = nebula_core::library::LibraryCache {
+            synced_at: 1,
+            user_id: Some("111".into()),
+            games: Vec::new(),
+            owned_ids: owned.to_vec(),
+        };
+        save_library_cache_atomic(&library_cache_path(dir), &cache).unwrap();
+    }
+
     #[test]
     fn test_long_lived_commands_use_current_thread_runtime() {
         let play = Cli::parse_from(["gog-nebula", "play", "some-game"]);
@@ -976,12 +1012,14 @@ mod tests {
             "Hollow Knight\n1.5.78\n100\nen-US\n1207658924\n",
         )
         .unwrap();
+        sign_in_owning(&dir, &[1207658924]);
 
         let mut cfg = AppConfig::default_for_host();
         cfg.games.clear();
 
         // First add: auto-detects name, slug, os, gog_id, exe from --dir
         let (_, slug, game) = resolve_add_args(
+            &dir,
             AddArgs {
                 dir: Some(dir.clone()),
                 args: vec!["--fullscreen".into()],
@@ -1003,6 +1041,7 @@ mod tests {
         cfg.add_game(slug.clone(), stored);
 
         let (_, slug2, updated) = resolve_add_args(
+            &dir,
             AddArgs {
                 slug: Some(slug.clone()),
                 exe: Some(exe.clone()),
@@ -1027,6 +1066,7 @@ mod tests {
         let cfg = AppConfig::default_for_host();
 
         let missing_dir = resolve_add_args(
+            &dir,
             AddArgs {
                 dir: Some(dir.join("does_not_exist")),
                 ..Default::default()
@@ -1046,7 +1086,9 @@ mod tests {
             r#"{"gameId":"1207658924","rootGameId":"1207658924","name":"Win Game"}"#,
         )
         .unwrap();
+        sign_in_owning(&dir, &[1207658924]);
         let missing_prefix = resolve_add_args(
+            &dir,
             AddArgs {
                 name: Some("Win Game".into()),
                 exe: Some(win_exe),
