@@ -1692,11 +1692,15 @@ impl WorkerState {
             self.banner_err(format!("Game `{slug}` not found."));
             return;
         };
-        let owned_ids: HashSet<u64> = self
-            .library_cache
-            .as_ref()
-            .map(LibraryCache::owned_id_set)
-            .unwrap_or_default();
+        // Update checks ownership and Verify picks the owned DLCs from the library;
+        // without it both would run as if no games were owned.
+        let Some(owned_ids) = self.library_cache.as_ref().map(LibraryCache::owned_id_set) else {
+            self.banner_err(format!(
+                "Sync your GOG library first before {}.",
+                kind.verb().to_ascii_lowercase()
+            ));
+            return;
+        };
 
         let job_id = self.alloc_job_id();
         let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -5704,6 +5708,61 @@ mod tests {
         wait_until(&sink, || !sink.drafts.lock().unwrap().is_empty()).await;
         let draft = sink.drafts.lock().unwrap().last().unwrap().clone();
         assert_eq!(draft, expected);
+
+        tx.send(UiCommand::RequestQuit { force_stop: true })
+            .unwrap();
+        wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[tokio::test]
+    async fn test_update_and_verify_refuse_without_library_cache() {
+        let cfg_dir = temp_dir("update_needs_library");
+        let cache_dir = cfg_dir.join("cache");
+        let install_dir = cfg_dir.join("game");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.updates.auto_check_updates = false;
+        cfg.add_game(
+            "bg3".into(),
+            GameConfig {
+                name: "Baldur's Gate 3".into(),
+                gog_id: Some("1456460669".into()),
+                os: GameOs::Linux,
+                exe: install_dir.join("start.sh"),
+                prefix: PathBuf::new(),
+                install_dir: Some(install_dir.clone()),
+                working_dir: None,
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+        );
+        cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+
+        let sink = Arc::new(MockSink::default());
+        let tx = spawn_worker(cfg_dir.clone(), cache_dir, sink.clone());
+        tx.send(UiCommand::Init).unwrap();
+        wait_until(&sink, || !sink.snapshots.lock().unwrap().is_empty()).await;
+
+        for (cmd, verb) in [
+            (UiCommand::UpdateGame { slug: "bg3".into() }, "updating"),
+            (UiCommand::VerifyGame { slug: "bg3".into() }, "verifying"),
+        ] {
+            sink.banners.lock().unwrap().clear();
+            tx.send(cmd).unwrap();
+            wait_until(&sink, || !sink.banners.lock().unwrap().is_empty()).await;
+            let banner = sink.banners.lock().unwrap()[0].clone();
+            assert!(banner.is_error, "{banner:?}");
+            assert_eq!(
+                banner.text,
+                format!("Sync your GOG library first before {verb}.")
+            );
+            assert!(
+                sink.jobs.lock().unwrap().iter().all(Option::is_none),
+                "no job may start without the library cache"
+            );
+        }
 
         tx.send(UiCommand::RequestQuit { force_stop: true })
             .unwrap();
