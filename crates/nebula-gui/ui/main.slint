@@ -35,6 +35,7 @@ export component MainWindow inherits Window {
     in property <string> detail-title: "";
     in property <string> detail-monogram: "GOG";
     in property <string> detail-slug: "";
+    // Internal only (never displayed): shows the update actions, picks the install id.
     in property <string> detail-gog-id: "";
     in property <bool> detail-is-installed: false;
     in property <bool> detail-is-running: false;
@@ -102,7 +103,6 @@ export component MainWindow inherits Window {
     in-out property <string> add-exe: "";
     in-out property <string> add-slug: "";
     in-out property <string> add-name: "";
-    in-out property <string> add-gog-id: "";
     in-out property <bool> add-is-linux: false;
     in-out property <string> add-prefix: "";
     in-out property <string> add-working-dir: "";
@@ -113,7 +113,6 @@ export component MainWindow inherits Window {
     in-out property <bool> launch-modal-open: false;
     in-out property <string> launch-slug: "";
     in-out property <string> launch-name: "";
-    in-out property <string> launch-gog-id: "";
     in-out property <bool> launch-is-linux: false;
     in-out property <string> launch-exe: "";
     in-out property <string> launch-prefix: "";
@@ -503,8 +502,9 @@ export component MainWindow inherits Window {
                                             font-weight: 800;
                                             horizontal-alignment: center;
                                         }
-                                        Text {
-                                            text: root.detail-gog-id != "" ? "GOG #" + root.detail-gog-id : "Local Game";
+                                        // The GOG ID is never shown; only legacy entries without one get a label.
+                                        if root.detail-gog-id == "": Text {
+                                            text: "Local Game";
                                             color: Theme.text-dim;
                                             font-size: 11px;
                                             horizontal-alignment: center;
@@ -529,7 +529,6 @@ export component MainWindow inherits Window {
                                         spacing: 6px;
                                         alignment: start;
                                         PillBadge { label: root.detail-runner-label; }
-                                        if root.detail-gog-id != "": PillBadge { label: "GOG #" + root.detail-gog-id; }
                                     }
 
                                     if root.detail-is-running || root.detail-has-update || root.detail-update-failed: HorizontalLayout {
@@ -610,8 +609,9 @@ export component MainWindow inherits Window {
                                             font-weight: 800;
                                             horizontal-alignment: center;
                                         }
-                                        Text {
-                                            text: root.detail-gog-id != "" ? "GOG #" + root.detail-gog-id : "Local Game";
+                                        // The GOG ID is never shown; only legacy entries without one get a label.
+                                        if root.detail-gog-id == "": Text {
+                                            text: "Local Game";
                                             color: Theme.text-dim;
                                             font-size: 11px;
                                             horizontal-alignment: center;
@@ -631,7 +631,6 @@ export component MainWindow inherits Window {
                                     spacing: 6px;
                                     alignment: start;
                                     PillBadge { label: root.detail-runner-label; }
-                                    if root.detail-gog-id != "": PillBadge { label: "GOG #" + root.detail-gog-id; }
                                     if root.detail-is-running: PillBadge {
                                         label: root.detail-is-launching
                                             ? "● Starting..."
@@ -930,7 +929,6 @@ export component MainWindow inherits Window {
         exe <=> root.add-exe;
         slug <=> root.add-slug;
         name <=> root.add-name;
-        gog-id: root.add-gog-id;
         is-linux <=> root.add-is-linux;
         prefix <=> root.add-prefix;
         working-dir <=> root.add-working-dir;
@@ -957,7 +955,6 @@ export component MainWindow inherits Window {
         height: 100%;
         slug: root.launch-slug;
         name <=> root.launch-name;
-        gog-id <=> root.launch-gog-id;
         is-linux <=> root.launch-is-linux;
         exe <=> root.launch-exe;
         prefix <=> root.launch-prefix;

@@ -78,7 +78,6 @@ pub struct GameRowView {
     pub key: GameKey,
     pub title: String,
     pub slug: String,
-    pub gog_id: String,
     pub os_badge: String,
     pub is_installed: bool,
     pub is_running: bool,
@@ -208,7 +207,6 @@ impl JobView {
 pub struct AddExistingDraft {
     pub slug: String,
     pub name: String,
-    pub gog_id: String,
     pub os: GameOs,
     pub dir: String,
     pub exe: String,
@@ -219,10 +217,11 @@ pub struct AddExistingDraft {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// The Launch Options form. The game's GOG ID isn't part of it: it is never
+/// shown, and saving keeps the stored one.
 pub struct LaunchOptionsDraft {
     pub slug: String,
     pub name: String,
-    pub gog_id: String,
     pub os: GameOs,
     pub exe: String,
     pub prefix: String,
@@ -237,7 +236,6 @@ impl LaunchOptionsDraft {
         Self {
             slug: slug.to_string(),
             name: game.name.clone(),
-            gog_id: game.gog_id.clone().unwrap_or_default(),
             os: game.os,
             exe: game.exe.to_string_lossy().into_owned(),
             prefix: game.prefix.to_string_lossy().into_owned(),
@@ -400,14 +398,13 @@ pub fn compute_action_guards(
     }
 }
 
-fn matches_search(query: &str, title: &str, slug: &str, gog_id: &str) -> bool {
+/// Search matches the title or slug; the GOG ID is never shown, so not it.
+fn matches_search(query: &str, title: &str, slug: &str) -> bool {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
         return true;
     }
-    title.to_ascii_lowercase().contains(&q)
-        || slug.to_ascii_lowercase().contains(&q)
-        || gog_id.to_ascii_lowercase().contains(&q)
+    title.to_ascii_lowercase().contains(&q) || slug.to_ascii_lowercase().contains(&q)
 }
 
 fn find_configured_by_gog_id<'a>(
@@ -450,8 +447,7 @@ pub fn project_rows(
     match tab {
         TabKind::Installed => {
             for (slug, game) in &config.games {
-                let gog_id = game.gog_id.clone().unwrap_or_default();
-                if !matches_search(search, &game.name, slug, &gog_id) {
+                if !matches_search(search, &game.name, slug) {
                     continue;
                 }
                 let is_running = running_games.contains_key(slug);
@@ -500,7 +496,6 @@ pub fn project_rows(
                     key: GameKey::Installed(slug.clone()),
                     title: game.name.clone(),
                     slug: slug.clone(),
-                    gog_id,
                     os_badge,
                     is_installed: true,
                     is_running,
@@ -514,7 +509,7 @@ pub fn project_rows(
             if let Some(lib) = cache {
                 for owned in &lib.games {
                     let id_str = owned.id.to_string();
-                    if !matches_search(search, &owned.title, &owned.slug, &id_str) {
+                    if !matches_search(search, &owned.title, &owned.slug) {
                         continue;
                     }
                     let configured = find_configured_by_gog_id(config, &id_str);
@@ -574,7 +569,6 @@ pub fn project_rows(
                         key,
                         title: owned.title.clone(),
                         slug: cfg_slug.unwrap_or(&owned.slug).to_string(),
-                        gog_id: id_str,
                         os_badge: format_works_on(&owned.works_on),
                         is_installed,
                         is_running,
@@ -970,16 +964,15 @@ fn draft_from_detected(
     let os = detected
         .os
         .unwrap_or_else(|| guess_os(detected_prefix.is_some(), exe_path.as_deref()));
-    let gog_id = detected.gog_id.clone().unwrap_or_default();
-    let summary = if !gog_id.is_empty() {
-        format!("Detected GOG #{gog_id} ({})", os.as_gog_os())
+    // The GOG ID is never shown: name the game instead.
+    let summary = if !name.is_empty() {
+        format!("Detected {name} ({})", os.as_gog_os())
     } else {
-        format!("Detected local install ({})", os.as_gog_os())
+        format!("Detected a GOG game ({})", os.as_gog_os())
     };
     AddExistingDraft {
         slug,
         name,
-        gog_id,
         os,
         dir: detected.install_dir.to_string_lossy().into_owned(),
         exe: exe_path
@@ -1150,25 +1143,36 @@ mod tests {
             None,
         );
         assert_eq!(lib_rows.len(), 2);
-        let bg3_lib = lib_rows.iter().find(|r| r.gog_id == "1456460669").unwrap();
+        let bg3_lib = lib_rows
+            .iter()
+            .find(|r| r.title == "Baldur's Gate 3")
+            .unwrap();
         assert!(bg3_lib.is_installed);
         assert!(bg3_lib.has_update);
-        let bg2_lib = lib_rows.iter().find(|r| r.gog_id == "1207666373").unwrap();
+        let bg2_lib = lib_rows
+            .iter()
+            .find(|r| r.title == "Baldur's Gate II: Enhanced Edition")
+            .unwrap();
         assert!(!bg2_lib.is_installed);
         assert_eq!(bg2_lib.os_badge, "Win/Linux");
 
-        let search_rows = project_rows(
-            TabKind::Library,
-            "1207666373",
-            &cfg,
-            Some(&cache),
-            &updates,
-            &running,
-            &empty_launching,
-            None,
-        );
+        let search = |query: &str| {
+            project_rows(
+                TabKind::Library,
+                query,
+                &cfg,
+                Some(&cache),
+                &updates,
+                &running,
+                &empty_launching,
+                None,
+            )
+        };
+        let search_rows = search("enhanced");
         assert_eq!(search_rows.len(), 1);
         assert_eq!(search_rows[0].title, "Baldur's Gate II: Enhanced Edition");
+        // The GOG ID is never shown, so search doesn't match it either.
+        assert!(search("1207666373").is_empty());
     }
 
     #[test]
@@ -1422,8 +1426,9 @@ mod tests {
         let draft = draft_from_detected(&detected, Some(PathBuf::from("/pfx")));
         assert_eq!(draft.slug, "baldurs-gate-3");
         assert_eq!(draft.name, "Baldur's Gate 3");
-        assert_eq!(draft.gog_id, "1456460669");
         assert_eq!(draft.prefix, "/pfx");
+        // The GOG ID is never shown: the summary names the game instead.
+        assert_eq!(draft.detected_summary, "Detected Baldur's Gate 3 (windows)");
         assert_eq!(draft.os, GameOs::Windows);
     }
 }

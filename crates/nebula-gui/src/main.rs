@@ -92,7 +92,6 @@ struct AddAutoFill {
     exe: String,
     slug: String,
     name: String,
-    gog_id: String,
     prefix: String,
     working_dir: String,
     /// The last detection found the game's GOG metadata, or was a wrapper
@@ -130,7 +129,6 @@ fn reconcile_add_draft(
     let (exe, exe_auto) = merge_add_field(&current.exe, &prev.exe, &incoming.exe);
     let (slug, slug_auto) = merge_add_field(&current.slug, &prev.slug, &incoming.slug);
     let (name, name_auto) = merge_add_field(&current.name, &prev.name, &incoming.name);
-    let (gog_id, gog_id_auto) = merge_add_field(&current.gog_id, &prev.gog_id, &incoming.gog_id);
     let (prefix, prefix_auto) = merge_add_field(&current.prefix, &prev.prefix, &incoming.prefix);
     let (working_dir, working_dir_auto) = merge_add_field(
         &current.working_dir,
@@ -142,7 +140,6 @@ fn reconcile_add_draft(
         exe,
         slug,
         name,
-        gog_id,
         os: incoming.os,
         prefix,
         working_dir,
@@ -154,7 +151,6 @@ fn reconcile_add_draft(
         exe: exe_auto,
         slug: slug_auto,
         name: name_auto,
-        gog_id: gog_id_auto,
         prefix: prefix_auto,
         working_dir: working_dir_auto,
         identity_from_metadata: true,
@@ -268,7 +264,6 @@ impl UiSink for SlintUiSink {
                     key: SharedString::from(r.key.encode()),
                     title: SharedString::from(r.title),
                     slug: SharedString::from(r.slug),
-                    gog_id: SharedString::from(r.gog_id),
                     os_badge: SharedString::from(r.os_badge),
                     is_installed: r.is_installed,
                     is_running: r.is_running,
@@ -460,7 +455,6 @@ impl UiSink for SlintUiSink {
             let current = AddExistingDraft {
                 slug: ui.get_add_slug().to_string(),
                 name: ui.get_add_name().to_string(),
-                gog_id: ui.get_add_gog_id().to_string(),
                 os: if ui.get_add_is_linux() {
                     GameOs::Linux
                 } else {
@@ -484,7 +478,6 @@ impl UiSink for SlintUiSink {
             ui.set_add_exe(SharedString::from(merged.exe));
             ui.set_add_slug(SharedString::from(merged.slug));
             ui.set_add_name(SharedString::from(merged.name));
-            ui.set_add_gog_id(SharedString::from(merged.gog_id));
             ui.set_add_is_linux(merged.os == GameOs::Linux);
             ui.set_add_prefix(SharedString::from(merged.prefix));
             ui.set_add_working_dir(SharedString::from(merged.working_dir));
@@ -500,7 +493,6 @@ impl UiSink for SlintUiSink {
             };
             ui.set_launch_slug(SharedString::from(draft.slug));
             ui.set_launch_name(SharedString::from(draft.name));
-            ui.set_launch_gog_id(SharedString::from(draft.gog_id));
             ui.set_launch_is_linux(draft.os == GameOs::Linux);
             ui.set_launch_exe(SharedString::from(draft.exe));
             ui.set_launch_prefix(SharedString::from(draft.prefix));
@@ -865,7 +857,6 @@ fn main() {
                 u.set_add_exe(SharedString::new());
                 u.set_add_slug(SharedString::new());
                 u.set_add_name(SharedString::new());
-                u.set_add_gog_id(SharedString::new());
                 u.set_add_is_linux(false);
                 u.set_add_prefix(SharedString::new());
                 u.set_add_working_dir(SharedString::new());
@@ -955,7 +946,6 @@ fn main() {
                 let draft = AddExistingDraft {
                     slug: u.get_add_slug().to_string(),
                     name: u.get_add_name().to_string(),
-                    gog_id: u.get_add_gog_id().to_string(),
                     os: if u.get_add_is_linux() {
                         GameOs::Linux
                     } else {
@@ -1034,7 +1024,6 @@ fn main() {
                 let draft = LaunchOptionsDraft {
                     slug: u.get_launch_slug().to_string(),
                     name: u.get_launch_name().to_string(),
-                    gog_id: u.get_launch_gog_id().to_string(),
                     os: if u.get_launch_is_linux() {
                         GameOs::Linux
                     } else {
@@ -1211,7 +1200,6 @@ mod tests {
                 exe: "/games/bg3/bin/bg3.exe".into(),
                 slug: "baldurs-gate-3".into(),
                 name: "Baldur's Gate 3".into(),
-                gog_id: "1456460669".into(),
                 os: GameOs::Windows,
                 prefix: "/pfx/bg3".into(),
                 working_dir: "/games/bg3/bin".into(),
@@ -1230,7 +1218,6 @@ mod tests {
                 dir: dir.into(),
                 slug: "hollow-knight".into(),
                 name: "Hollow Knight".into(),
-                gog_id: "1207658924".into(),
                 os: GameOs::Linux,
                 detected_summary: "Detected Hollow Knight".into(),
                 ..AddExistingDraft::default()
@@ -1277,7 +1264,7 @@ mod tests {
         };
         let (merged_a, record_a) =
             reconcile_add_draft(&typed_a, &AddAutoFill::default(), &detected_bg3());
-        assert_eq!(merged_a.gog_id, "1456460669");
+        assert_eq!(merged_a.name, "Baldur's Gate 3");
         let mut picked = merged_a.clone();
         picked.dir = "/games/hk".into();
         let (merged_b, _) = reconcile_add_draft(
@@ -1286,7 +1273,6 @@ mod tests {
             &detected_gog_dir_without_exe("/games/hk"),
         );
         assert_eq!(merged_b.dir, "/games/hk");
-        assert_eq!(merged_b.gog_id, "1207658924");
         assert_eq!(merged_b.name, "Hollow Knight");
         assert_eq!(merged_b.exe, "");
         assert_eq!(merged_b.prefix, "");

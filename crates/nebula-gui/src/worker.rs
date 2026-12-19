@@ -945,7 +945,7 @@ impl WorkerState {
                     if any_gog {
                         self.banner_ok("Skipped update check for games with an active job.");
                     } else {
-                        self.banner_ok("No configured games with a GOG ID to check.");
+                        self.banner_ok("No configured GOG games to check for updates.");
                     }
                     return true;
                 }
@@ -966,7 +966,9 @@ impl WorkerState {
                     .get(&slug)
                     .is_some_and(|g| g.gog_id.is_some())
                 {
-                    self.banner_ok("This game has no GOG ID configured to check for updates.");
+                    self.banner_ok(
+                        "This game isn't linked to a GOG game, so it can't be checked for updates.",
+                    );
                     return true;
                 }
                 if self.is_job_on_configured_slug(&slug) {
@@ -1352,12 +1354,7 @@ impl WorkerState {
             }
             UiCommand::SaveLaunchOptions(draft) => {
                 let slug = draft.slug.trim().to_string();
-                let new_gog_id =
-                    (!draft.gog_id.trim().is_empty()).then(|| draft.gog_id.trim().to_string());
-                if self.running_games.contains_key(&slug)
-                    || self.is_job_on_configured_slug(&slug)
-                    || self.is_job_on_game(&slug, new_gog_id.as_deref())
-                {
+                if self.running_games.contains_key(&slug) || self.is_job_on_configured_slug(&slug) {
                     self.sink.push_modal_error(
                         ModalKind::LaunchOptions,
                         format!(
@@ -1386,11 +1383,13 @@ impl WorkerState {
                         Some(g) if draft.env == format_env_lines(&g.env) => g.env.clone(),
                         _ => parse_env_lines(&draft.env).map_err(NebulaError::Config)?,
                     };
+                    // The GOG ID isn't in the form (never shown): keep the stored one.
+                    let gog_id = existing.and_then(|g| g.gog_id.clone());
                     candidate.add_game(
                         slug_for_update.clone(),
                         GameConfig {
                             name: name_for_update,
-                            gog_id: new_gog_id,
+                            gog_id,
                             os: draft.os,
                             exe: PathBuf::from(draft.exe.trim()),
                             prefix: PathBuf::from(draft.prefix.trim()),
@@ -2570,7 +2569,6 @@ mod tests {
         .unwrap();
         wait_until(&sink, || !sink.drafts.lock().unwrap().is_empty()).await;
         let draft = sink.drafts.lock().unwrap().last().unwrap().clone();
-        assert_eq!(draft.gog_id, "1456460669");
         assert_eq!(draft.name, "Baldur's Gate 3");
         assert_eq!(draft.slug, "baldurs-gate-3");
         assert_eq!(draft.prefix, prefix.to_string_lossy());
@@ -4143,12 +4141,11 @@ mod tests {
             tokio::spawn(async {}),
         );
 
-        // Save Launch Options clearing gog_id -> must clear badge and cancel check id1
+        // Saving Launch Options (exe, dirs, ... may have changed) -> must clear badge and cancel check id1
         state
             .handle_command(UiCommand::SaveLaunchOptions(LaunchOptionsDraft {
                 slug: "g1".into(),
                 name: "Game One".into(),
-                gog_id: String::new(),
                 os: GameOs::Linux,
                 exe: exe.to_string_lossy().into_owned(),
                 prefix: String::new(),
@@ -4209,7 +4206,6 @@ mod tests {
             dir: indie.to_string_lossy().into_owned(),
             exe: indie_exe.to_string_lossy().into_owned(),
             name: "Indie".into(),
-            gog_id: "1207658924".into(),
             os: GameOs::Linux,
             ..AddExistingDraft::default()
         }))
@@ -4232,7 +4228,6 @@ mod tests {
             exe: wrapper.to_string_lossy().into_owned(),
             slug: "hollow-knight".into(),
             name: "Hollow Knight".into(),
-            gog_id: "1207658924".into(),
             os: GameOs::Linux,
             ..AddExistingDraft::default()
         }))
@@ -4274,13 +4269,12 @@ mod tests {
         tx.send(UiCommand::Init).unwrap();
         wait_until(&sink, || !sink.snapshots.lock().unwrap().is_empty()).await;
 
-        // The form's GOG ID is display-only: Save ignores it.
+        // The form has no GOG ID: Save stores the one its own check finds.
         let draft = AddExistingDraft {
             dir: game.to_string_lossy().into_owned(),
             exe: exe.to_string_lossy().into_owned(),
             slug: "unreal-gold".into(),
             name: "Unreal Gold".into(),
-            gog_id: "999".into(),
             os: GameOs::Linux,
             ..AddExistingDraft::default()
         };
@@ -4374,7 +4368,6 @@ mod tests {
             exe: exe2.to_string_lossy().into_owned(),
             slug: "bg3".into(),
             name: "Overwritten Name".into(),
-            gog_id: String::new(),
             os: GameOs::Linux,
             prefix: String::new(),
             working_dir: String::new(),
@@ -5729,6 +5722,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&cfg_dir);
     }
 
+    #[tokio::test]
+    async fn test_save_launch_options_keeps_the_stored_gog_id() {
+        let cfg_dir = temp_dir("launch_keeps_gog_id");
+        let exe = cfg_dir.join("start.sh");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.updates.auto_check_updates = false;
+        cfg.add_game(
+            "g1".into(),
+            GameConfig {
+                name: "Game One".into(),
+                gog_id: Some("1207658924".into()),
+                os: GameOs::Linux,
+                exe,
+                prefix: PathBuf::new(),
+                install_dir: Some(cfg_dir.clone()),
+                working_dir: None,
+                args: Vec::new(),
+                env: BTreeMap::new(),
+            },
+        );
+        cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+        let mut state = bare_state(&cfg_dir, Arc::new(MockSink::default()));
+        state.config = cfg.clone();
+
+        // The GOG ID isn't shown, so the form has none to send back: open the
+        // form, change the args, save.
+        let mut draft = LaunchOptionsDraft::from_game("g1", cfg.get_game("g1").unwrap());
+        draft.args = "--windowed".into();
+        state
+            .handle_command(UiCommand::SaveLaunchOptions(draft))
+            .await;
+
+        let saved = AppConfig::load_or_init(&config_file_path(&cfg_dir)).unwrap();
+        let g1 = saved.get_game("g1").unwrap();
+        assert_eq!(g1.args, vec!["--windowed".to_string()]);
+        assert_eq!(g1.gog_id.as_deref(), Some("1207658924"));
+
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
     // Checks the game process through /proc.
     #[cfg(target_os = "linux")]
     #[tokio::test]
@@ -5916,7 +5951,6 @@ mod tests {
         sign_in_owning(&cfg_dir, &[1207658924]);
         let detection = detect_add_existing(&cfg_dir, DetectSource::Dir, &game);
         assert!(detection.found_game);
-        assert_eq!(detection.draft.gog_id, "1207658924");
         assert_eq!(detection.draft.name, "Unreal Gold");
 
         let _ = std::fs::remove_dir_all(&cfg_dir);

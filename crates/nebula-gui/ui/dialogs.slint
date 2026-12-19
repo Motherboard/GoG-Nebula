@@ -166,8 +166,6 @@ export component AddExistingModal inherits Rectangle {
     in-out property <string> exe;
     in-out property <string> slug;
     in-out property <string> name;
-    // From the detected GOG metadata; Save stores the id its own check finds.
-    in property <string> gog-id;
     in-out property <bool> is-linux;
     in-out property <string> prefix;
     in-out property <string> working-dir;
@@ -245,12 +243,6 @@ export component AddExistingModal inherits Rectangle {
                             Text { text: "Slug"; color: Theme.text-muted; font-size: 11px; }
                             DarkInput { text <=> root.slug; placeholder: "bg3"; }
                         }
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            spacing: 4px;
-                            Text { text: "GOG ID (detected)"; color: Theme.text-muted; font-size: 11px; }
-                            DarkInput { text: root.gog-id; read-only: true; placeholder: "From GOG metadata"; }
-                        }
                     }
 
                     HorizontalLayout {
@@ -289,7 +281,6 @@ export component AddExistingModal inherits Rectangle {
 export component LaunchOptionsModal inherits Rectangle {
     in property <string> slug;
     in-out property <string> name;
-    in-out property <string> gog-id;
     in-out property <bool> is-linux;
     in-out property <string> exe;
     in-out property <string> prefix;
@@ -338,12 +329,6 @@ export component LaunchOptionsModal inherits Rectangle {
                             spacing: 4px;
                             Text { text: "Display Name"; color: Theme.text-muted; font-size: 11px; }
                             DarkInput { text <=> root.name; }
-                        }
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            spacing: 4px;
-                            Text { text: "GOG ID"; color: Theme.text-muted; font-size: 11px; }
-                            DarkInput { text <=> root.gog-id; }
                         }
                     }
 
