@@ -509,7 +509,7 @@ async fn test_worker_launch_emits_launch_progress_and_transitions_to_running() {
     let cfg_dir = temp_dir("launch_progress_worker");
     let cache_dir = cfg_dir.join("cache");
     let script = cfg_dir.join("slow_linux_game.sh");
-    std::fs::write(&script, "#!/bin/sh\nsleep 0.8\n").unwrap();
+    std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let mut cfg = AppConfig::default_for_host();
