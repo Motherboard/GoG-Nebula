@@ -1422,6 +1422,26 @@ mod tests {
     }
 
     #[test]
+    fn test_reconcile_add_draft_keeps_typed_exe_with_surrounding_spaces() {
+        // Detect sends the trimmed path; the field still holds the typed spaces.
+        // A later folder detection never keeps an identity, so this exercises
+        // the trim alone.
+        let typed = AddExistingDraft {
+            exe: " /games/my-indie/run.sh ".into(),
+            ..AddExistingDraft::default()
+        };
+        let (mut current, record) = reconcile_add_draft(
+            &typed,
+            &AddAutoFill::default(),
+            &no_meta_exe("/games/my-indie/run.sh"),
+        );
+        assert_eq!(current.exe, "/games/my-indie/run.sh");
+        current.dir = "/games/my-indie".into();
+        let (merged, _) = reconcile_add_draft(&current, &record, &no_meta_dir("/games/my-indie"));
+        assert_eq!(merged.exe, "/games/my-indie/run.sh");
+    }
+
+    #[test]
     fn test_reconcile_add_draft_keeps_typed_folder_with_surrounding_spaces() {
         // Detect sends the trimmed path; the field still holds the typed spaces.
         let typed = AddExistingDraft {
