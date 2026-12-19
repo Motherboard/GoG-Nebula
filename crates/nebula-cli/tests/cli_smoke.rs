@@ -814,3 +814,36 @@ fn test_cli_add_has_no_gog_id_argument() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_add_refuses_another_games_executable_for_a_folder() {
+    let dir = unique_test_dir("add_other_exe");
+    let cfg_path = dir.join("config.toml");
+    nebula_core::config::AppConfig::load_or_init(&cfg_path).unwrap();
+    let before = std::fs::read_to_string(&cfg_path).unwrap();
+    let game_a = dir.join("a");
+    let game_b = dir.join("b");
+    std::fs::create_dir_all(&game_a).unwrap();
+    std::fs::create_dir_all(&game_b).unwrap();
+    write_gog_info(&game_a, "1207658924", "Unreal Gold");
+    write_gog_info(&game_b, "1456460669", "Baldur's Gate 3");
+    let exe_b = game_b.join("bg3.sh");
+    std::fs::write(&exe_b, "exit 0\n").unwrap();
+    sign_in_owning(&dir, &[1207658924, 1456460669]);
+
+    let out = cli()
+        .args(["--config-dir", dir.to_str().unwrap(), "add"])
+        .args(["--dir", game_a.to_str().unwrap()])
+        .args(["--exe", exe_b.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("belongs to a different game than"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), before);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
