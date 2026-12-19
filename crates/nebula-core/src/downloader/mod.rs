@@ -294,6 +294,21 @@ pub(super) fn product_ids_for_local(
     }
 }
 
+/// Race a metadata request against the job's cancel future, so Cancel takes effect while a
+/// slow or stalled request (up to the HTTP connect + read timeouts) is still pending, and
+/// return the same `Cancelled` error the download phase returns.
+pub(super) async fn until_cancelled<T, F, R>(cancel: &mut F, request: R) -> Result<T, NebulaError>
+where
+    F: std::future::Future<Output = ()> + Unpin,
+    R: std::future::Future<Output = Result<T, NebulaError>>,
+{
+    tokio::select! {
+        biased;
+        _ = &mut *cancel => Err(NebulaError::Cancelled),
+        res = request => res,
+    }
+}
+
 #[cfg(test)]
 mod unit_tests {
     use super::*;
