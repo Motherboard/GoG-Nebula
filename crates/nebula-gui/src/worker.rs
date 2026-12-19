@@ -1100,7 +1100,10 @@ impl WorkerState {
                     return true;
                 };
                 let Some(owned) = cache.resolve_game(&id_or_slug).cloned() else {
-                    self.banner_err(format!("Game `{id_or_slug}` not found in library cache."));
+                    // `id_or_slug` is often the GOG ID, which is never shown.
+                    self.banner_err(
+                        "This game is no longer in your synced library. Sync Library and try again.",
+                    );
                     return true;
                 };
                 let id_str = owned.id.to_string();
@@ -5838,6 +5841,28 @@ mod tests {
         assert_eq!(saved.args, args, "unchanged args must round-trip verbatim");
         assert_eq!(saved.env, env, "unchanged env must round-trip verbatim");
 
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[tokio::test]
+    async fn test_install_of_a_game_gone_from_the_library_names_no_gog_id() {
+        let cfg_dir = temp_dir("install_gone");
+        let sink = Arc::new(MockSink::default());
+        let mut state = bare_state(&cfg_dir, sink.clone());
+        state.library_cache = Some(LibraryCache::default());
+        // The UI sends the selected game's GOG ID; the cache changed meanwhile.
+        state
+            .handle_command(UiCommand::InstallGame {
+                id_or_slug: "1207658924".into(),
+                os: GameOs::Linux,
+                lang: "en-US".into(),
+                include_dlcs: false,
+                dir_override: None,
+            })
+            .await;
+        let banner = sink.banners.lock().unwrap().last().cloned().unwrap();
+        assert!(banner.is_error);
+        assert!(!banner.text.contains("1207658924"), "{}", banner.text);
         let _ = std::fs::remove_dir_all(&cfg_dir);
     }
 
