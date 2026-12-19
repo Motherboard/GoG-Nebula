@@ -903,10 +903,17 @@ fn guess_os(has_prefix: bool, exe: Option<&Path>) -> GameOs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddDetection {
     pub draft: AddExistingDraft,
-    /// An executable detection that found no GOG metadata. The folder anchors the
-    /// game's identity, so such a result only sets the executable once an earlier
-    /// detection has filled the form.
-    pub exe_without_metadata: bool,
+    pub source: DetectSource,
+    /// Whether GOG metadata was found, so the draft carries a game identity.
+    pub found_metadata: bool,
+}
+
+impl AddDetection {
+    /// An executable detection that found no GOG metadata: it identifies nothing,
+    /// so it must not replace an identity an earlier detection found.
+    pub fn exe_without_metadata(&self) -> bool {
+        self.source == DetectSource::Exe && !self.found_metadata
+    }
 }
 
 /// Add Existing auto-detection for a folder or an executable. Blocking (reads the
@@ -924,7 +931,8 @@ pub fn detect_add_existing(source: DetectSource, path: &Path) -> AddDetection {
     if let Some(det) = detected {
         return AddDetection {
             draft: draft_from_detected(&det, prefix),
-            exe_without_metadata: false,
+            source,
+            found_metadata: true,
         };
     }
     let exe = (source == DetectSource::Exe).then_some(path);
@@ -952,7 +960,8 @@ pub fn detect_add_existing(source: DetectSource, path: &Path) -> AddDetection {
             detected_summary: summary.into(),
             ..AddExistingDraft::default()
         },
-        exe_without_metadata: source == DetectSource::Exe,
+        source,
+        found_metadata: false,
     }
 }
 

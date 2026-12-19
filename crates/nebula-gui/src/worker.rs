@@ -5687,7 +5687,7 @@ mod tests {
         // Browse (picker) and Detect both go through `detect_add_existing`; a
         // no-metadata executable yields the fallback draft, not nothing.
         let detection = detect_add_existing(DetectSource::Exe, &exe);
-        assert!(detection.exe_without_metadata);
+        assert!(detection.exe_without_metadata());
         let expected = detection.draft;
         assert_eq!(expected.exe, exe.to_string_lossy());
         assert_eq!(expected.os, GameOs::Linux);

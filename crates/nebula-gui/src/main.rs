@@ -94,21 +94,38 @@ fn keep_add_field(current: &str, prev_auto: &str) -> (String, String) {
     (current.to_string(), auto)
 }
 
+/// What detection auto-filled into the Add Existing form ("" for a field it
+/// didn't fill), so a later detection can tell values it may replace from the
+/// user's own input.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AddAutoFill {
+    dir: String,
+    exe: String,
+    slug: String,
+    name: String,
+    gog_id: String,
+    prefix: String,
+    working_dir: String,
+    /// The game identity in the form was found from GOG metadata (and not
+    /// replaced since by a detection that found none).
+    identity_from_metadata: bool,
+}
+
 /// Merges a detection result into the Add Existing form. Returns the merged form
-/// and the record of auto-filled values to pass as `prev_auto` next time.
+/// and the new auto-fill record to pass as `prev` next time.
 ///
-/// The folder anchors the game's identity: once an earlier detection has filled
-/// the form, an executable detection that found no GOG metadata sets only the
-/// executable and the summary, and keeps every other field (including the OS).
+/// A GOG identity found from metadata anchors the game: after one, an executable
+/// detection that found no metadata (e.g. a wrapper script outside the game
+/// folder) sets only the executable and the summary, and keeps every other field,
+/// the OS included. Any other detection replaces the identity, so after a folder
+/// that identified nothing, a no-metadata executable's OS guess applies.
 fn reconcile_add_draft(
     current: &AddExistingDraft,
-    prev_auto: Option<&AddExistingDraft>,
+    prev: &AddAutoFill,
     detection: &AddDetection,
-) -> (AddExistingDraft, AddExistingDraft) {
+) -> (AddExistingDraft, AddAutoFill) {
     let incoming = &detection.draft;
-    let keep_identity = detection.exe_without_metadata && prev_auto.is_some();
-    let empty = AddExistingDraft::default();
-    let prev = prev_auto.unwrap_or(&empty);
+    let keep_identity = detection.exe_without_metadata() && prev.identity_from_metadata;
     let field = |current: &str, prev_auto: &str, incoming: &str| {
         if keep_identity {
             keep_add_field(current, prev_auto)
@@ -127,36 +144,33 @@ fn reconcile_add_draft(
         &prev.working_dir,
         &incoming.working_dir,
     );
-    let os = if keep_identity {
-        current.os
-    } else {
-        incoming.os
-    };
     let merged = AddExistingDraft {
         dir,
         exe,
         slug,
         name,
         gog_id,
-        os,
+        os: if keep_identity {
+            current.os
+        } else {
+            incoming.os
+        },
         prefix,
         working_dir,
         args: current.args.clone(),
         detected_summary: incoming.detected_summary.clone(),
     };
-    let auto_record = AddExistingDraft {
+    let auto_filled = AddAutoFill {
         dir: dir_auto,
         exe: exe_auto,
         slug: slug_auto,
         name: name_auto,
         gog_id: gog_id_auto,
-        os,
         prefix: prefix_auto,
         working_dir: working_dir_auto,
-        args: String::new(),
-        detected_summary: String::new(),
+        identity_from_metadata: keep_identity || detection.found_metadata,
     };
-    (merged, auto_record)
+    (merged, auto_filled)
 }
 
 /// Indices of rows that differ between `old` and `new`, or `None` if the row
@@ -220,7 +234,7 @@ struct SlintUiSink {
     last_default_install_dir: Arc<Mutex<Option<String>>>,
     add_detect_gen: Arc<AtomicU64>,
     add_session: Arc<AtomicU64>,
-    add_auto_filled: Arc<Mutex<Option<AddExistingDraft>>>,
+    add_auto_filled: Arc<Mutex<AddAutoFill>>,
 }
 
 impl SlintUiSink {
@@ -228,7 +242,7 @@ impl SlintUiSink {
         weak: slint::Weak<MainWindow>,
         add_detect_gen: Arc<AtomicU64>,
         add_session: Arc<AtomicU64>,
-        add_auto_filled: Arc<Mutex<Option<AddExistingDraft>>>,
+        add_auto_filled: Arc<Mutex<AddAutoFill>>,
     ) -> Self {
         Self {
             weak,
@@ -471,10 +485,10 @@ impl UiSink for SlintUiSink {
                 detected_summary: ui.get_add_detected_summary().to_string(),
             };
             let merged = {
-                let mut prev_guard = add_auto_filled.lock().unwrap();
-                let (merged, auto_record) =
-                    reconcile_add_draft(&current, prev_guard.as_ref(), &detection);
-                *prev_guard = Some(auto_record);
+                let mut auto_filled = add_auto_filled.lock().unwrap();
+                let (merged, new_auto_filled) =
+                    reconcile_add_draft(&current, &auto_filled, &detection);
+                *auto_filled = new_auto_filled;
                 merged
             };
             ui.set_add_dir(SharedString::from(merged.dir));
@@ -662,7 +676,7 @@ fn main() {
     ui.set_auth_url(SharedString::from(authorization_url()));
 
     let add_detect_gen = Arc::new(AtomicU64::new(0));
-    let add_auto_filled: Arc<Mutex<Option<AddExistingDraft>>> = Arc::new(Mutex::new(None));
+    let add_auto_filled = Arc::new(Mutex::new(AddAutoFill::default()));
     let add_session = Arc::new(AtomicU64::new(0));
     let sink: Arc<dyn UiSink> = Arc::new(SlintUiSink::new(
         ui.as_weak(),
@@ -856,7 +870,7 @@ fn main() {
         ui.on_open_add_existing(move || {
             detect_gen.fetch_add(1, Ordering::SeqCst);
             session.fetch_add(1, Ordering::SeqCst);
-            *auto_filled.lock().unwrap() = None;
+            *auto_filled.lock().unwrap() = AddAutoFill::default();
             if let Some(u) = weak.upgrade() {
                 u.set_add_dir(SharedString::new());
                 u.set_add_exe(SharedString::new());
@@ -1157,9 +1171,9 @@ mod tests {
 
     use super::{
         changed_rows, reconcile_add_draft, reconcile_install_dir_override, should_apply_add_draft,
-        should_apply_picked_path, PickState,
+        should_apply_picked_path, AddAutoFill, PickState,
     };
-    use crate::state::{AddDetection, AddExistingDraft};
+    use crate::state::{AddDetection, AddExistingDraft, DetectSource};
     use crate::worker::PickContext;
 
     #[test]
@@ -1194,7 +1208,8 @@ mod tests {
                 detected_summary: "No GOG metadata found".into(),
                 ..AddExistingDraft::default()
             },
-            exe_without_metadata: false,
+            source: DetectSource::Dir,
+            found_metadata: false,
         }
     }
 
@@ -1206,13 +1221,15 @@ mod tests {
                 detected_summary: "No GOG metadata found".into(),
                 ..AddExistingDraft::default()
             },
-            exe_without_metadata: true,
+            source: DetectSource::Exe,
+            found_metadata: false,
         }
     }
 
     fn detected_bg3() -> AddDetection {
         AddDetection {
-            exe_without_metadata: false,
+            source: DetectSource::Dir,
+            found_metadata: true,
             draft: AddExistingDraft {
                 dir: "/games/bg3".into(),
                 exe: "/games/bg3/bin/bg3.exe".into(),
@@ -1239,7 +1256,11 @@ mod tests {
             os: GameOs::Windows,
             ..AddExistingDraft::default()
         };
-        let (merged, _) = reconcile_add_draft(&typed, None, &no_meta_dir("/games/indie"));
+        let (merged, _) = reconcile_add_draft(
+            &typed,
+            &AddAutoFill::default(),
+            &no_meta_dir("/games/indie"),
+        );
         assert_eq!(merged.dir, "/games/indie");
         assert_eq!(merged.exe, "/games/indie/run.sh");
         assert_eq!(merged.name, "My Indie");
@@ -1257,10 +1278,10 @@ mod tests {
             args: "--skip-launcher".into(),
             ..AddExistingDraft::default()
         };
-        let (merged_a, record_a) = reconcile_add_draft(&typed_a, None, &detected_bg3());
+        let (merged_a, record_a) =
+            reconcile_add_draft(&typed_a, &AddAutoFill::default(), &detected_bg3());
         assert_eq!(merged_a.gog_id, "1456460669");
-        let (merged_b, _) =
-            reconcile_add_draft(&merged_a, Some(&record_a), &no_meta_dir("/games/other"));
+        let (merged_b, _) = reconcile_add_draft(&merged_a, &record_a, &no_meta_dir("/games/other"));
         assert_eq!(merged_b.dir, "/games/other");
         assert_eq!(merged_b.exe, "");
         assert_eq!(merged_b.slug, "");
@@ -1276,11 +1297,13 @@ mod tests {
     fn test_reconcile_add_draft_keeps_hand_edited_detected_field() {
         // Detect GOG folder A, edit gog_id by hand, then detect no-metadata folder B:
         // the hand-edited gog_id is kept while untouched detected fields are cleared.
-        let (mut merged_a, record_a) =
-            reconcile_add_draft(&AddExistingDraft::default(), None, &detected_bg3());
+        let (mut merged_a, record_a) = reconcile_add_draft(
+            &AddExistingDraft::default(),
+            &AddAutoFill::default(),
+            &detected_bg3(),
+        );
         merged_a.gog_id = "999999".into();
-        let (merged_b, _) =
-            reconcile_add_draft(&merged_a, Some(&record_a), &no_meta_dir("/games/other"));
+        let (merged_b, _) = reconcile_add_draft(&merged_a, &record_a, &no_meta_dir("/games/other"));
         assert_eq!(merged_b.gog_id, "999999");
         assert_eq!(merged_b.prefix, "");
         assert_eq!(merged_b.working_dir, "");
@@ -1295,15 +1318,15 @@ mod tests {
             dir: "/games/my-indie".into(),
             ..AddExistingDraft::default()
         };
-        let (mut current, record) =
-            reconcile_add_draft(&typed, None, &no_meta_dir("/games/my-indie"));
+        let (mut current, record) = reconcile_add_draft(
+            &typed,
+            &AddAutoFill::default(),
+            &no_meta_dir("/games/my-indie"),
+        );
         current.name = "My Indie".into();
         current.exe = "/games/my-indie/run.sh".into();
-        let (merged, _) = reconcile_add_draft(
-            &current,
-            Some(&record),
-            &no_meta_exe("/games/my-indie/run.sh"),
-        );
+        let (merged, _) =
+            reconcile_add_draft(&current, &record, &no_meta_exe("/games/my-indie/run.sh"));
         assert_eq!(merged.dir, "/games/my-indie");
         assert_eq!(merged.exe, "/games/my-indie/run.sh");
         assert_eq!(merged.name, "My Indie");
@@ -1313,13 +1336,16 @@ mod tests {
     fn test_reconcile_add_draft_no_metadata_exe_keeps_folder_identity() {
         // Detect a GOG folder, then browse to a wrapper script with no metadata
         // (e.g. ~/bin/bg3.sh): the folder's identity stays, only exe changes.
-        let (current, record) =
-            reconcile_add_draft(&AddExistingDraft::default(), None, &detected_bg3());
+        let (current, record) = reconcile_add_draft(
+            &AddExistingDraft::default(),
+            &AddAutoFill::default(),
+            &detected_bg3(),
+        );
         // Browse writes the picked path into the field, then detection echoes it.
         let mut picked = current.clone();
         picked.exe = "/home/u/bin/bg3.sh".into();
         let (merged, record2) =
-            reconcile_add_draft(&picked, Some(&record), &no_meta_exe("/home/u/bin/bg3.sh"));
+            reconcile_add_draft(&picked, &record, &no_meta_exe("/home/u/bin/bg3.sh"));
         assert_eq!(merged.exe, "/home/u/bin/bg3.sh");
         assert_eq!(merged.gog_id, "1456460669");
         assert_eq!(merged.name, "Baldur's Gate 3");
@@ -1332,8 +1358,7 @@ mod tests {
 
         // The kept values are still auto-filled: a later no-metadata folder
         // detection clears them (the 64610b1 case).
-        let (merged_b, _) =
-            reconcile_add_draft(&merged, Some(&record2), &no_meta_dir("/games/other"));
+        let (merged_b, _) = reconcile_add_draft(&merged, &record2, &no_meta_dir("/games/other"));
         assert_eq!(merged_b.gog_id, "");
         assert_eq!(merged_b.name, "");
         assert_eq!(merged_b.working_dir, "");
@@ -1341,11 +1366,56 @@ mod tests {
     }
 
     #[test]
+    fn test_reconcile_add_draft_no_metadata_exe_after_no_metadata_folder_sets_os() {
+        // A non-GOG Windows game outside a Wine prefix: the folder identifies
+        // nothing and only guesses Linux, so the .exe's Windows guess must win.
+        // Browse/Detect put the folder in the field before detection echoes it.
+        let typed = AddExistingDraft {
+            dir: "/games/foo".into(),
+            ..AddExistingDraft::default()
+        };
+        let (mut current, record) =
+            reconcile_add_draft(&typed, &AddAutoFill::default(), &no_meta_dir("/games/foo"));
+        assert_eq!(current.os, GameOs::Linux);
+        current.exe = "/games/foo/foo.exe".into();
+        let mut exe = no_meta_exe("/games/foo/foo.exe");
+        exe.draft.os = GameOs::Windows;
+        let (merged, _) = reconcile_add_draft(&current, &record, &exe);
+        assert_eq!(merged.os, GameOs::Windows);
+        assert_eq!(merged.dir, "/games/foo");
+        assert_eq!(merged.exe, "/games/foo/foo.exe");
+    }
+
+    #[test]
+    fn test_reconcile_add_draft_no_metadata_folder_drops_earlier_gog_identity_anchor() {
+        // GOG folder A, then no-metadata folder B (replaces A's identity), then a
+        // no-metadata .exe: nothing anchors the identity any more, so the .exe's
+        // OS guess applies.
+        let (current, record) = reconcile_add_draft(
+            &AddExistingDraft::default(),
+            &AddAutoFill::default(),
+            &detected_bg3(),
+        );
+        let mut picked = current.clone();
+        picked.dir = "/games/other".into();
+        let (mut current, record) =
+            reconcile_add_draft(&picked, &record, &no_meta_dir("/games/other"));
+        assert_eq!(current.gog_id, "");
+        current.exe = "/games/other/other.exe".into();
+        let mut exe = no_meta_exe("/games/other/other.exe");
+        exe.draft.os = GameOs::Windows;
+        let (merged, _) = reconcile_add_draft(&current, &record, &exe);
+        assert_eq!(merged.os, GameOs::Windows);
+        assert_eq!(merged.dir, "/games/other");
+    }
+
+    #[test]
     fn test_reconcile_add_draft_no_metadata_exe_as_first_detection_sets_os_and_prefix() {
         let mut exe = no_meta_exe("/pfx/drive_c/game.exe");
         exe.draft.os = GameOs::Windows;
         exe.draft.prefix = "/pfx".into();
-        let (merged, _) = reconcile_add_draft(&AddExistingDraft::default(), None, &exe);
+        let (merged, _) =
+            reconcile_add_draft(&AddExistingDraft::default(), &AddAutoFill::default(), &exe);
         assert_eq!(merged.exe, "/pfx/drive_c/game.exe");
         assert_eq!(merged.os, GameOs::Windows);
         assert_eq!(merged.prefix, "/pfx");
@@ -1358,15 +1428,15 @@ mod tests {
             dir: " /games/my-indie ".into(),
             ..AddExistingDraft::default()
         };
-        let (mut current, record) =
-            reconcile_add_draft(&typed, None, &no_meta_dir("/games/my-indie"));
+        let (mut current, record) = reconcile_add_draft(
+            &typed,
+            &AddAutoFill::default(),
+            &no_meta_dir("/games/my-indie"),
+        );
         assert_eq!(current.dir, "/games/my-indie");
         current.exe = "/games/my-indie/run.sh".into();
-        let (merged, _) = reconcile_add_draft(
-            &current,
-            Some(&record),
-            &no_meta_exe("/games/my-indie/run.sh"),
-        );
+        let (merged, _) =
+            reconcile_add_draft(&current, &record, &no_meta_exe("/games/my-indie/run.sh"));
         assert_eq!(merged.dir, "/games/my-indie");
     }
 
@@ -1376,11 +1446,13 @@ mod tests {
             exe: "/games/my-indie/run.sh".into(),
             ..AddExistingDraft::default()
         };
-        let (mut current, record) =
-            reconcile_add_draft(&typed, None, &no_meta_exe("/games/my-indie/run.sh"));
+        let (mut current, record) = reconcile_add_draft(
+            &typed,
+            &AddAutoFill::default(),
+            &no_meta_exe("/games/my-indie/run.sh"),
+        );
         current.dir = "/games/my-indie".into();
-        let (merged, _) =
-            reconcile_add_draft(&current, Some(&record), &no_meta_dir("/games/my-indie"));
+        let (merged, _) = reconcile_add_draft(&current, &record, &no_meta_dir("/games/my-indie"));
         assert_eq!(merged.exe, "/games/my-indie/run.sh");
         assert_eq!(merged.dir, "/games/my-indie");
     }
