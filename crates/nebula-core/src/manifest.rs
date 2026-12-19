@@ -653,7 +653,7 @@ fn detect_existing_primary_exe(
     }
 }
 
-pub fn detect_gog_install_in_dir(dir: &Path) -> Option<DetectedGogInstall> {
+pub(crate) fn detect_gog_install_in_dir(dir: &Path) -> Option<DetectedGogInstall> {
     let abs_dir = if dir.is_relative() {
         std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf())
     } else {
@@ -755,7 +755,7 @@ pub fn detect_gog_install_in_dir(dir: &Path) -> Option<DetectedGogInstall> {
     None
 }
 
-pub fn detect_gog_install_from_exe(exe: &Path) -> Option<DetectedGogInstall> {
+pub(crate) fn detect_gog_install_from_exe(exe: &Path) -> Option<DetectedGogInstall> {
     let abs_exe = if exe.is_relative() {
         std::path::absolute(exe).unwrap_or_else(|_| exe.to_path_buf())
     } else {

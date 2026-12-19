@@ -24,9 +24,7 @@ use nebula_core::launcher::{launch_game, LaunchOptions};
 use nebula_core::library::{
     load_library_cache, save_library_cache_atomic, LibraryClient, UpdateCheckStatus,
 };
-use nebula_core::manifest::{
-    detect_gog_install_in_dir, detect_wine_prefix, require_addable_gog_game, slugify_game_name,
-};
+use nebula_core::manifest::{detect_wine_prefix, require_addable_gog_game, slugify_game_name};
 use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -743,6 +741,16 @@ fn resolve_add_args(
         }
     };
     let existing = existing_by_slug.or_else(|| cfg.games.get(&resolved_slug).cloned());
+    // Settings carried over from the entry (OS, prefix, args…) belong to its
+    // game: refuse to save another game under the slug. A legacy entry without
+    // a GOG ID may still be updated.
+    if let Some(stored) = existing.as_ref().and_then(|g| g.gog_id.as_deref()) {
+        if detected.gog_id.as_deref() != Some(stored) {
+            return Err(NebulaError::Config(format!(
+                "`{resolved_slug}` is another game in config.toml; pass a different --slug"
+            )));
+        }
+    }
 
     let detected_prefix =
         detect_wine_prefix(&resolved_exe).or_else(|| dir.as_deref().and_then(detect_wine_prefix));
@@ -789,20 +797,9 @@ fn resolve_add_args(
     // The GOG ID always comes from the detected metadata.
     let resolved_gog_id = detected.gog_id.clone();
 
-    // The install dir must be a folder of the game whose GOG ID is saved, or a
-    // later `update` would write another game's files into it. Keep an existing
-    // one only if it is still this game's.
-    let resolved_install_dir = dir
-        .map(absolutize)
-        .or_else(|| {
-            existing
-                .as_ref()
-                .and_then(|g| g.install_dir.clone())
-                .filter(|d| {
-                    detect_gog_install_in_dir(d).is_some_and(|g| g.gog_id == resolved_gog_id)
-                })
-        })
-        .or_else(|| Some(detected.install_dir.clone()));
+    // The folder the game was found in (--dir when given, made absolute): a
+    // moved game saves its new folder.
+    let resolved_install_dir = Some(detected.install_dir.clone());
 
     let resolved_working_dir = working_dir
         .or_else(|| existing.as_ref().and_then(|g| g.working_dir.clone()))
@@ -1066,14 +1063,17 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_add_args_saves_the_install_dir_of_the_detected_game() {
-        // Updating slug `foo` (game A) with only the executable of game B: the
-        // saved install_dir must be B's folder, not A's, or a later `update`
-        // would write B's files into A's folder.
-        let dir = temp_dir("install_dir_matches_id");
+    fn test_resolve_add_args_refuses_another_game_under_an_existing_slug() {
+        // Slug `foo` is game A (Windows, with its own prefix and args). Adding
+        // game B's executable under `foo` would save B's GOG ID and folder with
+        // A's settings, so a later `update foo` would download B's Windows build
+        // into B's folder. Refuse; a re-add of the same game is fine and saves
+        // the folder it was found in (the game may have moved).
+        let dir = temp_dir("other_game_same_slug");
         let game_a = dir.join("a");
         let game_b = dir.join("b");
-        for (folder, id) in [(&game_a, "111"), (&game_b, "222")] {
+        let moved_a = dir.join("moved_a");
+        for (folder, id) in [(&game_a, "111"), (&game_b, "222"), (&moved_a, "111")] {
             std::fs::create_dir_all(folder).unwrap();
             std::fs::write(
                 folder.join(format!("goggame-{id}.info")),
@@ -1083,6 +1083,8 @@ mod tests {
         }
         let exe_b = game_b.join("b.sh");
         std::fs::write(&exe_b, "#!/bin/sh\n").unwrap();
+        let exe_moved = moved_a.join("a.sh");
+        std::fs::write(&exe_moved, "#!/bin/sh\n").unwrap();
         sign_in_owning(&dir, &[111, 222]);
         let mut cfg = AppConfig::default_for_host();
         cfg.games.clear();
@@ -1096,12 +1098,12 @@ mod tests {
                 prefix: PathBuf::new(),
                 install_dir: Some(game_a.clone()),
                 working_dir: None,
-                args: Vec::new(),
+                args: vec!["--windowed".into()],
                 env: BTreeMap::new(),
             },
         );
 
-        let (_, _, game) = resolve_add_args(
+        let err = resolve_add_args(
             &dir,
             AddArgs {
                 slug: Some("foo".into()),
@@ -1110,13 +1112,23 @@ mod tests {
             },
             || Ok(cfg.clone()),
         )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("`foo` is another game"), "{err}");
+        assert!(!err.contains("111") && !err.contains("222"), "{err}");
+
+        let (_, _, game) = resolve_add_args(
+            &dir,
+            AddArgs {
+                slug: Some("foo".into()),
+                exe: Some(exe_moved),
+                ..Default::default()
+            },
+            || Ok(cfg.clone()),
+        )
         .unwrap();
-        assert_eq!(game.gog_id.as_deref(), Some("222"));
-        let saved_dir = game.install_dir.expect("install_dir");
-        assert_eq!(
-            detect_gog_install_in_dir(&saved_dir).and_then(|d| d.gog_id),
-            game.gog_id
-        );
+        assert_eq!(game.install_dir.as_deref(), Some(moved_a.as_path()));
+        assert_eq!(game.args, vec!["--windowed"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
