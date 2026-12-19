@@ -74,6 +74,7 @@ export component DarkInput inherits Rectangle {
     in property <bool> read-only: false;
     callback edited(string);
     callback accepted();
+    forward-focus: input;
 
     height: 32px;
     min-width: 0px;
@@ -125,6 +126,7 @@ export component DarkInput inherits Rectangle {
 export component DarkMultilineInput inherits Rectangle {
     in-out property <string> text;
     in property <string> placeholder: "";
+    forward-focus: input;
 
     min-height: 68px;
     min-width: 0px;

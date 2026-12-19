@@ -35,6 +35,8 @@ export component LoginModal inherits Rectangle {
     callback submit(string);
     callback close();
 
+    init => { code-field.focus(); }
+
     ModalBackdrop { width: 100%; height: 100%; }
 
     Rectangle {
@@ -86,7 +88,7 @@ export component LoginModal inherits Rectangle {
                         color: Theme.text-muted;
                         font-size: 12px;
                     }
-                    DarkInput {
+                    code-field := DarkInput {
                         text <=> root.code-input;
                         placeholder: "https://embed.gog.com/on_login_success?origin=client&code=...";
                         accepted => {
@@ -125,6 +127,9 @@ export component AccountModal inherits Rectangle {
     callback sign-out();
     callback close();
 
+    init => { modal-focus.focus(); }
+
+    modal-focus := FocusScope {}
     ModalBackdrop { width: 100%; height: 100%; }
 
     Rectangle {
@@ -180,6 +185,8 @@ export component AddExistingModal inherits Rectangle {
     callback save();
     callback close();
 
+    init => { dir-field.focus(); }
+
     ModalBackdrop { width: 100%; height: 100%; }
 
     Rectangle {
@@ -216,7 +223,7 @@ export component AddExistingModal inherits Rectangle {
                     Text { text: "Game Folder"; color: Theme.text-muted; font-size: 11px; }
                     HorizontalLayout {
                         spacing: 6px;
-                        DarkInput { text <=> root.dir; horizontal-stretch: 1; placeholder: "/path/to/Baldurs Gate 3"; }
+                        dir-field := DarkInput { text <=> root.dir; horizontal-stretch: 1; placeholder: "/path/to/Baldurs Gate 3"; }
                         NebulaButton { label: "Detect"; compact: true; clicked => { root.detect-dir(root.dir); } }
                         NebulaButton { label: "Browse..."; compact: true; clicked => { root.browse-dir(); } }
                     }
@@ -296,6 +303,8 @@ export component LaunchOptionsModal inherits Rectangle {
     callback remove-game();
     callback close();
 
+    init => { name-field.focus(); }
+
     ModalBackdrop { width: 100%; height: 100%; }
 
     Rectangle {
@@ -331,7 +340,7 @@ export component LaunchOptionsModal inherits Rectangle {
                             horizontal-stretch: 2;
                             spacing: 4px;
                             Text { text: "Display Name"; color: Theme.text-muted; font-size: 11px; }
-                            DarkInput { text <=> root.name; }
+                            name-field := DarkInput { text <=> root.name; }
                         }
                     }
 
@@ -423,6 +432,8 @@ export component RunnerSettingsModal inherits Rectangle {
     callback save();
     callback close();
 
+    init => { umu-field.focus(); }
+
     ModalBackdrop { width: 100%; height: 100%; }
 
     Rectangle {
@@ -452,7 +463,7 @@ export component RunnerSettingsModal inherits Rectangle {
                     Text { text: "umu-run Executable Path"; color: Theme.text-muted; font-size: 11px; }
                     HorizontalLayout {
                         spacing: 6px;
-                        DarkInput { text <=> root.umu-path; horizontal-stretch: 1; }
+                        umu-field := DarkInput { text <=> root.umu-path; horizontal-stretch: 1; }
                         NebulaButton { label: "Browse..."; compact: true; clicked => { root.browse-umu(); } }
                     }
 
@@ -509,6 +520,9 @@ export component ConfirmCloseModal inherits Rectangle {
     callback keep-open();
     callback stop-and-quit();
 
+    init => { modal-focus.focus(); }
+
+    modal-focus := FocusScope {}
     ModalBackdrop { width: 100%; height: 100%; }
 
     Rectangle {
@@ -548,6 +562,9 @@ export component SignOutModal inherits Rectangle {
     callback confirm(bool);
     callback close();
 
+    init => { modal-focus.focus(); }
+
+    modal-focus := FocusScope {}
     ModalBackdrop { width: 100%; height: 100%; }
 
     Rectangle {
@@ -591,6 +608,9 @@ export component SignOutModal inherits Rectangle {
 }
 
 export component ShuttingDownOverlay inherits Rectangle {
+    init => { modal-focus.focus(); }
+
+    modal-focus := FocusScope {}
     ModalBackdrop { width: 100%; height: 100%; }
 
     Rectangle {
