@@ -383,7 +383,17 @@ async fn persist_refreshed_tokens_off_runtime(
             Ok(l) => l,
             Err(e) => return PersistRefreshOutcome::SaveError(e),
         };
-        match load_tokens(&path) {
+        #[cfg(test)]
+        let reread = if reread_fail_hook::take(&path) {
+            Err(NebulaError::Io(std::io::Error::other(
+                "injected re-read failure",
+            )))
+        } else {
+            load_tokens(&path)
+        };
+        #[cfg(not(test))]
+        let reread = load_tokens(&path);
+        match reread {
             Ok(saved) if saved.user_id == expected_user_id => {
                 if saved.refresh_token != expected_refresh_token {
                     // Another process explicitly re-logged in as the same account
@@ -391,7 +401,14 @@ async fn persist_refreshed_tokens_off_runtime(
                     return PersistRefreshOutcome::SupersededBySameUser(saved);
                 }
             }
-            _ => return PersistRefreshOutcome::SignedOutOrAccountChanged,
+            // A missing file means signed out; a different user means another
+            // account logged in. Either way, don't write.
+            Ok(_) | Err(NebulaError::NotLoggedIn) => {
+                return PersistRefreshOutcome::SignedOutOrAccountChanged;
+            }
+            // Any other read error (I/O, corrupt JSON) says nothing about who is
+            // signed in: keep the rotated tokens in memory and don't write.
+            Err(e) => return PersistRefreshOutcome::SaveError(e),
         }
         match save_tokens_atomic_unlocked(&path, &tokens) {
             Ok(()) => PersistRefreshOutcome::Saved,
@@ -400,6 +417,31 @@ async fn persist_refreshed_tokens_off_runtime(
     })
     .await
     .map_err(|e| NebulaError::Auth(format!("token save task failed: {e}")))
+}
+
+/// Test-only seam: makes the re-read of `auth.json` under the file lock in
+/// `persist_refreshed_tokens_off_runtime` fail once for one specific path.
+#[cfg(test)]
+pub(crate) mod reread_fail_hook {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static FAIL_ONCE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(crate) fn set(path: &Path) {
+        FAIL_ONCE.lock().unwrap().push(path.to_path_buf());
+    }
+
+    pub(crate) fn take(path: &Path) -> bool {
+        let mut paths = FAIL_ONCE.lock().unwrap();
+        match paths.iter().position(|p| p == path) {
+            Some(i) => {
+                paths.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
 }
 
 /// Test-only seam: makes `save_tokens_atomic` sleep for one specific path, so a
@@ -1497,6 +1539,39 @@ mod tests {
             "cross-process sign-out must not be undone by an in-flight refresh"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_refresh_keeps_rotated_tokens_when_reread_under_lock_fails() {
+        let (base, _) = spawn_mock_http(vec![(
+            200,
+            r#"{"access_token":"acc_new","refresh_token":"ref_new","expires_in":3600,"user_id":"42"}"#
+                .into(),
+        )])
+        .await;
+        let dir = unique_test_dir("auth_reread_fails");
+        let auth_path = dir.join("auth.json");
+        let saved = AuthTokens {
+            user_id: "42".into(),
+            username: "user".into(),
+            access_token: "acc_old".into(),
+            refresh_token: "ref_old".into(),
+            expires_at: 1,
+        };
+        save_tokens_atomic(&auth_path, &saved).unwrap();
+        reread_fail_hook::set(&auth_path);
+
+        // The HTTP refresh succeeds (GOG has rotated the refresh token); a passing
+        // read error under the lock must not be taken as "signed out".
+        let client = AuthClient::with_base_urls(base.clone(), base).unwrap();
+        let refreshed = refresh_and_persist(&client, &saved, Some(&auth_path))
+            .await
+            .expect("a failed re-read is a save error, not a sign-out");
+        assert_eq!(refreshed.access_token, "acc_new");
+        assert_eq!(refreshed.refresh_token, "ref_new");
+        // Nothing was written: the file could not be checked.
+        assert_eq!(load_tokens(&auth_path).unwrap().refresh_token, "ref_old");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
