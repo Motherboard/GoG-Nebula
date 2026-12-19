@@ -127,6 +127,22 @@ fn reconcile_add_draft(
     (merged, auto_record)
 }
 
+/// Indices of rows that differ between `old` and `new`, or `None` if the row
+/// count changed (the caller then replaces the whole model).
+fn changed_rows<T: PartialEq>(old: &[T], new: &[T]) -> Option<Vec<usize>> {
+    if old.len() != new.len() {
+        return None;
+    }
+    Some(
+        old.iter()
+            .zip(new)
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(i, _)| i)
+            .collect(),
+    )
+}
+
 fn should_apply_add_draft(modal_open: bool, generation: u64, latest_generation: u64) -> bool {
     modal_open && generation == latest_generation
 }
@@ -191,7 +207,18 @@ impl UiSink for SlintUiSink {
                 .collect();
             let existing = ui.get_game_rows();
             if let Some(vec_model) = existing.as_any().downcast_ref::<VecModel<SlintGameRow>>() {
-                vec_model.set_vec(rows);
+                // `set_vec` resets the model, which rebuilds every row instance and
+                // drops a click whose press landed on the old instance. With the same
+                // row count, update only the rows that changed, in place.
+                let old_rows: Vec<SlintGameRow> = vec_model.iter().collect();
+                match changed_rows(&old_rows, &rows) {
+                    Some(changed) => {
+                        for i in changed {
+                            vec_model.set_row_data(i, rows[i].clone());
+                        }
+                    }
+                    None => vec_model.set_vec(rows),
+                }
             } else {
                 let model = Rc::new(VecModel::from(rows));
                 ui.set_game_rows(ModelRc::from(model));
@@ -1009,7 +1036,9 @@ fn main() {
 mod tests {
     use nebula_core::config::GameOs;
 
-    use super::{reconcile_add_draft, reconcile_install_dir_override, should_apply_add_draft};
+    use super::{
+        changed_rows, reconcile_add_draft, reconcile_install_dir_override, should_apply_add_draft,
+    };
     use crate::state::AddExistingDraft;
 
     #[test]
@@ -1170,5 +1199,15 @@ mod tests {
         assert!(should_apply_add_draft(true, 3, 3));
         assert!(!should_apply_add_draft(true, 2, 3));
         assert!(!should_apply_add_draft(false, 3, 3));
+    }
+
+    #[test]
+    fn test_changed_rows_lists_only_differing_rows_when_count_is_unchanged() {
+        assert_eq!(changed_rows(&[1, 2, 3], &[1, 2]), None);
+        assert_eq!(changed_rows(&[1, 2], &[1, 2, 3]), None);
+        assert_eq!(changed_rows(&[1, 2, 3], &[1, 2, 3]), Some(vec![]));
+        assert_eq!(changed_rows(&[1, 2, 3], &[1, 9, 3]), Some(vec![1]));
+        assert_eq!(changed_rows(&[1, 2, 3], &[0, 2, 4]), Some(vec![0, 2]));
+        assert_eq!(changed_rows::<i32>(&[], &[]), Some(vec![]));
     }
 }
