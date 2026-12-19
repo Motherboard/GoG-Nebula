@@ -1591,9 +1591,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn test_refresh_lock_waiter_outlasts_holder_http_and_save_lock_wait() {
-        // Timeouts scaled to milliseconds: HTTP 150 ms, save lock 150 ms, margin 50 ms.
+        // Timeouts scaled to milliseconds: HTTP 300 ms, save lock 300 ms, margin 100 ms,
+        // so the waiter allows 700 ms against a 500 ms holder (HTTP + margin alone,
+        // 400 ms, would give up first).
         let ms = Duration::from_millis;
-        let timeouts = AuthLockTimeouts::new(ms(150), ms(150), ms(50));
+        let timeouts = AuthLockTimeouts::new(ms(300), ms(300), ms(100));
         let (base, requests) = spawn_mock_http(vec![(
             200,
             r#"{"access_token":"acc_mine","refresh_token":"ref_mine","expires_in":3600,"user_id":"42"}"#
@@ -1612,7 +1614,7 @@ mod tests {
         save_tokens_atomic(&auth_path, &expired).unwrap();
 
         // Another process holds the refresh lock through its HTTP call and a
-        // contended save-lock wait (250 ms, within HTTP + save-lock timeouts),
+        // contended save-lock wait (500 ms, within HTTP + save-lock timeouts),
         // then saves its rotated tokens and releases the lock.
         let holder_path = auth_path.clone();
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
@@ -1620,7 +1622,7 @@ mod tests {
             let lock =
                 acquire_sibling_file_lock(&holder_path, "refresh.lock", ms(1000), None).unwrap();
             locked_tx.send(()).unwrap();
-            std::thread::sleep(ms(250));
+            std::thread::sleep(ms(500));
             let rotated = AuthTokens {
                 user_id: "42".into(),
                 username: "user".into(),
