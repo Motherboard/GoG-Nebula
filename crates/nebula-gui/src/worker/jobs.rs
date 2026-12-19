@@ -189,6 +189,7 @@ impl WorkerState {
             join,
             latest_view: initial_view,
         });
+        self.cancel_update_checks_for_active_job();
         self.push_snapshot_and_maybe_cover();
     }
 }
