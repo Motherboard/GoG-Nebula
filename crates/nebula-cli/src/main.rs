@@ -776,21 +776,32 @@ fn resolve_add_args(
             }
         });
 
+    let install_dir_changed = existing
+        .as_ref()
+        .is_some_and(|g| match g.resolve_install_dir() {
+            Some(old) => old != detected.install_dir,
+            None => !g.exe.starts_with(&detected.install_dir),
+        });
+
+    let existing_prefix = existing
+        .as_ref()
+        .filter(|g| !g.prefix.as_os_str().is_empty())
+        .map(|g| g.prefix.clone());
+
     let resolved_prefix = match resolved_os {
-        GameOs::Windows => prefix
-            .or_else(|| {
-                existing
-                    .as_ref()
-                    .filter(|g| !g.prefix.as_os_str().is_empty())
-                    .map(|g| g.prefix.clone())
-            })
-            .or(detected_prefix)
-            .ok_or_else(|| {
+        GameOs::Windows => {
+            let auto_prefix = if install_dir_changed {
+                detected_prefix.or(existing_prefix)
+            } else {
+                existing_prefix.or(detected_prefix)
+            };
+            prefix.or(auto_prefix).ok_or_else(|| {
                 NebulaError::Config(
                     "--prefix is required for Windows games outside a Wine drive_c directory"
                         .into(),
                 )
-            })?,
+            })?
+        }
         GameOs::Linux => prefix
             .or_else(|| existing.as_ref().map(|g| g.prefix.clone()))
             .unwrap_or_default(),
@@ -803,15 +814,18 @@ fn resolve_add_args(
     // moved game saves its new folder.
     let resolved_install_dir = Some(detected.install_dir.clone());
 
-    let resolved_working_dir = working_dir
-        .or_else(|| existing.as_ref().and_then(|g| g.working_dir.clone()))
-        .or_else(|| {
-            if exe_was_explicit {
-                None
-            } else {
-                detected.working_dir.clone()
-            }
-        });
+    let detected_working_dir = if exe_was_explicit {
+        None
+    } else {
+        detected.working_dir.clone()
+    };
+    let resolved_working_dir = if install_dir_changed {
+        working_dir.or(detected_working_dir)
+    } else {
+        working_dir
+            .or_else(|| existing.as_ref().and_then(|g| g.working_dir.clone()))
+            .or(detected_working_dir)
+    };
 
     let game = GameConfig {
         name: resolved_name,
@@ -1207,6 +1221,84 @@ mod tests {
             || Ok(cfg.clone()),
         );
         assert!(matches!(missing_prefix, Err(NebulaError::Config(_))));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_add_args_prefers_detected_prefix_and_working_dir_when_moved() {
+        let dir = temp_dir("moved_game");
+        let old_pfx = dir.join("old_pfx");
+        let old_game = old_pfx.join("drive_c/Games/MyGame");
+        let old_bin = old_game.join("bin");
+        let new_pfx = dir.join("new_pfx");
+        let new_game = new_pfx.join("drive_c/Games/MyGame");
+        let new_bin = new_game.join("bin");
+        std::fs::create_dir_all(&old_bin).unwrap();
+        std::fs::create_dir_all(&new_bin).unwrap();
+        let info = r#"{"gameId":"111","rootGameId":"111","name":"My Game","playTasks":[{"category":"game","isPrimary":true,"path":"bin/game.exe","workingDir":"bin","type":"FileTask"}]}"#;
+        std::fs::write(old_game.join("goggame-111.info"), info).unwrap();
+        std::fs::write(old_bin.join("game.exe"), "MZ").unwrap();
+        std::fs::write(new_game.join("goggame-111.info"), info).unwrap();
+        std::fs::write(new_bin.join("game.exe"), "MZ").unwrap();
+        sign_in_owning(&dir, &[111]);
+
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.add_game(
+            "my-game".into(),
+            GameConfig {
+                name: "My Game".into(),
+                gog_id: Some("111".into()),
+                os: GameOs::Windows,
+                exe: old_bin.join("game.exe"),
+                prefix: old_pfx.clone(),
+                install_dir: Some(old_game.clone()),
+                working_dir: Some(old_bin.clone()),
+                args: vec!["--windowed".into()],
+                env: BTreeMap::new(),
+            },
+        );
+
+        // Re-adding in the same folder still keeps custom existing prefix/working_dir.
+        let custom_pfx = dir.join("custom_pfx");
+        let custom_wd = old_game.clone();
+        std::fs::create_dir_all(&custom_pfx).unwrap();
+        let mut same_cfg = cfg.clone();
+        same_cfg.games.get_mut("my-game").unwrap().prefix = custom_pfx.clone();
+        same_cfg.games.get_mut("my-game").unwrap().working_dir = Some(custom_wd.clone());
+        let (_, _, same) = resolve_add_args(
+            &dir,
+            AddArgs {
+                slug: Some("my-game".into()),
+                dir: Some(old_game.clone()),
+                ..Default::default()
+            },
+            || Ok(same_cfg.clone()),
+        )
+        .unwrap();
+        assert_eq!(same.prefix, custom_pfx);
+        assert_eq!(same.working_dir.as_deref(), Some(custom_wd.as_path()));
+
+        // Moving the game to a new prefix/folder must prefer the detected prefix & working_dir.
+        std::fs::remove_dir_all(&old_pfx).unwrap();
+        let (mut updated_cfg, slug, moved) = resolve_add_args(
+            &dir,
+            AddArgs {
+                slug: Some("my-game".into()),
+                dir: Some(new_game.clone()),
+                ..Default::default()
+            },
+            || Ok(cfg.clone()),
+        )
+        .unwrap();
+        assert_eq!(slug, "my-game");
+        assert_eq!(moved.prefix, new_pfx);
+        assert_eq!(moved.install_dir.as_deref(), Some(new_game.as_path()));
+        assert_eq!(moved.working_dir.as_deref(), Some(new_bin.as_path()));
+        assert_eq!(moved.args, vec!["--windowed"]);
+        updated_cfg.add_game(slug.clone(), moved);
+        updated_cfg.validate_game(&slug).unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }
