@@ -1,0 +1,314 @@
+use std::time::Duration;
+
+use nebula_core::downloader::{
+    update_game, verify_game, ConcurrencyMode, DownloadPhase, DownloadProgress, InstallSummary,
+    UpdateOptions,
+};
+use nebula_core::error::NebulaError;
+use nebula_core::library::LibraryCache;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+
+use crate::state::{job_matches_game, JobKind, JobRef, JobView};
+
+use super::events::InternalEvent;
+use super::WorkerState;
+
+const PROGRESS_THROTTLE_MS: u64 = 100;
+
+pub(super) struct ActiveJobHandle {
+    pub(super) id: u64,
+    pub(super) slug: String,
+    pub(super) gog_id: Option<String>,
+    pub(super) kind: JobKind,
+    pub(super) cancel_tx: Option<oneshot::Sender<()>>,
+    pub(super) progress_task: JoinHandle<()>,
+    pub(super) join: JoinHandle<()>,
+    pub(super) latest_view: JobView,
+}
+
+/// How a job ended. Cancellation is decided from the error type, never from the
+/// message text.
+#[derive(Debug)]
+pub(super) enum JobOutcome {
+    Done(InstallSummary),
+    Cancelled,
+    Failed(String),
+}
+
+impl From<Result<InstallSummary, NebulaError>> for JobOutcome {
+    fn from(res: Result<InstallSummary, NebulaError>) -> Self {
+        match res {
+            Ok(summary) => JobOutcome::Done(summary),
+            Err(NebulaError::Cancelled) => JobOutcome::Cancelled,
+            Err(e) => JobOutcome::Failed(e.to_string()),
+        }
+    }
+}
+
+impl WorkerState {
+    pub(super) fn is_job_on_game(&self, slug: &str, gog_id: Option<&str>) -> bool {
+        self.active_job.as_ref().is_some_and(|job| {
+            let job_ref = JobRef {
+                slug: job.slug.clone(),
+                gog_id: job.gog_id.clone(),
+                kind: job.kind,
+            };
+            job_matches_game(&job_ref, Some(slug), gog_id)
+        })
+    }
+
+    pub(super) fn is_job_on_configured_slug(&self, slug: &str) -> bool {
+        let gog_id = self
+            .config
+            .games
+            .get(slug)
+            .and_then(|g| g.gog_id.as_deref());
+        self.is_job_on_game(slug, gog_id)
+    }
+
+    pub(super) fn alloc_job_id(&mut self) -> u64 {
+        self.next_job_id = self.next_job_id.wrapping_add(1);
+        self.next_job_id
+    }
+
+    pub(super) fn start_existing_game_job(&mut self, slug: String, kind: JobKind) {
+        if self.active_job.is_some() {
+            self.banner_err("Another download/verify job is already running.");
+            return;
+        }
+        if self.running_games.contains_key(&slug) {
+            self.banner_err(format!(
+                "Cannot {} `{slug}` while it is running.",
+                kind.verb().to_ascii_lowercase()
+            ));
+            return;
+        }
+        let Some(game) = self.config.games.get(&slug).cloned() else {
+            self.banner_err(format!("Game `{slug}` not found."));
+            return;
+        };
+        // Update checks ownership and Verify picks the owned DLCs from the library;
+        // without it both would run as if no games were owned.
+        let Some(owned_ids) = self.library_cache.as_ref().map(LibraryCache::owned_id_set) else {
+            self.banner_err(format!(
+                "Sync your GOG library first before {}.",
+                kind.verb().to_ascii_lowercase()
+            ));
+            return;
+        };
+
+        let job_id = self.alloc_job_id();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let (prog_tx, prog_rx) = watch::channel(DownloadProgress::default());
+        let initial_view = JobView::from_progress(
+            slug.clone(),
+            game.gog_id.clone(),
+            game.name.clone(),
+            kind,
+            &DownloadProgress::default(),
+            0,
+        );
+        let progress_task = spawn_progress_forwarder(
+            job_id,
+            slug.clone(),
+            game.gog_id.clone(),
+            game.name.clone(),
+            kind,
+            prog_rx,
+            self.ev_tx.clone(),
+        );
+
+        let cfg_clone = self.config.clone();
+        let lib_client = self.library_client.clone();
+        let auth_client = self.auth_client.clone();
+        let auth_path = self.auth_path();
+        let slug_clone = slug.clone();
+        let ev_tx = self.ev_tx.clone();
+        let join = tokio::spawn(async move {
+            let mut cancel_rx = cancel_rx;
+            let res = async {
+                let tokens = tokio::select! {
+                    biased;
+                    _ = &mut cancel_rx => return Err(NebulaError::Cancelled),
+                    res = auth_client.ensure_fresh_tokens(&auth_path) => res?,
+                };
+                match kind {
+                    JobKind::Update => {
+                        update_game(
+                            &cfg_clone,
+                            &slug_clone,
+                            &lib_client,
+                            &owned_ids,
+                            &tokens,
+                            Some((&auth_client, Some(auth_path.as_path()))),
+                            UpdateOptions::default(),
+                            Some(prog_tx),
+                            async move {
+                                let _ = cancel_rx.await;
+                            },
+                        )
+                        .await
+                    }
+                    JobKind::Verify => {
+                        verify_game(
+                            &cfg_clone,
+                            &slug_clone,
+                            &lib_client,
+                            &owned_ids,
+                            &tokens,
+                            Some((&auth_client, Some(auth_path.as_path()))),
+                            ConcurrencyMode::default(),
+                            Some(prog_tx),
+                            async move {
+                                let _ = cancel_rx.await;
+                            },
+                        )
+                        .await
+                    }
+                    JobKind::Install => unreachable!(),
+                }
+            }
+            .await;
+            let _ = ev_tx.send(InternalEvent::JobFinished {
+                job_id,
+                kind,
+                slug: slug_clone,
+                outcome: res.into(),
+            });
+        });
+
+        self.sink.push_job(Some(initial_view.clone()));
+        self.active_job = Some(ActiveJobHandle {
+            id: job_id,
+            slug,
+            gog_id: game.gog_id.clone(),
+            kind,
+            cancel_tx: Some(cancel_tx),
+            progress_task,
+            join,
+            latest_view: initial_view,
+        });
+        self.push_snapshot_and_maybe_cover();
+    }
+}
+
+pub(super) fn spawn_progress_forwarder(
+    job_id: u64,
+    slug: String,
+    gog_id: Option<String>,
+    title: String,
+    kind: JobKind,
+    mut rx: watch::Receiver<DownloadProgress>,
+    ev_tx: mpsc::UnboundedSender<InternalEvent>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last_emit: Option<tokio::time::Instant> = None;
+        let mut last_phase = DownloadPhase::FetchingManifest;
+        let mut last_emitted_pct: i32 = -1;
+        let mut speed_anchor_time = tokio::time::Instant::now();
+        let mut speed_anchor_bytes = 0u64;
+        let mut current_bps = 0u64;
+        let mut latest_snap: Option<DownloadProgress> = None;
+
+        let mut stall_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        stall_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let snap = rx.borrow_and_update().clone();
+                    let now = tokio::time::Instant::now();
+                    if snap.phase != DownloadPhase::Downloading {
+                        current_bps = 0;
+                        speed_anchor_time = now;
+                        speed_anchor_bytes = snap.bytes_downloaded;
+                    } else {
+                        let dt = now.duration_since(speed_anchor_time).as_secs_f64();
+                        if dt >= 0.5 {
+                            let delta = snap.bytes_downloaded.saturating_sub(speed_anchor_bytes);
+                            current_bps = (delta as f64 / dt) as u64;
+                            speed_anchor_time = now;
+                            speed_anchor_bytes = snap.bytes_downloaded;
+                            stall_tick.reset();
+                        }
+                    }
+                    let phase_changed = snap.phase != last_phase;
+                    let throttle_ok = last_emit.is_none_or(|prev| {
+                        now.duration_since(prev) >= Duration::from_millis(PROGRESS_THROTTLE_MS)
+                    });
+                    latest_snap = Some(snap.clone());
+                    if phase_changed || throttle_ok || snap.phase == DownloadPhase::Completed {
+                        last_phase = snap.phase;
+                        last_emit = Some(now);
+                        let view = JobView::from_progress(
+                            slug.clone(),
+                            gog_id.clone(),
+                            title.clone(),
+                            kind,
+                            &snap,
+                            current_bps,
+                        );
+                        let pct = view.progress_fraction_milli / 10;
+                        let update_snapshot = phase_changed
+                            || pct != last_emitted_pct
+                            || snap.phase == DownloadPhase::Completed;
+                        if update_snapshot {
+                            last_emitted_pct = pct;
+                        }
+                        if ev_tx
+                            .send(InternalEvent::JobProgress {
+                                job_id,
+                                view,
+                                update_snapshot,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+                _ = stall_tick.tick() => {
+                    if let Some(ref snap) = latest_snap {
+                        let now = tokio::time::Instant::now();
+                        let dt = now.duration_since(speed_anchor_time).as_secs_f64();
+                        if snap.phase == DownloadPhase::Downloading && dt >= 0.95 {
+                            let delta = snap.bytes_downloaded.saturating_sub(speed_anchor_bytes);
+                            let new_bps = (delta as f64 / dt) as u64;
+                            speed_anchor_time = now;
+                            speed_anchor_bytes = snap.bytes_downloaded;
+                            if new_bps != current_bps {
+                                current_bps = new_bps;
+                                last_emit = Some(now);
+                                let view = JobView::from_progress(
+                                    slug.clone(),
+                                    gog_id.clone(),
+                                    title.clone(),
+                                    kind,
+                                    snap,
+                                    current_bps,
+                                );
+                                if ev_tx
+                                    .send(InternalEvent::JobProgress {
+                                        job_id,
+                                        view,
+                                        update_snapshot: false,
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
