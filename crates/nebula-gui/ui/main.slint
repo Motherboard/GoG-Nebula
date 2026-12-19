@@ -706,6 +706,12 @@ export component MainWindow inherits Window {
                                         enabled: root.can-edit-launch-options;
                                         clicked => { root.open-launch-options(); }
                                     }
+                                    if !root.logged-in && root.detail-gog-id == "": Text {
+                                        text: "Sign in to play online";
+                                        color: Theme.text-dim;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                    }
                                 }
 
                                 if root.detail-gog-id != "": HorizontalLayout {
@@ -731,7 +737,7 @@ export component MainWindow inherits Window {
                                         clicked => { root.verify-game(); }
                                     }
                                     if !root.logged-in: Text {
-                                        text: "Sign in to install or sync";
+                                        text: "Sign in to play online, update, or verify";
                                         color: Theme.text-dim;
                                         font-size: 12px;
                                         vertical-alignment: center;

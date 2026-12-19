@@ -2484,6 +2484,7 @@ async fn test_worker_sign_out_kept_preserves_library_and_disables_install_update
     let snap = sink.snapshots.lock().unwrap().last().unwrap().clone();
     assert_eq!(snap.library_count, 1);
     let inst_detail = snap.detail.expect("installed game still selected");
+    assert!(!inst_detail.guards.can_play_online);
     assert!(!inst_detail.guards.can_update);
     assert!(!inst_detail.guards.can_verify);
     assert!(inst_detail.guards.can_play_offline);
