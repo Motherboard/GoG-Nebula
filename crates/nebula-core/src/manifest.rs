@@ -789,6 +789,21 @@ pub fn detect_gog_install_from_exe(exe: &Path) -> Option<DetectedGogInstall> {
     None
 }
 
+/// GOG games only: the GOG install a game being added belongs to, from GOG
+/// metadata in `dir` or, failing that, next to `exe`. Without metadata the game is
+/// refused with `NebulaError::NotAGogGame`, naming `dir` (or `exe` if no folder was
+/// given). The GUI's Add Existing and the CLI's `add` both use this check.
+pub fn require_gog_install(
+    dir: Option<&Path>,
+    exe: Option<&Path>,
+) -> Result<DetectedGogInstall, NebulaError> {
+    dir.and_then(detect_gog_install_in_dir)
+        .or_else(|| exe.and_then(detect_gog_install_from_exe))
+        .ok_or_else(|| NebulaError::NotAGogGame {
+            path: dir.or(exe).map(Path::to_path_buf).unwrap_or_default(),
+        })
+}
+
 pub fn detect_wine_prefix(path: &Path) -> Option<PathBuf> {
     let abs = if path.is_relative() {
         std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
@@ -959,6 +974,47 @@ mod tests {
         assert_eq!(preferred.installed_dlcs, Some(vec!["1157299235".into()]));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_require_gog_install_accepts_only_games_with_gog_metadata() {
+        let root = unique_test_dir("require_gog");
+        let game = root.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(
+            game.join("goggame-1207658924.info"),
+            r#"{"gameId":"1207658924","rootGameId":"1207658924","name":"Unreal Gold"}"#,
+        )
+        .unwrap();
+        let game_exe = game.join("unreal.exe");
+        std::fs::write(&game_exe, b"stub").unwrap();
+        let other = root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let wrapper = other.join("unreal.sh");
+        std::fs::write(&wrapper, b"#!/bin/sh\n").unwrap();
+
+        // Metadata in the folder, or next to the executable.
+        let by_dir = require_gog_install(Some(&game), None).unwrap();
+        assert_eq!(by_dir.gog_id.as_deref(), Some("1207658924"));
+        let by_exe = require_gog_install(None, Some(&game_exe)).unwrap();
+        assert_eq!(by_exe.name.as_deref(), Some("Unreal Gold"));
+        // A GOG folder with a wrapper script outside it is still a GOG game.
+        let with_wrapper = require_gog_install(Some(&game), Some(&wrapper)).unwrap();
+        assert_eq!(with_wrapper.gog_id.as_deref(), Some("1207658924"));
+
+        // No metadata: refused, naming the folder (or the executable).
+        let err = require_gog_install(Some(&other), Some(&wrapper)).unwrap_err();
+        assert!(
+            matches!(err, NebulaError::NotAGogGame { ref path } if path == &other),
+            "{err:?}"
+        );
+        assert!(err
+            .to_string()
+            .starts_with("This isn't a GOG game: no GOG metadata found"));
+        let err = require_gog_install(None, Some(&wrapper)).unwrap_err();
+        assert!(matches!(err, NebulaError::NotAGogGame { ref path } if path == &wrapper));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

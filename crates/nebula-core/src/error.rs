@@ -62,6 +62,12 @@ pub enum NebulaError {
         actual: String,
     },
 
+    #[error(
+        "This isn't a GOG game: no GOG metadata found in {}. Only GOG games can be added.",
+        path.display()
+    )]
+    NotAGogGame { path: PathBuf },
+
     #[error("operation cancelled")]
     Cancelled,
 
