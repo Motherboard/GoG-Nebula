@@ -18,7 +18,10 @@ GoG-Nebula replaces the heavy Wine/QtWebEngine GOG Galaxy client with a lightwei
 ## Requirements
 
 - Linux (`x86_64`)
-- Rust toolchain (`cargo`, `rustc`) and `protoc` (Protocol Buffers compiler) to build
+- To build:
+  - Rust toolchain (`cargo`, `rustc`) and `protoc` (Protocol Buffers compiler)
+  - A C compiler (`gcc` or `clang`), for the bundled TLS library
+  - `pkg-config` and the fontconfig development files, for the GUI's fonts: `pkg-config` and `libfontconfig1-dev` on Debian/Ubuntu; `pkgconf` and `fontconfig` on Arch/Manjaro
 - `umu-run` and `GE-Proton` (e.g. via Lutris / Steam compatibility tools) to launch Windows games
 
 ## Build & Install
@@ -76,11 +79,12 @@ gog-nebula verify bg3 [--concurrency <N>]
 # List configured games (auto-creates ~/.config/gog-nebula/config.toml on first run)
 gog-nebula games
 
-# Add an already-installed GOG game (auto-detects name, slug, gog_id, install_dir, exe, and Wine prefix)
+# Add an already-installed GOG game you own (auto-detects name, slug, gog_id, install_dir, exe, and Wine prefix)
 gog-nebula add --dir "/path/to/prefix/drive_c/.../Baldurs Gate 3" [--slug bg3]
 gog-nebula add --exe "/path/to/prefix/drive_c/.../Baldurs Gate 3/bin/bg3_dx11.exe" [--slug bg3]
 
-# Or override detected fields explicitly (the game must still have GOG metadata)
+# Or override detected fields explicitly (the game must still have GOG metadata; an
+# executable outside --dir is fine if it has no GOG metadata of its own, e.g. a wrapper script)
 gog-nebula add \
   --dir "/path/to/prefix/drive_c/.../Baldurs Gate 3" \
   --slug bg3 \
@@ -100,9 +104,9 @@ gog-nebula daemon --port 9977
 
 ### Auto-Detection & Ownership
 
-When you run `gog-nebula add --dir <game-dir>` or `gog-nebula add --exe <game-exe>`, GoG-Nebula scans the game directory (walking up from `--exe` when needed) for `nebula-install.json`, `goggame-<id>.info` (selecting the base `rootGameId` rather than DLC `.info` files), or Linux `gameinfo` (`start.sh`) and inspects any enclosing `drive_c` path to auto-detect `gog_id`, `name`, `slug`, `install_dir`, `os`, primary `exe`, and Wine `prefix`. Explicit flags always override detected values.
+When you run `gog-nebula add --dir <game-dir>` or `gog-nebula add --exe <game-exe>`, GoG-Nebula scans the game directory (walking up from `--exe` when needed) for `nebula-install.json`, `goggame-<id>.info` (selecting the base `rootGameId` rather than DLC `.info` files), or Linux `gameinfo` (`start.sh`) and inspects any enclosing `drive_c` path to auto-detect `gog_id`, `name`, `slug`, `install_dir`, `os`, primary `exe`, and Wine `prefix`. Explicit flags (`--name`, `--slug`, `--exe`, `--os`, `--prefix`, `--working-dir`, `--arg`) override detected values; the GOG ID and the install folder always come from the detected game (`--dir` when given).
 
-Only GOG games you own can be added. If no GOG metadata is found in `--dir` (or near `--exe` when no `--dir` is given), `add` fails with "This isn't a GOG game". With `--dir`, `--exe` may point anywhere, e.g. a wrapper script. The GOG ID always comes from that metadata, so `add` has no `--gog-id` flag. The game must also be in your library: sign in (`gog-nebula login`) and sync it (`gog-nebula library --refresh`) first; ownership is checked against that local cache, offline. The GUI's Add Existing dialog follows the same rules. Games already in `config.toml` keep working. `gog_id` is optional for `gog-nebula play`, but required for `updates`, `update`, `verify`, and `library --installed`. Games installed via `gog-nebula install` have `gog_id` populated automatically.
+Only GOG games you own can be added. If no GOG metadata is found in `--dir` (or near `--exe` when no `--dir` is given), `add` fails with "This isn't a GOG game". With `--dir`, `--exe` may be a wrapper script anywhere as long as it has no GOG metadata of its own; an executable that has its own GOG metadata must belong to the same game as `--dir`, or `add` refuses ("… belongs to a different game than …"). The GOG ID always comes from the metadata, so `add` has no `--gog-id` flag. Re-running `add` for a slug already in `config.toml` updates that entry and keeps the settings you don't pass, but only for the same game: if the slug belongs to a different game, `add` refuses and asks for a different `--slug`. The game must also be in your library: sign in (`gog-nebula login`) and sync it (`gog-nebula library --refresh`) first; ownership is checked against that local cache, offline. The GUI's Add Existing dialog follows the same rules. Games already in `config.toml` keep working. `gog_id` is optional for `gog-nebula play`, but required for `updates`, `update`, `verify`, and `library --installed`. Games installed via `gog-nebula install` have `gog_id` populated automatically.
 
 ## Configuration
 
