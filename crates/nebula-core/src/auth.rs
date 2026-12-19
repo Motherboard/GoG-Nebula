@@ -571,14 +571,6 @@ impl AuthClient {
         self.shutting_down.store(true, Ordering::SeqCst);
     }
 
-    /// The longest an in-flight refresh can take to persist its rotated token: the
-    /// HTTP call, the wait for the auth file lock and a margin. This is also how
-    /// long a refresh waits for another process's refresh lock. Callers that wait
-    /// for in-flight refreshes before exiting use it as their timeout.
-    pub fn inflight_refresh_wait_limit(&self) -> Duration {
-        self.lock_timeouts.refresh_lock
-    }
-
     /// Wait for all in-flight token refreshes & saves (from any caller sharing
     /// this `AuthClient`) to reach zero before exiting the process.
     pub async fn wait_for_inflight_refresh(&self) {
@@ -1594,18 +1586,6 @@ mod tests {
         let t = AuthLockTimeouts::default();
         assert_eq!(t.save_lock, Duration::from_secs(5));
         assert_eq!(t.refresh_lock, Duration::from_secs(17));
-    }
-
-    #[test]
-    fn test_inflight_refresh_wait_limit_matches_refresh_lock_wait() {
-        let client = AuthClient::new().unwrap();
-        assert_eq!(
-            client.inflight_refresh_wait_limit(),
-            Duration::from_secs(17)
-        );
-        let ms = Duration::from_millis;
-        let client = client.with_lock_timeouts(AuthLockTimeouts::new(ms(3), ms(2), ms(1)));
-        assert_eq!(client.inflight_refresh_wait_limit(), ms(6));
     }
 
     #[cfg(unix)]
