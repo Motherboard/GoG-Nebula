@@ -459,3 +459,30 @@ async fn test_cancel_interrupts_stalled_mojosetup_product_downloads_on_verify() 
     .await;
     let _ = fs::remove_dir_all(&dir);
 }
+
+// On Linux a failed builds-list fetch falls back to MojoSetup ("no Gen 2 builds"); a cancel
+// during that fetch must stop the job instead of falling through to the fallback.
+#[tokio::test]
+async fn test_cancel_interrupts_stalled_linux_builds_list_on_install() {
+    let server = spawn_stalling_server(mojo_routes, "/os/linux/builds").await;
+    let dir = unique_test_dir("cancel_linux_builds_install");
+    assert_cancels_promptly(
+        "linux install, builds list",
+        install_with_cancel(&server, &dir, GameOs::Linux),
+    )
+    .await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_cancel_interrupts_stalled_linux_builds_list_on_update() {
+    let server = spawn_stalling_server(mojo_routes, "/os/linux/builds").await;
+    let dir = unique_test_dir("cancel_linux_builds_update");
+    let cfg = installed_config(&dir, GameOs::Linux, InstallSource::MojoSetup);
+    assert_cancels_promptly(
+        "linux update, builds list",
+        update_with_cancel(&server, &cfg),
+    )
+    .await;
+    let _ = fs::remove_dir_all(&dir);
+}
