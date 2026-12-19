@@ -387,7 +387,11 @@ pub fn compute_action_guards(
     let is_this_job = active_job.is_some_and(|j| job_matches_game(j, slug, gog_id));
 
     ActionGuards {
-        can_play_online: is_installed && !is_this_running && !is_this_job && !any_online_running,
+        can_play_online: is_installed
+            && logged_in
+            && !is_this_running
+            && !is_this_job
+            && !any_online_running,
         can_play_offline: is_installed && !is_this_running && !is_this_job,
         can_stop: is_this_running,
         can_update: is_installed && logged_in && !is_this_running && !any_job_active,
@@ -1369,7 +1373,7 @@ mod tests {
         assert!(!g_other_busy.can_install);
         assert!(g_other_busy.can_edit_launch_options);
 
-        // Signed out: Install, Update, and Verify are disabled while offline play & options stay enabled
+        // Signed out: Play (online), Install, Update, and Verify are disabled while offline play & options stay enabled
         let g_signed_out_inst = compute_action_guards(
             Some("bg3"),
             Some("1456460669"),
@@ -1378,6 +1382,7 @@ mod tests {
             &empty_running,
             None,
         );
+        assert!(!g_signed_out_inst.can_play_online);
         assert!(!g_signed_out_inst.can_update);
         assert!(!g_signed_out_inst.can_verify);
         assert!(g_signed_out_inst.can_play_offline);
