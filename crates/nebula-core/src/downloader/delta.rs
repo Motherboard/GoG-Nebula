@@ -79,12 +79,23 @@ struct FileSpec {
     sfc_ref: Option<SfcRef>,
 }
 
-fn streaming_range_md5(file: &mut File, offset: u64, len: u64) -> Result<String, NebulaError> {
+fn streaming_range_md5(
+    file: &mut File,
+    offset: u64,
+    len: u64,
+    cancel_flag: &AtomicBool,
+) -> Result<String, NebulaError> {
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(NebulaError::Cancelled);
+    }
     file.seek(SeekFrom::Start(offset))?;
     let mut hasher = Md5::new();
     let mut remaining = len;
     let mut buf = [0u8; 64 * 1024];
     while remaining > 0 {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(NebulaError::Cancelled);
+        }
         let to_read = (remaining as usize).min(buf.len());
         file.read_exact(&mut buf[..to_read])?;
         hasher.update(&buf[..to_read]);
@@ -246,9 +257,11 @@ pub fn plan_delta_cancellable(
             let chunk_end = offset.saturating_add(chunk.size);
             let reused = if let Some(ref mut f) = existing_file {
                 if chunk_end <= existing_len {
-                    streaming_range_md5(f, offset, chunk.size)
-                        .map(|actual| actual.eq_ignore_ascii_case(&chunk.md5))
-                        .unwrap_or(false)
+                    match streaming_range_md5(f, offset, chunk.size, cancel_flag) {
+                        Ok(actual) => actual.eq_ignore_ascii_case(&chunk.md5),
+                        Err(NebulaError::Cancelled) => return Err(NebulaError::Cancelled),
+                        Err(_) => false,
+                    }
                 } else {
                     false
                 }
@@ -842,7 +855,7 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
     )
     .await?;
 
-    finalize_file_sizes_and_modes(install_dir, &plan.files).await?;
+    finalize_file_sizes_and_modes(install_dir, &plan.files, &mut cancel).await?;
 
     extract_small_files(
         install_dir,
@@ -887,35 +900,46 @@ pub(super) async fn plan_delta_async<F: Future<Output = ()> + Unpin>(
 
 /// Truncate modified regular files to exact target size and ensure executable permissions
 /// without touching intact read-only (0444) files or blocking Tokio async worker threads.
-async fn finalize_file_sizes_and_modes(
+async fn finalize_file_sizes_and_modes<F: Future<Output = ()> + Unpin>(
     install_dir: &Path,
     files: &[PlannedFile],
+    cancel: &mut F,
 ) -> Result<(), NebulaError> {
     let install_dir_owned = install_dir.to_path_buf();
     let files_owned = files.to_vec();
-    tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
-        for file in &files_owned {
-            if file.is_sfc {
-                continue;
-            }
-            let abs = install_dir_owned.join(&file.rel_path);
-            let Ok(meta) = fs::metadata(&abs) else {
-                continue;
-            };
-            if meta.len() != file.expected_size {
-                let f = OpenOptions::new().write(true).open(&abs)?;
-                f.set_len(file.expected_size)?;
-            }
-            if file.flags.iter().any(|fl| fl == "executable")
-                && (meta.permissions().mode() & 0o111) != 0o111
-            {
-                fs::set_permissions(&abs, fs::Permissions::from_mode(0o755))?;
-            }
-        }
-        Ok(())
+    run_blocking_cancellable(cancel, "post-download finalize", move |flag| {
+        finalize_file_sizes_and_modes_cancellable(&install_dir_owned, &files_owned, flag)
     })
     .await
-    .map_err(|e| NebulaError::Download(format!("post-download finalize task failed: {e}")))?
+}
+
+fn finalize_file_sizes_and_modes_cancellable(
+    install_dir: &Path,
+    files: &[PlannedFile],
+    cancel_flag: &AtomicBool,
+) -> Result<(), NebulaError> {
+    for file in files {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(NebulaError::Cancelled);
+        }
+        if file.is_sfc {
+            continue;
+        }
+        let abs = install_dir.join(&file.rel_path);
+        let Ok(meta) = fs::metadata(&abs) else {
+            continue;
+        };
+        if meta.len() != file.expected_size {
+            let f = OpenOptions::new().write(true).open(&abs)?;
+            f.set_len(file.expected_size)?;
+        }
+        if file.flags.iter().any(|fl| fl == "executable")
+            && (meta.permissions().mode() & 0o111) != 0o111
+        {
+            fs::set_permissions(&abs, fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    Ok(())
 }
 
 /// Extract needed `smallFilesContainer` files without holding all FDs open (avoids EMFILE).
@@ -1037,35 +1061,42 @@ async fn extract_small_files<F: Future<Output = ()> + Unpin>(
             .report(DownloadPhase::ExtractingSmallFiles, dl, done, 1);
     }
 
-    verify_small_files(install_dir, needed).await
+    verify_small_files(install_dir, needed, cancel).await
 }
 
-async fn verify_small_files(
+async fn verify_small_files<F: Future<Output = ()> + Unpin>(
     install_dir: &Path,
     needed: Arc<Vec<PlannedSfcFile>>,
+    cancel: &mut F,
 ) -> Result<(), NebulaError> {
     let install_dir_owned = install_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
-        for sf in needed.iter() {
-            let abs = install_dir_owned.join(&sf.rel_path);
-            if let Some(ref expected) = sf.expected_md5 {
-                let actual = hash_file_md5(&abs, None)?;
-                if !actual.eq_ignore_ascii_case(expected) {
-                    return Err(NebulaError::ChecksumMismatch {
-                        path: sf.rel_path.clone(),
-                        expected: expected.clone(),
-                        actual,
-                    });
+    run_blocking_cancellable(
+        cancel,
+        "SFC verify",
+        move |flag| -> Result<(), NebulaError> {
+            for sf in needed.iter() {
+                if flag.load(Ordering::Relaxed) {
+                    return Err(NebulaError::Cancelled);
+                }
+                let abs = install_dir_owned.join(&sf.rel_path);
+                if let Some(ref expected) = sf.expected_md5 {
+                    let actual = hash_file_md5(&abs, Some(flag))?;
+                    if !actual.eq_ignore_ascii_case(expected) {
+                        return Err(NebulaError::ChecksumMismatch {
+                            path: sf.rel_path.clone(),
+                            expected: expected.clone(),
+                            actual,
+                        });
+                    }
+                }
+                if sf.flags.iter().any(|fl| fl == "executable") {
+                    fs::set_permissions(&abs, fs::Permissions::from_mode(0o755))?;
                 }
             }
-            if sf.flags.iter().any(|fl| fl == "executable") {
-                fs::set_permissions(&abs, fs::Permissions::from_mode(0o755))?;
-            }
-        }
-        Ok(())
-    })
+            Ok(())
+        },
+    )
     .await
-    .map_err(|e| NebulaError::Download(format!("SFC verify task failed: {e}")))?
 }
 
 fn prepare_install_tree_cancellable(
@@ -1240,6 +1271,110 @@ mod tests {
         // Small files (SFC) are hashed whole too; this one is also the last file,
         // so the cancel must come from the hash itself, not the next loop check.
         let (res, elapsed) = plan_big_file_cancelled_after_200ms("plan_cancel_sfc", true);
+        assert!(
+            matches!(res, Err(NebulaError::Cancelled)),
+            "{:?}",
+            res.err()
+        );
+        assert!(elapsed < Duration::from_secs(1), "cancel took {elapsed:?}");
+    }
+
+    #[test]
+    fn test_plan_delta_cancel_interrupts_chunk_range_hash() {
+        // Without a whole-file MD5, plan_delta falls through to streaming_range_md5
+        // on the single chunk; cancel must interrupt it mid-chunk.
+        const SIZE: u64 = 2 * 1024 * 1024 * 1024;
+        let dir = unique_test_dir("plan_cancel_range_md5");
+        File::create(dir.join("big.bin"))
+            .unwrap()
+            .set_len(SIZE)
+            .unwrap();
+        let zero = "00000000000000000000000000000000".to_string();
+        let depot = DepotManifestEnvelope {
+            version: 2,
+            depot: DepotBody {
+                items: vec![DepotItem::DepotFile {
+                    path: "big.bin".into(),
+                    chunks: vec![DepotChunk {
+                        md5: zero.clone(),
+                        size: SIZE,
+                        compressed_md5: zero,
+                        compressed_size: 1,
+                    }],
+                    flags: vec![],
+                    md5: None,
+                    sha256: None,
+                    sfc_ref: None,
+                }],
+            },
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        let setter_flag = flag.clone();
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            setter_flag.store(true, Ordering::Relaxed);
+        });
+        let start = std::time::Instant::now();
+        let res = plan_delta_cancellable(&dir, &[("100".into(), depot)], &flag);
+        let elapsed = start.elapsed();
+        setter.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            matches!(res, Err(NebulaError::Cancelled)),
+            "{:?}",
+            res.err()
+        );
+        assert!(elapsed < Duration::from_secs(1), "cancel took {elapsed:?}");
+    }
+
+    #[test]
+    fn test_finalize_file_sizes_and_modes_stops_when_cancelled() {
+        let dir = unique_test_dir("finalize_cancel");
+        let path = dir.join("oversized.bin");
+        fs::write(&path, b"1234567890").unwrap();
+        let files = vec![PlannedFile {
+            rel_path: PathBuf::from("oversized.bin"),
+            expected_size: 4,
+            flags: vec!["executable".into()],
+            is_sfc: false,
+        }];
+        let flag = AtomicBool::new(true);
+        let err = finalize_file_sizes_and_modes_cancellable(&dir, &files, &flag).unwrap_err();
+        assert!(matches!(err, NebulaError::Cancelled));
+        assert_eq!(fs::metadata(&path).unwrap().len(), 10);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_verify_small_files_cancel_interrupts_hash() {
+        const SIZE: u64 = 2 * 1024 * 1024 * 1024;
+        let dir = unique_test_dir("sfc_verify_cancel");
+        File::create(dir.join("big_sfc.bin"))
+            .unwrap()
+            .set_len(SIZE)
+            .unwrap();
+        let needed = Arc::new(vec![PlannedSfcFile {
+            rel_path: PathBuf::from("big_sfc.bin"),
+            sfc_ref: crate::manifest::SfcRef {
+                offset: 0,
+                size: SIZE,
+            },
+            flags: vec![],
+            expected_md5: Some("00000000000000000000000000000000".into()),
+        }]);
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = tx.send(());
+        });
+        let cancel = async move {
+            let _ = rx.await;
+        };
+        tokio::pin!(cancel);
+        let start = std::time::Instant::now();
+        let res = verify_small_files(&dir, needed, &mut cancel).await;
+        let elapsed = start.elapsed();
+        let _ = fs::remove_dir_all(&dir);
         assert!(
             matches!(res, Err(NebulaError::Cancelled)),
             "{:?}",
