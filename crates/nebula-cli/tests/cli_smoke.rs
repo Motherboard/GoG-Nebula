@@ -385,6 +385,26 @@ fn test_cli_add_preserves_existing_env_and_metadata_on_update() {
 }
 
 #[test]
+fn test_cli_signed_out_error_names_the_login_command() {
+    // Core says "not signed in to GOG"; the CLI adds how to sign in.
+    let dir = unique_test_dir("signed_out_hint");
+    let out = cli()
+        .args([
+            "--config-dir",
+            dir.to_str().unwrap(),
+            "library",
+            "--refresh",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("not signed in to GOG"), "stderr: {stderr}");
+    assert!(stderr.contains("gog-nebula login"), "stderr: {stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_cli_updates_returns_nonzero_when_update_check_fails() {
     let dir = unique_test_dir("updates_fail");
     let exe = dir.join("game.exe");

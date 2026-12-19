@@ -201,7 +201,7 @@ fn main() -> ExitCode {
     match runtime.block_on(run(cli)) {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {e}{}", cli_error_hint(&e).unwrap_or_default());
             ExitCode::FAILURE
         }
     }
@@ -304,16 +304,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                     Ok(AppConfig::default_for_host())
                 }
             });
-            let (_, preview_slug, preview_game) = match preview {
-                Ok(resolved) => resolved,
-                Err(e) => match add_refusal_hint(&e) {
-                    Some(hint) => {
-                        eprintln!("error: {e}{hint}");
-                        return Ok(1);
-                    }
-                    None => return Err(e),
-                },
-            };
+            let (_, preview_slug, preview_game) = preview?;
             let mut probe = AppConfig::default_for_host();
             probe.add_game(preview_slug.clone(), preview_game);
             probe.validate_game(&preview_slug)?;
@@ -478,7 +469,10 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                         );
                     }
                     Err(e) => {
-                        eprintln!("{slug}\tupdate check failed: {e}");
+                        eprintln!(
+                            "{slug}\tupdate check failed: {e}{}",
+                            cli_error_hint(&e).unwrap_or_default()
+                        );
                         had_error = true;
                     }
                 }
@@ -664,16 +658,24 @@ fn concurrency_mode(concurrency: Option<usize>) -> ConcurrencyMode {
 }
 
 /// How to fix an ownership refusal from `add`, appended to its message.
-fn add_refusal_hint(e: &NebulaError) -> Option<&'static str> {
-    match e {
+/// The CLI command that fixes an error. Core error text names none, because
+/// the GUI shows it too.
+fn cli_error_hint(e: &NebulaError) -> Option<String> {
+    Some(match e {
+        NebulaError::NotLoggedIn | NebulaError::CorruptAuthFile { .. } => {
+            " — run `gog-nebula login`".into()
+        }
+        NebulaError::InstallDirNotFound { slug, .. } => format!(
+            " — run `gog-nebula add --slug {slug} --dir <game folder>` or set `install_dir` in config.toml"
+        ),
         NebulaError::LibraryNotSynced => {
-            Some(": run `gog-nebula login`, then `gog-nebula library --refresh`.")
+            ": run `gog-nebula login`, then `gog-nebula library --refresh`.".into()
         }
         NebulaError::NotOwned { .. } => {
-            Some(". If you bought it recently, run `gog-nebula library --refresh` and try again.")
+            ". If you bought it recently, run `gog-nebula library --refresh` and try again.".into()
         }
-        _ => None,
-    }
+        _ => return None,
+    })
 }
 
 fn resolve_add_args(
@@ -950,6 +952,41 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn test_cli_error_hint_names_the_command_core_errors_leave_out() {
+        let cases = [
+            (NebulaError::NotLoggedIn, "gog-nebula login"),
+            (
+                NebulaError::CorruptAuthFile {
+                    path: "/cfg/auth.json".into(),
+                    reason: "EOF".into(),
+                },
+                "gog-nebula login",
+            ),
+            (
+                NebulaError::InstallDirNotFound {
+                    slug: "foo".into(),
+                    depth: 5,
+                    exe: "/games/foo/foo.sh".into(),
+                },
+                "gog-nebula add --slug foo --dir",
+            ),
+            (
+                NebulaError::LibraryNotSynced,
+                "gog-nebula library --refresh",
+            ),
+            (
+                NebulaError::NotOwned { name: "Foo".into() },
+                "gog-nebula library --refresh",
+            ),
+        ];
+        for (e, cmd) in cases {
+            assert!(!e.to_string().contains("gog-nebula"), "{e}");
+            let hint = cli_error_hint(&e).unwrap_or_default();
+            assert!(hint.contains(cmd), "{e}: {hint}");
+        }
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);

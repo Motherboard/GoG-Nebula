@@ -164,12 +164,11 @@ pub fn load_tokens(path: &Path) -> Result<AuthTokens, NebulaError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(NebulaError::NotLoggedIn),
         Err(e) => return Err(NebulaError::Io(e)),
     };
-    let tokens: AuthTokens = serde_json::from_str(&raw).map_err(|e| {
-        NebulaError::Auth(format!(
-            "corrupt auth file {}: {e} — run `gog-nebula login` to re-authenticate",
-            path.display()
-        ))
-    })?;
+    let tokens: AuthTokens =
+        serde_json::from_str(&raw).map_err(|e| NebulaError::CorruptAuthFile {
+            path: path.to_path_buf(),
+            reason: e.to_string(),
+        })?;
     Ok(tokens)
 }
 
@@ -912,17 +911,19 @@ mod tests {
     }
 
     #[test]
-    fn test_load_tokens_corrupt_json_suggests_relogin() {
+    fn test_load_tokens_corrupt_json_suggests_signing_in_again() {
         let dir = unique_test_dir("auth_corrupt");
         let path = dir.join("auth.json");
         std::fs::write(&path, "{ not valid json").unwrap();
         let err = load_tokens(&path).unwrap_err();
         assert!(
-            matches!(err, NebulaError::Auth(_)),
-            "expected NebulaError::Auth, got: {err:?}"
+            matches!(err, NebulaError::CorruptAuthFile { .. }),
+            "expected NebulaError::CorruptAuthFile, got: {err:?}"
         );
+        // Neutral text: the GUI shows it too; the CLI adds its login command.
         let msg = err.to_string();
-        assert!(msg.contains("gog-nebula login"), "error message: {msg}");
+        assert!(msg.contains("sign in again"), "error message: {msg}");
+        assert!(!msg.contains("gog-nebula"), "error message: {msg}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

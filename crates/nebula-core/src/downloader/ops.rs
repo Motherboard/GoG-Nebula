@@ -43,11 +43,11 @@ fn existing_launch_overrides(
 }
 
 fn unresolved_install_dir_error(slug: &str, game: &GameConfig) -> NebulaError {
-    NebulaError::Config(format!(
-        "could not find the install directory for `{slug}`: no nebula-install.json, gameinfo or goggame-*.info within {} levels of {} — set `install_dir` in config.toml or re-run `gog-nebula add --slug {slug} --dir <game folder>`",
-        crate::config::INSTALL_DIR_SEARCH_DEPTH,
-        game.exe.display()
-    ))
+    NebulaError::InstallDirNotFound {
+        slug: slug.to_string(),
+        depth: crate::config::INSTALL_DIR_SEARCH_DEPTH,
+        exe: game.exe.clone(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -3040,6 +3040,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_play_online_while_signed_out_shows_no_cli_hint() {
+        let cfg_dir = temp_dir("play_signed_out");
+        let cache_dir = cfg_dir.join("cache");
+        let script = cfg_dir.join("game.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.updates.auto_check_updates = false;
+        cfg.add_game(
+            "g1".into(),
+            GameConfig {
+                name: "Game One".into(),
+                gog_id: Some("1207658924".into()),
+                os: GameOs::Linux,
+                exe: script,
+                prefix: PathBuf::new(),
+                install_dir: Some(cfg_dir.clone()),
+                working_dir: None,
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+        );
+        cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+
+        // No auth.json: Play (online) needs a GOG sign-in.
+        let sink = Arc::new(MockSink::default());
+        let tx = spawn_worker(cfg_dir.clone(), cache_dir, sink.clone());
+        tx.send(UiCommand::Init).unwrap();
+        tx.send(UiCommand::LaunchGame {
+            slug: "g1".into(),
+            offline: false,
+        })
+        .unwrap();
+        wait_until(&sink, || {
+            sink.banners
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|b| b.is_error && b.text.contains("failed"))
+        })
+        .await;
+        let banner = sink
+            .banners
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|b| b.is_error && b.text.contains("failed"))
+            .cloned()
+            .unwrap();
+        assert!(!banner.text.contains("gog-nebula"), "{}", banner.text);
+        assert!(banner.text.contains("not signed in"), "{}", banner.text);
+
+        tx.send(UiCommand::RequestQuit { force_stop: true })
+            .unwrap();
+        wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[tokio::test]
     async fn test_update_check_failure_shows_no_gog_id_or_cli_hint() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;

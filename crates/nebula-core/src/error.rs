@@ -22,8 +22,23 @@ pub enum NebulaError {
     #[error("authentication HTTP {status}: {message}")]
     AuthHttp { status: u16, message: String },
 
-    #[error("not logged in — run `gog-nebula login` first")]
+    // Messages here reach the GUI too: no CLI commands. The CLI adds its own
+    // hints where it prints errors.
+    #[error("not signed in to GOG")]
     NotLoggedIn,
+
+    #[error("corrupt auth file {}: {reason}; sign in again", path.display())]
+    CorruptAuthFile { path: PathBuf, reason: String },
+
+    #[error(
+        "could not find the install directory for `{slug}`: no nebula-install.json, gameinfo or goggame-*.info within {depth} levels of {}; set the game's folder",
+        exe.display()
+    )]
+    InstallDirNotFound {
+        slug: String,
+        depth: usize,
+        exe: PathBuf,
+    },
 
     #[error("configuration error: {0}")]
     Config(String),
