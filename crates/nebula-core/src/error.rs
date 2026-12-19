@@ -68,6 +68,10 @@ pub enum NebulaError {
     )]
     NotAGogGame { path: PathBuf },
 
+    /// The executable has GOG metadata of a different game than the folder.
+    #[error("{} belongs to a different game than {}.", exe.display(), dir.display())]
+    DifferentGame { exe: PathBuf, dir: PathBuf },
+
     /// Adding a game needs this account's synced library (to check ownership).
     /// Frontends append how to sign in and sync.
     #[error("Sign in and sync your GOG library first")]

@@ -790,10 +790,11 @@ pub fn detect_gog_install_from_exe(exe: &Path) -> Option<DetectedGogInstall> {
 }
 
 /// GOG games only: the GOG install a game being added belongs to. With a folder,
-/// the GOG metadata must be in that folder (the executable may then be anything,
-/// e.g. a wrapper script); without one, it must be next to `exe`. Otherwise the
-/// game is refused with `NebulaError::NotAGogGame`, naming the path checked. The
-/// GUI's Add Existing and the CLI's `add` both use this check.
+/// the GOG metadata must be in that folder; without one, it must be next to `exe`.
+/// Otherwise the game is refused with `NebulaError::NotAGogGame`, naming the path
+/// checked. With both, an executable without GOG metadata (e.g. a wrapper script)
+/// is fine, but one with metadata must belong to the same game as the folder, or
+/// the game is refused with `NebulaError::DifferentGame`.
 pub fn require_gog_install(
     dir: Option<&Path>,
     exe: Option<&Path>,
@@ -803,9 +804,19 @@ pub fn require_gog_install(
         (None, Some(exe)) => (exe, detect_gog_install_from_exe(exe)),
         (None, None) => (Path::new(""), None),
     };
-    found.ok_or_else(|| NebulaError::NotAGogGame {
+    let found = found.ok_or_else(|| NebulaError::NotAGogGame {
         path: path.to_path_buf(),
-    })
+    })?;
+    if let (Some(dir), Some(exe)) = (dir, exe) {
+        let exe_game = detect_gog_install_from_exe(exe);
+        if exe_game.is_some_and(|g| g.gog_id != found.gog_id) {
+            return Err(NebulaError::DifferentGame {
+                exe: exe.to_path_buf(),
+                dir: dir.to_path_buf(),
+            });
+        }
+    }
+    Ok(found)
 }
 
 /// Owned games only: `install`'s game (its base game id, which detection
@@ -1064,6 +1075,27 @@ mod tests {
         // vouch for an unrelated folder (it would be saved as the install dir).
         let err = require_gog_install(Some(&other), Some(&game_exe)).unwrap_err();
         assert!(matches!(err, NebulaError::NotAGogGame { ref path } if path == &other));
+
+        // An executable with GOG metadata of another game doesn't go with this
+        // folder (it would launch that game under this one's identity).
+        let game_b = root.join("game_b");
+        std::fs::create_dir_all(&game_b).unwrap();
+        std::fs::write(
+            game_b.join("goggame-1456460669.info"),
+            r#"{"gameId":"1456460669","rootGameId":"1456460669","name":"Baldur's Gate 3"}"#,
+        )
+        .unwrap();
+        let exe_b = game_b.join("bg3.exe");
+        std::fs::write(&exe_b, b"stub").unwrap();
+        let err = require_gog_install(Some(&game), Some(&exe_b)).unwrap_err();
+        assert!(
+            matches!(err, NebulaError::DifferentGame { ref exe, ref dir } if exe == &exe_b && dir == &game),
+            "{err:?}"
+        );
+        assert!(!err.to_string().contains("1456460669"), "{err}");
+        assert!(!err.to_string().contains("1207658924"), "{err}");
+        // An executable inside the folder is the same game.
+        assert!(require_gog_install(Some(&game), Some(&game_exe)).is_ok());
 
         let _ = std::fs::remove_dir_all(&root);
     }
