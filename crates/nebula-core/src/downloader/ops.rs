@@ -66,7 +66,7 @@ pub async fn install_game<F: Future<Output = ()>>(
     tokio::pin!(cancel);
     // Validate existing config.toml up front so a syntax error fails in
     // milliseconds instead of after downloading gigabytes of game data.
-    if tokio::fs::try_exists(config_path).await.unwrap_or(false) {
+    if tokio::fs::try_exists(config_path).await? {
         AppConfig::load_or_init(config_path).map_err(|e| {
             NebulaError::Config(format!(
                 "cannot start install while {} is invalid: {e}",
@@ -83,7 +83,12 @@ pub async fn install_game<F: Future<Output = ()>>(
     let progress = ProgressReporter::new(progress_tx);
 
     progress.phase(DownloadPhase::FetchingManifest);
-    let builds = match library_client.fetch_builds(&product_id, options.os).await {
+    let builds_res = tokio::select! {
+        biased;
+        _ = &mut cancel => return Err(NebulaError::Cancelled),
+        res = library_client.fetch_builds(&product_id, options.os) => res,
+    };
+    let builds = match builds_res {
         Ok(b) => b,
         Err(_) if options.os == GameOs::Linux => Vec::new(),
         Err(e) => return Err(e),
@@ -143,7 +148,7 @@ pub async fn install_game<F: Future<Output = ()>>(
     } else {
         PathBuf::new()
     };
-    let mut fresh_config = if tokio::fs::try_exists(config_path).await.unwrap_or(false) {
+    let mut fresh_config = if tokio::fs::try_exists(config_path).await? {
         AppConfig::load_or_init(config_path).map_err(|e| {
             NebulaError::Config(format!(
                 "game files were installed to {}, but {} could not be read to register the game ({e}); fix config.toml and add the folder without re-downloading",
@@ -229,7 +234,12 @@ pub async fn update_game<F: Future<Output = ()>>(
 
     let progress = ProgressReporter::new(progress_tx);
     progress.phase(DownloadPhase::FetchingManifest);
-    let builds = match library_client.fetch_builds(gog_id, game.os).await {
+    let builds_res = tokio::select! {
+        biased;
+        _ = &mut cancel => return Err(NebulaError::Cancelled),
+        res = library_client.fetch_builds(gog_id, game.os) => res,
+    };
+    let builds = match builds_res {
         Ok(b) => b,
         Err(_) if game.os == GameOs::Linux => Vec::new(),
         Err(e) => return Err(e),

@@ -268,28 +268,14 @@ impl UiSink for SlintUiSink {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            if !draft.dir.is_empty() {
-                ui.set_add_dir(SharedString::from(draft.dir));
-            }
-            if !draft.exe.is_empty() {
-                ui.set_add_exe(SharedString::from(draft.exe));
-            }
-            if !draft.slug.is_empty() {
-                ui.set_add_slug(SharedString::from(draft.slug));
-            }
-            if !draft.name.is_empty() {
-                ui.set_add_name(SharedString::from(draft.name));
-            }
-            if !draft.gog_id.is_empty() {
-                ui.set_add_gog_id(SharedString::from(draft.gog_id));
-            }
+            ui.set_add_dir(SharedString::from(draft.dir));
+            ui.set_add_exe(SharedString::from(draft.exe));
+            ui.set_add_slug(SharedString::from(draft.slug));
+            ui.set_add_name(SharedString::from(draft.name));
+            ui.set_add_gog_id(SharedString::from(draft.gog_id));
             ui.set_add_is_linux(draft.os == GameOs::Linux);
-            if !draft.prefix.is_empty() {
-                ui.set_add_prefix(SharedString::from(draft.prefix));
-            }
-            if !draft.working_dir.is_empty() {
-                ui.set_add_working_dir(SharedString::from(draft.working_dir));
-            }
+            ui.set_add_prefix(SharedString::from(draft.prefix));
+            ui.set_add_working_dir(SharedString::from(draft.working_dir));
             ui.set_add_detected_summary(SharedString::from(draft.detected_summary));
         });
     }

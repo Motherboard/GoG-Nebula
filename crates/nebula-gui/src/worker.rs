@@ -320,7 +320,10 @@ impl UpdateScheduler {
 enum InternalEvent {
     LoginFinished(Result<AuthTokens, String>),
     TokenWarmed,
-    SyncFinished(Result<LibraryCache, String>),
+    SyncFinished {
+        generation: u64,
+        result: Result<LibraryCache, String>,
+    },
     UpdateCheckFinished {
         check_id: u64,
         slug: String,
@@ -385,6 +388,8 @@ struct WorkerState {
     auth_view: AuthView,
     login_in_flight: bool,
     syncing_library: bool,
+    sync_gen: u64,
+    sync_task: Option<JoinHandle<()>>,
     update_scheduler: UpdateScheduler,
     manual_update_batch: Option<ManualUpdateBatch>,
     running_games: HashMap<String, RunningGameHandle>,
@@ -735,7 +740,13 @@ impl WorkerState {
                 tokio::spawn(async move {
                     let res = async {
                         let tokens = auth_client.exchange_code(&code).await?;
-                        save_tokens_atomic(&auth_path, &tokens)?;
+                        let p = auth_path.clone();
+                        let t = tokens.clone();
+                        tokio::task::spawn_blocking(move || save_tokens_atomic(&p, &t))
+                            .await
+                            .map_err(|e| {
+                                NebulaError::Auth(format!("token save task failed: {e}"))
+                            })??;
                         Ok::<AuthTokens, NebulaError>(tokens)
                     }
                     .await
@@ -749,32 +760,24 @@ impl WorkerState {
                     self.banner_err(format!("Failed to remove auth.json: {e}"));
                     return true;
                 }
+                self.sync_gen = self.sync_gen.wrapping_add(1);
+                if let Some(handle) = self.sync_task.take() {
+                    handle.abort();
+                }
+                self.syncing_library = false;
+                self.library_cache = None;
+                self.last_cover_key = None;
+                match tokio::fs::remove_file(self.cache_path()).await {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => warn!("failed to remove library_cache.json on sign-out: {e}"),
+                }
                 self.reload_auth_view();
                 self.banner_ok("Signed out of GOG.");
                 self.push_snapshot_and_maybe_cover();
             }
             UiCommand::SyncLibrary => {
-                if self.syncing_library {
-                    return true;
-                }
-                self.syncing_library = true;
-                self.push_snapshot_and_maybe_cover();
-                let auth_client = self.auth_client.clone();
-                let lib_client = self.library_client.clone();
-                let auth_path = self.auth_path();
-                let cache_path = self.cache_path();
-                let ev_tx = self.ev_tx.clone();
-                tokio::spawn(async move {
-                    let res = async {
-                        let tokens = auth_client.ensure_fresh_tokens(&auth_path).await?;
-                        let cache = lib_client.sync_library(&tokens.access_token).await?;
-                        save_library_cache_atomic(&cache_path, &cache)?;
-                        Ok::<LibraryCache, NebulaError>(cache)
-                    }
-                    .await
-                    .map_err(|e| e.to_string());
-                    let _ = ev_tx.send(InternalEvent::SyncFinished(res));
-                });
+                let _ = self.start_library_sync();
             }
             UiCommand::CheckUpdatesAll => {
                 let slugs: Vec<String> = self
@@ -976,8 +979,13 @@ impl WorkerState {
                 let slug_for_ev = owned.slug.clone();
                 let ev_tx = self.ev_tx.clone();
                 let join = tokio::spawn(async move {
+                    let mut cancel_rx = cancel_rx;
                     let res = async {
-                        let tokens = auth_client.ensure_fresh_tokens(&auth_path).await?;
+                        let tokens = tokio::select! {
+                            biased;
+                            _ = &mut cancel_rx => return Err(NebulaError::Cancelled),
+                            res = auth_client.ensure_fresh_tokens(&auth_path) => res?,
+                        };
                         install_game(
                             &mut cfg_clone,
                             &cfg_path,
@@ -1178,6 +1186,7 @@ impl WorkerState {
                     return true;
                 }
                 self.config = candidate;
+                self.invalidate_update_state_for_slug(&slug);
                 self.refresh_local_builds();
                 self.tab = TabKind::Installed;
                 self.selected_key = Some(GameKey::Installed(slug.clone()));
@@ -1260,6 +1269,7 @@ impl WorkerState {
                     return true;
                 }
                 self.config = candidate;
+                self.invalidate_update_state_for_slug(&slug);
                 self.refresh_local_builds();
                 self.sink.push_modal_closed(ModalKind::LaunchOptions);
                 self.banner_ok(format!("Saved launch options for `{name}`."));
@@ -1267,33 +1277,41 @@ impl WorkerState {
             }
             UiCommand::RemoveGame { slug } => {
                 if self.running_games.contains_key(&slug) {
-                    self.banner_err(format!("Cannot remove `{slug}` while it is running."));
+                    self.sink.push_modal_error(
+                        ModalKind::LaunchOptions,
+                        format!("Cannot remove `{slug}` while it is running."),
+                    );
                     return true;
                 }
                 if self.is_job_on_slug(&slug) {
-                    self.banner_err(format!(
-                        "Cannot remove `{slug}` while an active job is running on it."
-                    ));
+                    self.sink.push_modal_error(
+                        ModalKind::LaunchOptions,
+                        format!("Cannot remove `{slug}` while an active job is running on it."),
+                    );
                     return true;
                 }
                 let mut candidate = match self.load_fresh_config_for_mutation() {
                     Ok(cfg) => cfg,
                     Err(msg) => {
-                        self.banner_err(msg);
+                        self.sink.push_modal_error(ModalKind::LaunchOptions, msg);
                         return true;
                     }
                 };
                 let Some(removed) = candidate.remove_game(&slug) else {
-                    self.banner_err(format!("Game `{slug}` not found in config."));
+                    self.sink.push_modal_error(
+                        ModalKind::LaunchOptions,
+                        format!("Game `{slug}` not found in config."),
+                    );
                     return true;
                 };
                 if let Err(e) = candidate.save_atomic(&self.cfg_path()) {
-                    self.banner_err(format!("Failed to save config.toml: {e}"));
+                    self.sink.push_modal_error(
+                        ModalKind::LaunchOptions,
+                        format!("Failed to save config.toml: {e}"),
+                    );
                     return true;
                 }
                 self.config = candidate;
-                self.update_scheduler.cancel_slug(&slug);
-                self.updates.remove(&slug);
                 self.local_builds.remove(&slug);
                 self.refresh_local_builds();
                 self.sink.push_modal_closed(ModalKind::LaunchOptions);
@@ -1301,11 +1319,7 @@ impl WorkerState {
                     "Removed `{}` from Nebula (game files on disk were not deleted).",
                     removed.name
                 ));
-                if let Some(ref mut batch) = self.manual_update_batch {
-                    batch.remaining.remove(&slug);
-                }
-                self.finish_manual_batch_if_complete();
-                self.drain_update_queue();
+                self.invalidate_update_state_for_slug(&slug);
                 self.push_snapshot_and_maybe_cover();
             }
             UiCommand::OpenRunnerSettings => {
@@ -1388,19 +1402,46 @@ impl WorkerState {
                         let s = path.to_string_lossy().into_owned();
                         sink.push_picked_path(target, s);
                         if target == PickerTarget::AddDir {
-                            let prefix = detect_wine_prefix(&path);
-                            if let Some(det) = detect_gog_install_in_dir(&path) {
-                                let _ = ev_tx.send(InternalEvent::AutoDetectReady(Ok(
-                                    draft_from_detected(&det, prefix, None),
-                                )));
+                            let draft = tokio::task::spawn_blocking(move || {
+                                let prefix = detect_wine_prefix(&path);
+                                match detect_gog_install_in_dir(&path) {
+                                    Some(det) => draft_from_detected(&det, prefix, None),
+                                    None => AddExistingDraft {
+                                        dir: path.to_string_lossy().into_owned(),
+                                        prefix: prefix
+                                            .as_ref()
+                                            .map(|p| p.to_string_lossy().into_owned())
+                                            .unwrap_or_default(),
+                                        os: if prefix.is_some() {
+                                            GameOs::Windows
+                                        } else {
+                                            GameOs::Linux
+                                        },
+                                        detected_summary:
+                                            "No GOG metadata found in folder — fill in name & executable manually."
+                                                .into(),
+                                        ..AddExistingDraft::default()
+                                    },
+                                }
+                            })
+                            .await
+                            .ok();
+                            if let Some(draft) = draft {
+                                let _ = ev_tx.send(InternalEvent::AutoDetectReady(Ok(draft)));
                             }
                         } else if target == PickerTarget::AddExe {
-                            let prefix = detect_wine_prefix(&path);
-                            if let Some(mut det) = detect_gog_install_from_exe(&path) {
-                                det.primary_exe = Some(path.clone());
-                                let _ = ev_tx.send(InternalEvent::AutoDetectReady(Ok(
-                                    draft_from_detected(&det, prefix, Some(path)),
-                                )));
+                            let draft = tokio::task::spawn_blocking(move || {
+                                let prefix = detect_wine_prefix(&path);
+                                detect_gog_install_from_exe(&path).map(|mut det| {
+                                    det.primary_exe = Some(path.clone());
+                                    draft_from_detected(&det, prefix, Some(path))
+                                })
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            if let Some(draft) = draft {
+                                let _ = ev_tx.send(InternalEvent::AutoDetectReady(Ok(draft)));
                             }
                         }
                     }
@@ -1417,6 +1458,9 @@ impl WorkerState {
                     return true;
                 }
                 if let Some(h) = self.cover_task.take() {
+                    h.abort();
+                }
+                if let Some(h) = self.sync_task.take() {
                     h.abort();
                 }
                 self.update_scheduler.abort_all();
@@ -1441,10 +1485,11 @@ impl WorkerState {
                         }
                     })
                     .await;
-                // Wait separately (covering the full auth HTTP timeout) for any
-                // in-flight token refresh (from startup warm-up, library sync,
-                // update check, download, or Galaxy comm) to finish persisting
+                // Prevent any new refreshes (including ones still waiting on a
+                // lock) from starting, then wait up to the full auth HTTP
+                // timeout for any already in-flight refresh to finish persisting
                 // its rotated refresh token before process exit.
+                self.auth_client.begin_shutdown();
                 let warm_task = self.token_warm_task.take();
                 let auth_client = self.auth_client.clone();
                 let _ = tokio::time::timeout(
@@ -1571,8 +1616,13 @@ impl WorkerState {
         let slug_clone = slug.clone();
         let ev_tx = self.ev_tx.clone();
         let join = tokio::spawn(async move {
+            let mut cancel_rx = cancel_rx;
             let res = async {
-                let tokens = auth_client.ensure_fresh_tokens(&auth_path).await?;
+                let tokens = tokio::select! {
+                    biased;
+                    _ = &mut cancel_rx => return Err(NebulaError::Cancelled),
+                    res = auth_client.ensure_fresh_tokens(&auth_path) => res?,
+                };
                 match kind {
                     JobKind::Update => {
                         update_game(
@@ -1642,7 +1692,7 @@ impl WorkerState {
                 self.banner_ok(format!("Signed in as {}.", tokens.username));
                 self.push_snapshot_and_maybe_cover();
                 if self.library_cache.is_none() {
-                    let _ = self.handle_sync_after_login();
+                    let _ = self.start_library_sync();
                 }
             }
             InternalEvent::LoginFinished(Err(msg)) => {
@@ -1656,17 +1706,24 @@ impl WorkerState {
                 self.reload_auth_view();
                 self.push_snapshot_and_maybe_cover();
             }
-            InternalEvent::SyncFinished(Ok(cache)) => {
-                let count = cache.games.len();
-                self.library_cache = Some(cache);
+            InternalEvent::SyncFinished { generation, result } => {
+                if generation != self.sync_gen {
+                    // Late result from a sync invalidated by SignOut; ignore.
+                    return;
+                }
+                self.sync_task = None;
                 self.syncing_library = false;
-                self.last_cover_key = None; // refresh cover if selected game gained an image URL
-                self.banner_ok(format!("Synced {count} owned GOG games."));
-                self.push_snapshot_and_maybe_cover();
-            }
-            InternalEvent::SyncFinished(Err(msg)) => {
-                self.syncing_library = false;
-                self.banner_err(format!("Library sync failed: {msg}"));
+                match result {
+                    Ok(cache) => {
+                        let count = cache.games.len();
+                        self.library_cache = Some(cache);
+                        self.last_cover_key = None; // refresh cover if selected game gained an image URL
+                        self.banner_ok(format!("Synced {count} owned GOG games."));
+                    }
+                    Err(msg) => {
+                        self.banner_err(format!("Library sync failed: {msg}"));
+                    }
+                }
                 self.push_snapshot_and_maybe_cover();
             }
             InternalEvent::UpdateCheckFinished {
@@ -1850,28 +1907,49 @@ impl WorkerState {
         }
     }
 
-    fn handle_sync_after_login(&mut self) -> bool {
+    fn invalidate_update_state_for_slug(&mut self, slug: &str) {
+        self.update_scheduler.cancel_slug(slug);
+        self.updates.remove(slug);
+        if let Some(ref mut batch) = self.manual_update_batch {
+            batch.remaining.remove(slug);
+        }
+        self.finish_manual_batch_if_complete();
+        self.drain_update_queue();
+    }
+
+    fn start_library_sync(&mut self) -> bool {
         if self.syncing_library {
             return false;
         }
         self.syncing_library = true;
+        self.sync_gen = self.sync_gen.wrapping_add(1);
+        let generation = self.sync_gen;
         self.push_snapshot_and_maybe_cover();
         let auth_client = self.auth_client.clone();
         let lib_client = self.library_client.clone();
         let auth_path = self.auth_path();
         let cache_path = self.cache_path();
         let ev_tx = self.ev_tx.clone();
-        tokio::spawn(async move {
+        self.sync_task = Some(tokio::spawn(async move {
             let res = async {
                 let tokens = auth_client.ensure_fresh_tokens(&auth_path).await?;
                 let cache = lib_client.sync_library(&tokens.access_token).await?;
-                save_library_cache_atomic(&cache_path, &cache)?;
+                let cp = cache_path.clone();
+                let c = cache.clone();
+                tokio::task::spawn_blocking(move || save_library_cache_atomic(&cp, &c))
+                    .await
+                    .map_err(|e| {
+                        NebulaError::Config(format!("library cache save failed: {e}"))
+                    })??;
                 Ok::<LibraryCache, NebulaError>(cache)
             }
             .await
             .map_err(|e| e.to_string());
-            let _ = ev_tx.send(InternalEvent::SyncFinished(res));
-        });
+            let _ = ev_tx.send(InternalEvent::SyncFinished {
+                generation,
+                result: res,
+            });
+        }));
         true
     }
 }
@@ -2003,6 +2081,8 @@ async fn run_worker_loop_with_clients(
         auth_view: AuthView::default(),
         login_in_flight: false,
         syncing_library: false,
+        sync_gen: 0,
+        sync_task: None,
         update_scheduler: UpdateScheduler::default(),
         manual_update_batch: None,
         running_games: HashMap::new(),
@@ -2297,11 +2377,11 @@ mod tests {
         tx.send(UiCommand::RemoveGame { slug: "g1".into() })
             .unwrap();
         wait_until(&sink, || {
-            sink.banners
+            sink.modal_errors
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|b| b.is_error && b.text.contains("running"))
+                .any(|(m, msg)| *m == ModalKind::LaunchOptions && msg.contains("running"))
         })
         .await;
 
@@ -2933,6 +3013,8 @@ mod tests {
             auth_view: AuthView::default(),
             login_in_flight: false,
             syncing_library: false,
+            sync_gen: 0,
+            sync_task: None,
             update_scheduler: UpdateScheduler::default(),
             manual_update_batch: None,
             running_games: HashMap::new(),
@@ -3335,6 +3417,8 @@ mod tests {
             auth_view: AuthView::default(),
             login_in_flight: false,
             syncing_library: false,
+            sync_gen: 0,
+            sync_task: None,
             update_scheduler: UpdateScheduler::default(),
             manual_update_batch: None,
             running_games: HashMap::new(),
@@ -3433,6 +3517,241 @@ mod tests {
         tx.send(UiCommand::RequestQuit { force_stop: true })
             .unwrap();
         wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[tokio::test]
+    async fn test_worker_sign_out_clears_library_cache_and_cancels_inflight_sync() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let cfg_dir = temp_dir("signout_clears_cache");
+        let cache_dir = cfg_dir.join("cache");
+        let auth_path = auth_file_path(&cfg_dir);
+        let cache_path = library_cache_path(&cfg_dir);
+
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+        save_tokens_atomic(
+            &auth_path,
+            &AuthTokens {
+                user_id: "42".into(),
+                username: "acct_a".into(),
+                access_token: "tok_a".into(),
+                refresh_token: "ref_a".into(),
+                expires_at: current_unix_secs() + 3600,
+            },
+        )
+        .unwrap();
+        save_library_cache_atomic(
+            &cache_path,
+            &LibraryCache {
+                synced_at: 1,
+                games: vec![nebula_core::library::OwnedGame {
+                    id: 9001,
+                    title: "Account A Game".into(),
+                    slug: "acct_a_game".into(),
+                    image: None,
+                    works_on: nebula_core::library::WorksOn {
+                        windows: true,
+                        mac: false,
+                        linux: false,
+                    },
+                    dlc_count: 0,
+                }],
+                owned_ids: vec![9001],
+            },
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sync_started = Arc::new(Notify::new());
+        let release_sync = Arc::new(Notify::new());
+        let started_srv = sync_started.clone();
+        let release_srv = release_sync.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                started_srv.notify_one();
+                release_srv.notified().await;
+                let body = r#"{"totalPages":1,"products":[{"id":9001,"title":"Account A Game","slug":"acct_a_game","worksOn":{"Windows":true}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let auth_client = AuthClient::with_base_urls(base.clone(), base.clone()).unwrap();
+        let lib_client = LibraryClient::with_base_urls(base.clone(), base.clone(), base).unwrap();
+        let sink = Arc::new(MockSink::default());
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let worker_task = tokio::spawn(run_worker_loop_with_clients(
+            cfg_dir.clone(),
+            cache_dir,
+            sink.clone(),
+            cmd_rx,
+            auth_client,
+            lib_client,
+            Duration::from_secs(3600),
+        ));
+
+        cmd_tx.send(UiCommand::Init).unwrap();
+        wait_until(&sink, || {
+            sink.snapshots
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|s| s.library_count == 1)
+        })
+        .await;
+
+        // Start SyncLibrary, then SignOut while it is in flight.
+        cmd_tx.send(UiCommand::SyncLibrary).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), sync_started.notified())
+            .await
+            .expect("sync request did not start");
+        cmd_tx.send(UiCommand::SignOut).unwrap();
+        wait_until(&sink, || {
+            sink.snapshots
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|s| !s.auth.logged_in && s.library_count == 0 && !s.syncing_library)
+        })
+        .await;
+        assert!(
+            !cache_path.exists(),
+            "SignOut must delete previous account's library_cache.json"
+        );
+
+        // Even after the old server response is released, cache stays empty.
+        release_sync.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!cache_path.exists());
+        assert_eq!(
+            sink.snapshots.lock().unwrap().last().unwrap().library_count,
+            0
+        );
+
+        cmd_tx
+            .send(UiCommand::RequestQuit { force_stop: true })
+            .unwrap();
+        wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
+        let _ = worker_task.await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[tokio::test]
+    async fn test_worker_save_launch_options_clears_stale_update_badge() {
+        let cfg_dir = temp_dir("edit_clears_update_badge");
+        let exe = cfg_dir.join("start.sh");
+        std::fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
+
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.add_game(
+            "g1".into(),
+            GameConfig {
+                name: "Game One".into(),
+                gog_id: Some("1001".into()),
+                os: GameOs::Linux,
+                exe: exe.clone(),
+                prefix: PathBuf::new(),
+                install_dir: Some(cfg_dir.clone()),
+                working_dir: None,
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+        );
+        cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+
+        let sink = Arc::new(MockSink::default());
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut state = WorkerState {
+            covers_dir: covers_cache_dir(&cfg_dir),
+            config_dir: cfg_dir.clone(),
+            config: cfg,
+            library_cache: None,
+            updates: HashMap::new(),
+            local_builds: HashMap::new(),
+            tab: TabKind::Installed,
+            search: String::new(),
+            selected_key: Some(GameKey::Installed("g1".into())),
+            auth_view: AuthView::default(),
+            login_in_flight: false,
+            syncing_library: false,
+            sync_gen: 0,
+            sync_task: None,
+            update_scheduler: UpdateScheduler::default(),
+            manual_update_batch: None,
+            running_games: HashMap::new(),
+            active_job: None,
+            next_job_id: 0,
+            token_warm_task: None,
+            cover_gen: 0,
+            cover_task: None,
+            last_cover_key: None,
+            auth_client: AuthClient::new().unwrap(),
+            library_client: LibraryClient::new().unwrap(),
+            cover_http: nebula_core::http::client_builder().build().unwrap(),
+            sink,
+            ev_tx,
+        };
+
+        // Seed an update badge and an in-flight check for g1
+        state.updates.insert(
+            "g1".into(),
+            UpdateCheckRecord::Checked(UpdateCheckStatus::UpdateAvailable {
+                installed_build_id: "1".into(),
+                latest_build_id: "2".into(),
+                latest_version_name: "v2".into(),
+            }),
+        );
+        let id1 = state.update_scheduler.alloc_check_id();
+        state.update_scheduler.mark_started(
+            id1,
+            "g1".into(),
+            UpdatePriority::Low,
+            false,
+            tokio::spawn(async {}),
+        );
+
+        // Save Launch Options clearing gog_id -> must clear badge and cancel check id1
+        state
+            .handle_command(UiCommand::SaveLaunchOptions(LaunchOptionsDraft {
+                slug: "g1".into(),
+                name: "Game One".into(),
+                gog_id: String::new(),
+                os: GameOs::Linux,
+                exe: exe.to_string_lossy().into_owned(),
+                prefix: String::new(),
+                install_dir: cfg_dir.to_string_lossy().into_owned(),
+                working_dir: String::new(),
+                args: String::new(),
+                env: String::new(),
+            }))
+            .await;
+        assert!(!state.updates.contains_key("g1"));
+
+        // Late result from cancelled check id1 must NOT stamp badge back
+        state.handle_internal(InternalEvent::UpdateCheckFinished {
+            check_id: id1,
+            slug: "g1".into(),
+            result: Ok(UpdateCheckStatus::UpdateAvailable {
+                installed_build_id: "1".into(),
+                latest_build_id: "2".into(),
+                latest_version_name: "v2".into(),
+            }),
+        });
+        assert!(!state.updates.contains_key("g1"));
+
         let _ = std::fs::remove_dir_all(&cfg_dir);
     }
 }

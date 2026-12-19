@@ -593,10 +593,10 @@ async fn terminate_child_gracefully(child: &mut tokio::process::Child) {
         unsafe {
             libc::kill(pid as libc::pid_t, libc::SIGTERM);
         }
-        if tokio::time::timeout(Duration::from_secs(3), child.wait())
-            .await
-            .is_ok()
-        {
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(3), child.wait()).await,
+            Ok(Ok(_))
+        ) {
             return;
         }
         warn!(

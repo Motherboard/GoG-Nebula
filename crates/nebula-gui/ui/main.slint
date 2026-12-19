@@ -944,7 +944,10 @@ export component MainWindow inherits Window {
             root.launch-error-text = "";
             root.save-launch-options();
         }
-        remove-game => { root.remove-game(); }
+        remove-game => {
+            root.launch-error-text = "";
+            root.remove-game();
+        }
         close => {
             root.launch-error-text = "";
             root.launch-modal-open = false;

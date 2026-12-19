@@ -3,11 +3,12 @@ use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use nebula_core::auth::{
     authorization_url, current_unix_secs, extract_auth_code, load_tokens, save_tokens_atomic,
-    AuthClient,
+    AuthClient, AUTH_HTTP_TIMEOUT_SECS,
 };
 use nebula_core::comm::CommServer;
 use nebula_core::config::{
@@ -329,20 +330,23 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                 offline,
                 ..LaunchOptions::default()
             };
-            let code =
-                launch_game(&cfg, &game, &client, &auth_path, options, shutdown_signal()).await?;
-            Ok(code)
+            let res =
+                launch_game(&cfg, &game, &client, &auth_path, options, shutdown_signal()).await;
+            finish_auth_shutdown(&client).await;
+            res
         }
         Commands::Daemon { port } => {
             let client = AuthClient::new()?;
             let tokens = client.ensure_fresh_tokens(&auth_path).await?;
             let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-            let server = CommServer::bind(addr, client, tokens, Some(auth_path)).await?;
+            let server = CommServer::bind(addr, client.clone(), tokens, Some(auth_path)).await?;
             info!(
                 addr = %server.local_addr(),
                 "gog-nebula daemon ready (press Ctrl+C to stop)"
             );
-            server.run_until(shutdown_signal()).await?;
+            let res = server.run_until(shutdown_signal()).await;
+            finish_auth_shutdown(&client).await;
+            res?;
             Ok(0)
         }
         Commands::Library {
@@ -497,6 +501,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             )
             .await;
             let _ = ctx.printer.await;
+            finish_auth_shutdown(&ctx.auth_client).await;
             let summary = res?;
 
             println!(
@@ -549,6 +554,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             )
             .await;
             let _ = ctx.printer.await;
+            finish_auth_shutdown(&ctx.auth_client).await;
             let summary = res?;
 
             println!(
@@ -579,6 +585,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             )
             .await;
             let _ = ctx.printer.await;
+            finish_auth_shutdown(&ctx.auth_client).await;
             let summary = res?;
 
             println!(
@@ -591,6 +598,17 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             Ok(0)
         }
     }
+}
+
+/// Prevent new refreshes and wait up to the auth HTTP timeout for any already
+/// in-flight shielded token refresh to persist its rotated token before exit.
+async fn finish_auth_shutdown(client: &AuthClient) {
+    client.begin_shutdown();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(AUTH_HTTP_TIMEOUT_SECS + 2),
+        client.wait_for_inflight_refresh(),
+    )
+    .await;
 }
 
 struct DownloadContext {
