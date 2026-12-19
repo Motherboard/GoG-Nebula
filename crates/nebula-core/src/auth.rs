@@ -507,7 +507,18 @@ impl AuthClient {
     /// `auth.json` so neither this process nor another process running a
     /// concurrent token refresh can recreate `auth.json`.
     pub async fn sign_out(&self, path: &Path) -> Result<(), NebulaError> {
-        self.auth_generation.fetch_add(1, Ordering::SeqCst);
+        #[cfg(unix)]
+        let timeout = AUTH_SAVE_LOCK_TIMEOUT;
+        #[cfg(not(unix))]
+        let timeout = Duration::from_secs(5);
+        self.sign_out_with_lock_timeout(path, timeout).await
+    }
+
+    async fn sign_out_with_lock_timeout(
+        &self,
+        path: &Path,
+        #[cfg_attr(not(unix), allow(unused_variables))] lock_timeout: Duration,
+    ) -> Result<(), NebulaError> {
         let _save_guard = self.save_lock.lock().await;
         let path = path.to_path_buf();
         tokio::task::spawn_blocking(move || {
@@ -516,7 +527,7 @@ impl AuthClient {
                 return Ok(());
             }
             #[cfg(unix)]
-            let _file_lock = acquire_auth_file_lock(&path)?;
+            let _file_lock = acquire_sibling_file_lock(&path, "lock", lock_timeout, None)?;
             match fs::remove_file(&path) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -524,7 +535,9 @@ impl AuthClient {
             }
         })
         .await
-        .map_err(|e| NebulaError::Auth(format!("sign-out task failed: {e}")))?
+        .map_err(|e| NebulaError::Auth(format!("sign-out task failed: {e}")))??;
+        self.auth_generation.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     pub async fn exchange_code(&self, code: &str) -> Result<AuthTokens, NebulaError> {
@@ -1822,6 +1835,81 @@ mod tests {
         assert_eq!(
             on_disk.refresh_token, "ref_relogin",
             "older refresh must not overwrite a newer same-account re-login"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_failed_sign_out_does_not_invalidate_inflight_refresh() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let dir = unique_test_dir("failed_signout_preserves_refresh");
+        let auth_path = dir.join("auth.json");
+        let old_tokens = AuthTokens {
+            user_id: "111".into(),
+            username: "acct_a".into(),
+            access_token: "acc_old".into(),
+            refresh_token: "ref_old".into(),
+            expires_at: 1,
+        };
+        save_tokens_atomic(&auth_path, &old_tokens).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let req_started = Arc::new(Notify::new());
+        let release_resp = Arc::new(Notify::new());
+        let started_srv = req_started.clone();
+        let release_srv = release_resp.clone();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                started_srv.notify_one();
+                release_srv.notified().await;
+                let body = r#"{"access_token":"acc_new","refresh_token":"ref_new","expires_in":3600,"user_id":"111"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let client = AuthClient::with_base_urls(base.clone(), base).unwrap();
+        let client_ref = client.clone();
+        let p = auth_path.clone();
+        let refresh_task = tokio::spawn(async move { client_ref.ensure_fresh_tokens(&p).await });
+
+        req_started.notified().await;
+
+        // Hold .auth.json.lock externally so sign_out times out and fails.
+        let held_lock =
+            acquire_sibling_file_lock(&auth_path, "lock", Duration::from_secs(1), None).unwrap();
+        let sign_out_err = client
+            .sign_out_with_lock_timeout(&auth_path, Duration::from_millis(80))
+            .await
+            .unwrap_err();
+        assert!(
+            sign_out_err.to_string().contains("timed out"),
+            "unexpected sign_out error: {sign_out_err}"
+        );
+        drop(held_lock);
+
+        release_resp.notify_one();
+        let refreshed = refresh_task
+            .await
+            .unwrap()
+            .expect("in-flight refresh must succeed after a failed sign_out");
+        assert_eq!(refreshed.refresh_token, "ref_new");
+        let saved = load_tokens(&auth_path).unwrap();
+        assert_eq!(
+            saved.refresh_token, "ref_new",
+            "failed sign_out must not discard a newly rotated refresh token"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

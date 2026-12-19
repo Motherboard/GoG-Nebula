@@ -55,20 +55,89 @@ fn reconcile_install_dir_override(
     None
 }
 
+fn merge_add_field(current: &str, prev_detected: Option<&str>, incoming: &str) -> String {
+    if !incoming.is_empty() {
+        incoming.to_string()
+    } else if prev_detected.is_some_and(|prev| !prev.is_empty() && current == prev) {
+        String::new()
+    } else {
+        current.to_string()
+    }
+}
+
+fn reconcile_add_draft(
+    current: &AddExistingDraft,
+    prev_detected: Option<&AddExistingDraft>,
+    incoming: &AddExistingDraft,
+) -> AddExistingDraft {
+    AddExistingDraft {
+        dir: merge_add_field(
+            &current.dir,
+            prev_detected.map(|d| d.dir.as_str()),
+            &incoming.dir,
+        ),
+        exe: merge_add_field(
+            &current.exe,
+            prev_detected.map(|d| d.exe.as_str()),
+            &incoming.exe,
+        ),
+        slug: merge_add_field(
+            &current.slug,
+            prev_detected.map(|d| d.slug.as_str()),
+            &incoming.slug,
+        ),
+        name: merge_add_field(
+            &current.name,
+            prev_detected.map(|d| d.name.as_str()),
+            &incoming.name,
+        ),
+        gog_id: merge_add_field(
+            &current.gog_id,
+            prev_detected.map(|d| d.gog_id.as_str()),
+            &incoming.gog_id,
+        ),
+        os: incoming.os,
+        prefix: merge_add_field(
+            &current.prefix,
+            prev_detected.map(|d| d.prefix.as_str()),
+            &incoming.prefix,
+        ),
+        working_dir: merge_add_field(
+            &current.working_dir,
+            prev_detected.map(|d| d.working_dir.as_str()),
+            &incoming.working_dir,
+        ),
+        args: current.args.clone(),
+        detected_summary: incoming.detected_summary.clone(),
+    }
+}
+
+fn should_apply_add_draft(modal_open: bool, generation: u64, latest_generation: u64) -> bool {
+    modal_open && generation == latest_generation
+}
+
 struct SlintUiSink {
     weak: slint::Weak<MainWindow>,
     last_cover_gen: Arc<AtomicU64>,
     last_selected_key: Arc<Mutex<Option<String>>>,
     last_default_install_dir: Arc<Mutex<Option<String>>>,
+    add_detect_gen: Arc<AtomicU64>,
+    last_add_draft: Arc<Mutex<Option<AddExistingDraft>>>,
 }
 
 impl SlintUiSink {
-    fn new(weak: slint::Weak<MainWindow>) -> Self {
+    fn new(
+        weak: slint::Weak<MainWindow>,
+        add_detect_gen: Arc<AtomicU64>,
+        last_add_draft: Arc<Mutex<Option<AddExistingDraft>>>,
+    ) -> Self {
         Self {
             weak,
             last_cover_gen: Arc::new(AtomicU64::new(0)),
             last_selected_key: Arc::new(Mutex::new(None)),
             last_default_install_dir: Arc::new(Mutex::new(None)),
+            add_detect_gen,
+            last_add_draft,
         }
     }
 }
@@ -262,21 +331,49 @@ impl UiSink for SlintUiSink {
         });
     }
 
-    fn push_add_draft(&self, draft: AddExistingDraft) {
+    fn push_add_draft(&self, generation: u64, draft: AddExistingDraft) {
         let weak = self.weak.clone();
+        let add_detect_gen = self.add_detect_gen.clone();
+        let last_add_draft = self.last_add_draft.clone();
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            ui.set_add_dir(SharedString::from(draft.dir));
-            ui.set_add_exe(SharedString::from(draft.exe));
-            ui.set_add_slug(SharedString::from(draft.slug));
-            ui.set_add_name(SharedString::from(draft.name));
-            ui.set_add_gog_id(SharedString::from(draft.gog_id));
-            ui.set_add_is_linux(draft.os == GameOs::Linux);
-            ui.set_add_prefix(SharedString::from(draft.prefix));
-            ui.set_add_working_dir(SharedString::from(draft.working_dir));
-            ui.set_add_detected_summary(SharedString::from(draft.detected_summary));
+            let latest_gen = add_detect_gen.load(Ordering::SeqCst);
+            if !should_apply_add_draft(ui.get_add_modal_open(), generation, latest_gen) {
+                return;
+            }
+            let current = AddExistingDraft {
+                slug: ui.get_add_slug().to_string(),
+                name: ui.get_add_name().to_string(),
+                gog_id: ui.get_add_gog_id().to_string(),
+                os: if ui.get_add_is_linux() {
+                    GameOs::Linux
+                } else {
+                    GameOs::Windows
+                },
+                dir: ui.get_add_dir().to_string(),
+                exe: ui.get_add_exe().to_string(),
+                prefix: ui.get_add_prefix().to_string(),
+                working_dir: ui.get_add_working_dir().to_string(),
+                args: ui.get_add_args().to_string(),
+                detected_summary: ui.get_add_detected_summary().to_string(),
+            };
+            let merged = {
+                let mut prev_guard = last_add_draft.lock().unwrap();
+                let merged = reconcile_add_draft(&current, prev_guard.as_ref(), &draft);
+                *prev_guard = Some(draft);
+                merged
+            };
+            ui.set_add_dir(SharedString::from(merged.dir));
+            ui.set_add_exe(SharedString::from(merged.exe));
+            ui.set_add_slug(SharedString::from(merged.slug));
+            ui.set_add_name(SharedString::from(merged.name));
+            ui.set_add_gog_id(SharedString::from(merged.gog_id));
+            ui.set_add_is_linux(merged.os == GameOs::Linux);
+            ui.set_add_prefix(SharedString::from(merged.prefix));
+            ui.set_add_working_dir(SharedString::from(merged.working_dir));
+            ui.set_add_detected_summary(SharedString::from(merged.detected_summary));
         });
     }
 
@@ -404,6 +501,16 @@ impl UiSink for SlintUiSink {
         });
     }
 
+    fn push_shutting_down(&self) {
+        let weak = self.weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_confirm_close_open(false);
+                ui.set_shutting_down(true);
+            }
+        });
+    }
+
     fn push_quit_ready(&self) {
         let _ = slint::invoke_from_event_loop(|| {
             let _ = slint::quit_event_loop();
@@ -428,7 +535,13 @@ fn main() {
     let ui = MainWindow::new().expect("failed to initialize Slint MainWindow");
     ui.set_auth_url(SharedString::from(authorization_url()));
 
-    let sink: Arc<dyn UiSink> = Arc::new(SlintUiSink::new(ui.as_weak()));
+    let add_detect_gen = Arc::new(AtomicU64::new(0));
+    let last_add_draft: Arc<Mutex<Option<AddExistingDraft>>> = Arc::new(Mutex::new(None));
+    let sink: Arc<dyn UiSink> = Arc::new(SlintUiSink::new(
+        ui.as_weak(),
+        add_detect_gen.clone(),
+        last_add_draft.clone(),
+    ));
     let cmd_tx = spawn_worker(config_dir, cache_dir, sink);
 
     // Wire UI callbacks -> worker commands
@@ -596,12 +709,19 @@ fn main() {
     {
         let tx = cmd_tx.clone();
         ui.on_browse_install_dir(move || {
-            let _ = tx.send(UiCommand::PickPath(PickerTarget::InstallDir));
+            let _ = tx.send(UiCommand::PickPath {
+                target: PickerTarget::InstallDir,
+                generation: 0,
+            });
         });
     }
     {
         let weak = ui.as_weak();
+        let detect_gen = add_detect_gen.clone();
+        let last_draft = last_add_draft.clone();
         ui.on_open_add_existing(move || {
+            detect_gen.fetch_add(1, Ordering::SeqCst);
+            *last_draft.lock().unwrap() = None;
             if let Some(u) = weak.upgrade() {
                 u.set_add_dir(SharedString::new());
                 u.set_add_exe(SharedString::new());
@@ -620,37 +740,60 @@ fn main() {
     }
     {
         let tx = cmd_tx.clone();
+        let detect_gen = add_detect_gen.clone();
         ui.on_browse_add_dir(move || {
-            let _ = tx.send(UiCommand::PickPath(PickerTarget::AddDir));
+            let generation = detect_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = tx.send(UiCommand::PickPath {
+                target: PickerTarget::AddDir,
+                generation,
+            });
         });
     }
     {
         let tx = cmd_tx.clone();
+        let detect_gen = add_detect_gen.clone();
         ui.on_browse_add_exe(move || {
-            let _ = tx.send(UiCommand::PickPath(PickerTarget::AddExe));
+            let generation = detect_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = tx.send(UiCommand::PickPath {
+                target: PickerTarget::AddExe,
+                generation,
+            });
         });
     }
     {
         let tx = cmd_tx.clone();
         ui.on_browse_add_prefix(move || {
-            let _ = tx.send(UiCommand::PickPath(PickerTarget::AddPrefix));
+            let _ = tx.send(UiCommand::PickPath {
+                target: PickerTarget::AddPrefix,
+                generation: 0,
+            });
         });
     }
     {
         let tx = cmd_tx.clone();
+        let detect_gen = add_detect_gen.clone();
         ui.on_detect_add_dir(move |d| {
             let trimmed = d.trim();
             if !trimmed.is_empty() {
-                let _ = tx.send(UiCommand::DetectExistingDir(PathBuf::from(trimmed)));
+                let generation = detect_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                let _ = tx.send(UiCommand::DetectExistingDir {
+                    generation,
+                    path: PathBuf::from(trimmed),
+                });
             }
         });
     }
     {
         let tx = cmd_tx.clone();
+        let detect_gen = add_detect_gen.clone();
         ui.on_detect_add_exe(move |e| {
             let trimmed = e.trim();
             if !trimmed.is_empty() {
-                let _ = tx.send(UiCommand::DetectExistingExe(PathBuf::from(trimmed)));
+                let generation = detect_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                let _ = tx.send(UiCommand::DetectExistingExe {
+                    generation,
+                    path: PathBuf::from(trimmed),
+                });
             }
         });
     }
@@ -694,19 +837,28 @@ fn main() {
     {
         let tx = cmd_tx.clone();
         ui.on_browse_launch_exe(move || {
-            let _ = tx.send(UiCommand::PickPath(PickerTarget::LaunchExe));
+            let _ = tx.send(UiCommand::PickPath {
+                target: PickerTarget::LaunchExe,
+                generation: 0,
+            });
         });
     }
     {
         let tx = cmd_tx.clone();
         ui.on_browse_launch_prefix(move || {
-            let _ = tx.send(UiCommand::PickPath(PickerTarget::LaunchPrefix));
+            let _ = tx.send(UiCommand::PickPath {
+                target: PickerTarget::LaunchPrefix,
+                generation: 0,
+            });
         });
     }
     {
         let tx = cmd_tx.clone();
         ui.on_browse_launch_working_dir(move || {
-            let _ = tx.send(UiCommand::PickPath(PickerTarget::LaunchWorkingDir));
+            let _ = tx.send(UiCommand::PickPath {
+                target: PickerTarget::LaunchWorkingDir,
+                generation: 0,
+            });
         });
     }
     {
@@ -755,13 +907,19 @@ fn main() {
     {
         let tx = cmd_tx.clone();
         ui.on_browse_runner_umu(move || {
-            let _ = tx.send(UiCommand::PickPath(PickerTarget::RunnerUmuPath));
+            let _ = tx.send(UiCommand::PickPath {
+                target: PickerTarget::RunnerUmuPath,
+                generation: 0,
+            });
         });
     }
     {
         let tx = cmd_tx.clone();
         ui.on_browse_runner_install_root(move || {
-            let _ = tx.send(UiCommand::PickPath(PickerTarget::RunnerInstallRoot));
+            let _ = tx.send(UiCommand::PickPath {
+                target: PickerTarget::RunnerInstallRoot,
+                generation: 0,
+            });
         });
     }
     {
@@ -833,7 +991,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::reconcile_install_dir_override;
+    use nebula_core::config::GameOs;
+
+    use super::{reconcile_add_draft, reconcile_install_dir_override, should_apply_add_draft};
+    use crate::state::AddExistingDraft;
 
     #[test]
     fn test_reconcile_install_dir_override_updates_when_install_root_changes() {
@@ -857,5 +1018,77 @@ mod tests {
             reconcile_install_dir_override(false, "/new/bg3", Some("/new/bg3"), "/new/bg3"),
             None
         );
+    }
+
+    #[test]
+    fn test_reconcile_add_draft_preserves_user_input_clears_stale_detect_and_filters_gen() {
+        // 1. User picked an exe and typed name + slug, then picks a no-metadata folder:
+        //    exe, name, and slug are preserved while dir/os/summary update.
+        let typed = AddExistingDraft {
+            slug: "my-indie".into(),
+            name: "My Indie".into(),
+            exe: "/games/indie/run.sh".into(),
+            os: GameOs::Windows,
+            ..AddExistingDraft::default()
+        };
+        let no_meta_dir = AddExistingDraft {
+            dir: "/games/indie".into(),
+            os: GameOs::Linux,
+            detected_summary: "No GOG metadata found".into(),
+            ..AddExistingDraft::default()
+        };
+        let merged = reconcile_add_draft(&typed, None, &no_meta_dir);
+        assert_eq!(merged.dir, "/games/indie");
+        assert_eq!(merged.exe, "/games/indie/run.sh");
+        assert_eq!(merged.name, "My Indie");
+        assert_eq!(merged.slug, "my-indie");
+        assert_eq!(merged.os, GameOs::Linux);
+        assert_eq!(merged.detected_summary, "No GOG metadata found");
+
+        // 2. Detect GOG folder A, then detect a no-metadata folder B:
+        //    A's auto-filled gog_id, prefix, working_dir, exe, name, slug are cleared.
+        let detected_a = AddExistingDraft {
+            dir: "/games/bg3".into(),
+            exe: "/games/bg3/bin/bg3.exe".into(),
+            slug: "baldurs-gate-3".into(),
+            name: "Baldur's Gate 3".into(),
+            gog_id: "1456460669".into(),
+            os: GameOs::Windows,
+            prefix: "/pfx/bg3".into(),
+            working_dir: "/games/bg3/bin".into(),
+            args: "--skip-launcher".into(),
+            detected_summary: "Detected Baldur's Gate 3".into(),
+        };
+        let no_meta_b = AddExistingDraft {
+            dir: "/games/other".into(),
+            os: GameOs::Linux,
+            detected_summary: "No GOG metadata found".into(),
+            ..AddExistingDraft::default()
+        };
+        let merged_b = reconcile_add_draft(&detected_a, Some(&detected_a), &no_meta_b);
+        assert_eq!(merged_b.dir, "/games/other");
+        assert_eq!(merged_b.exe, "");
+        assert_eq!(merged_b.slug, "");
+        assert_eq!(merged_b.name, "");
+        assert_eq!(merged_b.gog_id, "");
+        assert_eq!(merged_b.prefix, "");
+        assert_eq!(merged_b.working_dir, "");
+        assert_eq!(merged_b.args, "--skip-launcher");
+        assert_eq!(merged_b.os, GameOs::Linux);
+
+        // 3. Detect GOG folder A, user edits gog_id by hand, then detects no-metadata folder B:
+        //    the hand-edited gog_id is kept while untouched detected fields are cleared.
+        let mut edited_a = detected_a.clone();
+        edited_a.gog_id = "999999".into();
+        let merged_edited = reconcile_add_draft(&edited_a, Some(&detected_a), &no_meta_b);
+        assert_eq!(merged_edited.gog_id, "999999");
+        assert_eq!(merged_edited.prefix, "");
+        assert_eq!(merged_edited.working_dir, "");
+        assert_eq!(merged_edited.dir, "/games/other");
+
+        // 4. Stale generation or closed modal results are ignored.
+        assert!(should_apply_add_draft(true, 3, 3));
+        assert!(!should_apply_add_draft(true, 2, 3));
+        assert!(!should_apply_add_draft(false, 3, 3));
     }
 }

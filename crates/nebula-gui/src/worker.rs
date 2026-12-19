@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use nebula_core::auth::{
     authorization_url, current_unix_secs, extract_auth_code, load_tokens, save_tokens_atomic,
@@ -32,10 +33,10 @@ use tracing::{debug, info, warn};
 
 use crate::covers::{load_or_fetch_cover, DecodedCover};
 use crate::state::{
-    default_tab, draft_from_detected, format_bytes, parse_args_lines, parse_env_lines,
-    parse_parallel_update_checks, project_detail, project_rows, AddExistingDraft, AuthView,
-    BannerMessage, GameDetailView, GameKey, GameRowView, JobKind, JobView, LaunchOptionsDraft,
-    RunnerSettingsDraft, TabKind, UpdateCheckRecord,
+    default_tab, draft_from_detected, format_args_lines, format_bytes, format_env_lines,
+    parse_args_lines, parse_env_lines, parse_parallel_update_checks, project_detail, project_rows,
+    AddExistingDraft, AuthView, BannerMessage, GameDetailView, GameKey, GameRowView, JobKind,
+    JobView, LaunchOptionsDraft, RunnerSettingsDraft, TabKind, UpdateCheckRecord,
 };
 
 const PROGRESS_THROTTLE_MS: u64 = 100;
@@ -84,7 +85,7 @@ pub trait UiSink: Send + Sync + 'static {
     fn push_cover(&self, generation: u64, cover: Option<DecodedCover>);
     fn push_job(&self, job: Option<JobView>);
     fn push_banner(&self, banner: BannerMessage);
-    fn push_add_draft(&self, draft: AddExistingDraft);
+    fn push_add_draft(&self, generation: u64, draft: AddExistingDraft);
     fn push_launch_options(&self, draft: LaunchOptionsDraft);
     fn push_runner_settings(&self, draft: RunnerSettingsDraft);
     fn push_picked_path(&self, target: PickerTarget, path: String);
@@ -92,6 +93,7 @@ pub trait UiSink: Send + Sync + 'static {
     fn push_modal_closed(&self, modal: ModalKind);
     fn push_login_busy(&self, busy: bool);
     fn push_confirm_close(&self);
+    fn push_shutting_down(&self);
     fn push_quit_ready(&self);
 }
 
@@ -130,8 +132,14 @@ pub enum UiCommand {
         slug: String,
     },
     CancelActiveJob,
-    DetectExistingDir(PathBuf),
-    DetectExistingExe(PathBuf),
+    DetectExistingDir {
+        generation: u64,
+        path: PathBuf,
+    },
+    DetectExistingExe {
+        generation: u64,
+        path: PathBuf,
+    },
     SaveAddedGame(AddExistingDraft),
     OpenLaunchOptions(String),
     SaveLaunchOptions(LaunchOptionsDraft),
@@ -140,7 +148,10 @@ pub enum UiCommand {
     },
     OpenRunnerSettings,
     SaveRunnerSettings(RunnerSettingsDraft),
-    PickPath(PickerTarget),
+    PickPath {
+        target: PickerTarget,
+        generation: u64,
+    },
     RequestQuit {
         force_stop: bool,
     },
@@ -355,7 +366,10 @@ enum InternalEvent {
         generation: u64,
         cover: Option<DecodedCover>,
     },
-    AutoDetectReady(Result<AddExistingDraft, String>),
+    AutoDetectReady {
+        generation: u64,
+        result: Result<AddExistingDraft, String>,
+    },
 }
 
 pub fn spawn_worker(
@@ -1129,7 +1143,10 @@ impl WorkerState {
                     }
                 }
             }
-            UiCommand::DetectExistingDir(dir) => {
+            UiCommand::DetectExistingDir {
+                generation,
+                path: dir,
+            } => {
                 let ev_tx = self.ev_tx.clone();
                 tokio::spawn(async move {
                     let res = tokio::task::spawn_blocking(move || {
@@ -1156,10 +1173,16 @@ impl WorkerState {
                     })
                     .await
                     .unwrap_or_else(|e| Err(format!("auto-detect task failed: {e}")));
-                    let _ = ev_tx.send(InternalEvent::AutoDetectReady(res));
+                    let _ = ev_tx.send(InternalEvent::AutoDetectReady {
+                        generation,
+                        result: res,
+                    });
                 });
             }
-            UiCommand::DetectExistingExe(exe) => {
+            UiCommand::DetectExistingExe {
+                generation,
+                path: exe,
+            } => {
                 let ev_tx = self.ev_tx.clone();
                 tokio::spawn(async move {
                     let res = tokio::task::spawn_blocking(move || {
@@ -1195,7 +1218,10 @@ impl WorkerState {
                     })
                     .await
                     .unwrap_or_else(|e| Err(format!("auto-detect task failed: {e}")));
-                    let _ = ev_tx.send(InternalEvent::AutoDetectReady(res));
+                    let _ = ev_tx.send(InternalEvent::AutoDetectReady {
+                        generation,
+                        result: res,
+                    });
                 });
             }
             UiCommand::SaveAddedGame(draft) => {
@@ -1324,13 +1350,6 @@ impl WorkerState {
                     );
                     return true;
                 }
-                let env = match parse_env_lines(&draft.env) {
-                    Ok(e) => e,
-                    Err(msg) => {
-                        self.sink.push_modal_error(ModalKind::LaunchOptions, msg);
-                        return true;
-                    }
-                };
                 let name = draft.name.trim().to_string();
                 if name.is_empty() {
                     self.sink.push_modal_error(
@@ -1342,6 +1361,15 @@ impl WorkerState {
                 let slug_for_update = slug.clone();
                 let name_for_update = name.clone();
                 let updated = AppConfig::update_locked(&self.cfg_path(), move |candidate| {
+                    let existing = candidate.games.get(&slug_for_update);
+                    let args = match existing {
+                        Some(g) if draft.args == format_args_lines(&g.args) => g.args.clone(),
+                        _ => parse_args_lines(&draft.args),
+                    };
+                    let env = match existing {
+                        Some(g) if draft.env == format_env_lines(&g.env) => g.env.clone(),
+                        _ => parse_env_lines(&draft.env).map_err(NebulaError::Config)?,
+                    };
                     candidate.add_game(
                         slug_for_update.clone(),
                         GameConfig {
@@ -1354,7 +1382,7 @@ impl WorkerState {
                                 .then(|| PathBuf::from(draft.install_dir.trim())),
                             working_dir: (!draft.working_dir.trim().is_empty())
                                 .then(|| PathBuf::from(draft.working_dir.trim())),
-                            args: parse_args_lines(&draft.args),
+                            args,
                             env,
                         },
                     );
@@ -1500,7 +1528,7 @@ impl WorkerState {
                 }
                 self.push_snapshot_and_maybe_cover();
             }
-            UiCommand::PickPath(target) => {
+            UiCommand::PickPath { target, generation } => {
                 let sink = self.sink.clone();
                 let ev_tx = self.ev_tx.clone();
                 tokio::spawn(async move {
@@ -1553,7 +1581,10 @@ impl WorkerState {
                             .await
                             .ok();
                             if let Some(draft) = draft {
-                                let _ = ev_tx.send(InternalEvent::AutoDetectReady(Ok(draft)));
+                                let _ = ev_tx.send(InternalEvent::AutoDetectReady {
+                                    generation,
+                                    result: Ok(draft),
+                                });
                             }
                         } else if target == PickerTarget::AddExe {
                             let draft = tokio::task::spawn_blocking(move || {
@@ -1567,7 +1598,10 @@ impl WorkerState {
                             .ok()
                             .flatten();
                             if let Some(draft) = draft {
-                                let _ = ev_tx.send(InternalEvent::AutoDetectReady(Ok(draft)));
+                                let _ = ev_tx.send(InternalEvent::AutoDetectReady {
+                                    generation,
+                                    result: Ok(draft),
+                                });
                             }
                         }
                     }
@@ -1583,55 +1617,55 @@ impl WorkerState {
                     self.sink.push_confirm_close();
                     return true;
                 }
-                // Prevent any new refreshes (including ones from dying games/jobs
-                // during the 5s teardown) from starting, while still waiting for
-                // any already in-flight refresh to persist its rotated token.
-                self.auth_client.begin_shutdown();
-                if let Some(h) = self.cover_task.take() {
-                    h.abort();
-                }
-                if let Some(h) = self.sync_task.take() {
-                    h.abort();
-                }
-                self.update_scheduler.abort_all();
-                let mut joins: Vec<JoinHandle<()>> = Vec::new();
-                for (_, mut g) in self.running_games.drain() {
-                    if let Some(tx) = g.stop_tx.take() {
-                        let _ = tx.send(());
-                    }
-                    joins.push(g.join);
-                }
-                if let Some(mut job) = self.active_job.take() {
-                    job.progress_task.abort();
-                    if let Some(tx) = job.cancel_tx.take() {
-                        let _ = tx.send(());
-                    }
-                    joins.push(job.join);
-                }
-                let _ =
-                    tokio::time::timeout(Duration::from_secs(QUIT_SHUTDOWN_TIMEOUT_SECS), async {
-                        for j in joins {
-                            let _ = j.await;
-                        }
-                    })
-                    .await;
-                let warm_task = self.token_warm_task.take();
-                let auth_client = self.auth_client.clone();
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(QUIT_AUTH_REFRESH_TIMEOUT_SECS),
-                    async {
-                        if let Some(warm) = warm_task {
-                            let _ = warm.await;
-                        }
-                        auth_client.wait_for_inflight_refresh().await;
-                    },
-                )
-                .await;
-                self.sink.push_quit_ready();
+                self.perform_quit().await;
                 return false;
             }
         }
         true
+    }
+
+    async fn perform_quit(&mut self) {
+        // Prevent any new refreshes (including ones from dying games/jobs
+        // during the 5s teardown) from starting, while still waiting for
+        // any already in-flight refresh to persist its rotated token.
+        self.auth_client.begin_shutdown();
+        if let Some(h) = self.cover_task.take() {
+            h.abort();
+        }
+        if let Some(h) = self.sync_task.take() {
+            h.abort();
+        }
+        self.update_scheduler.abort_all();
+        let mut joins: Vec<JoinHandle<()>> = Vec::new();
+        for (_, mut g) in self.running_games.drain() {
+            if let Some(tx) = g.stop_tx.take() {
+                let _ = tx.send(());
+            }
+            joins.push(g.join);
+        }
+        if let Some(mut job) = self.active_job.take() {
+            job.progress_task.abort();
+            if let Some(tx) = job.cancel_tx.take() {
+                let _ = tx.send(());
+            }
+            joins.push(job.join);
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(QUIT_SHUTDOWN_TIMEOUT_SECS), async {
+            for j in joins {
+                let _ = j.await;
+            }
+        })
+        .await;
+        let warm_task = self.token_warm_task.take();
+        let auth_client = self.auth_client.clone();
+        let _ = tokio::time::timeout(Duration::from_secs(QUIT_AUTH_REFRESH_TIMEOUT_SECS), async {
+            if let Some(warm) = warm_task {
+                let _ = warm.await;
+            }
+            auth_client.wait_for_inflight_refresh().await;
+        })
+        .await;
+        self.sink.push_quit_ready();
     }
 
     fn enqueue_auto_update_checks(&mut self) {
@@ -2050,10 +2084,15 @@ impl WorkerState {
                     self.sink.push_cover(generation, cover);
                 }
             }
-            InternalEvent::AutoDetectReady(Ok(draft)) => {
-                self.sink.push_add_draft(draft);
+            InternalEvent::AutoDetectReady {
+                generation,
+                result: Ok(draft),
+            } => {
+                self.sink.push_add_draft(generation, draft);
             }
-            InternalEvent::AutoDetectReady(Err(msg)) => {
+            InternalEvent::AutoDetectReady {
+                result: Err(msg), ..
+            } => {
                 self.banner_err(msg);
             }
         }
@@ -2109,12 +2148,10 @@ fn spawn_progress_forwarder(
     ev_tx: mpsc::UnboundedSender<InternalEvent>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut last_emit = Instant::now()
-            .checked_sub(Duration::from_millis(PROGRESS_THROTTLE_MS))
-            .unwrap_or_else(Instant::now);
+        let mut last_emit: Option<tokio::time::Instant> = None;
         let mut last_phase = DownloadPhase::FetchingManifest;
         let mut last_emitted_pct: i32 = -1;
-        let mut speed_anchor_time = Instant::now();
+        let mut speed_anchor_time = tokio::time::Instant::now();
         let mut speed_anchor_bytes = 0u64;
         let mut current_bps = 0u64;
         let mut latest_snap: Option<DownloadProgress> = None;
@@ -2132,7 +2169,7 @@ fn spawn_progress_forwarder(
                         break;
                     }
                     let snap = rx.borrow_and_update().clone();
-                    let now = Instant::now();
+                    let now = tokio::time::Instant::now();
                     if snap.phase != DownloadPhase::Downloading {
                         current_bps = 0;
                         speed_anchor_time = now;
@@ -2148,12 +2185,13 @@ fn spawn_progress_forwarder(
                         }
                     }
                     let phase_changed = snap.phase != last_phase;
-                    let throttle_ok =
-                        now.duration_since(last_emit) >= Duration::from_millis(PROGRESS_THROTTLE_MS);
+                    let throttle_ok = last_emit.is_none_or(|prev| {
+                        now.duration_since(prev) >= Duration::from_millis(PROGRESS_THROTTLE_MS)
+                    });
                     latest_snap = Some(snap.clone());
                     if phase_changed || throttle_ok || snap.phase == DownloadPhase::Completed {
                         last_phase = snap.phase;
-                        last_emit = now;
+                        last_emit = Some(now);
                         let view = JobView::from_progress(
                             slug.clone(),
                             gog_id.clone(),
@@ -2183,7 +2221,7 @@ fn spawn_progress_forwarder(
                 }
                 _ = stall_tick.tick() => {
                     if let Some(ref snap) = latest_snap {
-                        let now = Instant::now();
+                        let now = tokio::time::Instant::now();
                         let dt = now.duration_since(speed_anchor_time).as_secs_f64();
                         if snap.phase == DownloadPhase::Downloading && dt >= 0.95 {
                             let delta = snap.bytes_downloaded.saturating_sub(speed_anchor_bytes);
@@ -2192,7 +2230,7 @@ fn spawn_progress_forwarder(
                             speed_anchor_bytes = snap.bytes_downloaded;
                             if new_bps != current_bps {
                                 current_bps = new_bps;
-                                last_emit = now;
+                                last_emit = Some(now);
                                 let view = JobView::from_progress(
                                     slug.clone(),
                                     gog_id.clone(),
@@ -2220,6 +2258,45 @@ fn spawn_progress_forwarder(
     })
 }
 
+async fn wait_for_os_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let mut sigint = signal(SignalKind::interrupt()).ok();
+        match (sigterm.as_mut(), sigint.as_mut()) {
+            (Some(term), Some(int)) => {
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = int.recv() => {}
+                }
+            }
+            (Some(term), None) => {
+                let _ = term.recv().await;
+            }
+            (None, Some(int)) => {
+                let _ = int.recv().await;
+            }
+            (None, None) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+async fn os_shutdown_signal() {
+    wait_for_os_signal().await;
+    // A second SIGTERM/SIGINT while graceful teardown is running exits immediately.
+    tokio::spawn(async {
+        wait_for_os_signal().await;
+        std::process::exit(130);
+    });
+}
+
 async fn run_worker_loop(
     config_dir: PathBuf,
     cache_dir: PathBuf,
@@ -2240,7 +2317,7 @@ async fn run_worker_loop(
             return;
         }
     };
-    run_worker_loop_with_clients(
+    run_worker_loop_with_shutdown(
         config_dir,
         cache_dir,
         sink,
@@ -2248,11 +2325,36 @@ async fn run_worker_loop(
         auth_client,
         library_client,
         Duration::from_secs(AUTO_UPDATE_INTERVAL_SECS),
+        os_shutdown_signal(),
     )
     .await;
 }
 
+#[cfg(test)]
 async fn run_worker_loop_with_clients(
+    config_dir: PathBuf,
+    cache_dir: PathBuf,
+    sink: Arc<dyn UiSink>,
+    cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
+    auth_client: AuthClient,
+    library_client: LibraryClient,
+    auto_update_interval: Duration,
+) {
+    run_worker_loop_with_shutdown(
+        config_dir,
+        cache_dir,
+        sink,
+        cmd_rx,
+        auth_client,
+        library_client,
+        auto_update_interval,
+        std::future::pending(),
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_worker_loop_with_shutdown<F: Future<Output = ()>>(
     config_dir: PathBuf,
     cache_dir: PathBuf,
     sink: Arc<dyn UiSink>,
@@ -2260,7 +2362,9 @@ async fn run_worker_loop_with_clients(
     auth_client: AuthClient,
     library_client: LibraryClient,
     auto_update_interval: Duration,
+    shutdown_signal: F,
 ) {
+    tokio::pin!(shutdown_signal);
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let cover_http = nebula_core::http::client_builder()
         .connect_timeout(Duration::from_secs(10))
@@ -2308,6 +2412,12 @@ async fn run_worker_loop_with_clients(
 
     loop {
         tokio::select! {
+            _ = &mut shutdown_signal => {
+                info!("received OS shutdown signal; shutting down gracefully");
+                state.sink.push_shutting_down();
+                state.perform_quit().await;
+                break;
+            }
             maybe_cmd = cmd_rx.recv() => {
                 match maybe_cmd {
                     Some(cmd) => {
@@ -2374,6 +2484,7 @@ mod tests {
         modal_errors: Mutex<Vec<(ModalKind, String)>>,
         modals_closed: Mutex<Vec<ModalKind>>,
         confirm_close_count: Mutex<usize>,
+        shutting_down: Mutex<bool>,
         quit_ready: Mutex<bool>,
         notify: Notify,
     }
@@ -2398,7 +2509,7 @@ mod tests {
             self.banners.lock().unwrap().push(banner);
             self.notify.notify_waiters();
         }
-        fn push_add_draft(&self, draft: AddExistingDraft) {
+        fn push_add_draft(&self, _generation: u64, draft: AddExistingDraft) {
             self.drafts.lock().unwrap().push(draft);
             self.notify.notify_waiters();
         }
@@ -2428,6 +2539,10 @@ mod tests {
         }
         fn push_confirm_close(&self) {
             *self.confirm_close_count.lock().unwrap() += 1;
+            self.notify.notify_waiters();
+        }
+        fn push_shutting_down(&self) {
+            *self.shutting_down.lock().unwrap() = true;
             self.notify.notify_waiters();
         }
         fn push_quit_ready(&self) {
@@ -2464,13 +2579,21 @@ mod tests {
         )
         .unwrap();
 
+        let mut init_cfg = AppConfig::default_for_host();
+        init_cfg.games.clear();
+        init_cfg.updates.auto_check_updates = false;
+        init_cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+
         let sink = Arc::new(MockSink::default());
         let tx = spawn_worker(cfg_dir.clone(), cache_dir, sink.clone());
         tx.send(UiCommand::Init).unwrap();
         wait_until(&sink, || !sink.snapshots.lock().unwrap().is_empty()).await;
 
-        tx.send(UiCommand::DetectExistingDir(install_dir.clone()))
-            .unwrap();
+        tx.send(UiCommand::DetectExistingDir {
+            generation: 1,
+            path: install_dir.clone(),
+        })
+        .unwrap();
         wait_until(&sink, || !sink.drafts.lock().unwrap().is_empty()).await;
         let draft = sink.drafts.lock().unwrap().last().unwrap().clone();
         assert_eq!(draft.gog_id, "1456460669");
@@ -2523,6 +2646,7 @@ mod tests {
 
         let mut cfg = AppConfig::default_for_host();
         cfg.games.clear();
+        cfg.updates.auto_check_updates = false;
         cfg.add_game(
             "g1".into(),
             GameConfig {
@@ -2629,6 +2753,10 @@ mod tests {
         let cache_dir = cfg_dir.join("cache");
         let exe = cfg_dir.join("game.sh");
         std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        let mut init_cfg = AppConfig::default_for_host();
+        init_cfg.games.clear();
+        init_cfg.updates.auto_check_updates = false;
+        init_cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
 
         let sink = Arc::new(MockSink::default());
         let tx = spawn_worker(cfg_dir.clone(), cache_dir, sink.clone());
@@ -2723,7 +2851,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&cfg_dir);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_progress_forwarder_throttles_internal_events_to_integer_percent_changes() {
         let (prog_tx, prog_rx) = watch::channel(DownloadProgress::default());
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
@@ -2737,6 +2865,7 @@ mod tests {
             prog_rx,
             ev_tx,
         );
+        tokio::task::yield_now().await;
 
         // Send 5 updates all within 10% (100..104 out of 1000) spaced >100ms apart:
         // only ONE snapshot-updating JobProgress should be emitted for 10%!
@@ -2749,7 +2878,9 @@ mod tests {
                     ..DownloadProgress::default()
                 })
                 .unwrap();
-            tokio::time::sleep(Duration::from_millis(115)).await;
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(115)).await;
+            tokio::task::yield_now().await;
         }
         // Now advance to 11% (112/1000) -> emits a second snapshot-updating JobProgress
         prog_tx
@@ -2760,7 +2891,9 @@ mod tests {
                 ..DownloadProgress::default()
             })
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(150)).await;
+        tokio::task::yield_now().await;
         drop(prog_tx);
 
         let mut events = Vec::new();
@@ -3775,16 +3908,21 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let sync_started = Arc::new(Notify::new());
-        let release_sync = Arc::new(Notify::new());
+        let (release_tx, release_rx) = watch::channel(false);
         let started_srv = sync_started.clone();
-        let release_srv = release_sync.clone();
         let srv = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf).await;
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
                 started_srv.notify_one();
-                release_srv.notified().await;
-                let body = r#"{"totalPages":1,"products":[{"id":9001,"title":"Account A Game","slug":"acct_a_game","worksOn":{"Windows":true}}]}"#;
+                let mut rx = release_rx.clone();
+                let _ = rx.wait_for(|&go| go).await;
+                let body = if req.contains("/user/data/games") {
+                    r#"{"owned":[9001]}"#
+                } else {
+                    r#"{"totalPages":1,"products":[{"id":9001,"title":"Account A Game","slug":"acct_a_game","worksOn":{"Windows":true}}]}"#
+                };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -3841,8 +3979,8 @@ mod tests {
             "SignOut must delete previous account's library_cache.json"
         );
 
-        // Even after the old server response is released, cache stays empty.
-        release_sync.notify_waiters();
+        // Even after the old server responses are released, cache stays empty.
+        let _ = release_tx.send(true);
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(!cache_path.exists());
         assert_eq!(
@@ -3867,6 +4005,7 @@ mod tests {
 
         let mut cfg = AppConfig::default_for_host();
         cfg.games.clear();
+        cfg.updates.auto_check_updates = false;
         cfg.add_game(
             "g1".into(),
             GameConfig {
@@ -3976,6 +4115,7 @@ mod tests {
 
         let mut cfg = AppConfig::default_for_host();
         cfg.games.clear();
+        cfg.updates.auto_check_updates = false;
         cfg.add_game(
             "bg3".into(),
             GameConfig {
@@ -4039,6 +4179,7 @@ mod tests {
 
         let mut cfg = AppConfig::default_for_host();
         cfg.games.clear();
+        cfg.updates.auto_check_updates = false;
         cfg.runner.proton_path = "GE-Proton-Old".into();
         cfg.add_game(
             "g1".into(),
@@ -4329,7 +4470,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&cfg_dir);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_progress_forwarder_decays_speed_to_zero_during_stall() {
         let (prog_tx, prog_rx) = watch::channel(DownloadProgress::default());
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
@@ -4343,6 +4484,7 @@ mod tests {
             prog_rx,
             ev_tx,
         );
+        tokio::task::yield_now().await;
 
         // Send realistic updates every 100ms for 900ms so trailing bytes arrive
         // < 500ms after the last speed anchor update, then stall completely.
@@ -4355,11 +4497,17 @@ mod tests {
                     ..DownloadProgress::default()
                 })
                 .unwrap();
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
         }
 
-        // Stall for ~2.3s (first 1s tick decays leftover bytes; second hits 0 B/s)
-        tokio::time::sleep(Duration::from_millis(2300)).await;
+        // Stall for 2.5s in 500ms steps so each 1s stall tick wakes on schedule
+        // (first tick at 1.5s decays trailing bytes; second tick at 2.5s hits 0 B/s).
+        for _ in 0..5 {
+            tokio::time::advance(Duration::from_millis(500)).await;
+            tokio::task::yield_now().await;
+        }
 
         let mut last_speed = None;
         let mut saw_nonzero = false;
@@ -4391,7 +4539,9 @@ mod tests {
                 ..DownloadProgress::default()
             })
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(550)).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(550)).await;
+        tokio::task::yield_now().await;
         prog_tx
             .send(DownloadProgress {
                 phase: DownloadPhase::Downloading,
@@ -4400,7 +4550,9 @@ mod tests {
                 ..DownloadProgress::default()
             })
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
         prog_tx
             .send(DownloadProgress {
                 phase: DownloadPhase::ExtractingSmallFiles,
@@ -4409,7 +4561,9 @@ mod tests {
                 ..DownloadProgress::default()
             })
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
         drop(prog_tx);
 
         let mut last_extract_speed = None;
@@ -4428,7 +4582,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_progress_forwarder_throttles_burst_within_100ms() {
         let (prog_tx, prog_rx) = watch::channel(DownloadProgress::default());
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
@@ -4442,6 +4596,7 @@ mod tests {
             prog_rx,
             ev_tx,
         );
+        tokio::task::yield_now().await;
 
         // First enter Downloading phase so phase-change doesn't bypass the 100ms throttle
         prog_tx
@@ -4452,10 +4607,12 @@ mod tests {
                 ..DownloadProgress::default()
             })
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
         while ev_rx.try_recv().is_ok() {}
 
-        // Send a tight burst of 10 updates within ~30ms (< 100ms throttle window)
+        // Send a deterministic burst of 10 updates spaced 5ms apart (50ms < 100ms throttle)
         for i in 1..=10u64 {
             prog_tx
                 .send(DownloadProgress {
@@ -4465,9 +4622,10 @@ mod tests {
                     ..DownloadProgress::default()
                 })
                 .unwrap();
-            tokio::time::sleep(Duration::from_millis(3)).await;
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
-        tokio::time::sleep(Duration::from_millis(15)).await;
         drop(prog_tx);
 
         let mut emitted = 0usize;
@@ -4493,6 +4651,7 @@ mod tests {
 
         let mut cfg = AppConfig::default_for_host();
         cfg.games.clear();
+        cfg.updates.auto_check_updates = false;
         cfg.add_game(
             "inst".into(),
             GameConfig {
@@ -5160,6 +5319,266 @@ mod tests {
                 .any(|b| b.text.contains("active job")),
             "CheckUpdatesAll must explain when all eligible games were skipped for an active job"
         );
+
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[tokio::test]
+    async fn test_worker_sync_finished_stale_generation_does_not_recreate_library_cache() {
+        let cfg_dir = temp_dir("stale_sync_gen_guard");
+        let auth_path = auth_file_path(&cfg_dir);
+        let cache_path = library_cache_path(&cfg_dir);
+        save_tokens_atomic(
+            &auth_path,
+            &AuthTokens {
+                user_id: "42".into(),
+                username: "acct_a".into(),
+                access_token: "tok_a".into(),
+                refresh_token: "ref_a".into(),
+                expires_at: current_unix_secs() + 3600,
+            },
+        )
+        .unwrap();
+        let cache = LibraryCache {
+            synced_at: 1,
+            user_id: Some("42".into()),
+            games: vec![nebula_core::library::OwnedGame {
+                id: 9001,
+                title: "Account A Game".into(),
+                slug: "acct_a_game".into(),
+                image: None,
+                works_on: nebula_core::library::WorksOn {
+                    windows: true,
+                    mac: false,
+                    linux: false,
+                },
+                dlc_count: 0,
+            }],
+            owned_ids: vec![9001],
+        };
+        save_library_cache_atomic(&cache_path, &cache).unwrap();
+
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        let sink = Arc::new(MockSink::default());
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut state = WorkerState {
+            covers_dir: covers_cache_dir(&cfg_dir),
+            config_dir: cfg_dir.clone(),
+            config: cfg,
+            library_cache: Some(cache.clone()),
+            updates: HashMap::new(),
+            local_builds: HashMap::new(),
+            tab: TabKind::Library,
+            search: String::new(),
+            selected_key: None,
+            auth_view: AuthView::default(),
+            login_in_flight: false,
+            syncing_library: true,
+            sync_gen: 1,
+            sync_task: None,
+            update_scheduler: UpdateScheduler::default(),
+            manual_update_batch: None,
+            running_games: HashMap::new(),
+            active_job: None,
+            next_job_id: 0,
+            token_warm_task: None,
+            cover_gen: 0,
+            cover_task: None,
+            last_cover_key: None,
+            auth_client: AuthClient::new().unwrap(),
+            library_client: LibraryClient::new().unwrap(),
+            cover_http: nebula_core::http::client_builder().build().unwrap(),
+            sink,
+            ev_tx,
+        };
+
+        let gen_before_signout = state.sync_gen;
+        state
+            .handle_command(UiCommand::SignOut {
+                remove_library: true,
+            })
+            .await;
+        assert!(!cache_path.exists());
+        assert!(state.library_cache.is_none());
+
+        // Simulate a SyncFinished event that had already been queued just before SignOut
+        state.handle_internal(InternalEvent::SyncFinished {
+            generation: gen_before_signout,
+            result: Ok(cache),
+        });
+        assert!(
+            !cache_path.exists(),
+            "stale SyncFinished must not recreate library_cache.json after SignOut"
+        );
+        assert!(
+            state.library_cache.is_none(),
+            "stale SyncFinished must not repopulate in-memory library after SignOut"
+        );
+
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[tokio::test]
+    async fn test_worker_save_launch_options_preserves_unchanged_args_and_env_verbatim() {
+        let cfg_dir = temp_dir("launch_opts_roundtrip");
+        let exe = cfg_dir.join("start.sh");
+        std::fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert("TRAIL".into(), "val_with_space  ".into());
+        let args = vec!["--flag".into(), String::new(), " spaced ".into()];
+
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.updates.auto_check_updates = false;
+        cfg.add_game(
+            "g1".into(),
+            GameConfig {
+                name: "Old Name".into(),
+                gog_id: None,
+                os: GameOs::Linux,
+                exe: exe.clone(),
+                prefix: PathBuf::new(),
+                install_dir: Some(cfg_dir.clone()),
+                working_dir: None,
+                args: args.clone(),
+                env: env.clone(),
+            },
+        );
+        cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+
+        let sink = Arc::new(MockSink::default());
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut state = WorkerState {
+            covers_dir: covers_cache_dir(&cfg_dir),
+            config_dir: cfg_dir.clone(),
+            config: cfg.clone(),
+            library_cache: None,
+            updates: HashMap::new(),
+            local_builds: HashMap::new(),
+            tab: TabKind::Installed,
+            search: String::new(),
+            selected_key: Some(GameKey::Installed("g1".into())),
+            auth_view: AuthView::default(),
+            login_in_flight: false,
+            syncing_library: false,
+            sync_gen: 0,
+            sync_task: None,
+            update_scheduler: UpdateScheduler::default(),
+            manual_update_batch: None,
+            running_games: HashMap::new(),
+            active_job: None,
+            next_job_id: 0,
+            token_warm_task: None,
+            cover_gen: 0,
+            cover_task: None,
+            last_cover_key: None,
+            auth_client: AuthClient::new().unwrap(),
+            library_client: LibraryClient::new().unwrap(),
+            cover_http: nebula_core::http::client_builder().build().unwrap(),
+            sink,
+            ev_tx,
+        };
+
+        // Open form -> change ONLY display name, leave formatted args & env untouched
+        let mut draft = LaunchOptionsDraft::from_game("g1", cfg.get_game("g1").unwrap());
+        draft.name = "Renamed Game".into();
+        state
+            .handle_command(UiCommand::SaveLaunchOptions(draft))
+            .await;
+
+        let reloaded = AppConfig::load_or_init(&config_file_path(&cfg_dir)).unwrap();
+        let saved = reloaded.get_game("g1").unwrap();
+        assert_eq!(saved.name, "Renamed Game");
+        assert_eq!(saved.args, args, "unchanged args must round-trip verbatim");
+        assert_eq!(saved.env, env, "unchanged env must round-trip verbatim");
+
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[tokio::test]
+    async fn test_worker_shutdown_signal_stops_running_game_and_exits() {
+        let cfg_dir = temp_dir("os_shutdown_signal");
+        let cache_dir = cfg_dir.join("cache");
+        let script = cfg_dir.join("sleep_game.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.updates.auto_check_updates = false;
+        cfg.add_game(
+            "g1".into(),
+            GameConfig {
+                name: "Game One".into(),
+                gog_id: None,
+                os: GameOs::Linux,
+                exe: script,
+                prefix: PathBuf::new(),
+                install_dir: Some(cfg_dir.clone()),
+                working_dir: None,
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+        );
+        cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+
+        let sink = Arc::new(MockSink::default());
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (sig_tx, sig_rx) = oneshot::channel::<()>();
+        let auth_client =
+            AuthClient::with_base_urls("http://127.0.0.1:1".into(), "http://127.0.0.1:1".into())
+                .unwrap();
+        let lib_client = LibraryClient::with_base_urls(
+            "http://127.0.0.1:1".into(),
+            "http://127.0.0.1:1".into(),
+            "http://127.0.0.1:1".into(),
+        )
+        .unwrap();
+
+        let worker_task = tokio::spawn(run_worker_loop_with_shutdown(
+            cfg_dir.clone(),
+            cache_dir,
+            sink.clone(),
+            cmd_rx,
+            auth_client,
+            lib_client,
+            Duration::from_secs(3600),
+            async move {
+                let _ = sig_rx.await;
+            },
+        ));
+
+        cmd_tx.send(UiCommand::Init).unwrap();
+        wait_until(&sink, || !sink.snapshots.lock().unwrap().is_empty()).await;
+        cmd_tx
+            .send(UiCommand::LaunchGame {
+                slug: "g1".into(),
+                offline: true,
+            })
+            .unwrap();
+        wait_until(&sink, || {
+            sink.snapshots
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|s| s.has_active_work)
+        })
+        .await;
+
+        // Fire injected SIGTERM/SIGINT signal -> worker shows shutting down, stops game, and exits
+        sig_tx.send(()).unwrap();
+        wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
+        assert!(*sink.shutting_down.lock().unwrap());
+        tokio::time::timeout(Duration::from_secs(3), worker_task)
+            .await
+            .expect("worker loop did not exit on shutdown signal")
+            .unwrap();
 
         let _ = std::fs::remove_dir_all(&cfg_dir);
     }

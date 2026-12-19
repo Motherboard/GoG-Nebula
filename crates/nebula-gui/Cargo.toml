@@ -15,7 +15,7 @@ nebula-core = { path = "../nebula-core" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 slint = { version = "1", default-features = false, features = ["std", "backend-winit", "renderer-software", "software-renderer-systemfonts", "compat-1-2"] }
-tokio = { version = "1", features = ["fs", "rt-multi-thread", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["fs", "rt-multi-thread", "signal", "sync", "time", "macros"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
@@ -23,4 +23,4 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 slint-build = "1"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["net", "io-util"] }
+tokio = { version = "1", features = ["net", "io-util", "test-util"] }
