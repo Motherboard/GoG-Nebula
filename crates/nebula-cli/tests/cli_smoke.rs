@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -14,6 +14,15 @@ fn unique_test_dir(prefix: &str) -> PathBuf {
     dir
 }
 
+/// Makes `dir` a GOG game folder: `add` accepts only games with GOG metadata.
+fn write_gog_info(dir: &Path, gog_id: &str, name: &str) {
+    std::fs::write(
+        dir.join(format!("goggame-{gog_id}.info")),
+        format!(r#"{{"gameId":"{gog_id}","rootGameId":"{gog_id}","name":"{name}"}}"#),
+    )
+    .unwrap();
+}
+
 fn cli() -> Command {
     Command::new(env!("CARGO_BIN_EXE_gog-nebula"))
 }
@@ -23,6 +32,7 @@ fn test_cli_games_add_status_and_offline_play() {
     let dir = unique_test_dir("smoke");
     let script = dir.join("stub.sh");
     std::fs::write(&script, "exit 0\n").unwrap();
+    write_gog_info(&dir, "1000000001", "Stub");
 
     // 1. `games` auto-initializes config.toml with bg3
     let out = cli()
@@ -141,6 +151,7 @@ fn test_cli_add_rejects_missing_exe_and_prefix_without_mutating_config() {
     nebula_core::config::AppConfig::load_or_init(&dir.join("config.toml")).unwrap();
     let valid_exe = dir.join("valid.exe");
     std::fs::write(&valid_exe, b"stub").unwrap();
+    write_gog_info(&dir, "1000000002", "Valid");
     let missing_exe = dir.join("does_not_exist.exe");
     let missing_prefix = dir.join("does_not_exist_prefix");
 
@@ -281,6 +292,7 @@ fn test_cli_add_preserves_existing_env_and_metadata_on_update() {
     let exe2 = dir.join("game2.exe");
     std::fs::write(&exe1, b"stub1").unwrap();
     std::fs::write(&exe2, b"stub2").unwrap();
+    write_gog_info(&dir, "12345", "Stub");
 
     let out = cli()
         .args([
@@ -475,6 +487,7 @@ fn test_cli_add_stores_relative_paths_as_absolute() {
     std::fs::create_dir_all(game.join("bin")).unwrap();
     std::fs::create_dir_all(game.join("pfx")).unwrap();
     std::fs::write(game.join("bin/game.exe"), b"stub").unwrap();
+    write_gog_info(&game, "1000000003", "Relative");
 
     // Run from inside the game folder with relative paths
     let out = cli()
@@ -516,6 +529,7 @@ fn test_cli_add_keeps_existing_args_when_no_arg_flag_is_given() {
     let dir = unique_test_dir("add_args");
     let exe = dir.join("game.exe");
     std::fs::write(&exe, b"stub").unwrap();
+    write_gog_info(&dir, "1000000004", "Args");
     let base_args = [
         "--config-dir",
         dir.to_str().unwrap(),
@@ -577,7 +591,7 @@ fn test_cli_add_failure_on_fresh_config_dir_does_not_create_config_toml() {
         .unwrap();
     assert!(
         !out.status.success(),
-        "add on empty --dir should fail when no executable can be detected"
+        "add on an empty --dir must fail (no GOG metadata, no executable)"
     );
     assert!(
         !cfg_dir.join("config.toml").exists(),
@@ -596,6 +610,7 @@ fn test_cli_offline_play_works_without_system_ca_certificates() {
     std::fs::write(&script, "exit 0\n").unwrap();
     let empty_ca_file = dir.join("empty-ca.pem");
     std::fs::write(&empty_ca_file, "").unwrap();
+    write_gog_info(&dir, "1000000005", "Stub");
 
     let out = cli()
         .args([
@@ -653,6 +668,58 @@ fn test_cli_offline_play_works_without_system_ca_certificates() {
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cli_add_refuses_non_gog_game_even_with_gog_id() {
+    let dir = unique_test_dir("add_not_gog");
+    let cfg_path = dir.join("config.toml");
+    nebula_core::config::AppConfig::load_or_init(&cfg_path).unwrap();
+    let before = std::fs::read_to_string(&cfg_path).unwrap();
+    let game_dir = dir.join("indie");
+    std::fs::create_dir_all(&game_dir).unwrap();
+    let exe = game_dir.join("run.sh");
+    std::fs::write(&exe, "exit 0\n").unwrap();
+
+    let runs: [Vec<&str>; 3] = [
+        vec![
+            "add",
+            "--dir",
+            game_dir.to_str().unwrap(),
+            "--name",
+            "Indie",
+        ],
+        vec!["add", "--exe", exe.to_str().unwrap(), "--name", "Indie"],
+        vec![
+            "add",
+            "--exe",
+            exe.to_str().unwrap(),
+            "--name",
+            "Indie",
+            "--gog-id",
+            "1207658924",
+        ],
+    ];
+    for args in runs {
+        let out = cli()
+            .args(["--config-dir", dir.to_str().unwrap()])
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?} must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("This isn't a GOG game: no GOG metadata found"),
+            "{args:?} stderr: {stderr}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            before,
+            "{args:?} must not touch config.toml"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

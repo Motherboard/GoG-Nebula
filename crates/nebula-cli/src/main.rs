@@ -24,9 +24,7 @@ use nebula_core::launcher::{launch_game, LaunchOptions};
 use nebula_core::library::{
     load_library_cache, save_library_cache_atomic, LibraryClient, UpdateCheckStatus,
 };
-use nebula_core::manifest::{
-    detect_gog_install_from_exe, detect_gog_install_in_dir, detect_wine_prefix, slugify_game_name,
-};
+use nebula_core::manifest::{detect_wine_prefix, require_gog_install, slugify_game_name};
 use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -687,11 +685,9 @@ fn resolve_add_args(
         }
     }
 
-    let detected = match (&dir, &exe) {
-        (Some(d), _) => detect_gog_install_in_dir(d),
-        (None, Some(e)) => detect_gog_install_from_exe(e),
-        (None, None) => None,
-    };
+    // GOG games only: the game must have GOG metadata in --dir or next to --exe,
+    // even when --gog-id is given.
+    let detected = require_gog_install(dir.as_deref(), exe.as_deref())?;
 
     let exe_was_explicit = exe.is_some();
     // Store paths given on the command line as absolute: `play` may run from any cwd
@@ -699,15 +695,11 @@ fn resolve_add_args(
     let working_dir = working_dir.map(absolutize);
     let resolved_exe = match exe {
         Some(e) => absolutize(e),
-        None => detected
-            .as_ref()
-            .and_then(|d| d.primary_exe.clone())
-            .ok_or_else(|| {
-                NebulaError::Config(
-                    "could not auto-detect primary executable from --dir; pass --exe explicitly"
-                        .into(),
-                )
-            })?,
+        None => detected.primary_exe.clone().ok_or_else(|| {
+            NebulaError::Config(
+                "could not auto-detect primary executable from --dir; pass --exe explicitly".into(),
+            )
+        })?,
     };
 
     let cfg = load_cfg()?;
@@ -715,7 +707,7 @@ fn resolve_add_args(
 
     let resolved_name = name
         .or_else(|| existing_by_slug.as_ref().map(|g| g.name.clone()))
-        .or_else(|| detected.as_ref().and_then(|d| d.name.clone()))
+        .or_else(|| detected.name.clone())
         .ok_or_else(|| {
             NebulaError::Config(
                 "--name is required when game metadata cannot be auto-detected".into(),
@@ -742,7 +734,7 @@ fn resolve_add_args(
     let resolved_os = os
         .map(GameOs::from)
         .or_else(|| existing.as_ref().map(|g| g.os))
-        .or_else(|| detected.as_ref().and_then(|d| d.os))
+        .or(detected.os)
         .unwrap_or_else(|| {
             let looks_windows = prefix.is_some()
                 || detected_prefix.is_some()
@@ -780,12 +772,12 @@ fn resolve_add_args(
 
     let resolved_gog_id = gog_id
         .or_else(|| existing.as_ref().and_then(|g| g.gog_id.clone()))
-        .or_else(|| detected.as_ref().and_then(|d| d.gog_id.clone()));
+        .or_else(|| detected.gog_id.clone());
 
     let resolved_install_dir = dir
         .map(absolutize)
         .or_else(|| existing.as_ref().and_then(|g| g.install_dir.clone()))
-        .or_else(|| detected.as_ref().map(|d| d.install_dir.clone()));
+        .or_else(|| Some(detected.install_dir.clone()));
 
     let resolved_working_dir = working_dir
         .or_else(|| existing.as_ref().and_then(|g| g.working_dir.clone()))
@@ -793,7 +785,7 @@ fn resolve_add_args(
             if exe_was_explicit {
                 None
             } else {
-                detected.as_ref().and_then(|d| d.working_dir.clone())
+                detected.working_dir.clone()
             }
         });
 
@@ -1048,6 +1040,12 @@ mod tests {
 
         let win_exe = dir.join("game.exe");
         std::fs::write(&win_exe, "MZ").unwrap();
+        // A GOG game (metadata next to the exe) without a known OS: guessed Windows.
+        std::fs::write(
+            dir.join("goggame-1207658924.info"),
+            r#"{"gameId":"1207658924","rootGameId":"1207658924","name":"Win Game"}"#,
+        )
+        .unwrap();
         let missing_prefix = resolve_add_args(
             AddArgs {
                 name: Some("Win Game".into()),
