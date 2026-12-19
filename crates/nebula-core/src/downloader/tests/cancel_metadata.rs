@@ -1,17 +1,21 @@
 //! Cancel must take effect promptly while install/update/verify are still fetching metadata
 //! (builds list, build/depot manifests, product downloads, installer downlinks), not only once
 //! the download phase starts. Each test points one request at a server that accepts the
-//! connection and never answers, fires `cancel` shortly after, and expects `Cancelled` long
-//! before the HTTP read timeout (30 s) would have ended the request.
+//! connection and never answers, fires `cancel` only once the server has received that request,
+//! and expects `Cancelled` long before the HTTP read timeout (30 s) would have ended it. Tying
+//! cancel to the stalled request (not to a timer) means a slow earlier request cannot make a
+//! test pass by being cancelled first, and a stall that is never reached fails the test.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::future::Future;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
 use crate::config::{AppConfig, GameConfig, GameOs};
 use crate::downloader::test_support::{
@@ -27,30 +31,54 @@ use crate::manifest::{md5_hex, save_install_record_atomic, InstallRecord, Instal
 
 const PID: &str = "7301";
 const DEPOT_HASH: &str = "ab120000000000000000000000000001";
-const CANCEL_AFTER: Duration = Duration::from_millis(300);
+/// How long cancel waits after the stalled request reaches the server, so the client is
+/// well inside its wait for the response when cancel fires.
+const CANCEL_AFTER_STALL: Duration = Duration::from_millis(100);
 const PROMPT_LIMIT: Duration = Duration::from_secs(5);
 
+struct StallingServer {
+    base: String,
+    stalled: Arc<Notify>,
+}
+
+impl StallingServer {
+    /// Completes `CANCEL_AFTER_STALL` after the stalled request reaches the server, and never
+    /// if it does not.
+    fn cancel_on_stall(&self) -> impl Future<Output = ()> {
+        let stalled = self.stalled.clone();
+        async move {
+            stalled.notified().await;
+            tokio::time::sleep(CANCEL_AFTER_STALL).await;
+        }
+    }
+}
+
 /// Serves `routes` (matched by full path or path without query); a request whose request line
-/// contains `stall` is read and then left hanging with no response.
+/// contains `stall` is read, signalled on `stalled`, and then left hanging with no response.
 async fn spawn_stalling_server(
     routes: impl FnOnce(&str) -> HashMap<String, Vec<u8>>,
     stall: &'static str,
-) -> String {
+) -> StallingServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let routes = std::sync::Arc::new(routes(&base));
+    let routes = Arc::new(routes(&base));
+    let stalled = Arc::new(Notify::new());
+    let stalled_tx = stalled.clone();
     tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 break;
             };
             let routes = routes.clone();
+            let stalled_tx = stalled_tx.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 8192];
                 let n = stream.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]).into_owned();
                 let line = req.lines().next().unwrap_or("");
                 if line.contains(stall) {
+                    // `notify_one` keeps a permit if cancel is not waiting yet.
+                    stalled_tx.notify_one();
                     tokio::time::sleep(Duration::from_secs(120)).await;
                     return;
                 }
@@ -64,7 +92,7 @@ async fn spawn_stalling_server(
             });
         }
     });
-    base
+    StallingServer { base, stalled }
 }
 
 fn lib_client(base: &str) -> LibraryClient {
@@ -186,10 +214,6 @@ fn mojo_routes(base: &str) -> HashMap<String, Vec<u8>> {
     ])
 }
 
-fn cancel_soon() -> impl Future<Output = ()> {
-    tokio::time::sleep(CANCEL_AFTER)
-}
-
 async fn assert_cancels_promptly(
     what: &str,
     op: impl Future<Output = Result<InstallSummary, NebulaError>>,
@@ -199,13 +223,15 @@ async fn assert_cancels_promptly(
     let elapsed = start.elapsed();
     match res {
         Ok(Err(NebulaError::Cancelled)) => {}
-        Ok(other) => panic!("{what}: expected Cancelled, got {other:?}"),
+        Ok(other) => panic!(
+            "{what}: expected Cancelled, got {other:?} (cancel fires only once the stalled request reaches the server)"
+        ),
         Err(_) => panic!("{what}: cancel was ignored, still running after {elapsed:?}"),
     }
 }
 
 async fn install_with_cancel(
-    base: &str,
+    server: &StallingServer,
     dir: &Path,
     os: GameOs,
 ) -> Result<InstallSummary, NebulaError> {
@@ -214,7 +240,7 @@ async fn install_with_cancel(
     install_game(
         &mut cfg,
         &dir.join("config.toml"),
-        &lib_client(base),
+        &lib_client(&server.base),
         &owned_cache(os),
         &mock_tokens(),
         None,
@@ -227,7 +253,7 @@ async fn install_with_cancel(
             concurrency: ConcurrencyMode::Fixed(1),
         },
         None,
-        cancel_soon(),
+        server.cancel_on_stall(),
     )
     .await
 }
@@ -280,26 +306,32 @@ fn installed_config(dir: &Path, os: GameOs, source: InstallSource) -> AppConfig 
     cfg
 }
 
-async fn verify_with_cancel(base: &str, cfg: &AppConfig) -> Result<InstallSummary, NebulaError> {
+async fn verify_with_cancel(
+    server: &StallingServer,
+    cfg: &AppConfig,
+) -> Result<InstallSummary, NebulaError> {
     verify_game(
         cfg,
         "cg",
-        &lib_client(base),
+        &lib_client(&server.base),
         &owned_ids(),
         &mock_tokens(),
         None,
         ConcurrencyMode::Fixed(1),
         None,
-        cancel_soon(),
+        server.cancel_on_stall(),
     )
     .await
 }
 
-async fn update_with_cancel(base: &str, cfg: &AppConfig) -> Result<InstallSummary, NebulaError> {
+async fn update_with_cancel(
+    server: &StallingServer,
+    cfg: &AppConfig,
+) -> Result<InstallSummary, NebulaError> {
     update_game(
         cfg,
         "cg",
-        &lib_client(base),
+        &lib_client(&server.base),
         &owned_ids(),
         &mock_tokens(),
         None,
@@ -309,18 +341,18 @@ async fn update_with_cancel(base: &str, cfg: &AppConfig) -> Result<InstallSummar
             concurrency: ConcurrencyMode::Fixed(1),
         },
         None,
-        cancel_soon(),
+        server.cancel_on_stall(),
     )
     .await
 }
 
 #[tokio::test]
 async fn test_cancel_interrupts_stalled_gen2_build_manifest_on_install() {
-    let base = spawn_stalling_server(gen2_routes, "/meta/b1").await;
+    let server = spawn_stalling_server(gen2_routes, "/meta/b1").await;
     let dir = unique_test_dir("cancel_gen2_build_manifest");
     assert_cancels_promptly(
         "gen2 install, build manifest",
-        install_with_cancel(&base, &dir, GameOs::Windows),
+        install_with_cancel(&server, &dir, GameOs::Windows),
     )
     .await;
     let _ = fs::remove_dir_all(&dir);
@@ -328,11 +360,11 @@ async fn test_cancel_interrupts_stalled_gen2_build_manifest_on_install() {
 
 #[tokio::test]
 async fn test_cancel_interrupts_stalled_gen2_depot_manifest_on_install() {
-    let base = spawn_stalling_server(gen2_routes, "/content-system/v2/meta/").await;
+    let server = spawn_stalling_server(gen2_routes, "/content-system/v2/meta/").await;
     let dir = unique_test_dir("cancel_gen2_depot_manifest");
     assert_cancels_promptly(
         "gen2 install, depot manifest",
-        install_with_cancel(&base, &dir, GameOs::Windows),
+        install_with_cancel(&server, &dir, GameOs::Windows),
     )
     .await;
     let _ = fs::remove_dir_all(&dir);
@@ -340,12 +372,12 @@ async fn test_cancel_interrupts_stalled_gen2_depot_manifest_on_install() {
 
 #[tokio::test]
 async fn test_cancel_interrupts_stalled_gen2_build_manifest_on_update() {
-    let base = spawn_stalling_server(gen2_routes, "/meta/b1").await;
+    let server = spawn_stalling_server(gen2_routes, "/meta/b1").await;
     let dir = unique_test_dir("cancel_gen2_update");
     let cfg = installed_config(&dir, GameOs::Windows, InstallSource::Gen2);
     assert_cancels_promptly(
         "gen2 update, build manifest",
-        update_with_cancel(&base, &cfg),
+        update_with_cancel(&server, &cfg),
     )
     .await;
     let _ = fs::remove_dir_all(&dir);
@@ -353,21 +385,25 @@ async fn test_cancel_interrupts_stalled_gen2_build_manifest_on_update() {
 
 #[tokio::test]
 async fn test_cancel_interrupts_stalled_gen2_builds_list_on_verify() {
-    let base = spawn_stalling_server(gen2_routes, "/os/windows/builds").await;
+    let server = spawn_stalling_server(gen2_routes, "/os/windows/builds").await;
     let dir = unique_test_dir("cancel_gen2_verify_builds");
     let cfg = installed_config(&dir, GameOs::Windows, InstallSource::Gen2);
-    assert_cancels_promptly("gen2 verify, builds list", verify_with_cancel(&base, &cfg)).await;
+    assert_cancels_promptly(
+        "gen2 verify, builds list",
+        verify_with_cancel(&server, &cfg),
+    )
+    .await;
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn test_cancel_interrupts_stalled_gen2_build_manifest_on_verify() {
-    let base = spawn_stalling_server(gen2_routes, "/meta/b1").await;
+    let server = spawn_stalling_server(gen2_routes, "/meta/b1").await;
     let dir = unique_test_dir("cancel_gen2_verify_manifest");
     let cfg = installed_config(&dir, GameOs::Windows, InstallSource::Gen2);
     assert_cancels_promptly(
         "gen2 verify, build manifest",
-        verify_with_cancel(&base, &cfg),
+        verify_with_cancel(&server, &cfg),
     )
     .await;
     let _ = fs::remove_dir_all(&dir);
@@ -375,11 +411,11 @@ async fn test_cancel_interrupts_stalled_gen2_build_manifest_on_verify() {
 
 #[tokio::test]
 async fn test_cancel_interrupts_stalled_mojosetup_product_downloads_on_install() {
-    let base = spawn_stalling_server(mojo_routes, "?expand=downloads").await;
+    let server = spawn_stalling_server(mojo_routes, "?expand=downloads").await;
     let dir = unique_test_dir("cancel_mojo_products");
     assert_cancels_promptly(
         "mojosetup install, product downloads",
-        install_with_cancel(&base, &dir, GameOs::Linux),
+        install_with_cancel(&server, &dir, GameOs::Linux),
     )
     .await;
     let _ = fs::remove_dir_all(&dir);
@@ -387,11 +423,11 @@ async fn test_cancel_interrupts_stalled_mojosetup_product_downloads_on_install()
 
 #[tokio::test]
 async fn test_cancel_interrupts_stalled_mojosetup_downlink_on_install() {
-    let base = spawn_stalling_server(mojo_routes, "/downlink/").await;
+    let server = spawn_stalling_server(mojo_routes, "/downlink/").await;
     let dir = unique_test_dir("cancel_mojo_downlink");
     assert_cancels_promptly(
         "mojosetup install, installer downlink",
-        install_with_cancel(&base, &dir, GameOs::Linux),
+        install_with_cancel(&server, &dir, GameOs::Linux),
     )
     .await;
     let _ = fs::remove_dir_all(&dir);
@@ -399,12 +435,12 @@ async fn test_cancel_interrupts_stalled_mojosetup_downlink_on_install() {
 
 #[tokio::test]
 async fn test_cancel_interrupts_stalled_mojosetup_product_downloads_on_update() {
-    let base = spawn_stalling_server(mojo_routes, "?expand=downloads").await;
+    let server = spawn_stalling_server(mojo_routes, "?expand=downloads").await;
     let dir = unique_test_dir("cancel_mojo_update");
     let cfg = installed_config(&dir, GameOs::Linux, InstallSource::MojoSetup);
     assert_cancels_promptly(
         "mojosetup update, product downloads",
-        update_with_cancel(&base, &cfg),
+        update_with_cancel(&server, &cfg),
     )
     .await;
     let _ = fs::remove_dir_all(&dir);
@@ -412,12 +448,12 @@ async fn test_cancel_interrupts_stalled_mojosetup_product_downloads_on_update() 
 
 #[tokio::test]
 async fn test_cancel_interrupts_stalled_mojosetup_product_downloads_on_verify() {
-    let base = spawn_stalling_server(mojo_routes, "?expand=downloads").await;
+    let server = spawn_stalling_server(mojo_routes, "?expand=downloads").await;
     let dir = unique_test_dir("cancel_mojo_verify");
     let cfg = installed_config(&dir, GameOs::Linux, InstallSource::MojoSetup);
     assert_cancels_promptly(
         "mojosetup verify, product downloads",
-        verify_with_cancel(&base, &cfg),
+        verify_with_cancel(&server, &cfg),
     )
     .await;
     let _ = fs::remove_dir_all(&dir);
