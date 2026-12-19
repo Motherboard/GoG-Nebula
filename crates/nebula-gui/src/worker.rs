@@ -5535,6 +5535,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&cfg_dir);
     }
 
+    // Checks the game process through /proc.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn test_worker_shutdown_signal_stops_running_game_and_exits() {
         let cfg_dir = temp_dir("os_shutdown_signal");
@@ -5617,15 +5619,13 @@ mod tests {
         })
         .await;
 
-        let pid = loop {
-            if let Some(pid) = std::fs::read_to_string(&pid_file)
+        let read_pid = || {
+            std::fs::read_to_string(&pid_file)
                 .ok()
                 .and_then(|t| t.trim().parse::<u32>().ok())
-            {
-                break pid;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
         };
+        wait_until(&sink, || read_pid().is_some()).await;
+        let pid = read_pid().unwrap();
         let proc_dir = PathBuf::from(format!("/proc/{pid}"));
         assert!(proc_dir.exists(), "game process should be running");
 
