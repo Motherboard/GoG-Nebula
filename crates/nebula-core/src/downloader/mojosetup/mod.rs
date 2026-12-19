@@ -26,8 +26,8 @@ pub(super) use download::{installer_part_name, MAX_INSTALLER_TRANSIENT_RETRIES};
 use super::blocking::run_blocking_cancellable;
 use super::fs_safety::{hash_file_md5, remove_obsolete_files};
 use super::{
-    ensure_product_owned, product_ids_for_local, DownloadOptions, DownloadPhase, InstallOutcome,
-    ProgressReporter, UpdateOutcome, VerifyOutcome,
+    ensure_product_owned, product_ids_for_local, until_cancelled, DownloadOptions, DownloadPhase,
+    InstallOutcome, ProgressReporter, UpdateOutcome, VerifyOutcome,
 };
 
 pub(super) struct MojoSetupExtractResult {
@@ -87,9 +87,7 @@ async fn collect_mojosetup_installers(
             .await?;
     let base_installer = select_linux_installer(&base_dl.installers, lang)
         .cloned()
-        .ok_or_else(|| {
-            NebulaError::BuildNotFound(format!("no Linux installer found for product {product_id}"))
-        })?;
+        .ok_or_else(|| NebulaError::BuildNotFound("no Linux installer found".into()))?;
 
     let mut dlc_installers = Vec::new();
     let mut installed_dlcs = Vec::new();
@@ -249,14 +247,17 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     cancel: &mut F,
 ) -> Result<InstallOutcome, NebulaError> {
     let mut live_tokens = tokens.clone();
-    let (base_installer, dlc_installers, installed_dlcs) = collect_mojosetup_installers(
-        library_client,
-        product_id,
-        owned_ids,
-        &options.lang,
-        options.include_dlcs,
-        &mut live_tokens,
-        auth_refresher,
+    let (base_installer, dlc_installers, installed_dlcs) = until_cancelled(
+        cancel,
+        collect_mojosetup_installers(
+            library_client,
+            product_id,
+            owned_ids,
+            &options.lang,
+            options.include_dlcs,
+            &mut live_tokens,
+            auth_refresher,
+        ),
     )
     .await?;
 
@@ -332,14 +333,17 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     cancel: &mut F,
 ) -> Result<UpdateOutcome, NebulaError> {
     let mut live_tokens = tokens.clone();
-    let (base_installer, dlc_installers, installed_dlcs) = collect_mojosetup_installers(
-        library_client,
-        gog_id,
-        owned_ids,
-        &effective_lang,
-        effective_include_dlcs,
-        &mut live_tokens,
-        auth_refresher,
+    let (base_installer, dlc_installers, installed_dlcs) = until_cancelled(
+        cancel,
+        collect_mojosetup_installers(
+            library_client,
+            gog_id,
+            owned_ids,
+            &effective_lang,
+            effective_include_dlcs,
+            &mut live_tokens,
+            auth_refresher,
+        ),
     )
     .await?;
     let (build_key, version_name) = installer_version_key(&base_installer);
@@ -442,14 +446,17 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
     let include_dlcs = local.include_dlcs.unwrap_or(true);
     let verify_ids = product_ids_for_local(gog_id, &local, owned_ids);
 
-    let (base_installer, dlc_installers, installed_dlcs) = collect_mojosetup_installers(
-        library_client,
-        gog_id,
-        &verify_ids,
-        &lang,
-        include_dlcs,
-        &mut live_tokens,
-        auth_refresher,
+    let (base_installer, dlc_installers, installed_dlcs) = until_cancelled(
+        cancel,
+        collect_mojosetup_installers(
+            library_client,
+            gog_id,
+            &verify_ids,
+            &lang,
+            include_dlcs,
+            &mut live_tokens,
+            auth_refresher,
+        ),
     )
     .await?;
 
@@ -460,7 +467,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
     if !installer_matches_local(&local, &build_key) {
         let installed = local.version_name.as_deref().unwrap_or(&local.build_id);
         return Err(NebulaError::BuildNotFound(format!(
-            "installed version {installed} of `{slug}` is no longer offered by GOG (latest installer: {version_name}) — run `gog-nebula update {slug}` to upgrade and repair"
+            "installed version {installed} of `{slug}` is no longer offered by GOG (latest installer: {version_name}) — update the game to upgrade and repair"
         )));
     }
 

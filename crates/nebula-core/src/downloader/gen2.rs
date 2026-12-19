@@ -17,8 +17,9 @@ use super::delta::{execute_delta_plan, plan_delta_async, DeltaPlan};
 use super::fs_safety::{check_available_space, remove_obsolete_files};
 use super::secure_link::make_secure_link_cache;
 use super::{
-    ensure_product_owned, product_ids_for_local, ConcurrencyMode, DownloadOptions, DownloadPhase,
-    DownloadProgress, InstallOutcome, ProgressReporter, UpdateOutcome, VerifyOutcome,
+    ensure_product_owned, product_ids_for_local, until_cancelled, ConcurrencyMode, DownloadOptions,
+    DownloadPhase, DownloadProgress, InstallOutcome, ProgressReporter, UpdateOutcome,
+    VerifyOutcome,
 };
 
 async fn fetch_selected_depots(
@@ -127,13 +128,17 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     progress: &ProgressReporter,
     cancel: &mut F,
 ) -> Result<InstallOutcome, NebulaError> {
-    let build_manifest = library_client.fetch_build_manifest(&latest.link).await?;
-    let (depots, installed_dlcs) = fetch_selected_depots(
-        library_client,
-        &build_manifest,
-        owned_ids,
-        &options.lang,
-        options.include_dlcs,
+    let build_manifest =
+        until_cancelled(cancel, library_client.fetch_build_manifest(&latest.link)).await?;
+    let (depots, installed_dlcs) = until_cancelled(
+        cancel,
+        fetch_selected_depots(
+            library_client,
+            &build_manifest,
+            owned_ids,
+            &options.lang,
+            options.include_dlcs,
+        ),
     )
     .await?;
 
@@ -223,13 +228,17 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     progress: &ProgressReporter,
     cancel: &mut F,
 ) -> Result<UpdateOutcome, NebulaError> {
-    let build_manifest = library_client.fetch_build_manifest(&latest.link).await?;
-    let (depots, installed_dlcs) = fetch_selected_depots(
-        library_client,
-        &build_manifest,
-        owned_ids,
-        &effective_lang,
-        effective_include_dlcs,
+    let build_manifest =
+        until_cancelled(cancel, library_client.fetch_build_manifest(&latest.link)).await?;
+    let (depots, installed_dlcs) = until_cancelled(
+        cancel,
+        fetch_selected_depots(
+            library_client,
+            &build_manifest,
+            owned_ids,
+            &effective_lang,
+            effective_include_dlcs,
+        ),
     )
     .await?;
 
@@ -294,20 +303,22 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
     cancel: &mut F,
 ) -> Result<VerifyOutcome, NebulaError> {
     progress.phase(DownloadPhase::FetchingManifest);
-    let builds = library_client.fetch_builds(gog_id, os).await?;
+    let builds = until_cancelled(cancel, library_client.fetch_builds(gog_id, os)).await?;
     let target_build = builds
         .iter()
         .find(|b| b.build_id == local.build_id && b.generation == 2)
         .ok_or_else(|| {
             NebulaError::BuildNotFound(format!(
-                "installed build {} for `{slug}` is no longer available on GOG — run `gog-nebula update {slug}` to upgrade",
+                "installed build {} for `{slug}` is no longer available on GOG — update the game to upgrade",
                 local.build_id
             ))
         })?;
 
-    let build_manifest = library_client
-        .fetch_build_manifest(&target_build.link)
-        .await?;
+    let build_manifest = until_cancelled(
+        cancel,
+        library_client.fetch_build_manifest(&target_build.link),
+    )
+    .await?;
     let lang = local
         .language
         .clone()
@@ -315,12 +326,15 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
     let include_dlcs = local.include_dlcs.unwrap_or(true);
     let verify_ids = product_ids_for_local(gog_id, &local, owned_ids);
 
-    let (depots, _) = fetch_selected_depots(
-        library_client,
-        &build_manifest,
-        &verify_ids,
-        &lang,
-        include_dlcs,
+    let (depots, _) = until_cancelled(
+        cancel,
+        fetch_selected_depots(
+            library_client,
+            &build_manifest,
+            &verify_ids,
+            &lang,
+            include_dlcs,
+        ),
     )
     .await?;
 

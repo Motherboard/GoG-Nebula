@@ -6,6 +6,7 @@ GoG-Nebula replaces the heavy Wine/QtWebEngine GOG Galaxy client with a lightwei
 
 ## Features
 
+- **Lightweight native desktop GUI (`gog-nebula-gui`)**: built with Slint's `renderer-software` (native Wayland & X11, zero OpenGL/Vulkan/WebView overhead), compact searchable Installed/Library sidebar, lazy disk-cached cover banner for the selected game (`$XDG_CACHE_HOME/gog-nebula/covers/`), live download/update/verify progress & cancellation, auto-detecting Add Existing dialog, per-game Launch Options, and Runner Settings.
 - **GOG OAuth2 authentication** with automatic token refresh and atomic `0600` credential storage (`~/.config/gog-nebula/auth.json`).
 - **Native `127.0.0.1:9977` Galaxy Communication Service** implementing GOG's protobuf wire framing (`AuthInfo`, `StartGameSession`, `LibraryInfo`, and `Webbroker` topic subscriptions) with zero Wine `GalaxyCommunication.exe` dependency.
 - **Direct Proton & Linux-native launching**: launches Windows games directly via `umu-run` + `GE-Proton` (bypassing third-party launchers such as Larian's launcher) and Linux-native games directly, with fail-fast online checks and an `--offline` mode.
@@ -17,7 +18,10 @@ GoG-Nebula replaces the heavy Wine/QtWebEngine GOG Galaxy client with a lightwei
 ## Requirements
 
 - Linux (`x86_64`)
-- Rust toolchain (`cargo`, `rustc`) and `protoc` (Protocol Buffers compiler) to build
+- To build:
+  - Rust toolchain (`cargo`, `rustc`) and `protoc` (Protocol Buffers compiler)
+  - A C compiler (`gcc` or `clang`), for the bundled TLS library
+  - `pkg-config` and the fontconfig development files, for the GUI's fonts: `pkg-config` and `libfontconfig1-dev` on Debian/Ubuntu; `pkgconf` and `fontconfig` on Arch/Manjaro
 - `umu-run` and `GE-Proton` (e.g. via Lutris / Steam compatibility tools) to launch Windows games
 
 ## Build & Install
@@ -28,13 +32,24 @@ cd GoG-Nebula
 cargo build --release
 ```
 
-The compiled binary is at `target/release/gog-nebula`. To install it into `~/.cargo/bin`:
+The compiled binaries are at `target/release/gog-nebula` (CLI) and `target/release/gog-nebula-gui` (desktop GUI). To install them into `~/.cargo/bin`:
 
 ```bash
 cargo install --path crates/nebula-cli
+cargo install --path crates/nebula-gui
 ```
 
-## Usage
+## Desktop GUI Usage
+
+```bash
+# Launch the native Slint desktop GUI (Wayland/X11, software renderer)
+gog-nebula-gui
+
+# Optional: use an isolated configuration directory
+gog-nebula-gui --config-dir /path/to/config
+```
+
+## CLI Usage
 
 ```bash
 # Sign in to your GOG account
@@ -64,17 +79,18 @@ gog-nebula verify bg3 [--concurrency <N>]
 # List configured games (auto-creates ~/.config/gog-nebula/config.toml on first run)
 gog-nebula games
 
-# Add an already-installed GOG game (auto-detects name, slug, gog_id, install_dir, exe, and Wine prefix)
+# Add an already-installed GOG game you own (auto-detects name, slug, gog_id, install_dir, exe, and Wine prefix)
 gog-nebula add --dir "/path/to/prefix/drive_c/.../Baldurs Gate 3" [--slug bg3]
 gog-nebula add --exe "/path/to/prefix/drive_c/.../Baldurs Gate 3/bin/bg3_dx11.exe" [--slug bg3]
 
-# Or specify every field explicitly (e.g. non-GOG installs or custom overrides)
+# Or override detected fields explicitly (the game must still have GOG metadata; an
+# executable outside --dir is fine if it has no GOG metadata of its own, e.g. a wrapper script)
 gog-nebula add \
+  --dir "/path/to/prefix/drive_c/.../Baldurs Gate 3" \
   --slug bg3 \
   --name "Baldur's Gate 3" \
   --exe "/path/to/bin/bg3_dx11.exe" \
-  --prefix "/path/to/prefix" \
-  --gog-id 1456460669
+  --prefix "/path/to/prefix"
 
 # Launch a game with GOG multiplayer enabled (127.0.0.1:9977 active while game runs)
 gog-nebula play bg3
@@ -86,11 +102,11 @@ gog-nebula play bg3 --offline
 gog-nebula daemon --port 9977
 ```
 
-### Auto-Detection & `--gog-id`
+### Auto-Detection & Ownership
 
-When you run `gog-nebula add --dir <game-dir>` or `gog-nebula add --exe <game-exe>`, GoG-Nebula scans the game directory (walking up from `--exe` when needed) for `nebula-install.json`, `goggame-<id>.info` (selecting the base `rootGameId` rather than DLC `.info` files), or Linux `gameinfo` (`start.sh`) and inspects any enclosing `drive_c` path to auto-detect `gog_id`, `name`, `slug`, `install_dir`, `os`, primary `exe`, and Wine `prefix`. Explicit flags always override detected values.
+When you run `gog-nebula add --dir <game-dir>` or `gog-nebula add --exe <game-exe>`, GoG-Nebula scans the game directory (walking up from `--exe` when needed) for `nebula-install.json`, `goggame-<id>.info` (selecting the base `rootGameId` rather than DLC `.info` files), or Linux `gameinfo` (`start.sh`) and inspects any enclosing `drive_c` path to auto-detect `gog_id`, `name`, `slug`, `install_dir`, `os`, primary `exe`, and Wine `prefix`. Explicit flags (`--name`, `--slug`, `--exe`, `--os`, `--prefix`, `--working-dir`, `--arg`) override detected values; the GOG ID and the install folder always come from the detected game (`--dir` when given).
 
-If a game lacks GOG metadata files, you can pass `--gog-id` manually using the numeric ID from `gog-nebula library --search "<title>"`. `--gog-id` is optional for `gog-nebula play`, but required for `updates`, `update`, `verify`, and `library --installed`. Games installed via `gog-nebula install` have `gog_id` populated automatically.
+Only GOG games you own can be added. If no GOG metadata is found in `--dir` (or near `--exe` when no `--dir` is given), `add` fails with "This isn't a GOG game". With `--dir`, `--exe` may be a wrapper script anywhere as long as it has no GOG metadata of its own; an executable that has its own GOG metadata must belong to the same game as `--dir`, or `add` refuses ("… belongs to a different game than …"). The GOG ID always comes from the metadata, so `add` has no `--gog-id` flag. Re-running `add` for a slug already in `config.toml` updates that entry and keeps the settings you don't pass, but only for the same game: if the slug belongs to a different game, `add` refuses and asks for a different `--slug`. The game must also be in your library: sign in (`gog-nebula login`) and sync it (`gog-nebula library --refresh`) first; ownership is checked against that local cache, offline. The GUI's Add Existing dialog follows the same rules. Games already in `config.toml` keep working. `gog_id` is optional for `gog-nebula play`, but required for `updates`, `update`, `verify`, and `library --installed`. Games installed via `gog-nebula install` have `gog_id` populated automatically.
 
 ## Configuration
 
@@ -115,7 +131,8 @@ args = []
 ## Workspace Structure
 
 - `crates/nebula-core` — UI-agnostic core library (`auth`, `config`, `comm`, `launcher`, `manifest`, `library`, `downloader`, and clean-room GOG protobuf definitions).
-- `crates/nebula-cli` — Thin CLI frontend (`gog-nebula`).
+- `crates/nebula-cli` — Thin headless CLI frontend (`gog-nebula`, zero GUI dependencies).
+- `crates/nebula-gui` — Lightweight native Slint desktop GUI (`gog-nebula-gui`, `renderer-software`).
 
 ## License
 

@@ -165,6 +165,14 @@ async fn handle_auth_info_request(
                 Ok(refreshed) => {
                     *guard = refreshed;
                 }
+                Err(NebulaError::NotLoggedIn) => {
+                    warn!("GOG account signed out or switched while game was running");
+                    return error_frame(
+                        req_hdr,
+                        pb::ResponseStatus::Unauthorized,
+                        "GOG session signed out; run `gog-nebula login`".into(),
+                    );
+                }
                 Err(ref e) if is_oauth_unauthorized(e) => {
                     warn!("Galaxy token refresh unauthorized: {e}");
                     return error_frame(

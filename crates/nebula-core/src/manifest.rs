@@ -605,6 +605,47 @@ struct ParsedGogInfo {
     name: Option<String>,
 }
 
+/// A GOG product id: digits only. Metadata without one isn't GOG metadata.
+fn is_gog_id(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The base game's id and name from the `goggame-<id>.info` files in `dir`
+/// (the game whose `rootGameId` is its own `gameId`, else the root a DLC names).
+fn gog_id_from_info_files(dir: &Path) -> Option<(String, Option<String>)> {
+    let mut info_files: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let file_name = entry.file_name();
+            let name_str = file_name.to_str()?;
+            let id = name_str.strip_prefix("goggame-")?.strip_suffix(".info")?;
+            is_gog_id(id).then(|| (id.to_string(), entry.path()))
+        })
+        .collect();
+    info_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let parsed: Vec<ParsedGogInfo> = info_files
+        .iter()
+        .filter_map(|(id, path)| parse_goggame_info_file(path, id))
+        .collect();
+    if let Some(root) = parsed
+        .iter()
+        .find(|p| p.root_game_id.as_deref() == Some(p.game_id.as_str()))
+    {
+        Some((root.game_id.clone(), root.name.clone()))
+    } else if let Some(with_root) = parsed.iter().find(|p| p.root_game_id.is_some()) {
+        let root_id = with_root.root_game_id.clone().unwrap();
+        let root_name = parsed
+            .iter()
+            .find(|p| p.game_id == root_id)
+            .and_then(|p| p.name.clone());
+        Some((root_id, root_name))
+    } else {
+        parsed.first().map(|p| (p.game_id.clone(), p.name.clone()))
+    }
+}
+
 fn parse_goggame_info_file(path: &Path, fallback_id: &str) -> Option<ParsedGogInfo> {
     let raw = std::fs::read_to_string(path).ok()?;
     let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
@@ -613,17 +654,14 @@ fn parse_goggame_info_file(path: &Path, fallback_id: &str) -> Option<ParsedGogIn
         .get("gameId")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(fallback_id)
+        .filter(|s| is_gog_id(s))
+        .or_else(|| Some(fallback_id).filter(|s| is_gog_id(s)))?
         .to_string();
-    if game_id.is_empty() {
-        return None;
-    }
     let root_game_id = obj
         .get("rootGameId")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_gog_id(s))
         .map(ToString::to_string);
     let name = obj
         .get("name")
@@ -653,7 +691,7 @@ fn detect_existing_primary_exe(
     }
 }
 
-pub fn detect_gog_install_in_dir(dir: &Path) -> Option<DetectedGogInstall> {
+pub(crate) fn detect_gog_install_in_dir(dir: &Path) -> Option<DetectedGogInstall> {
     let abs_dir = if dir.is_relative() {
         std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf())
     } else {
@@ -666,7 +704,7 @@ pub fn detect_gog_install_in_dir(dir: &Path) -> Option<DetectedGogInstall> {
     // 1. Prefer nebula-install.json if present (has authoritative product_id and os)
     if let Ok(Some(record)) = load_install_record(&abs_dir) {
         let gog_id = record.product_id.trim().to_string();
-        if !gog_id.is_empty() {
+        if is_gog_id(&gog_id) {
             let info_path = abs_dir.join(format!("goggame-{gog_id}.info"));
             let name = parse_goggame_info_file(&info_path, &gog_id)
                 .and_then(|i| i.name)
@@ -685,44 +723,7 @@ pub fn detect_gog_install_in_dir(dir: &Path) -> Option<DetectedGogInstall> {
     }
 
     // 2. Scan goggame-<digits>.info files (prefer base game where rootGameId == gameId)
-    let mut info_files: Vec<(String, PathBuf)> = std::fs::read_dir(&abs_dir)
-        .ok()?
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let file_name = entry.file_name();
-            let name_str = file_name.to_str()?;
-            let id = name_str.strip_prefix("goggame-")?.strip_suffix(".info")?;
-            if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
-                Some((id.to_string(), entry.path()))
-            } else {
-                None
-            }
-        })
-        .collect();
-    info_files.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let parsed: Vec<ParsedGogInfo> = info_files
-        .iter()
-        .filter_map(|(id, path)| parse_goggame_info_file(path, id))
-        .collect();
-
-    if !parsed.is_empty() {
-        let (gog_id, name) = if let Some(root) = parsed
-            .iter()
-            .find(|p| p.root_game_id.as_deref() == Some(p.game_id.as_str()))
-        {
-            (root.game_id.clone(), root.name.clone())
-        } else if let Some(with_root) = parsed.iter().find(|p| p.root_game_id.is_some()) {
-            let root_id = with_root.root_game_id.clone().unwrap();
-            let root_name = parsed
-                .iter()
-                .find(|p| p.game_id == root_id)
-                .and_then(|p| p.name.clone());
-            (root_id, root_name)
-        } else {
-            (parsed[0].game_id.clone(), parsed[0].name.clone())
-        };
-
+    if let Some((gog_id, name)) = gog_id_from_info_files(&abs_dir) {
         let (primary_exe, working_dir) = detect_existing_primary_exe(&abs_dir, &gog_id, None);
         return Some(DetectedGogInstall {
             gog_id: Some(gog_id),
@@ -734,8 +735,16 @@ pub fn detect_gog_install_in_dir(dir: &Path) -> Option<DetectedGogInstall> {
         });
     }
 
-    // 3. Fallback: GOG Linux MojoSetup plain-text `gameinfo` file
-    if let Some(gi) = read_gameinfo(&abs_dir) {
+    // 3. Fallback: GOG Linux MojoSetup plain-text `gameinfo` file. Without a
+    // product id line (old installers) the id is in game/goggame-<id>.info; with
+    // neither it isn't GOG metadata.
+    if let Some((gi, gog_id)) = read_gameinfo(&abs_dir).and_then(|gi| {
+        let id = gi
+            .product_id
+            .clone()
+            .or_else(|| gog_id_from_info_files(&abs_dir.join("game")).map(|(id, _)| id))?;
+        Some((gi, id))
+    }) {
         let start_sh = abs_dir.join("start.sh");
         let (primary_exe, working_dir) = if start_sh.is_file() {
             (Some(start_sh), Some(abs_dir.clone()))
@@ -743,7 +752,7 @@ pub fn detect_gog_install_in_dir(dir: &Path) -> Option<DetectedGogInstall> {
             (None, None)
         };
         return Some(DetectedGogInstall {
-            gog_id: gi.product_id,
+            gog_id: Some(gog_id),
             name: Some(gi.title),
             install_dir: abs_dir,
             os: Some(GameOs::Linux),
@@ -755,7 +764,7 @@ pub fn detect_gog_install_in_dir(dir: &Path) -> Option<DetectedGogInstall> {
     None
 }
 
-pub fn detect_gog_install_from_exe(exe: &Path) -> Option<DetectedGogInstall> {
+pub(crate) fn detect_gog_install_from_exe(exe: &Path) -> Option<DetectedGogInstall> {
     let abs_exe = if exe.is_relative() {
         std::path::absolute(exe).unwrap_or_else(|_| exe.to_path_buf())
     } else {
@@ -787,6 +796,79 @@ pub fn detect_gog_install_from_exe(exe: &Path) -> Option<DetectedGogInstall> {
         };
     }
     None
+}
+
+/// GOG games only: the GOG install a game being added belongs to. With a folder,
+/// the GOG metadata must be in that folder; without one, it must be next to `exe`.
+/// Otherwise the game is refused with `NebulaError::NotAGogGame`, naming the path
+/// checked. With both, an executable without GOG metadata (e.g. a wrapper script)
+/// is fine, but one with metadata must belong to the same game as the folder, or
+/// the game is refused with `NebulaError::DifferentGame`.
+fn require_gog_install(
+    dir: Option<&Path>,
+    exe: Option<&Path>,
+) -> Result<DetectedGogInstall, NebulaError> {
+    let (path, found) = match (dir, exe) {
+        (Some(dir), _) => (dir, detect_gog_install_in_dir(dir)),
+        (None, Some(exe)) => (exe, detect_gog_install_from_exe(exe)),
+        (None, None) => return Err(NebulaError::NoGamePath),
+    };
+    let found = found.ok_or_else(|| NebulaError::NotAGogGame {
+        path: path.to_path_buf(),
+    })?;
+    if let (Some(dir), Some(exe)) = (dir, exe) {
+        let exe_game = detect_gog_install_from_exe(exe);
+        if exe_game.is_some_and(|g| g.gog_id != found.gog_id) {
+            return Err(NebulaError::DifferentGame {
+                exe: exe.to_path_buf(),
+                dir: dir.to_path_buf(),
+            });
+        }
+    }
+    Ok(found)
+}
+
+/// Owned games only: `install`'s game (its base game id, which detection
+/// resolves from DLC metadata) must be in the signed-in account's library, read
+/// from `auth.json` and `library_cache.json` in `config_dir` (no network). Refuses
+/// with `LibraryNotSynced` when signed out or the cache is missing or belongs to
+/// another (or an unknown) account, and with `NotOwned` otherwise.
+fn require_owned(config_dir: &Path, install: &DetectedGogInstall) -> Result<(), NebulaError> {
+    let user_id = crate::auth::load_tokens(&crate::config::auth_file_path(config_dir))
+        .map_err(|_| NebulaError::LibraryNotSynced)?
+        .user_id;
+    let cache = crate::library::load_library_cache(&crate::config::library_cache_path(config_dir))
+        .ok()
+        .flatten()
+        .filter(|c| c.user_id.as_deref() == Some(user_id.as_str()))
+        .ok_or(NebulaError::LibraryNotSynced)?;
+    let owned = install
+        .gog_id
+        .as_deref()
+        .and_then(|id| id.parse::<u64>().ok())
+        .is_some_and(|id| cache.owned_id_set().contains(&id));
+    if owned {
+        return Ok(());
+    }
+    Err(NebulaError::NotOwned {
+        // Never the GOG ID (not shown to users): the folder when unnamed.
+        name: install
+            .name
+            .clone()
+            .unwrap_or_else(|| install.install_dir.display().to_string()),
+    })
+}
+
+/// The check the GUI's Add Existing and the CLI's `add` run before saving: a GOG
+/// game (`require_gog_install`) owned by the signed-in account (`require_owned`).
+pub fn require_addable_gog_game(
+    config_dir: &Path,
+    dir: Option<&Path>,
+    exe: Option<&Path>,
+) -> Result<DetectedGogInstall, NebulaError> {
+    let install = require_gog_install(dir, exe)?;
+    require_owned(config_dir, &install)?;
+    Ok(install)
 }
 
 pub fn detect_wine_prefix(path: &Path) -> Option<PathBuf> {
@@ -959,6 +1041,245 @@ mod tests {
         assert_eq!(preferred.installed_dlcs, Some(vec!["1157299235".into()]));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_gog_metadata_needs_a_numeric_gog_id() {
+        let root = unique_test_dir("numeric_gog_id");
+        let not_gog = |dir: &Path| {
+            let err = require_gog_install(Some(dir), None).unwrap_err();
+            assert!(
+                matches!(err, NebulaError::NotAGogGame { ref path } if path == dir),
+                "{}: {err:?}",
+                dir.display()
+            );
+        };
+
+        // A non-GOG folder with a `gameinfo` that has no product id line.
+        let plain = root.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("gameinfo"), "Some Game\n1.0\n").unwrap();
+        not_gog(&plain);
+
+        // A nebula-install.json with a non-numeric product id.
+        let record = root.join("record");
+        std::fs::create_dir_all(&record).unwrap();
+        std::fs::write(
+            record.join(INSTALL_RECORD_FILE),
+            r#"{"product_id":"abc","build_id":"1","version_name":"1","os":"linux","language":"en-US"}"#,
+        )
+        .unwrap();
+        not_gog(&record);
+
+        // goggame-<digits>.info with non-numeric ids inside: the file name's id.
+        let info = root.join("info");
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::write(
+            info.join("goggame-1207658924.info"),
+            r#"{"gameId":"abc","rootGameId":"def","name":"Unreal Gold"}"#,
+        )
+        .unwrap();
+        let found = require_gog_install(Some(&info), None).unwrap();
+        assert_eq!(found.gog_id.as_deref(), Some("1207658924"));
+
+        // Old MojoSetup layout: id-less gameinfo and start.sh at the top, the
+        // id in game/goggame-<id>.info.
+        let mojo = root.join("mojo");
+        std::fs::create_dir_all(mojo.join("game")).unwrap();
+        std::fs::write(mojo.join("gameinfo"), "Old Game\n1.0\n42\nen-US\n").unwrap();
+        std::fs::write(mojo.join("start.sh"), "#!/bin/sh\n").unwrap();
+        std::fs::write(
+            mojo.join("game/goggame-1207666373.info"),
+            r#"{"gameId":"1207666373","rootGameId":"1207666373","name":"Old Game"}"#,
+        )
+        .unwrap();
+        let found = require_gog_install(Some(&mojo), None).unwrap();
+        assert_eq!(found.gog_id.as_deref(), Some("1207666373"));
+        assert_eq!(found.install_dir, mojo);
+        assert_eq!(found.primary_exe, Some(mojo.join("start.sh")));
+        let by_exe = require_gog_install(None, Some(&mojo.join("start.sh"))).unwrap();
+        assert_eq!(by_exe.gog_id.as_deref(), Some("1207666373"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_require_gog_install_accepts_only_games_with_gog_metadata() {
+        let root = unique_test_dir("require_gog");
+        let game = root.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(
+            game.join("goggame-1207658924.info"),
+            r#"{"gameId":"1207658924","rootGameId":"1207658924","name":"Unreal Gold"}"#,
+        )
+        .unwrap();
+        let game_exe = game.join("unreal.exe");
+        std::fs::write(&game_exe, b"stub").unwrap();
+        let other = root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let wrapper = other.join("unreal.sh");
+        std::fs::write(&wrapper, b"#!/bin/sh\n").unwrap();
+
+        // Metadata in the folder, or next to the executable.
+        let by_dir = require_gog_install(Some(&game), None).unwrap();
+        assert_eq!(by_dir.gog_id.as_deref(), Some("1207658924"));
+        let by_exe = require_gog_install(None, Some(&game_exe)).unwrap();
+        assert_eq!(by_exe.name.as_deref(), Some("Unreal Gold"));
+        // A GOG folder with a wrapper script outside it is still a GOG game.
+        let with_wrapper = require_gog_install(Some(&game), Some(&wrapper)).unwrap();
+        assert_eq!(with_wrapper.gog_id.as_deref(), Some("1207658924"));
+
+        // No metadata: refused, naming the folder (or the executable).
+        let err = require_gog_install(Some(&other), Some(&wrapper)).unwrap_err();
+        assert!(
+            matches!(err, NebulaError::NotAGogGame { ref path } if path == &other),
+            "{err:?}"
+        );
+        assert!(err
+            .to_string()
+            .starts_with("This isn't a GOG game: no GOG metadata found"));
+        let err = require_gog_install(None, Some(&wrapper)).unwrap_err();
+        assert!(matches!(err, NebulaError::NotAGogGame { ref path } if path == &wrapper));
+        // A given folder must hold the metadata itself: a GOG executable doesn't
+        // vouch for an unrelated folder (it would be saved as the install dir).
+        let err = require_gog_install(Some(&other), Some(&game_exe)).unwrap_err();
+        assert!(matches!(err, NebulaError::NotAGogGame { ref path } if path == &other));
+
+        // An executable with GOG metadata of another game doesn't go with this
+        // folder (it would launch that game under this one's identity).
+        let game_b = root.join("game_b");
+        std::fs::create_dir_all(&game_b).unwrap();
+        std::fs::write(
+            game_b.join("goggame-1456460669.info"),
+            r#"{"gameId":"1456460669","rootGameId":"1456460669","name":"Baldur's Gate 3"}"#,
+        )
+        .unwrap();
+        let exe_b = game_b.join("bg3.exe");
+        std::fs::write(&exe_b, b"stub").unwrap();
+        let err = require_gog_install(Some(&game), Some(&exe_b)).unwrap_err();
+        assert!(
+            matches!(err, NebulaError::DifferentGame { ref exe, ref dir } if exe == &exe_b && dir == &game),
+            "{err:?}"
+        );
+        assert!(!err.to_string().contains("1456460669"), "{err}");
+        assert!(!err.to_string().contains("1207658924"), "{err}");
+        // An executable inside the folder is the same game.
+        assert!(require_gog_install(Some(&game), Some(&game_exe)).is_ok());
+
+        // Neither a folder nor an executable (GUI Save with both fields empty).
+        let err = require_gog_install(None, None).unwrap_err();
+        assert_eq!(err.to_string(), "Choose the game's folder or executable.");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn write_auth(config_dir: &Path, user_id: &str) {
+        std::fs::write(
+            crate::config::auth_file_path(config_dir),
+            format!(
+                r#"{{"user_id":"{user_id}","username":"u","access_token":"a","refresh_token":"r","expires_at":0}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    fn write_library(config_dir: &Path, user_id: Option<&str>, owned: &[u64]) {
+        let cache = crate::library::LibraryCache {
+            synced_at: 1,
+            user_id: user_id.map(str::to_string),
+            games: Vec::new(),
+            owned_ids: owned.to_vec(),
+        };
+        crate::library::save_library_cache_atomic(
+            &crate::config::library_cache_path(config_dir),
+            &cache,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_require_addable_gog_game_needs_a_signed_in_account_that_owns_the_game() {
+        let root = unique_test_dir("require_owned");
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let game = root.join("unreal");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(
+            game.join("goggame-1207658924.info"),
+            r#"{"gameId":"1207658924","rootGameId":"1207658924","name":"Unreal Gold"}"#,
+        )
+        .unwrap();
+        let not_gog = root.join("indie");
+        std::fs::create_dir_all(&not_gog).unwrap();
+        let not_synced = |r: Result<DetectedGogInstall, NebulaError>| {
+            matches!(r, Err(NebulaError::LibraryNotSynced))
+        };
+
+        // GOG metadata is checked first, even when signed out.
+        assert!(matches!(
+            require_addable_gog_game(&cfg, Some(&not_gog), None),
+            Err(NebulaError::NotAGogGame { .. })
+        ));
+        // Not signed in.
+        assert!(not_synced(require_addable_gog_game(
+            &cfg,
+            Some(&game),
+            None
+        )));
+        // Signed in, no library cache.
+        write_auth(&cfg, "111");
+        assert!(not_synced(require_addable_gog_game(
+            &cfg,
+            Some(&game),
+            None
+        )));
+        // A cache of another account, or of an unknown one.
+        write_library(&cfg, Some("222"), &[1207658924]);
+        assert!(not_synced(require_addable_gog_game(
+            &cfg,
+            Some(&game),
+            None
+        )));
+        write_library(&cfg, None, &[1207658924]);
+        assert!(not_synced(require_addable_gog_game(
+            &cfg,
+            Some(&game),
+            None
+        )));
+        // This account's cache, game not owned.
+        write_library(&cfg, Some("111"), &[1456460669]);
+        let err = require_addable_gog_game(&cfg, Some(&game), None).unwrap_err();
+        assert!(
+            matches!(err, NebulaError::NotOwned { ref name } if name == "Unreal Gold"),
+            "{err:?}"
+        );
+        assert_eq!(err.to_string(), "`Unreal Gold` isn't in your GOG library");
+        // Owned.
+        write_library(&cfg, Some("111"), &[1456460669, 1207658924]);
+        let ok = require_addable_gog_game(&cfg, Some(&game), None).unwrap();
+        assert_eq!(ok.gog_id.as_deref(), Some("1207658924"));
+
+        // DLC metadata only: resolves to the owned base game.
+        let dlc = root.join("dlc");
+        std::fs::create_dir_all(&dlc).unwrap();
+        std::fs::write(
+            dlc.join("goggame-1157299235.info"),
+            r#"{"gameId":"1157299235","rootGameId":"1207658924","name":"Some DLC"}"#,
+        )
+        .unwrap();
+        let ok = require_addable_gog_game(&cfg, Some(&dlc), None).unwrap();
+        assert_eq!(ok.gog_id.as_deref(), Some("1207658924"));
+
+        // Unowned, and the metadata doesn't name the base game: the refusal names
+        // the folder, never the GOG ID.
+        write_library(&cfg, Some("111"), &[1456460669]);
+        let err = require_addable_gog_game(&cfg, Some(&dlc), None).unwrap_err();
+        assert!(
+            matches!(err, NebulaError::NotOwned { ref name } if name == &dlc.display().to_string()),
+            "{err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

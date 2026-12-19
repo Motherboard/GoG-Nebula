@@ -22,8 +22,23 @@ pub enum NebulaError {
     #[error("authentication HTTP {status}: {message}")]
     AuthHttp { status: u16, message: String },
 
-    #[error("not logged in — run `gog-nebula login` first")]
+    // Messages here reach the GUI too: no CLI commands. The CLI adds its own
+    // hints where it prints errors.
+    #[error("not signed in to GOG")]
     NotLoggedIn,
+
+    #[error("corrupt auth file {}: {reason}; sign in again", path.display())]
+    CorruptAuthFile { path: PathBuf, reason: String },
+
+    #[error(
+        "could not find the install directory for `{slug}`: no nebula-install.json, gameinfo or goggame-*.info within {depth} levels of {}; set the game's folder",
+        exe.display()
+    )]
+    InstallDirNotFound {
+        slug: String,
+        depth: usize,
+        exe: PathBuf,
+    },
 
     #[error("configuration error: {0}")]
     Config(String),
@@ -61,6 +76,30 @@ pub enum NebulaError {
         expected: String,
         actual: String,
     },
+
+    #[error(
+        "This isn't a GOG game: no GOG metadata found for {}. Only GOG games can be added.",
+        path.display()
+    )]
+    NotAGogGame { path: PathBuf },
+
+    /// Adding a game was asked with neither its folder nor its executable.
+    #[error("Choose the game's folder or executable.")]
+    NoGamePath,
+
+    /// The executable has GOG metadata of a different game than the folder.
+    #[error("{} belongs to a different game than {}.", exe.display(), dir.display())]
+    DifferentGame { exe: PathBuf, dir: PathBuf },
+
+    /// Adding a game needs this account's synced library (to check ownership).
+    /// Frontends append how to sign in and sync.
+    #[error("Sign in and sync your GOG library first")]
+    LibraryNotSynced,
+
+    /// The game isn't owned by the signed-in account. Frontends append how to
+    /// sync, in case it was bought recently.
+    #[error("`{name}` isn't in your GOG library")]
+    NotOwned { name: String },
 
     #[error("operation cancelled")]
     Cancelled,

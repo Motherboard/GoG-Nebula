@@ -1,13 +1,91 @@
 use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::NebulaError;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+#[cfg(unix)]
+const CONFIG_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(unix)]
+const CONFIG_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+#[cfg(unix)]
+struct ConfigFileLock {
+    _file: fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for ConfigFileLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `_file` holds a valid open descriptor until after `drop` returns.
+        unsafe {
+            libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+/// Acquires an exclusive advisory `flock` on a sibling `.config.toml.lock` file
+/// using non-blocking retries up to `CONFIG_LOCK_TIMEOUT`. The lock file is
+/// never unlinked so concurrent threads and processes synchronize on the same
+/// inode while `config.toml` is atomically replaced via rename.
+#[cfg(unix)]
+fn acquire_config_file_lock(config_path: &Path) -> Result<ConfigFileLock, NebulaError> {
+    use std::os::fd::AsRawFd;
+
+    let parent = config_path
+        .parent()
+        .ok_or_else(|| NebulaError::Config("config path has no parent directory".into()))?;
+    fs::create_dir_all(parent)?;
+    let file_name = config_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let lock_path = parent.join(format!(".{file_name}.lock"));
+
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)?;
+
+    let deadline = Instant::now() + CONFIG_LOCK_TIMEOUT;
+    loop {
+        // SAFETY: `file` is a valid open descriptor for the duration of the call.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(ConfigFileLock { _file: file });
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(NebulaError::Config(format!(
+                    "timed out waiting for another gog-nebula writer holding .{file_name}.lock"
+                )));
+            }
+            std::thread::sleep(
+                CONFIG_LOCK_POLL_INTERVAL.min(deadline.saturating_duration_since(now)),
+            );
+            continue;
+        }
+        return Err(NebulaError::Io(err));
+    }
+}
 
 /// How many directory levels above a game's executable to search for GOG install markers
 /// (`nebula-install.json`, `gameinfo`, `goggame-*.info`). Shared with exe-based auto-detection
@@ -33,6 +111,43 @@ impl GameOs {
 
 pub fn default_install_root() -> PathBuf {
     home_dir().join("Games").join("gog")
+}
+
+pub const DEFAULT_AUTO_CHECK_UPDATES: bool = true;
+pub const DEFAULT_MAX_PARALLEL_UPDATE_CHECKS: usize = 4;
+pub const MIN_PARALLEL_UPDATE_CHECKS: usize = 1;
+pub const MAX_PARALLEL_UPDATE_CHECKS: usize = 16;
+
+fn default_auto_check_updates() -> bool {
+    DEFAULT_AUTO_CHECK_UPDATES
+}
+
+fn default_max_parallel_update_checks() -> usize {
+    DEFAULT_MAX_PARALLEL_UPDATE_CHECKS
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateConfig {
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+    #[serde(default = "default_max_parallel_update_checks")]
+    pub max_parallel_checks: usize,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            auto_check_updates: DEFAULT_AUTO_CHECK_UPDATES,
+            max_parallel_checks: DEFAULT_MAX_PARALLEL_UPDATE_CHECKS,
+        }
+    }
+}
+
+impl UpdateConfig {
+    pub fn effective_max_parallel_checks(&self) -> usize {
+        self.max_parallel_checks
+            .clamp(MIN_PARALLEL_UPDATE_CHECKS, MAX_PARALLEL_UPDATE_CHECKS)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,6 +232,8 @@ fn has_any_goggame_info(dir: &Path) -> bool {
 pub struct AppConfig {
     pub runner: RunnerConfig,
     #[serde(default)]
+    pub updates: UpdateConfig,
+    #[serde(default)]
     pub games: BTreeMap<String, GameConfig>,
 }
 
@@ -127,6 +244,19 @@ pub fn default_config_dir() -> PathBuf {
         }
     }
     home_dir().join(".config").join("gog-nebula")
+}
+
+pub fn default_cache_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("gog-nebula");
+        }
+    }
+    home_dir().join(".cache").join("gog-nebula")
+}
+
+pub fn covers_cache_dir(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("covers")
 }
 
 pub fn config_file_path(config_dir: &Path) -> PathBuf {
@@ -177,26 +307,31 @@ impl AppConfig {
                 install_root: default_install_root(),
                 env: BTreeMap::new(),
             },
+            updates: UpdateConfig::default(),
             games,
         }
     }
 
     pub fn load_or_init(path: &Path) -> Result<Self, NebulaError> {
         if !path.exists() {
-            let cfg = Self::default_for_host();
-            cfg.save_atomic(path)?;
-            return Ok(cfg);
+            #[cfg(unix)]
+            let _lock = acquire_config_file_lock(path)?;
+            if !path.exists() {
+                let cfg = Self::default_for_host();
+                cfg.save_atomic_unlocked(path)?;
+                return Ok(cfg);
+            }
         }
-        let raw = std::fs::read_to_string(path)?;
+        let raw = fs::read_to_string(path)?;
         let cfg: Self = toml::from_str(&raw)?;
         Ok(cfg)
     }
 
-    pub fn save_atomic(&self, path: &Path) -> Result<(), NebulaError> {
+    fn save_atomic_unlocked(&self, path: &Path) -> Result<(), NebulaError> {
         let parent = path
             .parent()
             .ok_or_else(|| NebulaError::Config("config path has no parent directory".into()))?;
-        std::fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent)?;
 
         let serialized = toml::to_string_pretty(self)?;
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -206,13 +341,60 @@ impl AppConfig {
             .unwrap_or("config.toml");
         let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 
-        {
-            let mut file = std::fs::File::create(&tmp_path)?;
-            file.write_all(serialized.as_bytes())?;
-            file.sync_all()?;
+        let write_res = (|| -> Result<(), NebulaError> {
+            {
+                let mut file = fs::File::create(&tmp_path)?;
+                file.write_all(serialized.as_bytes())?;
+                file.sync_all()?;
+            }
+            fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp_path);
         }
-        std::fs::rename(&tmp_path, path)?;
-        Ok(())
+        write_res
+    }
+
+    pub fn save_atomic(&self, path: &Path) -> Result<(), NebulaError> {
+        #[cfg(unix)]
+        let _lock = acquire_config_file_lock(path)?;
+        self.save_atomic_unlocked(path)
+    }
+
+    /// Serializes a full load → mutate → atomic save cycle on `path` across
+    /// threads and processes using a sibling `.config.toml.lock` file.
+    ///
+    /// If `f` returns `Err`, `config.toml` is left untouched (and is not
+    /// created if it did not previously exist).
+    pub fn update_locked<F, R>(path: &Path, f: F) -> Result<(Self, R), NebulaError>
+    where
+        F: FnOnce(&mut Self) -> Result<R, NebulaError>,
+    {
+        Self::update_locked_with_fallback(path, Self::default_for_host(), f)
+    }
+
+    /// Same as [`AppConfig::update_locked`], using `fallback` instead of
+    /// `default_for_host()` if `path` does not yet exist on disk.
+    pub fn update_locked_with_fallback<F, R>(
+        path: &Path,
+        fallback: Self,
+        f: F,
+    ) -> Result<(Self, R), NebulaError>
+    where
+        F: FnOnce(&mut Self) -> Result<R, NebulaError>,
+    {
+        #[cfg(unix)]
+        let _lock = acquire_config_file_lock(path)?;
+        let mut cfg = if path.exists() {
+            let raw = fs::read_to_string(path)?;
+            toml::from_str(&raw)?
+        } else {
+            fallback
+        };
+        let ret = f(&mut cfg)?;
+        cfg.save_atomic_unlocked(path)?;
+        Ok((cfg, ret))
     }
 
     pub fn get_game(&self, slug: &str) -> Result<&GameConfig, NebulaError> {
@@ -223,6 +405,10 @@ impl AppConfig {
 
     pub fn add_game(&mut self, slug: String, game: GameConfig) {
         self.games.insert(slug, game);
+    }
+
+    pub fn remove_game(&mut self, slug: &str) -> Option<GameConfig> {
+        self.games.remove(slug)
     }
 
     pub fn resolve_install_container(&self, slug: &str, dir_override: Option<&Path>) -> PathBuf {
@@ -546,6 +732,129 @@ prefix = "{}"
             env: BTreeMap::new(),
         };
         assert_eq!(game.resolve_install_dir(), Some(game_root));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cache_dirs_and_remove_game() {
+        let dir = unique_test_dir("cache_remove");
+        assert!(default_cache_dir().ends_with("gog-nebula"));
+        assert_eq!(covers_cache_dir(&dir), dir.join("covers"));
+
+        let mut cfg = AppConfig::default_for_host();
+        let removed = cfg.remove_game("bg3");
+        assert!(removed.is_some());
+        assert!(cfg.remove_game("bg3").is_none());
+        assert!(cfg.get_game("bg3").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_update_config_defaults_clamping_and_backward_compat() {
+        let cfg = AppConfig::default_for_host();
+        assert!(cfg.updates.auto_check_updates);
+        assert_eq!(cfg.updates.max_parallel_checks, 4);
+        assert_eq!(cfg.updates.effective_max_parallel_checks(), 4);
+
+        // Legacy config without [updates] section deserializes with defaults
+        let legacy = r#"
+[runner]
+umu_path = "/usr/bin/umu-run"
+proton_path = "GE-Proton"
+"#;
+        let parsed: AppConfig = toml::from_str(legacy).unwrap();
+        assert!(parsed.updates.auto_check_updates);
+        assert_eq!(parsed.updates.max_parallel_checks, 4);
+
+        // Clamping bounds
+        let zero = UpdateConfig {
+            auto_check_updates: false,
+            max_parallel_checks: 0,
+        };
+        assert_eq!(zero.effective_max_parallel_checks(), 1);
+        let huge = UpdateConfig {
+            auto_check_updates: true,
+            max_parallel_checks: 999,
+        };
+        assert_eq!(huge.effective_max_parallel_checks(), 16);
+    }
+
+    #[test]
+    fn test_update_locked_serializes_concurrent_writers() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = unique_test_dir("update_locked_race");
+        let cfg_path = dir.join("config.toml");
+        let mut initial = AppConfig::default_for_host();
+        initial.games.clear();
+        initial.save_atomic(&cfg_path).unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let p1 = cfg_path.clone();
+        let b1 = barrier.clone();
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            AppConfig::update_locked(&p1, |cfg| {
+                // Deliberate pause inside critical section so an unlocked
+                // read-modify-write would deterministically lose one write.
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                cfg.add_game(
+                    "game_a".into(),
+                    GameConfig {
+                        name: "Game A".into(),
+                        gog_id: Some("1001".into()),
+                        os: GameOs::Linux,
+                        exe: PathBuf::from("/tmp/a"),
+                        prefix: PathBuf::new(),
+                        install_dir: None,
+                        working_dir: None,
+                        args: vec![],
+                        env: BTreeMap::new(),
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+        });
+
+        let p2 = cfg_path.clone();
+        let b2 = barrier.clone();
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            AppConfig::update_locked(&p2, |cfg| {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                cfg.add_game(
+                    "game_b".into(),
+                    GameConfig {
+                        name: "Game B".into(),
+                        gog_id: Some("1002".into()),
+                        os: GameOs::Linux,
+                        exe: PathBuf::from("/tmp/b"),
+                        prefix: PathBuf::new(),
+                        install_dir: None,
+                        working_dir: None,
+                        args: vec![],
+                        env: BTreeMap::new(),
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let final_cfg = AppConfig::load_or_init(&cfg_path).unwrap();
+        assert!(
+            final_cfg.games.contains_key("game_a"),
+            "concurrent writer A's game must survive"
+        );
+        assert!(
+            final_cfg.games.contains_key("game_b"),
+            "concurrent writer B's game must survive"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

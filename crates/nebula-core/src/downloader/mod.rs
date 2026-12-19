@@ -259,12 +259,12 @@ pub(super) fn ensure_product_owned(
 ) -> Result<(), NebulaError> {
     let product_id = gog_id.trim().parse::<u64>().map_err(|_| {
         NebulaError::Config(format!(
-            "game `{slug}` has an invalid gog_id `{gog_id}` (expected a numeric GOG product ID)"
+            "game `{slug}` has an invalid GOG ID in config.toml (expected a number)"
         ))
     })?;
     if !owned_ids.contains(&product_id) {
         return Err(NebulaError::Config(format!(
-            "game `{slug}` (product {gog_id}) is not owned by the current GOG account ({context}) — run `gog-nebula library --refresh` if you recently purchased it"
+            "game `{slug}` is not owned by the current GOG account ({context}) — sync your library if you recently purchased it"
         )));
     }
     Ok(())
@@ -291,6 +291,21 @@ pub(super) fn product_ids_for_local(
             set
         }
         (true, None) => owned.clone(),
+    }
+}
+
+/// Race a metadata request against the job's cancel future, so Cancel takes effect while a
+/// slow or stalled request (up to the HTTP connect + read timeouts) is still pending, and
+/// return the same `Cancelled` error the download phase returns.
+pub(super) async fn until_cancelled<T, F, R>(cancel: &mut F, request: R) -> Result<T, NebulaError>
+where
+    F: std::future::Future<Output = ()> + Unpin,
+    R: std::future::Future<Output = Result<T, NebulaError>>,
+{
+    tokio::select! {
+        biased;
+        _ = &mut *cancel => Err(NebulaError::Cancelled),
+        res = request => res,
     }
 }
 

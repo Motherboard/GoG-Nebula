@@ -14,8 +14,9 @@ use crate::manifest::{
 };
 
 use super::{
-    ensure_product_owned, gen2, mojosetup, ConcurrencyMode, DownloadOptions, DownloadPhase,
-    DownloadProgress, InstallSummary, ProgressReporter, UpdateOptions, UpdateOutcome,
+    ensure_product_owned, gen2, mojosetup, until_cancelled, ConcurrencyMode, DownloadOptions,
+    DownloadPhase, DownloadProgress, InstallSummary, ProgressReporter, UpdateOptions,
+    UpdateOutcome,
 };
 
 /// Launch customizations of an existing config entry to carry over on (re)install: `env` is
@@ -42,11 +43,11 @@ fn existing_launch_overrides(
 }
 
 fn unresolved_install_dir_error(slug: &str, game: &GameConfig) -> NebulaError {
-    NebulaError::Config(format!(
-        "could not find the install directory for `{slug}`: no nebula-install.json, gameinfo or goggame-*.info within {} levels of {} — set `install_dir` in config.toml or re-run `gog-nebula add --slug {slug} --dir <game folder>`",
-        crate::config::INSTALL_DIR_SEARCH_DEPTH,
-        game.exe.display()
-    ))
+    NebulaError::InstallDirNotFound {
+        slug: slug.to_string(),
+        depth: crate::config::INSTALL_DIR_SEARCH_DEPTH,
+        exe: game.exe.clone(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -64,6 +65,16 @@ pub async fn install_game<F: Future<Output = ()>>(
     cancel: F,
 ) -> Result<InstallSummary, NebulaError> {
     tokio::pin!(cancel);
+    // Validate existing config.toml up front so a syntax error fails in
+    // milliseconds instead of after downloading gigabytes of game data.
+    if tokio::fs::try_exists(config_path).await? {
+        AppConfig::load_or_init(config_path).map_err(|e| {
+            NebulaError::Config(format!(
+                "cannot start install while {} is invalid: {e}",
+                config_path.display()
+            ))
+        })?;
+    }
     let owned = cache
         .resolve_game(id_or_slug)
         .ok_or_else(|| NebulaError::GameNotFound(id_or_slug.to_string()))?;
@@ -73,8 +84,15 @@ pub async fn install_game<F: Future<Output = ()>>(
     let progress = ProgressReporter::new(progress_tx);
 
     progress.phase(DownloadPhase::FetchingManifest);
-    let builds = match library_client.fetch_builds(&product_id, options.os).await {
+    let builds = match until_cancelled(
+        &mut cancel,
+        library_client.fetch_builds(&product_id, options.os),
+    )
+    .await
+    {
         Ok(b) => b,
+        // Checked before the Linux fallback, which would otherwise swallow it.
+        Err(NebulaError::Cancelled) => return Err(NebulaError::Cancelled),
         Err(_) if options.os == GameOs::Linux => Vec::new(),
         Err(e) => return Err(e),
     };
@@ -97,7 +115,7 @@ pub async fn install_game<F: Future<Output = ()>>(
     } else {
         let latest = latest_opt.ok_or_else(|| {
             NebulaError::BuildNotFound(format!(
-                "no public Gen 2 {} build found for `{}` ({product_id})",
+                "no public Gen 2 {} build found for `{}`",
                 options.os.as_gog_os(),
                 owned.title
             ))
@@ -133,22 +151,46 @@ pub async fn install_game<F: Future<Output = ()>>(
     } else {
         PathBuf::new()
     };
-    let (existing_env, existing_args) = existing_launch_overrides(config, &owned.slug, &product_id);
-    config.add_game(
-        owned.slug.clone(),
-        GameConfig {
-            name: owned.title.clone(),
-            gog_id: Some(product_id),
-            os: options.os,
-            exe: outcome.exe.clone(),
-            prefix,
-            install_dir: Some(outcome.install_dir.clone()),
-            working_dir: outcome.working_dir,
-            args: existing_args,
-            env: existing_env,
-        },
-    );
-    config.save_atomic(config_path)?;
+    let cfg_path_owned = config_path.to_path_buf();
+    let fallback_cfg = config.clone();
+    let slug_owned = owned.slug.clone();
+    let title_owned = owned.title.clone();
+    let product_id_owned = product_id.clone();
+    let install_dir_for_cfg = outcome.install_dir.clone();
+    let exe_for_cfg = outcome.exe.clone();
+    let working_dir_for_cfg = outcome.working_dir;
+    let os_for_cfg = options.os;
+    let (fresh_config, ()) = tokio::task::spawn_blocking(move || {
+        AppConfig::update_locked_with_fallback(&cfg_path_owned, fallback_cfg, |fresh_config| {
+            let (existing_env, existing_args) =
+                existing_launch_overrides(fresh_config, &slug_owned, &product_id_owned);
+            fresh_config.add_game(
+                slug_owned,
+                GameConfig {
+                    name: title_owned,
+                    gog_id: Some(product_id_owned),
+                    os: os_for_cfg,
+                    exe: exe_for_cfg,
+                    prefix,
+                    install_dir: Some(install_dir_for_cfg.clone()),
+                    working_dir: working_dir_for_cfg,
+                    args: existing_args,
+                    env: existing_env,
+                },
+            );
+            Ok(())
+        })
+        .map_err(|e| {
+            NebulaError::Config(format!(
+                "game files were installed to {}, but {} could not be updated to register the game ({e}); fix config.toml and add the folder without re-downloading",
+                install_dir_for_cfg.display(),
+                cfg_path_owned.display()
+            ))
+        })
+    })
+    .await
+    .map_err(|e| NebulaError::Config(format!("config update task failed: {e}")))??;
+    *config = fresh_config;
     progress.phase(DownloadPhase::Completed);
 
     Ok(InstallSummary {
@@ -206,11 +248,14 @@ pub async fn update_game<F: Future<Output = ()>>(
 
     let progress = ProgressReporter::new(progress_tx);
     progress.phase(DownloadPhase::FetchingManifest);
-    let builds = match library_client.fetch_builds(gog_id, game.os).await {
-        Ok(b) => b,
-        Err(_) if game.os == GameOs::Linux => Vec::new(),
-        Err(e) => return Err(e),
-    };
+    let builds =
+        match until_cancelled(&mut cancel, library_client.fetch_builds(gog_id, game.os)).await {
+            Ok(b) => b,
+            // Checked before the Linux fallback, which would otherwise swallow it.
+            Err(NebulaError::Cancelled) => return Err(NebulaError::Cancelled),
+            Err(_) if game.os == GameOs::Linux => Vec::new(),
+            Err(e) => return Err(e),
+        };
     let latest_opt = LibraryClient::select_latest_public_build(&builds);
 
     let outcome = if latest_opt.is_none() && game.os == GameOs::Linux {
@@ -232,7 +277,7 @@ pub async fn update_game<F: Future<Output = ()>>(
     } else {
         let latest = latest_opt.ok_or_else(|| {
             NebulaError::BuildNotFound(format!(
-                "no public Gen 2 {} build found for `{slug}` ({gog_id})",
+                "no public Gen 2 {} build found for `{slug}`",
                 game.os.as_gog_os()
             ))
         })?;
@@ -325,7 +370,7 @@ pub async fn verify_game<F: Future<Output = ()>>(
     let prior_record = load_install_record(&install_dir)?;
     let local = read_local_build_info(&install_dir, gog_id)?.ok_or_else(|| {
         NebulaError::BuildNotFound(format!(
-            "cannot detect installed build_id for `{slug}` — run `gog-nebula update {slug}`"
+            "cannot detect installed build_id for `{slug}` — update the game first"
         ))
     })?;
 

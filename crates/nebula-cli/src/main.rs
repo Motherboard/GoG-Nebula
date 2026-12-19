@@ -1,13 +1,14 @@
 use std::collections::HashSet;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use nebula_core::auth::{
     authorization_url, current_unix_secs, extract_auth_code, load_tokens, save_tokens_atomic,
-    AuthClient,
+    AuthClient, AUTH_HTTP_TIMEOUT_SECS,
 };
 use nebula_core::comm::CommServer;
 use nebula_core::config::{
@@ -23,9 +24,7 @@ use nebula_core::launcher::{launch_game, LaunchOptions};
 use nebula_core::library::{
     load_library_cache, save_library_cache_atomic, LibraryClient, UpdateCheckStatus,
 };
-use nebula_core::manifest::{
-    detect_gog_install_from_exe, detect_gog_install_in_dir, detect_wine_prefix, slugify_game_name,
-};
+use nebula_core::manifest::{detect_wine_prefix, require_addable_gog_game, slugify_game_name};
 use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -60,7 +59,7 @@ struct Cli {
     command: Commands,
 }
 
-#[derive(Args, Default)]
+#[derive(Args, Clone, Default)]
 struct AddArgs {
     /// Game slug in config.toml (auto-derived from game name if omitted)
     #[arg(long)]
@@ -80,9 +79,6 @@ struct AddArgs {
     /// Target OS (auto-detected from metadata or executable if omitted)
     #[arg(long, value_enum)]
     os: Option<CliOs>,
-    /// GOG product ID (auto-detected from goggame-*.info / nebula-install.json if omitted)
-    #[arg(long)]
-    gog_id: Option<String>,
     /// Optional working directory when launching the game
     #[arg(long)]
     working_dir: Option<PathBuf>,
@@ -103,7 +99,7 @@ enum Commands {
     Status,
     /// List configured games
     Games,
-    /// Add or update a game in config.toml (auto-detects GOG metadata from --exe or --dir)
+    /// Add or update a GOG game you own in config.toml (GOG metadata, including the GOG ID, is detected from --dir or --exe)
     Add(AddArgs),
     /// Launch a configured game (with local 127.0.0.1:9977 Galaxy service unless --offline)
     Play {
@@ -205,7 +201,7 @@ fn main() -> ExitCode {
     match runtime.block_on(run(cli)) {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {e}{}", cli_error_hint(&e).unwrap_or_default());
             ExitCode::FAILURE
         }
     }
@@ -299,27 +295,38 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             Ok(0)
         }
         Commands::Add(add_args) => {
-            let (mut cfg, resolved_slug, game) =
-                resolve_add_args(add_args, || AppConfig::load_or_init(&cfg_path))?;
-            let resolved_name = game.name.clone();
-            let resolved_os = game.os;
-            let resolved_gog_id = game.gog_id.clone();
+            // Validate paths and resolve metadata before acquiring the config
+            // lock so invalid inputs on a fresh config dir never create files.
+            let preview = resolve_add_args(&config_dir, add_args.clone(), || {
+                if cfg_path.exists() {
+                    AppConfig::load_or_init(&cfg_path)
+                } else {
+                    Ok(AppConfig::default_for_host())
+                }
+            });
+            let (_, preview_slug, preview_game) = preview?;
+            let mut probe = AppConfig::default_for_host();
+            probe.add_game(preview_slug.clone(), preview_game);
+            probe.validate_game(&preview_slug)?;
 
-            cfg.add_game(resolved_slug.clone(), game);
-            cfg.validate_game(&resolved_slug)?;
-            cfg.save_atomic(&cfg_path)?;
-            match resolved_gog_id {
-                Some(id) => println!(
-                    "Saved game `{resolved_slug}` ({resolved_name}, {}, gog_id: {id}) to {}",
-                    resolved_os.as_gog_os(),
-                    cfg_path.display()
-                ),
-                None => println!(
-                    "Saved game `{resolved_slug}` ({resolved_name}, {}) to {}",
-                    resolved_os.as_gog_os(),
-                    cfg_path.display()
-                ),
-            }
+            let (_, (resolved_slug, resolved_name, resolved_os, resolved_gog_id)) =
+                AppConfig::update_locked(&cfg_path, |cfg| {
+                    let (_, slug, game) =
+                        resolve_add_args(&config_dir, add_args, || Ok(cfg.clone()))?;
+                    let name = game.name.clone();
+                    let os = game.os;
+                    let gog_id = game.gog_id.clone();
+                    cfg.add_game(slug.clone(), game);
+                    cfg.validate_game(&slug)?;
+                    Ok((slug, name, os, gog_id))
+                })?;
+            // The ownership check guarantees a GOG ID.
+            println!(
+                "Saved game `{resolved_slug}` ({resolved_name}, {}, gog_id: {}) to {}",
+                resolved_os.as_gog_os(),
+                resolved_gog_id.unwrap_or_default(),
+                cfg_path.display()
+            );
             Ok(0)
         }
         Commands::Play { game, offline } => {
@@ -329,20 +336,23 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                 offline,
                 ..LaunchOptions::default()
             };
-            let code =
-                launch_game(&cfg, &game, &client, &auth_path, options, shutdown_signal()).await?;
-            Ok(code)
+            let res =
+                launch_game(&cfg, &game, &client, &auth_path, options, shutdown_signal()).await;
+            finish_auth_shutdown(&client).await;
+            res
         }
         Commands::Daemon { port } => {
             let client = AuthClient::new()?;
             let tokens = client.ensure_fresh_tokens(&auth_path).await?;
             let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-            let server = CommServer::bind(addr, client, tokens, Some(auth_path)).await?;
+            let server = CommServer::bind(addr, client.clone(), tokens, Some(auth_path)).await?;
             info!(
                 addr = %server.local_addr(),
                 "gog-nebula daemon ready (press Ctrl+C to stop)"
             );
-            server.run_until(shutdown_signal()).await?;
+            let res = server.run_until(shutdown_signal()).await;
+            finish_auth_shutdown(&client).await;
+            res?;
             Ok(0)
         }
         Commands::Library {
@@ -411,27 +421,28 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                 return Ok(0);
             }
 
-            let has_linux = slugs
-                .iter()
-                .any(|s| cfg.games.get(s).is_some_and(|g| g.os == GameOs::Linux));
-            let linux_token = if has_linux {
-                match AuthClient::new() {
-                    Ok(auth_client) => auth_client
-                        .ensure_fresh_tokens(&auth_path)
-                        .await
-                        .ok()
-                        .map(|t| t.access_token),
-                    Err(_) => None,
-                }
-            } else {
-                None
-            };
-
+            let mut linux_token_cache: Option<Option<String>> = None;
             let mut had_error = false;
             for slug in slugs {
                 let g = cfg.get_game(&slug)?;
+                let token_slot = &mut linux_token_cache;
+                let auth_path_ref = &auth_path;
                 match lib_client
-                    .check_update_with_token(g, linux_token.as_deref())
+                    .check_update_with_token_provider(g, || async move {
+                        if let Some(cached) = token_slot.as_ref() {
+                            return cached.clone();
+                        }
+                        let fetched = match AuthClient::new() {
+                            Ok(auth_client) => auth_client
+                                .ensure_fresh_tokens(auth_path_ref)
+                                .await
+                                .ok()
+                                .map(|t| t.access_token),
+                            Err(_) => None,
+                        };
+                        *token_slot = Some(fetched.clone());
+                        fetched
+                    })
                     .await
                 {
                     Ok(UpdateCheckStatus::UpToDate {
@@ -458,7 +469,10 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                         );
                     }
                     Err(e) => {
-                        eprintln!("{slug}\tupdate check failed: {e}");
+                        eprintln!(
+                            "{slug}\tupdate check failed: {e}{}",
+                            cli_error_hint(&e).unwrap_or_default()
+                        );
                         had_error = true;
                     }
                 }
@@ -496,6 +510,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             )
             .await;
             let _ = ctx.printer.await;
+            finish_auth_shutdown(&ctx.auth_client).await;
             let summary = res?;
 
             println!(
@@ -548,6 +563,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             )
             .await;
             let _ = ctx.printer.await;
+            finish_auth_shutdown(&ctx.auth_client).await;
             let summary = res?;
 
             println!(
@@ -578,6 +594,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             )
             .await;
             let _ = ctx.printer.await;
+            finish_auth_shutdown(&ctx.auth_client).await;
             let summary = res?;
 
             println!(
@@ -590,6 +607,17 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             Ok(0)
         }
     }
+}
+
+/// Prevent new refreshes and wait up to the auth HTTP timeout for any already
+/// in-flight shielded token refresh to persist its rotated token before exit.
+async fn finish_auth_shutdown(client: &AuthClient) {
+    client.begin_shutdown();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(AUTH_HTTP_TIMEOUT_SECS + 2),
+        client.wait_for_inflight_refresh(),
+    )
+    .await;
 }
 
 struct DownloadContext {
@@ -629,7 +657,29 @@ fn concurrency_mode(concurrency: Option<usize>) -> ConcurrencyMode {
     concurrency.map(ConcurrencyMode::Fixed).unwrap_or_default()
 }
 
+/// How to fix an ownership refusal from `add`, appended to its message.
+/// The CLI command that fixes an error. Core error text names none, because
+/// the GUI shows it too.
+fn cli_error_hint(e: &NebulaError) -> Option<String> {
+    Some(match e {
+        NebulaError::NotLoggedIn | NebulaError::CorruptAuthFile { .. } => {
+            " — run `gog-nebula login`".into()
+        }
+        NebulaError::InstallDirNotFound { slug, .. } => format!(
+            " — run `gog-nebula add --slug {slug} --dir <game folder>` or set `install_dir` in config.toml"
+        ),
+        NebulaError::LibraryNotSynced => {
+            ": run `gog-nebula login`, then `gog-nebula library --refresh`.".into()
+        }
+        NebulaError::NotOwned { .. } => {
+            ". If you bought it recently, run `gog-nebula library --refresh` and try again.".into()
+        }
+        _ => return None,
+    })
+}
+
 fn resolve_add_args(
+    config_dir: &Path,
     add_args: AddArgs,
     load_cfg: impl FnOnce() -> Result<AppConfig, NebulaError>,
 ) -> Result<(AppConfig, String, GameConfig), NebulaError> {
@@ -640,7 +690,6 @@ fn resolve_add_args(
         dir,
         prefix,
         os,
-        gog_id,
         working_dir,
         args,
     } = add_args;
@@ -654,11 +703,9 @@ fn resolve_add_args(
         }
     }
 
-    let detected = match (&dir, &exe) {
-        (Some(d), _) => detect_gog_install_in_dir(d),
-        (None, Some(e)) => detect_gog_install_from_exe(e),
-        (None, None) => None,
-    };
+    // GOG games owned by the signed-in account only: GOG metadata in --dir (or
+    // next to --exe), and its game in this account's synced library.
+    let detected = require_addable_gog_game(config_dir, dir.as_deref(), exe.as_deref())?;
 
     let exe_was_explicit = exe.is_some();
     // Store paths given on the command line as absolute: `play` may run from any cwd
@@ -666,15 +713,11 @@ fn resolve_add_args(
     let working_dir = working_dir.map(absolutize);
     let resolved_exe = match exe {
         Some(e) => absolutize(e),
-        None => detected
-            .as_ref()
-            .and_then(|d| d.primary_exe.clone())
-            .ok_or_else(|| {
-                NebulaError::Config(
-                    "could not auto-detect primary executable from --dir; pass --exe explicitly"
-                        .into(),
-                )
-            })?,
+        None => detected.primary_exe.clone().ok_or_else(|| {
+            NebulaError::Config(
+                "could not auto-detect primary executable from --dir; pass --exe explicitly".into(),
+            )
+        })?,
     };
 
     let cfg = load_cfg()?;
@@ -682,11 +725,9 @@ fn resolve_add_args(
 
     let resolved_name = name
         .or_else(|| existing_by_slug.as_ref().map(|g| g.name.clone()))
-        .or_else(|| detected.as_ref().and_then(|d| d.name.clone()))
+        .or_else(|| detected.name.clone())
         .ok_or_else(|| {
-            NebulaError::Config(
-                "--name is required when game metadata cannot be auto-detected".into(),
-            )
+            NebulaError::Config("--name is required: the game's GOG metadata has no name".into())
         })?;
 
     let resolved_slug = match slug {
@@ -702,6 +743,16 @@ fn resolve_add_args(
         }
     };
     let existing = existing_by_slug.or_else(|| cfg.games.get(&resolved_slug).cloned());
+    // Settings carried over from the entry (OS, prefix, args…) belong to its
+    // game: refuse to save another game under the slug. A legacy entry without
+    // a GOG ID may still be updated.
+    if let Some(stored) = existing.as_ref().and_then(|g| g.gog_id.as_deref()) {
+        if detected.gog_id.as_deref() != Some(stored) {
+            return Err(NebulaError::Config(format!(
+                "`{resolved_slug}` is another game in config.toml; pass a different --slug"
+            )));
+        }
+    }
 
     let detected_prefix =
         detect_wine_prefix(&resolved_exe).or_else(|| dir.as_deref().and_then(detect_wine_prefix));
@@ -709,7 +760,7 @@ fn resolve_add_args(
     let resolved_os = os
         .map(GameOs::from)
         .or_else(|| existing.as_ref().map(|g| g.os))
-        .or_else(|| detected.as_ref().and_then(|d| d.os))
+        .or(detected.os)
         .unwrap_or_else(|| {
             let looks_windows = prefix.is_some()
                 || detected_prefix.is_some()
@@ -745,14 +796,12 @@ fn resolve_add_args(
             .unwrap_or_default(),
     };
 
-    let resolved_gog_id = gog_id
-        .or_else(|| existing.as_ref().and_then(|g| g.gog_id.clone()))
-        .or_else(|| detected.as_ref().and_then(|d| d.gog_id.clone()));
+    // The GOG ID always comes from the detected metadata.
+    let resolved_gog_id = detected.gog_id.clone();
 
-    let resolved_install_dir = dir
-        .map(absolutize)
-        .or_else(|| existing.as_ref().and_then(|g| g.install_dir.clone()))
-        .or_else(|| detected.as_ref().map(|d| d.install_dir.clone()));
+    // The folder the game was found in (--dir when given, made absolute): a
+    // moved game saves its new folder.
+    let resolved_install_dir = Some(detected.install_dir.clone());
 
     let resolved_working_dir = working_dir
         .or_else(|| existing.as_ref().and_then(|g| g.working_dir.clone()))
@@ -760,7 +809,7 @@ fn resolve_add_args(
             if exe_was_explicit {
                 None
             } else {
-                detected.as_ref().and_then(|d| d.working_dir.clone())
+                detected.working_dir.clone()
             }
         });
 
@@ -802,13 +851,22 @@ async fn load_or_sync_library(
 ) -> Result<nebula_core::library::LibraryCache, NebulaError> {
     if !force_refresh {
         if let Some(cached) = load_library_cache(cache_path)? {
-            return Ok(cached);
+            let owner_mismatch = load_tokens(auth_path).ok().is_some_and(|tokens| {
+                cached
+                    .user_id
+                    .as_deref()
+                    .is_some_and(|uid| uid != tokens.user_id)
+            });
+            if !owner_mismatch {
+                return Ok(cached);
+            }
         }
     }
     let auth_client = AuthClient::new()?;
     let tokens = auth_client.ensure_fresh_tokens(auth_path).await?;
     let lib_client = LibraryClient::new()?;
-    let cache = lib_client.sync_library(&tokens.access_token).await?;
+    let mut cache = lib_client.sync_library(&tokens.access_token).await?;
+    cache.user_id = Some(tokens.user_id.clone());
     save_library_cache_atomic(cache_path, &cache)?;
     Ok(cache)
 }
@@ -894,6 +952,41 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn test_cli_error_hint_names_the_command_core_errors_leave_out() {
+        let cases = [
+            (NebulaError::NotLoggedIn, "gog-nebula login"),
+            (
+                NebulaError::CorruptAuthFile {
+                    path: "/cfg/auth.json".into(),
+                    reason: "EOF".into(),
+                },
+                "gog-nebula login",
+            ),
+            (
+                NebulaError::InstallDirNotFound {
+                    slug: "foo".into(),
+                    depth: 5,
+                    exe: "/games/foo/foo.sh".into(),
+                },
+                "gog-nebula add --slug foo --dir",
+            ),
+            (
+                NebulaError::LibraryNotSynced,
+                "gog-nebula library --refresh",
+            ),
+            (
+                NebulaError::NotOwned { name: "Foo".into() },
+                "gog-nebula library --refresh",
+            ),
+        ];
+        for (e, cmd) in cases {
+            assert!(!e.to_string().contains("gog-nebula"), "{e}");
+            let hint = cli_error_hint(&e).unwrap_or_default();
+            assert!(hint.contains(cmd), "{e}: {hint}");
+        }
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -906,6 +999,22 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Signs the config in `dir` in with a library cache owning `owned` (offline).
+    fn sign_in_owning(dir: &Path, owned: &[u64]) {
+        std::fs::write(
+            auth_file_path(dir),
+            r#"{"user_id":"111","username":"u","access_token":"a","refresh_token":"r","expires_at":0}"#,
+        )
+        .unwrap();
+        let cache = nebula_core::library::LibraryCache {
+            synced_at: 1,
+            user_id: Some("111".into()),
+            games: Vec::new(),
+            owned_ids: owned.to_vec(),
+        };
+        save_library_cache_atomic(&library_cache_path(dir), &cache).unwrap();
     }
 
     #[test]
@@ -942,12 +1051,14 @@ mod tests {
             "Hollow Knight\n1.5.78\n100\nen-US\n1207658924\n",
         )
         .unwrap();
+        sign_in_owning(&dir, &[1207658924]);
 
         let mut cfg = AppConfig::default_for_host();
         cfg.games.clear();
 
         // First add: auto-detects name, slug, os, gog_id, exe from --dir
         let (_, slug, game) = resolve_add_args(
+            &dir,
             AddArgs {
                 dir: Some(dir.clone()),
                 args: vec!["--fullscreen".into()],
@@ -969,6 +1080,7 @@ mod tests {
         cfg.add_game(slug.clone(), stored);
 
         let (_, slug2, updated) = resolve_add_args(
+            &dir,
             AddArgs {
                 slug: Some(slug.clone()),
                 exe: Some(exe.clone()),
@@ -988,11 +1100,83 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_add_args_refuses_another_game_under_an_existing_slug() {
+        // Slug `foo` is game A (Windows, with its own prefix and args). Adding
+        // game B's executable under `foo` would save B's GOG ID and folder with
+        // A's settings, so a later `update foo` would download B's Windows build
+        // into B's folder. Refuse; a re-add of the same game is fine and saves
+        // the folder it was found in (the game may have moved).
+        let dir = temp_dir("other_game_same_slug");
+        let game_a = dir.join("a");
+        let game_b = dir.join("b");
+        let moved_a = dir.join("moved_a");
+        for (folder, id) in [(&game_a, "111"), (&game_b, "222"), (&moved_a, "111")] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(
+                folder.join(format!("goggame-{id}.info")),
+                format!(r#"{{"gameId":"{id}","rootGameId":"{id}","name":"Game {id}"}}"#),
+            )
+            .unwrap();
+        }
+        let exe_b = game_b.join("b.sh");
+        std::fs::write(&exe_b, "#!/bin/sh\n").unwrap();
+        let exe_moved = moved_a.join("a.sh");
+        std::fs::write(&exe_moved, "#!/bin/sh\n").unwrap();
+        sign_in_owning(&dir, &[111, 222]);
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.add_game(
+            "foo".into(),
+            GameConfig {
+                name: "Game 111".into(),
+                gog_id: Some("111".into()),
+                os: GameOs::Linux,
+                exe: game_a.join("a.sh"),
+                prefix: PathBuf::new(),
+                install_dir: Some(game_a.clone()),
+                working_dir: None,
+                args: vec!["--windowed".into()],
+                env: BTreeMap::new(),
+            },
+        );
+
+        let err = resolve_add_args(
+            &dir,
+            AddArgs {
+                slug: Some("foo".into()),
+                exe: Some(exe_b),
+                ..Default::default()
+            },
+            || Ok(cfg.clone()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("`foo` is another game"), "{err}");
+        assert!(!err.contains("111") && !err.contains("222"), "{err}");
+
+        let (_, _, game) = resolve_add_args(
+            &dir,
+            AddArgs {
+                slug: Some("foo".into()),
+                exe: Some(exe_moved),
+                ..Default::default()
+            },
+            || Ok(cfg.clone()),
+        )
+        .unwrap();
+        assert_eq!(game.install_dir.as_deref(), Some(moved_a.as_path()));
+        assert_eq!(game.args, vec!["--windowed"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_resolve_add_args_rejects_missing_dir_and_missing_windows_prefix() {
         let dir = temp_dir("errors");
         let cfg = AppConfig::default_for_host();
 
         let missing_dir = resolve_add_args(
+            &dir,
             AddArgs {
                 dir: Some(dir.join("does_not_exist")),
                 ..Default::default()
@@ -1006,7 +1190,15 @@ mod tests {
 
         let win_exe = dir.join("game.exe");
         std::fs::write(&win_exe, "MZ").unwrap();
+        // A GOG game (metadata next to the exe) without a known OS: guessed Windows.
+        std::fs::write(
+            dir.join("goggame-1207658924.info"),
+            r#"{"gameId":"1207658924","rootGameId":"1207658924","name":"Win Game"}"#,
+        )
+        .unwrap();
+        sign_in_owning(&dir, &[1207658924]);
         let missing_prefix = resolve_add_args(
+            &dir,
             AddArgs {
                 name: Some("Win Game".into()),
                 exe: Some(win_exe),

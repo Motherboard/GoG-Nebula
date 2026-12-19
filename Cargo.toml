@@ -2,6 +2,7 @@
 members = [
     "crates/nebula-core",
     "crates/nebula-cli",
+    "crates/nebula-gui",
 ]
 resolver = "2"
 

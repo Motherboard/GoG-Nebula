@@ -242,7 +242,7 @@ impl SecureLinkCache {
                 let reason = status.canonical_reason().unwrap_or("request failed");
                 return Err(NebulaError::AuthHttp {
                     status: status.as_u16(),
-                    message: format!("secure_link for product {product_id}: {reason}"),
+                    message: format!("secure_link: {reason}"),
                 });
             }
             let body: SecureLinkResponse = resp
@@ -264,9 +264,7 @@ impl SecureLinkCache {
                 .or_else(|| gen2.into_iter().max_by_key(|u| u.priority));
 
             return primary.ok_or_else(|| {
-                NebulaError::Download(format!(
-                    "no Gen 2 secure_link endpoint returned for product {product_id}"
-                ))
+                NebulaError::Download("no Gen 2 secure_link endpoint returned".into())
             });
         }
     }
@@ -358,6 +356,7 @@ mod tests {
             refresh_token: "old_ref".into(),
             expires_at: u64::MAX, // force 401 path even when local clock thinks unexpired
         };
+        crate::auth::save_tokens_atomic(&auth_path, &stale_tokens).unwrap();
         let sl = SecureLinkCache::with_auth_refresh(
             reqwest::Client::new(),
             base,
