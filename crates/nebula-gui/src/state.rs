@@ -965,11 +965,15 @@ fn draft_from_detected(
     let os = detected
         .os
         .unwrap_or_else(|| guess_os(detected_prefix.is_some(), exe_path.as_deref()));
+    let os_label = match os {
+        GameOs::Windows => "Windows",
+        GameOs::Linux => "Linux",
+    };
     // The GOG ID is never shown: name the game instead.
     let summary = if !name.is_empty() {
-        format!("Detected {name} ({})", os.as_gog_os())
+        format!("Detected {name} ({os_label})")
     } else {
-        format!("Detected a GOG game ({})", os.as_gog_os())
+        format!("Detected a GOG game ({os_label})")
     };
     AddExistingDraft {
         slug,
@@ -1435,8 +1439,20 @@ mod tests {
         assert_eq!(draft.slug, "baldurs-gate-3");
         assert_eq!(draft.name, "Baldur's Gate 3");
         assert_eq!(draft.prefix, "/pfx");
-        // The GOG ID is never shown: the summary names the game instead.
-        assert_eq!(draft.detected_summary, "Detected Baldur's Gate 3 (windows)");
+        // The GOG ID is never shown: the summary names the game instead, with display OS labels.
+        assert_eq!(draft.detected_summary, "Detected Baldur's Gate 3 (Windows)");
         assert_eq!(draft.os, GameOs::Windows);
+
+        let linux_detected = DetectedGogInstall {
+            gog_id: Some("1207658924".into()),
+            name: Some("Test Quest".into()),
+            install_dir: PathBuf::from("/games/test-quest"),
+            os: Some(GameOs::Linux),
+            primary_exe: Some(PathBuf::from("/games/test-quest/start.sh")),
+            working_dir: Some(PathBuf::from("/games/test-quest")),
+        };
+        let linux_draft = draft_from_detected(&linux_detected, None);
+        assert_eq!(linux_draft.detected_summary, "Detected Test Quest (Linux)");
+        assert_eq!(linux_draft.os, GameOs::Linux);
     }
 }
