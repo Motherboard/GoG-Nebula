@@ -291,6 +291,7 @@ async fn launch_game_inner<F: Future<Output = ()>>(
     let mut comm_shutdown_tx = None;
     let mut comm_events_rx = None;
     let mut background_handles: Vec<JoinHandle<()>> = Vec::new();
+    tokio::pin!(shutdown);
 
     if !options.offline {
         if let Some(ref tx) = progress_tx {
@@ -301,18 +302,31 @@ async fn launch_game_inner<F: Future<Output = ()>>(
         // game with broken online features. Fresh tokens return immediately
         // with zero HTTP calls; in-flight refreshes are shielded inside
         // AuthClient so cancellation never loses a rotated refresh token.
-        let tokens = auth_client.ensure_fresh_tokens(auth_path).await?;
+        let tokens = tokio::select! {
+            biased;
+            _ = &mut shutdown => {
+                info!("launch cancelled while authenticating");
+                return Ok(130);
+            }
+            res = auth_client.ensure_fresh_tokens(auth_path) => res?,
+        };
 
         if let Some(ref tx) = progress_tx {
             advance_phase(tx, LaunchPhase::StartingGalaxyService, None);
         }
-        let server = CommServer::bind(
-            options.comm_addr,
-            auth_client.clone(),
-            tokens,
-            Some(auth_path.to_path_buf()),
-        )
-        .await?;
+        let server = tokio::select! {
+            biased;
+            _ = &mut shutdown => {
+                info!("launch cancelled while starting Galaxy comm service");
+                return Ok(130);
+            }
+            res = CommServer::bind(
+                options.comm_addr,
+                auth_client.clone(),
+                tokens,
+                Some(auth_path.to_path_buf()),
+            ) => res?,
+        };
         if progress_tx.is_some() {
             comm_events_rx = Some(server.event_sender().subscribe());
         }
@@ -331,6 +345,17 @@ async fn launch_game_inner<F: Future<Output = ()>>(
         comm_handle = Some(handle);
     } else {
         info!(game = %game.name, "launching in offline mode (skipping GOG auth and comm server)");
+    }
+
+    // Abort cleanly before spawning if shutdown already fired during setup.
+    tokio::select! {
+        biased;
+        _ = &mut shutdown => {
+            info!("launch cancelled before spawning game process");
+            stop_comm(comm_shutdown_tx, comm_handle).await;
+            return Ok(130);
+        }
+        _ = std::future::ready(()) => {}
     }
 
     let mut cmd = build_launch_command(&config.runner, game);
@@ -388,7 +413,6 @@ async fn launch_game_inner<F: Future<Output = ()>>(
         )));
     }
 
-    tokio::pin!(shutdown);
     let exit_code = tokio::select! {
         wait_res = child.wait() => {
             match wait_res {
@@ -1315,6 +1339,103 @@ mod tests {
             !spawned_marker.exists(),
             "online launch must fail fast without spawning the game when token refresh fails"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_launch_game_cancel_during_auth_aborts_without_spawning() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::Notify;
+
+        let dir = unique_test_dir("cancel_during_auth");
+        let auth_path = dir.join("auth.json");
+        let spawned_marker = dir.join("was_spawned");
+        save_tokens_atomic(
+            &auth_path,
+            &AuthTokens {
+                user_id: "46988776515139971".into(),
+                username: "cantfind".into(),
+                access_token: "expired_acc".into(),
+                refresh_token: "old_ref".into(),
+                expires_at: 1000,
+            },
+        )
+        .unwrap();
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let auth_started = std::sync::Arc::new(Notify::new());
+        let release_auth = std::sync::Arc::new(Notify::new());
+        let started_srv = auth_started.clone();
+        let release_srv = release_auth.clone();
+        let mock_server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = mock_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                started_srv.notify_one();
+                release_srv.notified().await;
+                let body = r#"{"access_token":"acc_new","refresh_token":"ref_new","expires_in":3600,"user_id":"46988776515139971"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let script = dir.join("stub.sh");
+        std::fs::write(
+            &script,
+            format!("touch \"{}\"\nexit 0\n", spawned_marker.display()),
+        )
+        .unwrap();
+        let cfg = make_stub_config(script, dir.clone());
+        let auth_client = AuthClient::with_base_urls(
+            format!("http://{mock_addr}"),
+            format!("http://{mock_addr}"),
+        )
+        .unwrap();
+
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let auth_started_wait = auth_started.clone();
+        let stopper = tokio::spawn(async move {
+            auth_started_wait.notified().await;
+            let _ = stop_tx.send(());
+        });
+
+        let code = tokio::time::timeout(
+            Duration::from_secs(3),
+            launch_game(
+                &cfg,
+                "stub",
+                &auth_client,
+                &auth_path,
+                LaunchOptions {
+                    offline: false,
+                    comm_addr: "127.0.0.1:0".parse().unwrap(),
+                },
+                async {
+                    let _ = stop_rx.await;
+                },
+            ),
+        )
+        .await
+        .expect("launch_game did not cancel promptly during auth")
+        .unwrap();
+
+        stopper.await.unwrap();
+        assert_eq!(code, 130);
+        assert!(
+            !spawned_marker.exists(),
+            "cancelling launch during authentication must not spawn the game process"
+        );
+
+        // Release mock GOG server and verify the shielded refresh still persisted the rotated token
+        release_auth.notify_one();
+        auth_client.wait_for_inflight_refresh().await;
+        mock_server.abort();
+        let saved = crate::auth::load_tokens(&auth_path).unwrap();
+        assert_eq!(saved.refresh_token, "ref_new");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

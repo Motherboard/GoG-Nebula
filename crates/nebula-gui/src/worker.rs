@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use nebula_core::auth::{
     authorization_url, current_unix_secs, extract_auth_code, load_tokens, save_tokens_atomic,
-    AuthClient, AuthTokens,
+    AuthClient, AuthTokens, AUTH_HTTP_TIMEOUT_SECS,
 };
 use nebula_core::config::{
     auth_file_path, config_file_path, covers_cache_dir, library_cache_path, AppConfig, GameConfig,
@@ -40,6 +40,7 @@ use crate::state::{
 
 const PROGRESS_THROTTLE_MS: u64 = 100;
 const QUIT_SHUTDOWN_TIMEOUT_SECS: u64 = 5;
+const QUIT_AUTH_REFRESH_TIMEOUT_SECS: u64 = AUTH_HTTP_TIMEOUT_SECS + 2;
 const AUTO_UPDATE_INTERVAL_SECS: u64 = 3600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +91,7 @@ pub trait UiSink: Send + Sync + 'static {
     fn push_modal_error(&self, modal: ModalKind, message: String);
     fn push_modal_closed(&self, modal: ModalKind);
     fn push_login_busy(&self, busy: bool);
+    fn push_confirm_close(&self);
     fn push_quit_ready(&self);
 }
 
@@ -146,6 +148,7 @@ struct RunningGameHandle {
     online: bool,
     name: String,
     launch_progress: LaunchProgress,
+    stop_requested: bool,
     stop_tx: Option<oneshot::Sender<()>>,
     join: JoinHandle<()>,
 }
@@ -182,15 +185,21 @@ struct ManualUpdateBatch {
 
 #[derive(Debug, Default)]
 struct UpdateScheduler {
+    next_check_id: u64,
     high_queue: VecDeque<QueuedUpdateCheck>,
     low_queue: VecDeque<QueuedUpdateCheck>,
-    in_flight: HashMap<String, (bool, JoinHandle<()>)>,
+    in_flight: HashMap<String, (u64, bool, JoinHandle<()>)>,
     in_flight_high: HashSet<String>,
 }
 
 impl UpdateScheduler {
+    fn alloc_check_id(&mut self) -> u64 {
+        self.next_check_id = self.next_check_id.wrapping_add(1);
+        self.next_check_id
+    }
+
     fn enqueue(&mut self, slug: String, priority: UpdatePriority, manual: bool) {
-        if let Some((in_flight_manual, _)) = self.in_flight.get_mut(&slug) {
+        if let Some((_, in_flight_manual, _)) = self.in_flight.get_mut(&slug) {
             if manual {
                 *in_flight_manual = true;
             }
@@ -255,6 +264,7 @@ impl UpdateScheduler {
 
     fn mark_started(
         &mut self,
+        check_id: u64,
         slug: String,
         priority: UpdatePriority,
         manual: bool,
@@ -263,22 +273,26 @@ impl UpdateScheduler {
         if priority == UpdatePriority::High {
             self.in_flight_high.insert(slug.clone());
         }
-        self.in_flight.insert(slug, (manual, handle));
+        self.in_flight.insert(slug, (check_id, manual, handle));
     }
 
-    fn complete(&mut self, slug: &str) -> bool {
+    fn complete(&mut self, slug: &str, check_id: u64) -> Option<bool> {
+        let matches = self
+            .in_flight
+            .get(slug)
+            .is_some_and(|(id, _, _)| *id == check_id);
+        if !matches {
+            return None;
+        }
         self.in_flight_high.remove(slug);
-        self.in_flight
-            .remove(slug)
-            .map(|(manual, _)| manual)
-            .unwrap_or(false)
+        self.in_flight.remove(slug).map(|(_, manual, _)| manual)
     }
 
     fn cancel_slug(&mut self, slug: &str) {
         self.high_queue.retain(|q| q.slug != slug);
         self.low_queue.retain(|q| q.slug != slug);
         self.in_flight_high.remove(slug);
-        if let Some((_, handle)) = self.in_flight.remove(slug) {
+        if let Some((_, _, handle)) = self.in_flight.remove(slug) {
             handle.abort();
         }
     }
@@ -287,7 +301,7 @@ impl UpdateScheduler {
         self.high_queue.clear();
         self.low_queue.clear();
         self.in_flight_high.clear();
-        for (_, (_, handle)) in self.in_flight.drain() {
+        for (_, (_, _, handle)) in self.in_flight.drain() {
             handle.abort();
         }
     }
@@ -297,7 +311,7 @@ impl UpdateScheduler {
     }
 
     fn has_manual_pending(&self) -> bool {
-        self.in_flight.values().any(|(m, _)| *m)
+        self.in_flight.values().any(|(_, m, _)| *m)
             || self.high_queue.iter().any(|q| q.manual)
             || self.low_queue.iter().any(|q| q.manual)
     }
@@ -308,6 +322,7 @@ enum InternalEvent {
     TokenWarmed,
     SyncFinished(Result<LibraryCache, String>),
     UpdateCheckFinished {
+        check_id: u64,
         slug: String,
         result: Result<UpdateCheckStatus, String>,
     },
@@ -883,6 +898,7 @@ impl WorkerState {
                         online: !offline,
                         name: game_name.clone(),
                         launch_progress: initial_progress,
+                        stop_requested: false,
                         stop_tx: Some(stop_tx),
                         join,
                     },
@@ -891,11 +907,10 @@ impl WorkerState {
                 self.push_snapshot_and_maybe_cover();
             }
             UiCommand::StopGame { slug } => {
-                if let Some((tx, name)) = self
-                    .running_games
-                    .get_mut(&slug)
-                    .and_then(|h| h.stop_tx.take().map(|tx| (tx, h.name.clone())))
-                {
+                if let Some((tx, name)) = self.running_games.get_mut(&slug).and_then(|h| {
+                    h.stop_requested = true;
+                    h.stop_tx.take().map(|tx| (tx, h.name.clone()))
+                }) {
                     let _ = tx.send(());
                     self.banner_ok(format!("Stopping {name}..."));
                 }
@@ -1393,6 +1408,12 @@ impl WorkerState {
             }
             UiCommand::RequestQuit { force_stop } => {
                 if !force_stop && (!self.running_games.is_empty() || self.active_job.is_some()) {
+                    // The window may not have processed the latest `has_active_work`
+                    // snapshot yet (e.g. close clicked right after Play). Push a fresh
+                    // snapshot and ask the UI to show the confirm-close prompt instead
+                    // of silently dropping the close click.
+                    self.push_snapshot_and_maybe_cover();
+                    self.sink.push_confirm_close();
                     return true;
                 }
                 if let Some(h) = self.cover_task.take() {
@@ -1413,20 +1434,29 @@ impl WorkerState {
                     }
                     joins.push(job.join);
                 }
-                if let Some(warm) = self.token_warm_task.take() {
-                    joins.push(warm);
-                }
-                if !joins.is_empty() {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(QUIT_SHUTDOWN_TIMEOUT_SECS),
-                        async {
-                            for j in joins {
-                                let _ = j.await;
-                            }
-                        },
-                    )
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(QUIT_SHUTDOWN_TIMEOUT_SECS), async {
+                        for j in joins {
+                            let _ = j.await;
+                        }
+                    })
                     .await;
-                }
+                // Wait separately (covering the full auth HTTP timeout) for any
+                // in-flight token refresh (from startup warm-up, library sync,
+                // update check, download, or Galaxy comm) to finish persisting
+                // its rotated refresh token before process exit.
+                let warm_task = self.token_warm_task.take();
+                let auth_client = self.auth_client.clone();
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(QUIT_AUTH_REFRESH_TIMEOUT_SECS),
+                    async {
+                        if let Some(warm) = warm_task {
+                            let _ = warm.await;
+                        }
+                        auth_client.wait_for_inflight_refresh().await;
+                    },
+                )
+                .await;
                 self.sink.push_quit_ready();
                 return false;
             }
@@ -1463,29 +1493,31 @@ impl WorkerState {
                 self.finish_manual_batch_if_complete();
                 continue;
             };
+            let check_id = self.update_scheduler.alloc_check_id();
             let lib_client = self.library_client.clone();
             let auth_client = self.auth_client.clone();
             let auth_path = self.auth_path();
             let ev_tx = self.ev_tx.clone();
             let slug = item.slug.clone();
             let handle = tokio::spawn(async move {
-                let token = if game.os == GameOs::Linux {
-                    auth_client
-                        .ensure_fresh_tokens(&auth_path)
-                        .await
-                        .ok()
-                        .map(|t| t.access_token)
-                } else {
-                    None
-                };
                 let result = lib_client
-                    .check_update_with_token(&game, token.as_deref())
+                    .check_update_with_token_provider(&game, || async move {
+                        auth_client
+                            .ensure_fresh_tokens(&auth_path)
+                            .await
+                            .ok()
+                            .map(|t| t.access_token)
+                    })
                     .await
                     .map_err(|e| e.to_string());
-                let _ = ev_tx.send(InternalEvent::UpdateCheckFinished { slug, result });
+                let _ = ev_tx.send(InternalEvent::UpdateCheckFinished {
+                    check_id,
+                    slug,
+                    result,
+                });
             });
             self.update_scheduler
-                .mark_started(item.slug, priority, item.manual, handle);
+                .mark_started(check_id, item.slug, priority, item.manual, handle);
         }
     }
 
@@ -1637,8 +1669,20 @@ impl WorkerState {
                 self.banner_err(format!("Library sync failed: {msg}"));
                 self.push_snapshot_and_maybe_cover();
             }
-            InternalEvent::UpdateCheckFinished { slug, result } => {
-                let manual = self.update_scheduler.complete(&slug);
+            InternalEvent::UpdateCheckFinished {
+                check_id,
+                slug,
+                result,
+            } => {
+                let Some(manual) = self.update_scheduler.complete(&slug, check_id) else {
+                    // Late result from a check cancelled by RemoveGame or superseded by a newer check.
+                    return;
+                };
+                if !self.config.games.contains_key(&slug) {
+                    self.drain_update_queue();
+                    self.push_snapshot_and_maybe_cover();
+                    return;
+                }
                 match &result {
                     Ok(status) => {
                         self.updates
@@ -1708,13 +1752,19 @@ impl WorkerState {
                 }
             }
             InternalEvent::GameExited { slug, result } => {
-                self.running_games.remove(&slug);
+                let handle = self.running_games.remove(&slug);
+                let was_stopped = handle.as_ref().is_some_and(|h| h.stop_requested);
+                let display = handle.as_ref().map(|h| h.name.as_str()).unwrap_or(&slug);
                 match result {
                     Ok(0) => debug!(slug = %slug, "game exited cleanly"),
-                    Ok(code) => {
-                        self.banner_err(format!("Game `{slug}` exited with status {code}."))
+                    Ok(_) if was_stopped => {
+                        debug!(slug = %slug, "game stopped by user");
+                        self.banner_ok(format!("Stopped {display}."));
                     }
-                    Err(e) => self.banner_err(format!("Game `{slug}` failed: {e}")),
+                    Ok(code) => {
+                        self.banner_err(format!("Game `{display}` exited with status {code}."))
+                    }
+                    Err(e) => self.banner_err(format!("Game `{display}` failed: {e}")),
                 }
                 self.push_snapshot_and_maybe_cover();
             }
@@ -2040,6 +2090,7 @@ mod tests {
         covers: Mutex<Vec<(u64, bool)>>,
         modal_errors: Mutex<Vec<(ModalKind, String)>>,
         modals_closed: Mutex<Vec<ModalKind>>,
+        confirm_close_count: Mutex<usize>,
         quit_ready: Mutex<bool>,
         notify: Notify,
     }
@@ -2088,6 +2139,10 @@ mod tests {
             self.notify.notify_waiters();
         }
         fn push_login_busy(&self, _busy: bool) {
+            self.notify.notify_waiters();
+        }
+        fn push_confirm_close(&self) {
+            *self.confirm_close_count.lock().unwrap() += 1;
             self.notify.notify_waiters();
         }
         fn push_quit_ready(&self) {
@@ -2517,6 +2572,17 @@ mod tests {
         })
         .await;
 
+        // Stopping a game must NOT produce a red error banner ("exited with status 130")
+        let banners = sink.banners.lock().unwrap().clone();
+        assert!(
+            !banners.iter().any(|b| b.is_error),
+            "user-initiated StopGame must not show an error banner: {banners:?}"
+        );
+        assert!(
+            banners.iter().any(|b| b.text.contains("Stopped")),
+            "expected neutral Stopped banner, got: {banners:?}"
+        );
+
         tx.send(UiCommand::RequestQuit { force_stop: true })
             .unwrap();
         wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
@@ -2532,12 +2598,14 @@ mod tests {
 
         // Max parallel = 2 -> only g1 and g2 can start
         let (i1, p1) = sched.pop_next_runnable(2).unwrap();
+        let id1 = sched.alloc_check_id();
         assert_eq!((i1.slug.as_str(), p1), ("g1", UpdatePriority::Low));
-        sched.mark_started(i1.slug, p1, i1.manual, tokio::spawn(async {}));
+        sched.mark_started(id1, i1.slug, p1, i1.manual, tokio::spawn(async {}));
 
         let (i2, p2) = sched.pop_next_runnable(2).unwrap();
+        let id2 = sched.alloc_check_id();
         assert_eq!((i2.slug.as_str(), p2), ("g2", UpdatePriority::Low));
-        sched.mark_started(i2.slug, p2, i2.manual, tokio::spawn(async {}));
+        sched.mark_started(id2, i2.slug, p2, i2.manual, tokio::spawn(async {}));
 
         // 3rd low-priority item must wait while 2 slots are full
         assert!(sched.pop_next_runnable(2).is_none());
@@ -2545,17 +2613,22 @@ mod tests {
         // Manually requesting g3 promotes it from low_queue to high_queue and grants 1 express slot
         sched.enqueue("g3".into(), UpdatePriority::High, true);
         let (i3, p3) = sched.pop_next_runnable(2).unwrap();
+        let id3 = sched.alloc_check_id();
         assert_eq!(
             (i3.slug.as_str(), p3, i3.manual),
             ("g3", UpdatePriority::High, true)
         );
-        sched.mark_started(i3.slug, p3, i3.manual, tokio::spawn(async {}));
+        sched.mark_started(id3, i3.slug, p3, i3.manual, tokio::spawn(async {}));
+
+        // Stale check_id must be ignored and must not decrement active count
+        assert_eq!(sched.complete("g1", id1 + 999), None);
+        assert!(sched.in_flight.contains_key("g1"));
 
         // Clicking manual on already in-flight g1 upgrades its manual flag without duplicating
         sched.enqueue("g1".into(), UpdatePriority::High, true);
-        assert!(sched.complete("g1"));
-        assert!(!sched.complete("g2"));
-        assert!(sched.complete("g3"));
+        assert_eq!(sched.complete("g1", id1), Some(true));
+        assert_eq!(sched.complete("g2", id2), Some(false));
+        assert_eq!(sched.complete("g3", id3), Some(true));
         assert!(!sched.is_busy());
     }
 
@@ -3135,6 +3208,231 @@ mod tests {
 
         let saved = load_tokens(&auth_path).unwrap();
         assert_eq!(saved.refresh_token, "ref_warm");
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[tokio::test]
+    async fn test_worker_request_quit_waits_for_sync_token_refresh_before_quit_ready() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let cfg_dir = temp_dir("quit_waits_sync_refresh");
+        let cache_dir = cfg_dir.join("cache");
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.updates.auto_check_updates = false;
+        cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+
+        let auth_path = auth_file_path(&cfg_dir);
+        // Start with a valid token so Init does NOT start token_warm_task
+        save_tokens_atomic(
+            &auth_path,
+            &AuthTokens {
+                user_id: "42".into(),
+                username: "cantfind".into(),
+                access_token: "acc_valid".into(),
+                refresh_token: "ref_valid".into(),
+                expires_at: current_unix_secs() + 3600,
+            },
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let req_started = Arc::new(Notify::new());
+        let release_resp = Arc::new(Notify::new());
+        let started_srv = req_started.clone();
+        let release_srv = release_resp.clone();
+        let mock_srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                started_srv.notify_one();
+                release_srv.notified().await;
+                let body = r#"{"access_token":"acc_from_sync","refresh_token":"ref_from_sync","expires_in":3600,"user_id":"42"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let auth_client = AuthClient::with_base_urls(base.clone(), base.clone()).unwrap();
+        let lib_client =
+            LibraryClient::with_base_urls(base.clone(), base.clone(), base.clone()).unwrap();
+        let sink = Arc::new(MockSink::default());
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let worker_task = tokio::spawn(run_worker_loop_with_clients(
+            cfg_dir.clone(),
+            cache_dir,
+            sink.clone(),
+            cmd_rx,
+            auth_client,
+            lib_client,
+            Duration::from_secs(3600),
+        ));
+
+        cmd_tx.send(UiCommand::Init).unwrap();
+        wait_until(&sink, || !sink.snapshots.lock().unwrap().is_empty()).await;
+
+        // Now expire auth.json and trigger SyncLibrary (not startup warm-up!)
+        save_tokens_atomic(
+            &auth_path,
+            &AuthTokens {
+                user_id: "42".into(),
+                username: "cantfind".into(),
+                access_token: "acc_exp".into(),
+                refresh_token: "ref_exp".into(),
+                expires_at: 1,
+            },
+        )
+        .unwrap();
+        cmd_tx.send(UiCommand::SyncLibrary).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), req_started.notified())
+            .await
+            .expect("sync token refresh did not start");
+
+        // User quits while SyncLibrary's token refresh is still in flight
+        cmd_tx
+            .send(UiCommand::RequestQuit { force_stop: false })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !*sink.quit_ready.lock().unwrap(),
+            "RequestQuit must wait for in-flight SyncLibrary token refresh"
+        );
+
+        release_resp.notify_one();
+        wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
+        let _ = worker_task.await;
+        mock_srv.abort();
+
+        let saved = load_tokens(&auth_path).unwrap();
+        assert_eq!(saved.refresh_token, "ref_from_sync");
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[tokio::test]
+    async fn test_worker_stale_update_result_after_remove_does_not_resurrect_badge_or_slot() {
+        let cfg_dir = temp_dir("stale_update_after_remove");
+        let sink = Arc::new(MockSink::default());
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        let mut state = WorkerState {
+            covers_dir: covers_cache_dir(&cfg_dir),
+            config_dir: cfg_dir.clone(),
+            config: cfg,
+            library_cache: None,
+            updates: HashMap::new(),
+            local_builds: HashMap::new(),
+            tab: TabKind::Installed,
+            search: String::new(),
+            selected_key: None,
+            auth_view: AuthView::default(),
+            login_in_flight: false,
+            syncing_library: false,
+            update_scheduler: UpdateScheduler::default(),
+            manual_update_batch: None,
+            running_games: HashMap::new(),
+            active_job: None,
+            next_job_id: 0,
+            token_warm_task: None,
+            cover_gen: 0,
+            cover_task: None,
+            last_cover_key: None,
+            auth_client: AuthClient::new().unwrap(),
+            library_client: LibraryClient::new().unwrap(),
+            cover_http: nebula_core::http::client_builder().build().unwrap(),
+            sink,
+            ev_tx,
+        };
+
+        // Simulate check_id=1 started, then cancelled by RemoveGame
+        let id1 = state.update_scheduler.alloc_check_id();
+        state.update_scheduler.mark_started(
+            id1,
+            "removed_game".into(),
+            UpdatePriority::Low,
+            false,
+            tokio::spawn(async {}),
+        );
+        state.update_scheduler.cancel_slug("removed_game");
+
+        // Late result from check_id=1 arrives -> must NOT resurrect updates map entry
+        state.handle_internal(InternalEvent::UpdateCheckFinished {
+            check_id: id1,
+            slug: "removed_game".into(),
+            result: Ok(UpdateCheckStatus::UpdateAvailable {
+                installed_build_id: "1".into(),
+                latest_build_id: "2".into(),
+                latest_version_name: "v2".into(),
+            }),
+        });
+        assert!(
+            !state.updates.contains_key("removed_game"),
+            "late UpdateCheckFinished for removed game must not resurrect update badge"
+        );
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[tokio::test]
+    async fn test_worker_request_quit_while_busy_pushes_confirm_close() {
+        let cfg_dir = temp_dir("confirm_close_race");
+        let cache_dir = cfg_dir.join("cache");
+        let script = cfg_dir.join("sleep_game.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.add_game(
+            "g1".into(),
+            GameConfig {
+                name: "Game One".into(),
+                gog_id: None,
+                os: GameOs::Linux,
+                exe: script,
+                prefix: PathBuf::new(),
+                install_dir: Some(cfg_dir.clone()),
+                working_dir: None,
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+        );
+        cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+
+        let sink = Arc::new(MockSink::default());
+        let tx = spawn_worker(cfg_dir.clone(), cache_dir, sink.clone());
+        tx.send(UiCommand::Init).unwrap();
+        wait_until(&sink, || !sink.snapshots.lock().unwrap().is_empty()).await;
+
+        // Simulate clicking Close right after Play before the UI observes `has_active_work = true`.
+        tx.send(UiCommand::LaunchGame {
+            slug: "g1".into(),
+            offline: true,
+        })
+        .unwrap();
+        tx.send(UiCommand::RequestQuit { force_stop: false })
+            .unwrap();
+
+        wait_until(&sink, || *sink.confirm_close_count.lock().unwrap() >= 1).await;
+        assert!(
+            !*sink.quit_ready.lock().unwrap(),
+            "RequestQuit {{ force_stop: false }} must ask UI to confirm instead of quitting"
+        );
+
+        // User confirms Stop & Quit -> shuts down cleanly
+        tx.send(UiCommand::RequestQuit { force_stop: true })
+            .unwrap();
+        wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
         let _ = std::fs::remove_dir_all(&cfg_dir);
     }
 }

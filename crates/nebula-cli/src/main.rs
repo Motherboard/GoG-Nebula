@@ -411,27 +411,28 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                 return Ok(0);
             }
 
-            let has_linux = slugs
-                .iter()
-                .any(|s| cfg.games.get(s).is_some_and(|g| g.os == GameOs::Linux));
-            let linux_token = if has_linux {
-                match AuthClient::new() {
-                    Ok(auth_client) => auth_client
-                        .ensure_fresh_tokens(&auth_path)
-                        .await
-                        .ok()
-                        .map(|t| t.access_token),
-                    Err(_) => None,
-                }
-            } else {
-                None
-            };
-
+            let mut linux_token_cache: Option<Option<String>> = None;
             let mut had_error = false;
             for slug in slugs {
                 let g = cfg.get_game(&slug)?;
+                let token_slot = &mut linux_token_cache;
+                let auth_path_ref = &auth_path;
                 match lib_client
-                    .check_update_with_token(g, linux_token.as_deref())
+                    .check_update_with_token_provider(g, || async move {
+                        if let Some(cached) = token_slot.as_ref() {
+                            return cached.clone();
+                        }
+                        let fetched = match AuthClient::new() {
+                            Ok(auth_client) => auth_client
+                                .ensure_fresh_tokens(auth_path_ref)
+                                .await
+                                .ok()
+                                .map(|t| t.access_token),
+                            Err(_) => None,
+                        };
+                        *token_slot = Some(fetched.clone());
+                        fetched
+                    })
                     .await
                 {
                     Ok(UpdateCheckStatus::UpToDate {

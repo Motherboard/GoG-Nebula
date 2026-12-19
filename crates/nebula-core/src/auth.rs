@@ -19,10 +19,10 @@ pub const GALAXY_CLIENT_SECRET: &str =
     "9d85c43b1482497dbbce61f6e4aa173a433796eeae2ca8c5f6129f2dc4de46d9";
 pub const GALAXY_REDIRECT_URI: &str = "https://embed.gog.com/on_login_success?origin=client";
 pub const REFRESH_LEEWAY_SECS: u64 = 300;
+pub const AUTH_HTTP_TIMEOUT_SECS: u64 = 10;
 
 const DEFAULT_AUTH_BASE_URL: &str = "https://auth.gog.com";
 const DEFAULT_USERS_BASE_URL: &str = "https://users.gog.com";
-const HTTP_TIMEOUT_SECS: u64 = 10;
 
 static AUTH_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -176,7 +176,87 @@ pub(crate) async fn refresh_and_persist(
         .await
 }
 
-pub fn save_tokens_atomic(path: &Path, tokens: &AuthTokens) -> Result<(), NebulaError> {
+#[cfg(unix)]
+struct AuthFileLock {
+    _file: fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for AuthFileLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `_file` holds a valid open descriptor until after `drop` returns.
+        unsafe {
+            libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+/// Acquires an exclusive advisory `flock` on a sibling lock file next to
+/// `auth_path` (e.g. `.auth.json.lock` or `.auth.json.refresh.lock`). The lock
+/// file is never unlinked so concurrent processes always synchronize on the
+/// same inode even while `auth.json` is atomically renamed or deleted.
+#[cfg(unix)]
+fn acquire_sibling_file_lock(auth_path: &Path, suffix: &str) -> Result<AuthFileLock, NebulaError> {
+    use std::os::fd::AsRawFd;
+
+    let parent = auth_path
+        .parent()
+        .ok_or_else(|| NebulaError::Auth("auth file path has no parent directory".into()))?;
+    let file_name = auth_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("auth.json");
+    let lock_path = parent.join(format!(".{file_name}.{suffix}"));
+
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)?;
+    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+
+    loop {
+        // SAFETY: `file` is a valid open descriptor for the duration of the call.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(AuthFileLock { _file: file });
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(NebulaError::Io(err));
+    }
+}
+
+#[cfg(unix)]
+fn acquire_auth_file_lock(auth_path: &Path) -> Result<AuthFileLock, NebulaError> {
+    acquire_sibling_file_lock(auth_path, "lock")
+}
+
+/// Acquires the cross-process refresh lock (`.auth.json.refresh.lock`) on the
+/// blocking pool so waiting on another process's HTTP refresh never stalls a
+/// Tokio worker thread. Returns `Ok(None)` if `auth_path` does not exist so we
+/// do not create directories or lock files when already signed out.
+#[cfg(unix)]
+async fn acquire_refresh_file_lock_off_runtime(
+    auth_path: &Path,
+) -> Result<Option<AuthFileLock>, NebulaError> {
+    let path = auth_path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        if !path.exists() {
+            return Ok(None);
+        }
+        acquire_sibling_file_lock(&path, "refresh.lock").map(Some)
+    })
+    .await
+    .map_err(|e| NebulaError::Auth(format!("refresh lock task failed: {e}")))?
+}
+
+fn save_tokens_atomic_unlocked(path: &Path, tokens: &AuthTokens) -> Result<(), NebulaError> {
     #[cfg(test)]
     save_delay_hook::apply(path);
 
@@ -213,18 +293,61 @@ pub fn save_tokens_atomic(path: &Path, tokens: &AuthTokens) -> Result<(), Nebula
     Ok(())
 }
 
-/// Runs `save_tokens_atomic` (a write plus fsync) on the blocking pool, so a
-/// slow disk cannot stall a single-thread runtime such as the one `play` and
-/// `daemon` use.
-async fn save_tokens_atomic_off_runtime(
+pub fn save_tokens_atomic(path: &Path, tokens: &AuthTokens) -> Result<(), NebulaError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| NebulaError::Auth("auth file path has no parent directory".into()))?;
+    if !parent.exists() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    }
+    #[cfg(unix)]
+    let _file_lock = acquire_auth_file_lock(path)?;
+    save_tokens_atomic_unlocked(path, tokens)
+}
+
+enum PersistRefreshOutcome {
+    Saved,
+    SignedOutOrAccountChanged,
+    SaveError(NebulaError),
+}
+
+/// Verifies under the cross-process auth file lock that `path` still belongs to
+/// `expected_user_id` and atomically writes `tokens` on the blocking pool so a
+/// slow disk or contended lock cannot stall a single-thread Tokio runtime.
+async fn persist_refreshed_tokens_off_runtime(
     path: &Path,
+    expected_user_id: &str,
     tokens: &AuthTokens,
-) -> Result<(), NebulaError> {
+) -> Result<PersistRefreshOutcome, NebulaError> {
     let path = path.to_path_buf();
+    let expected_user_id = expected_user_id.to_string();
     let tokens = tokens.clone();
-    tokio::task::spawn_blocking(move || save_tokens_atomic(&path, &tokens))
-        .await
-        .map_err(|e| NebulaError::Auth(format!("token save task failed: {e}")))?
+    tokio::task::spawn_blocking(move || {
+        let Some(parent) = path.parent() else {
+            return PersistRefreshOutcome::SignedOutOrAccountChanged;
+        };
+        if !parent.exists() {
+            return PersistRefreshOutcome::SignedOutOrAccountChanged;
+        }
+        #[cfg(unix)]
+        let _file_lock = match acquire_auth_file_lock(&path) {
+            Ok(l) => l,
+            Err(e) => return PersistRefreshOutcome::SaveError(e),
+        };
+        match load_tokens(&path) {
+            Ok(saved) if saved.user_id == expected_user_id => {}
+            _ => return PersistRefreshOutcome::SignedOutOrAccountChanged,
+        }
+        match save_tokens_atomic_unlocked(&path, &tokens) {
+            Ok(()) => PersistRefreshOutcome::Saved,
+            Err(e) => PersistRefreshOutcome::SaveError(e),
+        }
+    })
+    .await
+    .map_err(|e| NebulaError::Auth(format!("token save task failed: {e}")))
 }
 
 /// Test-only seam: makes `save_tokens_atomic` sleep for one specific path, so a
@@ -284,7 +407,7 @@ impl AuthClient {
         users_base_url: String,
     ) -> Result<Self, NebulaError> {
         let client = crate::http::client_builder()
-            .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
+            .timeout(Duration::from_secs(AUTH_HTTP_TIMEOUT_SECS))
             .build()?;
         Ok(Self {
             client,
@@ -296,19 +419,37 @@ impl AuthClient {
         })
     }
 
+    /// Wait for any in-flight token refresh & persistence (from any caller
+    /// sharing this `AuthClient`) to complete before exiting the process.
+    pub async fn wait_for_inflight_refresh(&self) {
+        let _guard = self.refresh_lock.lock().await;
+    }
+
     /// Sign out by invalidating any in-flight token refreshes and deleting `path`.
     ///
-    /// Bumps `auth_generation` and acquires `save_lock` (never held across HTTP)
-    /// so sign-out completes immediately without waiting on slow network calls,
-    /// while any in-flight refresh is guaranteed not to recreate `auth.json`.
+    /// Bumps `auth_generation`, acquires the in-process `save_lock` and the
+    /// cross-process auth file lock (neither ever held across HTTP), and removes
+    /// `auth.json` so neither this process nor another process running a
+    /// concurrent token refresh can recreate `auth.json`.
     pub async fn sign_out(&self, path: &Path) -> Result<(), NebulaError> {
         self.auth_generation.fetch_add(1, Ordering::SeqCst);
         let _save_guard = self.save_lock.lock().await;
-        match tokio::fs::remove_file(path).await {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(NebulaError::Io(e)),
-        }
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let parent_exists = path.parent().is_some_and(Path::exists);
+            if !parent_exists {
+                return Ok(());
+            }
+            #[cfg(unix)]
+            let _file_lock = acquire_auth_file_lock(&path)?;
+            match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(NebulaError::Io(e)),
+            }
+        })
+        .await
+        .map_err(|e| NebulaError::Auth(format!("sign-out task failed: {e}")))?
     }
 
     pub async fn exchange_code(&self, code: &str) -> Result<AuthTokens, NebulaError> {
@@ -387,6 +528,12 @@ impl AuthClient {
         let auth = self.clone();
         let handle = tokio::spawn(async move {
             let _guard = auth.refresh_lock.lock().await;
+            #[cfg(unix)]
+            let _refresh_file_lock = if let Some(p) = path.as_deref() {
+                acquire_refresh_file_lock_off_runtime(p).await?
+            } else {
+                None
+            };
             let gen_at_start = auth.auth_generation.load(Ordering::SeqCst);
 
             let effective = match (path.as_deref(), caller_tokens) {
@@ -428,21 +575,19 @@ impl AuthClient {
                 if auth.auth_generation.load(Ordering::SeqCst) != gen_at_start {
                     return Err(NebulaError::NotLoggedIn);
                 }
-                // Re-check disk state under save_lock so a sign-out or account
-                // switch from another process mid-refresh is never overwritten.
-                let on_disk = match tokio::fs::read_to_string(p).await {
-                    Ok(raw) => serde_json::from_str::<AuthTokens>(&raw).ok(),
-                    Err(_) => None,
-                };
-                match on_disk {
-                    Some(saved) if saved.user_id == effective.user_id => {}
-                    _ => return Err(NebulaError::NotLoggedIn),
-                }
-                if let Err(e) = save_tokens_atomic_off_runtime(p, &refreshed).await {
-                    if propagate_save_error {
-                        return Err(e);
+                match persist_refreshed_tokens_off_runtime(p, &effective.user_id, &refreshed)
+                    .await?
+                {
+                    PersistRefreshOutcome::Saved => {}
+                    PersistRefreshOutcome::SignedOutOrAccountChanged => {
+                        return Err(NebulaError::NotLoggedIn);
                     }
-                    warn!("failed to persist refreshed auth tokens: {e}");
+                    PersistRefreshOutcome::SaveError(e) => {
+                        if propagate_save_error {
+                            return Err(e);
+                        }
+                        warn!("failed to persist refreshed auth tokens: {e}");
+                    }
                 }
             }
             Ok(refreshed)
@@ -1317,6 +1462,151 @@ mod tests {
         );
         assert_eq!(disk_after.refresh_token, "ref_b");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_refresh_and_persist_serializes_with_cross_process_file_lock() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = unique_test_dir("cross_process_flock");
+        let auth_path = dir.join("auth.json");
+        let tokens = AuthTokens {
+            user_id: "111".into(),
+            username: "acct_a".into(),
+            access_token: "acc_old".into(),
+            refresh_token: "ref_old".into(),
+            expires_at: 1,
+        };
+        save_tokens_atomic(&auth_path, &tokens).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let resp_sent = Arc::new(tokio::sync::Notify::new());
+        let resp_sent_srv = resp_sent.clone();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"access_token":"acc_new","refresh_token":"ref_new","expires_in":3600,"user_id":"111"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+                resp_sent_srv.notify_one();
+            }
+        });
+
+        // Simulate another process holding the cross-process auth file lock
+        // while signing out right as the refresh response returns.
+        let external_lock = acquire_auth_file_lock(&auth_path).unwrap();
+
+        let base = format!("http://{addr}");
+        let client = AuthClient::with_base_urls(base.clone(), base).unwrap();
+        let p = auth_path.clone();
+        let tok = tokens.clone();
+        let task = tokio::spawn(async move { refresh_and_persist(&client, &tok, Some(&p)).await });
+
+        resp_sent.notified().await;
+        // Give the refresh task time to reach the file lock after HTTP completes.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !task.is_finished(),
+            "refresh save must wait while another process holds the auth file lock"
+        );
+
+        // Other process deletes auth.json while holding the lock, then releases it.
+        std::fs::remove_file(&auth_path).unwrap();
+        drop(external_lock);
+
+        let res = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("refresh task should complete once lock is released")
+            .unwrap();
+        assert!(matches!(res, Err(NebulaError::NotLoggedIn)));
+        assert!(
+            !auth_path.exists(),
+            "refresh must not recreate auth.json after cross-process sign-out under file lock"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_two_independent_auth_clients_serialize_refresh_across_file_lock() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = unique_test_dir("cross_process_refresh_dedup");
+        let auth_path = dir.join("auth.json");
+        let tokens = AuthTokens {
+            user_id: "111".into(),
+            username: "acct_a".into(),
+            access_token: "acc_old".into(),
+            refresh_token: "ref_old".into(),
+            expires_at: 1,
+        };
+        save_tokens_atomic(&auth_path, &tokens).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let n = hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                // Delay slightly so both independent clients overlap on the file lock.
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let body = format!(
+                    r#"{{"access_token":"acc_{n}","refresh_token":"ref_{n}","expires_in":3600,"user_id":"111"}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let base = format!("http://{addr}");
+        // Two independent AuthClient instances do NOT share in-process refresh_lock
+        // (simulating GUI and CLI running concurrently against the same auth.json).
+        let client_a = AuthClient::with_base_urls(base.clone(), base.clone()).unwrap();
+        let client_b = AuthClient::with_base_urls(base.clone(), base).unwrap();
+
+        let (res_a, res_b) = tokio::join!(
+            client_a.ensure_fresh_tokens(&auth_path),
+            client_b.ensure_fresh_tokens(&auth_path),
+        );
+        let tok_a = res_a.unwrap();
+        let tok_b = res_b.unwrap();
+        assert_eq!(tok_a.refresh_token, "ref_1");
+        assert_eq!(tok_b.refresh_token, "ref_1");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "independent clients sharing auth.json must serialize refresh via .auth.json.refresh.lock"
+        );
+
+        // Verify sign_out never blocks on .auth.json.refresh.lock.
+        let held_refresh_lock = acquire_sibling_file_lock(&auth_path, "refresh.lock").unwrap();
+        tokio::time::timeout(Duration::from_secs(1), client_a.sign_out(&auth_path))
+            .await
+            .expect("sign_out must not block while refresh.lock is held")
+            .unwrap();
+        assert!(!auth_path.exists());
+        drop(held_refresh_lock);
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1542,3 +1542,79 @@ async fn test_install_game_preserves_concurrent_config_edits() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_install_game_fails_preflight_on_invalid_config_toml_without_downloading() {
+    let dir = unique_test_dir("install_preflight_bad_cfg");
+    let cfg_path = dir.join("config.toml");
+    let broken_toml = "[runner]\numu_path = \"/usr/bin/true\"\n[games.broken";
+    fs::write(&cfg_path, broken_toml).unwrap();
+
+    let mut cfg = AppConfig::default_for_host();
+    cfg.games.clear();
+    cfg.runner.install_root = dir.join("games");
+
+    let cache = LibraryCache {
+        synced_at: 1,
+        games: vec![crate::library::OwnedGame {
+            id: 6002,
+            title: "Preflight Test".into(),
+            slug: "preflight_test".into(),
+            image: None,
+            works_on: crate::library::WorksOn {
+                windows: true,
+                mac: false,
+                linux: false,
+            },
+            dlc_count: 0,
+        }],
+        owned_ids: vec![6002],
+    };
+
+    // Unreachable URL: proves preflight fails BEFORE any network request.
+    let lib_client = LibraryClient::with_base_urls(
+        "http://127.0.0.1:1".into(),
+        "http://127.0.0.1:1".into(),
+        "http://127.0.0.1:1".into(),
+    )
+    .unwrap();
+    let tokens = crate::auth::AuthTokens {
+        user_id: "1".into(),
+        username: "u".into(),
+        access_token: "tok".into(),
+        refresh_token: "ref".into(),
+        expires_at: u64::MAX,
+    };
+
+    let err = install_game(
+        &mut cfg,
+        &cfg_path,
+        &lib_client,
+        &cache,
+        &tokens,
+        None,
+        "6002",
+        None,
+        DownloadOptions {
+            os: GameOs::Windows,
+            lang: "en-US".into(),
+            include_dlcs: true,
+            concurrency: ConcurrencyMode::Fixed(1),
+        },
+        None,
+        std::future::pending(),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        matches!(err, NebulaError::Config(_)),
+        "expected Config preflight error, got: {err:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&cfg_path).unwrap(),
+        broken_toml,
+        "broken config.toml must remain untouched"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

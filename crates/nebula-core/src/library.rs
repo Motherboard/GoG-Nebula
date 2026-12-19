@@ -566,6 +566,24 @@ impl LibraryClient {
         game: &GameConfig,
         access_token: Option<&str>,
     ) -> Result<UpdateCheckStatus, NebulaError> {
+        let owned = access_token.map(str::to_string);
+        self.check_update_with_token_provider(game, move || async move { owned })
+            .await
+    }
+
+    /// Checks whether an update is available for `game`, calling `token_provider`
+    /// lazily only when `game.os == GameOs::Linux` and no public Gen 2 Linux
+    /// build exists (so Gen 1 MojoSetup installer metadata must be fetched with
+    /// an OAuth token).
+    pub async fn check_update_with_token_provider<F, Fut>(
+        &self,
+        game: &GameConfig,
+        token_provider: F,
+    ) -> Result<UpdateCheckStatus, NebulaError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Option<String>>,
+    {
         let gog_id = game.gog_id.as_deref().ok_or_else(|| {
             NebulaError::Config(format!("game `{}` has no `gog_id` configured", game.name))
         })?;
@@ -601,12 +619,12 @@ impl LibraryClient {
         }
 
         if game.os == GameOs::Linux {
-            let Some(token) = access_token else {
+            let Some(token) = token_provider().await else {
                 return Err(NebulaError::BuildNotFound(format!(
                     "no public Gen 2 linux build found for product {gog_id}; sign in (`gog-nebula login`) to check Gen 1 Linux installer updates"
                 )));
             };
-            let downloads = self.fetch_product_downloads(gog_id, token).await?;
+            let downloads = self.fetch_product_downloads(gog_id, &token).await?;
             let lang = local_info
                 .as_ref()
                 .and_then(|l| l.language.as_deref())
@@ -1078,5 +1096,121 @@ mod tests {
             vec!["https://images-1.gog-statics.com/already.jpg".to_string()]
         );
         assert!(cover_image_urls("   ").is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_check_update_with_token_provider_is_lazy_for_linux() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let (status, body) = if first.contains("/products/1001/os/linux/builds") {
+                    (
+                        "200 OK",
+                        r#"{"items":[{"build_id":"b_lin_2","product_id":"1001","os":"linux","branch":null,"version_name":"v2.0","public":true,"date_published":"2026-12-10T00:00:00+0000","generation":2,"link":"http://example/m"}]}"#,
+                    )
+                } else if first.contains("/products/1002/os/linux/builds") {
+                    ("200 OK", r#"{"items":[]}"#)
+                } else if first.contains("/products/1002?expand=downloads") {
+                    (
+                        "200 OK",
+                        r#"{"downloads":{"installers":[{"id":"i1","os":"linux","language":"en","version":"1.5.0","total_size":10,"files":[{"id":"f1","size":10,"downlink":"http://example/dl"}]}]},"dlcs":[]}"#,
+                    )
+                } else {
+                    ("404 Not Found", "{}")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let client = LibraryClient::with_base_urls(base.clone(), base.clone(), base.clone())
+            .unwrap()
+            .with_api_base_url(base);
+
+        // Gen 2 Linux game: token provider must NOT be called.
+        let gen2_calls = Arc::new(AtomicUsize::new(0));
+        let gen2_calls_cb = gen2_calls.clone();
+        let gen2_game = GameConfig {
+            name: "Gen2 Linux".into(),
+            gog_id: Some("1001".into()),
+            os: GameOs::Linux,
+            exe: std::path::PathBuf::from("/nonexistent/start.sh"),
+            prefix: std::path::PathBuf::new(),
+            install_dir: None,
+            working_dir: None,
+            args: vec![],
+            env: BTreeMap::new(),
+        };
+        let status = client
+            .check_update_with_token_provider(&gen2_game, move || async move {
+                gen2_calls_cb.fetch_add(1, Ordering::SeqCst);
+                Some("should-not-be-used".into())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            UpdateCheckStatus::UnknownLocalBuild {
+                latest_build_id: "b_lin_2".into(),
+                latest_version_name: "v2.0".into(),
+            }
+        );
+        assert_eq!(
+            gen2_calls.load(Ordering::SeqCst),
+            0,
+            "Gen 2 Linux update check must not invoke token provider"
+        );
+
+        // Gen 1 Linux game (empty Gen 2 builds): token provider IS invoked once.
+        let gen1_calls = Arc::new(AtomicUsize::new(0));
+        let gen1_calls_cb = gen1_calls.clone();
+        let gen1_game = GameConfig {
+            name: "Gen1 Linux".into(),
+            gog_id: Some("1002".into()),
+            os: GameOs::Linux,
+            exe: std::path::PathBuf::from("/nonexistent/start.sh"),
+            prefix: std::path::PathBuf::new(),
+            install_dir: None,
+            working_dir: None,
+            args: vec![],
+            env: BTreeMap::new(),
+        };
+        let status = client
+            .check_update_with_token_provider(&gen1_game, move || async move {
+                gen1_calls_cb.fetch_add(1, Ordering::SeqCst);
+                Some("tok-gen1".into())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            UpdateCheckStatus::UnknownLocalBuild {
+                latest_build_id: "1.5.0".into(),
+                latest_version_name: "1.5.0".into(),
+            }
+        );
+        assert_eq!(
+            gen1_calls.load(Ordering::SeqCst),
+            1,
+            "Gen 1 Linux fallback must invoke token provider exactly once"
+        );
+
+        srv.abort();
     }
 }

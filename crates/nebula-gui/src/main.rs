@@ -37,10 +37,29 @@ struct GuiCli {
     config_dir: Option<PathBuf>,
 }
 
+fn reconcile_install_dir_override(
+    selection_changed: bool,
+    current_input: &str,
+    prev_default: Option<&str>,
+    new_default: &str,
+) -> Option<String> {
+    if selection_changed {
+        return Some(new_default.to_string());
+    }
+    if prev_default != Some(new_default) {
+        let still_using_default = current_input.is_empty() || prev_default == Some(current_input);
+        if still_using_default {
+            return Some(new_default.to_string());
+        }
+    }
+    None
+}
+
 struct SlintUiSink {
     weak: slint::Weak<MainWindow>,
     last_cover_gen: Arc<AtomicU64>,
     last_selected_key: Arc<Mutex<Option<String>>>,
+    last_default_install_dir: Arc<Mutex<Option<String>>>,
 }
 
 impl SlintUiSink {
@@ -49,6 +68,7 @@ impl SlintUiSink {
             weak,
             last_cover_gen: Arc::new(AtomicU64::new(0)),
             last_selected_key: Arc::new(Mutex::new(None)),
+            last_default_install_dir: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -57,6 +77,7 @@ impl UiSink for SlintUiSink {
     fn push_snapshot(&self, snap: UiSnapshot) {
         let weak = self.weak.clone();
         let last_sel = self.last_selected_key.clone();
+        let last_default_dir = self.last_default_install_dir.clone();
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -143,11 +164,26 @@ impl UiSink for SlintUiSink {
                 ui.set_can_install(d.guards.can_install);
                 ui.set_can_edit_launch_options(d.guards.can_edit_launch_options);
 
-                if selection_changed && !d.is_installed {
-                    ui.set_install_is_linux(d.os == GameOs::Linux);
-                    ui.set_install_dir_override(SharedString::from(d.default_install_dir));
+                if !d.is_installed {
+                    let mut prev_default = last_default_dir.lock().unwrap();
+                    if selection_changed {
+                        ui.set_install_is_linux(d.os == GameOs::Linux);
+                    }
+                    let current_input = ui.get_install_dir_override().to_string();
+                    if let Some(updated) = reconcile_install_dir_override(
+                        selection_changed,
+                        &current_input,
+                        prev_default.as_deref(),
+                        &d.default_install_dir,
+                    ) {
+                        ui.set_install_dir_override(SharedString::from(updated));
+                    }
+                    *prev_default = Some(d.default_install_dir);
+                } else {
+                    *last_default_dir.lock().unwrap() = None;
                 }
             } else {
+                *last_default_dir.lock().unwrap() = None;
                 ui.set_has_selection(false);
                 ui.set_detail_is_launching(false);
                 ui.set_has_cover(false);
@@ -368,6 +404,15 @@ impl UiSink for SlintUiSink {
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = weak.upgrade() {
                 ui.set_login_submitting(busy);
+            }
+        });
+    }
+
+    fn push_confirm_close(&self) {
+        let weak = self.weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_confirm_close_open(true);
             }
         });
     }
@@ -783,4 +828,33 @@ fn main() {
 
     let _ = cmd_tx.send(UiCommand::Init);
     ui.run().expect("Slint event loop failed");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reconcile_install_dir_override;
+
+    #[test]
+    fn test_reconcile_install_dir_override_updates_when_install_root_changes() {
+        // Initial selection populates default
+        assert_eq!(
+            reconcile_install_dir_override(true, "", None, "/old/bg3"),
+            Some("/old/bg3".into())
+        );
+        // Same selection, Install Root changed in Settings, user kept old default -> updates!
+        assert_eq!(
+            reconcile_install_dir_override(false, "/old/bg3", Some("/old/bg3"), "/new/bg3"),
+            Some("/new/bg3".into())
+        );
+        // Same selection, Install Root changed, user had manually chosen a custom path -> preserves custom!
+        assert_eq!(
+            reconcile_install_dir_override(false, "/custom/dir", Some("/old/bg3"), "/new/bg3"),
+            None
+        );
+        // Unchanged default -> no overwrite
+        assert_eq!(
+            reconcile_install_dir_override(false, "/new/bg3", Some("/new/bg3"), "/new/bg3"),
+            None
+        );
+    }
 }

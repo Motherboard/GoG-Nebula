@@ -64,6 +64,16 @@ pub async fn install_game<F: Future<Output = ()>>(
     cancel: F,
 ) -> Result<InstallSummary, NebulaError> {
     tokio::pin!(cancel);
+    // Validate existing config.toml up front so a syntax error fails in
+    // milliseconds instead of after downloading gigabytes of game data.
+    if tokio::fs::try_exists(config_path).await.unwrap_or(false) {
+        AppConfig::load_or_init(config_path).map_err(|e| {
+            NebulaError::Config(format!(
+                "cannot start install while {} is invalid: {e}",
+                config_path.display()
+            ))
+        })?;
+    }
     let owned = cache
         .resolve_game(id_or_slug)
         .ok_or_else(|| NebulaError::GameNotFound(id_or_slug.to_string()))?;
@@ -133,8 +143,14 @@ pub async fn install_game<F: Future<Output = ()>>(
     } else {
         PathBuf::new()
     };
-    let mut fresh_config = if config_path.is_file() {
-        AppConfig::load_or_init(config_path)?
+    let mut fresh_config = if tokio::fs::try_exists(config_path).await.unwrap_or(false) {
+        AppConfig::load_or_init(config_path).map_err(|e| {
+            NebulaError::Config(format!(
+                "game files were installed to {}, but {} could not be read to register the game ({e}); fix config.toml and add the folder without re-downloading",
+                outcome.install_dir.display(),
+                config_path.display()
+            ))
+        })?
     } else {
         config.clone()
     };

@@ -68,17 +68,29 @@ async fn fetch_bounded(http: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
     if !resp.status().is_success() {
         return None;
     }
-    if let Some(cl) = resp.content_length() {
+    let expected_len = resp.content_length();
+    if let Some(cl) = expected_len {
         if cl as usize > MAX_COVER_BYTES {
             return None;
         }
     }
     let mut out = Vec::new();
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        if out.len().saturating_add(chunk.len()) > MAX_COVER_BYTES {
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if out.len().saturating_add(chunk.len()) > MAX_COVER_BYTES {
+                    return None;
+                }
+                out.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return None,
+        }
+    }
+    if let Some(expected) = expected_len {
+        if out.len() as u64 != expected {
             return None;
         }
-        out.extend_from_slice(&chunk);
     }
     (!out.is_empty()).then_some(out)
 }
@@ -293,6 +305,46 @@ mod tests {
             "oversized bytes must not be cached"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_cover_rejects_truncated_stream_without_caching() {
+        let full_jpeg = tiny_jpeg_bytes(400, 200);
+        assert!(full_jpeg.len() > 200);
+        let partial = full_jpeg[..full_jpeg.len() / 2].to_vec();
+        let advertised_len = full_jpeg.len();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {advertised_len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(hdr.as_bytes()).await;
+                let _ = stream.write_all(&partial).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let dir = temp_dir("truncated");
+        let http = reqwest::Client::new();
+
+        let res =
+            load_or_fetch_cover_urls(&http, &dir, "999", &[format!("{base}/trunc.jpg")]).await;
+        assert!(
+            res.is_none(),
+            "truncated JPEG stream must be rejected instead of decoded partially"
+        );
+        assert!(
+            !dir.join("999.jpg").exists(),
+            "truncated cover must not be written to disk cache"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
