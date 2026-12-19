@@ -514,27 +514,29 @@ impl WorkerState {
                 }
                 let exe = PathBuf::from(draft.exe.trim());
                 let prefix = PathBuf::from(draft.prefix.trim());
-                let install_dir =
+                let form_dir =
                     (!draft.dir.trim().is_empty()).then(|| PathBuf::from(draft.dir.trim()));
                 let working_dir = (!draft.working_dir.trim().is_empty())
                     .then(|| PathBuf::from(draft.working_dir.trim()));
                 let args = parse_args_lines(&draft.args);
 
-                // Owned GOG games only: the same check as CLI `add`. The GOG ID
-                // stored is the one this check finds, not the form's (display-only).
+                // Owned GOG games only: the same check as CLI `add`. The GOG ID and
+                // install folder stored are the ones this check finds.
                 let exe_given = (!draft.exe.trim().is_empty()).then_some(exe.as_path());
-                let gog_id = match require_addable_gog_game(
+                let install = match require_addable_gog_game(
                     &self.config_dir,
-                    install_dir.as_deref(),
+                    form_dir.as_deref(),
                     exe_given,
                 ) {
-                    Ok(install) => install.gog_id,
+                    Ok(install) => install,
                     Err(e) => {
                         self.sink
                             .push_modal_error(ModalKind::AddExisting, add_refusal_text(&e));
                         return true;
                     }
                 };
+                let gog_id = install.gog_id;
+                let install_dir = Some(install.install_dir);
 
                 if self.running_games.contains_key(&slug)
                     || self.is_job_on_game(&slug, gog_id.as_deref())
