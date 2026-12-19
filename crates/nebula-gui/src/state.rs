@@ -921,13 +921,13 @@ pub fn detect_add_existing(source: DetectSource, path: &Path) -> AddDetection {
             det
         }),
     };
-    let exe = (source == DetectSource::Exe).then(|| path.to_path_buf());
     if let Some(det) = detected {
         return AddDetection {
-            draft: draft_from_detected(&det, prefix, exe),
+            draft: draft_from_detected(&det, prefix),
             exe_without_metadata: false,
         };
     }
+    let exe = (source == DetectSource::Exe).then_some(path);
     let path_text = path.to_string_lossy().into_owned();
     let (dir, exe_text, summary) = match source {
         DetectSource::Dir => (
@@ -943,7 +943,7 @@ pub fn detect_add_existing(source: DetectSource, path: &Path) -> AddDetection {
     };
     AddDetection {
         draft: AddExistingDraft {
-            os: guess_os(prefix.is_some(), exe.as_deref()),
+            os: guess_os(prefix.is_some(), exe),
             dir,
             exe: exe_text,
             prefix: prefix
@@ -956,10 +956,9 @@ pub fn detect_add_existing(source: DetectSource, path: &Path) -> AddDetection {
     }
 }
 
-pub fn draft_from_detected(
+fn draft_from_detected(
     detected: &DetectedGogInstall,
     detected_prefix: Option<PathBuf>,
-    fallback_exe: Option<PathBuf>,
 ) -> AddExistingDraft {
     let name = detected.name.clone().unwrap_or_default();
     let slug = if !name.is_empty() {
@@ -967,7 +966,7 @@ pub fn draft_from_detected(
     } else {
         String::new()
     };
-    let exe_path = detected.primary_exe.clone().or(fallback_exe);
+    let exe_path = detected.primary_exe.clone();
     let os = detected
         .os
         .unwrap_or_else(|| guess_os(detected_prefix.is_some(), exe_path.as_deref()));
@@ -1420,7 +1419,7 @@ mod tests {
             primary_exe: Some(PathBuf::from("/pfx/drive_c/Games/BG3/bin/bg3_dx11.exe")),
             working_dir: Some(PathBuf::from("/pfx/drive_c/Games/BG3/bin")),
         };
-        let draft = draft_from_detected(&detected, Some(PathBuf::from("/pfx")), None);
+        let draft = draft_from_detected(&detected, Some(PathBuf::from("/pfx")));
         assert_eq!(draft.slug, "baldurs-gate-3");
         assert_eq!(draft.name, "Baldur's Gate 3");
         assert_eq!(draft.gog_id, "1456460669");

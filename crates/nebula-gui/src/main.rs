@@ -220,7 +220,7 @@ struct SlintUiSink {
     last_default_install_dir: Arc<Mutex<Option<String>>>,
     add_detect_gen: Arc<AtomicU64>,
     add_session: Arc<AtomicU64>,
-    last_add_draft: Arc<Mutex<Option<AddExistingDraft>>>,
+    add_auto_filled: Arc<Mutex<Option<AddExistingDraft>>>,
 }
 
 impl SlintUiSink {
@@ -228,7 +228,7 @@ impl SlintUiSink {
         weak: slint::Weak<MainWindow>,
         add_detect_gen: Arc<AtomicU64>,
         add_session: Arc<AtomicU64>,
-        last_add_draft: Arc<Mutex<Option<AddExistingDraft>>>,
+        add_auto_filled: Arc<Mutex<Option<AddExistingDraft>>>,
     ) -> Self {
         Self {
             weak,
@@ -237,7 +237,7 @@ impl SlintUiSink {
             last_default_install_dir: Arc::new(Mutex::new(None)),
             add_detect_gen,
             add_session,
-            last_add_draft,
+            add_auto_filled,
         }
     }
 }
@@ -445,7 +445,7 @@ impl UiSink for SlintUiSink {
     fn push_add_draft(&self, generation: u64, detection: AddDetection) {
         let weak = self.weak.clone();
         let add_detect_gen = self.add_detect_gen.clone();
-        let last_add_draft = self.last_add_draft.clone();
+        let add_auto_filled = self.add_auto_filled.clone();
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -471,7 +471,7 @@ impl UiSink for SlintUiSink {
                 detected_summary: ui.get_add_detected_summary().to_string(),
             };
             let merged = {
-                let mut prev_guard = last_add_draft.lock().unwrap();
+                let mut prev_guard = add_auto_filled.lock().unwrap();
                 let (merged, auto_record) =
                     reconcile_add_draft(&current, prev_guard.as_ref(), &detection);
                 *prev_guard = Some(auto_record);
@@ -662,13 +662,13 @@ fn main() {
     ui.set_auth_url(SharedString::from(authorization_url()));
 
     let add_detect_gen = Arc::new(AtomicU64::new(0));
-    let last_add_draft: Arc<Mutex<Option<AddExistingDraft>>> = Arc::new(Mutex::new(None));
+    let add_auto_filled: Arc<Mutex<Option<AddExistingDraft>>> = Arc::new(Mutex::new(None));
     let add_session = Arc::new(AtomicU64::new(0));
     let sink: Arc<dyn UiSink> = Arc::new(SlintUiSink::new(
         ui.as_weak(),
         add_detect_gen.clone(),
         add_session.clone(),
-        last_add_draft.clone(),
+        add_auto_filled.clone(),
     ));
     let cmd_tx = spawn_worker(config_dir, cache_dir, sink);
 
@@ -852,11 +852,11 @@ fn main() {
         let weak = ui.as_weak();
         let detect_gen = add_detect_gen.clone();
         let session = add_session.clone();
-        let last_draft = last_add_draft.clone();
+        let auto_filled = add_auto_filled.clone();
         ui.on_open_add_existing(move || {
             detect_gen.fetch_add(1, Ordering::SeqCst);
             session.fetch_add(1, Ordering::SeqCst);
-            *last_draft.lock().unwrap() = None;
+            *auto_filled.lock().unwrap() = None;
             if let Some(u) = weak.upgrade() {
                 u.set_add_dir(SharedString::new());
                 u.set_add_exe(SharedString::new());
