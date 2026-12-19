@@ -623,9 +623,10 @@ impl LibraryClient {
 
         if game.os == GameOs::Linux {
             let Some(token) = token_provider().await else {
-                return Err(NebulaError::BuildNotFound(format!(
+                return Err(NebulaError::BuildNotFound(
                     "no public Gen 2 linux build found; sign in to check Gen 1 Linux installer updates"
-                )));
+                        .into(),
+                ));
             };
             let downloads = self.fetch_product_downloads(gog_id, &token).await?;
             let lang = local_info
