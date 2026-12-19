@@ -68,6 +68,16 @@ pub enum NebulaError {
     )]
     NotAGogGame { path: PathBuf },
 
+    /// Adding a game needs this account's synced library (to check ownership).
+    /// Frontends append how to sign in and sync.
+    #[error("Sign in and sync your GOG library first")]
+    LibraryNotSynced,
+
+    /// The game isn't owned by the signed-in account. Frontends append how to
+    /// sync, in case it was bought recently.
+    #[error("`{name}` isn't in your GOG library")]
+    NotOwned { name: String },
+
     #[error("operation cancelled")]
     Cancelled,
 

@@ -808,6 +808,49 @@ pub fn require_gog_install(
     })
 }
 
+/// Owned games only: `install`'s game (its base game id, which detection
+/// resolves from DLC metadata) must be in the signed-in account's library, read
+/// from `auth.json` and `library_cache.json` in `config_dir` (no network). Refuses
+/// with `LibraryNotSynced` when signed out or the cache is missing or belongs to
+/// another (or an unknown) account, and with `NotOwned` otherwise.
+pub fn require_owned(config_dir: &Path, install: &DetectedGogInstall) -> Result<(), NebulaError> {
+    let user_id = crate::auth::load_tokens(&crate::config::auth_file_path(config_dir))
+        .map_err(|_| NebulaError::LibraryNotSynced)?
+        .user_id;
+    let cache = crate::library::load_library_cache(&crate::config::library_cache_path(config_dir))
+        .ok()
+        .flatten()
+        .filter(|c| c.user_id.as_deref() == Some(user_id.as_str()))
+        .ok_or(NebulaError::LibraryNotSynced)?;
+    let owned = install
+        .gog_id
+        .as_deref()
+        .and_then(|id| id.parse::<u64>().ok())
+        .is_some_and(|id| cache.owned_id_set().contains(&id));
+    if owned {
+        return Ok(());
+    }
+    Err(NebulaError::NotOwned {
+        name: install
+            .name
+            .clone()
+            .or_else(|| install.gog_id.clone())
+            .unwrap_or_else(|| install.install_dir.display().to_string()),
+    })
+}
+
+/// The check the GUI's Add Existing and the CLI's `add` run before saving: a GOG
+/// game (`require_gog_install`) owned by the signed-in account (`require_owned`).
+pub fn require_addable_gog_game(
+    config_dir: &Path,
+    dir: Option<&Path>,
+    exe: Option<&Path>,
+) -> Result<DetectedGogInstall, NebulaError> {
+    let install = require_gog_install(dir, exe)?;
+    require_owned(config_dir, &install)?;
+    Ok(install)
+}
+
 pub fn detect_wine_prefix(path: &Path) -> Option<PathBuf> {
     let abs = if path.is_relative() {
         std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
@@ -1021,6 +1064,106 @@ mod tests {
         // vouch for an unrelated folder (it would be saved as the install dir).
         let err = require_gog_install(Some(&other), Some(&game_exe)).unwrap_err();
         assert!(matches!(err, NebulaError::NotAGogGame { ref path } if path == &other));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn write_auth(config_dir: &Path, user_id: &str) {
+        std::fs::write(
+            crate::config::auth_file_path(config_dir),
+            format!(
+                r#"{{"user_id":"{user_id}","username":"u","access_token":"a","refresh_token":"r","expires_at":0}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    fn write_library(config_dir: &Path, user_id: Option<&str>, owned: &[u64]) {
+        let cache = crate::library::LibraryCache {
+            synced_at: 1,
+            user_id: user_id.map(str::to_string),
+            games: Vec::new(),
+            owned_ids: owned.to_vec(),
+        };
+        crate::library::save_library_cache_atomic(
+            &crate::config::library_cache_path(config_dir),
+            &cache,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_require_addable_gog_game_needs_a_signed_in_account_that_owns_the_game() {
+        let root = unique_test_dir("require_owned");
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let game = root.join("unreal");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(
+            game.join("goggame-1207658924.info"),
+            r#"{"gameId":"1207658924","rootGameId":"1207658924","name":"Unreal Gold"}"#,
+        )
+        .unwrap();
+        let not_gog = root.join("indie");
+        std::fs::create_dir_all(&not_gog).unwrap();
+        let not_synced = |r: Result<DetectedGogInstall, NebulaError>| {
+            matches!(r, Err(NebulaError::LibraryNotSynced))
+        };
+
+        // GOG metadata is checked first, even when signed out.
+        assert!(matches!(
+            require_addable_gog_game(&cfg, Some(&not_gog), None),
+            Err(NebulaError::NotAGogGame { .. })
+        ));
+        // Not signed in.
+        assert!(not_synced(require_addable_gog_game(
+            &cfg,
+            Some(&game),
+            None
+        )));
+        // Signed in, no library cache.
+        write_auth(&cfg, "111");
+        assert!(not_synced(require_addable_gog_game(
+            &cfg,
+            Some(&game),
+            None
+        )));
+        // A cache of another account, or of an unknown one.
+        write_library(&cfg, Some("222"), &[1207658924]);
+        assert!(not_synced(require_addable_gog_game(
+            &cfg,
+            Some(&game),
+            None
+        )));
+        write_library(&cfg, None, &[1207658924]);
+        assert!(not_synced(require_addable_gog_game(
+            &cfg,
+            Some(&game),
+            None
+        )));
+        // This account's cache, game not owned.
+        write_library(&cfg, Some("111"), &[1456460669]);
+        let err = require_addable_gog_game(&cfg, Some(&game), None).unwrap_err();
+        assert!(
+            matches!(err, NebulaError::NotOwned { ref name } if name == "Unreal Gold"),
+            "{err:?}"
+        );
+        assert_eq!(err.to_string(), "`Unreal Gold` isn't in your GOG library");
+        // Owned.
+        write_library(&cfg, Some("111"), &[1456460669, 1207658924]);
+        let ok = require_addable_gog_game(&cfg, Some(&game), None).unwrap();
+        assert_eq!(ok.gog_id.as_deref(), Some("1207658924"));
+
+        // DLC metadata only: resolves to the owned base game.
+        let dlc = root.join("dlc");
+        std::fs::create_dir_all(&dlc).unwrap();
+        std::fs::write(
+            dlc.join("goggame-1157299235.info"),
+            r#"{"gameId":"1157299235","rootGameId":"1207658924","name":"Some DLC"}"#,
+        )
+        .unwrap();
+        let ok = require_addable_gog_game(&cfg, Some(&dlc), None).unwrap();
+        assert_eq!(ok.gog_id.as_deref(), Some("1207658924"));
 
         let _ = std::fs::remove_dir_all(&root);
     }
