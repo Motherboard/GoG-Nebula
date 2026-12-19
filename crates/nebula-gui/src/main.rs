@@ -65,11 +65,12 @@ fn reconcile_install_dir_override(
 /// while a value the user entered is kept. `auto_filled` records the value only if
 /// detection set it: a detection that echoes back the user's own path (a
 /// no-metadata Detect returns the path it was given) does not make it auto-filled,
-/// so a later detection doesn't clear it.
+/// so a later detection doesn't clear it. Detect sends the trimmed path, so the
+/// echo is compared with the trimmed field.
 fn merge_add_field(current: &str, prev_auto: &str, incoming: &str) -> (String, String) {
     let was_auto = !prev_auto.is_empty() && current == prev_auto;
     if !incoming.is_empty() {
-        let auto = if incoming != current || was_auto {
+        let auto = if incoming != current.trim() || was_auto {
             incoming.to_string()
         } else {
             String::new()
@@ -1263,6 +1264,25 @@ mod tests {
         assert_eq!(merged.dir, "/games/my-indie");
         assert_eq!(merged.exe, "/games/my-indie/run.sh");
         assert_eq!(merged.name, "My Indie");
+    }
+
+    #[test]
+    fn test_reconcile_add_draft_keeps_typed_folder_with_surrounding_spaces() {
+        // Detect sends the trimmed path; the field still holds the typed spaces.
+        let typed = AddExistingDraft {
+            dir: " /games/my-indie ".into(),
+            ..AddExistingDraft::default()
+        };
+        let (mut current, record) =
+            reconcile_add_draft(&typed, None, &no_meta_dir("/games/my-indie"));
+        assert_eq!(current.dir, "/games/my-indie");
+        current.exe = "/games/my-indie/run.sh".into();
+        let (merged, _) = reconcile_add_draft(
+            &current,
+            Some(&record),
+            &no_meta_exe("/games/my-indie/run.sh"),
+        );
+        assert_eq!(merged.dir, "/games/my-indie");
     }
 
     #[test]
