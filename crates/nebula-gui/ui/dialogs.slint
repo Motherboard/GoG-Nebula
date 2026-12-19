@@ -319,6 +319,9 @@ export component LaunchOptionsModal inherits Rectangle {
                     width: launch-sv.visible-width;
                     padding-right: 10px;
                     spacing: 8px;
+                    // Fields keep their own height when the dialog is taller than
+                    // them, instead of a label absorbing the spare space.
+                    alignment: start;
 
                     if root.error-text != "": ModalErrorBanner { message: root.error-text; }
 
