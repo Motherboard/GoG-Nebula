@@ -5512,7 +5512,15 @@ mod tests {
         let cfg_dir = temp_dir("os_shutdown_signal");
         let cache_dir = cfg_dir.join("cache");
         let script = cfg_dir.join("sleep_game.sh");
-        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        let pid_file = cfg_dir.join("game.pid");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -5581,10 +5589,33 @@ mod tests {
         })
         .await;
 
-        // Fire injected SIGTERM/SIGINT signal -> worker shows shutting down, stops game, and exits
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|t| t.trim().parse::<u32>().ok())
+            {
+                break pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        assert!(proc_dir.exists(), "game process should be running");
+
+        // Fire injected SIGTERM/SIGINT signal -> worker shows shutting down, stops game, and exits.
+        // Quit must finish well before QUIT_SHUTDOWN_TIMEOUT_SECS (5 s): it may not just
+        // wait out the timeout with the game still running.
         sig_tx.send(()).unwrap();
-        wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_until(&sink, || *sink.quit_ready.lock().unwrap()),
+        )
+        .await
+        .expect("quit did not finish promptly: was the game stopped?");
         assert!(*sink.shutting_down.lock().unwrap());
+        assert!(
+            !proc_dir.exists(),
+            "the running game must be stopped on a shutdown signal"
+        );
         tokio::time::timeout(Duration::from_secs(3), worker_task)
             .await
             .expect("worker loop did not exit on shutdown signal")
