@@ -73,13 +73,6 @@ impl LaunchProgress {
             detail: phase.default_label().to_string(),
         }
     }
-
-    pub fn with_detail(phase: LaunchPhase, detail: impl Into<String>) -> Self {
-        Self {
-            phase,
-            detail: detail.into(),
-        }
-    }
 }
 
 impl Default for LaunchProgress {
@@ -387,9 +380,6 @@ async fn launch_game_inner<F: Future<Output = ()>>(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            for h in background_handles {
-                h.abort();
-            }
             stop_comm(comm_shutdown_tx, comm_handle).await;
             return Err(NebulaError::Io(e));
         }

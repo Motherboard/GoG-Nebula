@@ -498,6 +498,17 @@ impl WorkerState {
         };
     }
 
+    /// Forgets the library cache and deletes `library_cache.json`. `which` names
+    /// the cache in the warning if the delete fails.
+    fn drop_library_cache(&mut self, which: &str) {
+        self.library_cache = None;
+        match std::fs::remove_file(self.cache_path()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!("failed to remove {which} library_cache.json: {e}"),
+        }
+    }
+
     fn refresh_local_builds(&mut self) {
         self.local_builds.clear();
         for (slug, game) in &self.config.games {
@@ -768,12 +779,7 @@ impl WorkerState {
                         .and_then(|c| c.user_id.as_deref())
                         .is_some_and(|uid| uid != self.auth_view.user_id);
                 if cache_owner_mismatch {
-                    self.library_cache = None;
-                    match tokio::fs::remove_file(self.cache_path()).await {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => warn!("failed to remove mismatched library_cache.json: {e}"),
-                    }
+                    self.drop_library_cache("another account's");
                 }
                 self.refresh_local_builds();
                 self.tab = default_tab(&self.config);
@@ -884,12 +890,7 @@ impl WorkerState {
                 }
                 self.syncing_library = false;
                 if remove_library {
-                    self.library_cache = None;
-                    match tokio::fs::remove_file(self.cache_path()).await {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => warn!("failed to remove library_cache.json on sign-out: {e}"),
-                    }
+                    self.drop_library_cache("signed-out");
                 }
                 self.reset_cover();
                 self.reload_auth_view();
@@ -1413,7 +1414,6 @@ impl WorkerState {
                     }
                 };
                 self.config = candidate;
-                self.local_builds.remove(&slug);
                 self.refresh_local_builds();
                 self.sink.push_modal_closed(ModalKind::LaunchOptions);
                 self.banner_ok(format!(
@@ -1606,20 +1606,17 @@ impl WorkerState {
     fn drain_update_queue(&mut self) {
         let max_parallel = self.config.updates.effective_max_parallel_checks();
         while let Some((item, priority)) = self.update_scheduler.pop_next_runnable(max_parallel) {
-            let Some(game) = self.config.games.get(&item.slug).cloned() else {
-                if let Some(ref mut batch) = self.manual_update_batch {
-                    batch.remaining.remove(&item.slug);
+            // Skip games removed since queueing, or with a job running on them.
+            let game = match self.config.games.get(&item.slug) {
+                Some(g) if !self.is_job_on_game(&item.slug, g.gog_id.as_deref()) => g.clone(),
+                _ => {
+                    if let Some(ref mut batch) = self.manual_update_batch {
+                        batch.remaining.remove(&item.slug);
+                    }
+                    self.finish_manual_batch_if_complete();
+                    continue;
                 }
-                self.finish_manual_batch_if_complete();
-                continue;
             };
-            if self.is_job_on_game(&item.slug, game.gog_id.as_deref()) {
-                if let Some(ref mut batch) = self.manual_update_batch {
-                    batch.remaining.remove(&item.slug);
-                }
-                self.finish_manual_batch_if_complete();
-                continue;
-            }
             let check_id = self.update_scheduler.alloc_check_id();
             let lib_client = self.library_client.clone();
             let auth_client = self.auth_client.clone();
@@ -1778,13 +1775,8 @@ impl WorkerState {
                     .and_then(|c| c.user_id.as_deref())
                     .is_some_and(|uid| uid != tokens.user_id);
                 if different_owner {
-                    self.library_cache = None;
+                    self.drop_library_cache("previous account's");
                     self.reset_cover();
-                    match std::fs::remove_file(self.cache_path()) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => warn!("failed to remove previous account library cache: {e}"),
-                    }
                 }
                 self.reload_auth_view();
                 self.sink.push_modal_closed(ModalKind::Login);

@@ -500,12 +500,14 @@ impl AuthClient {
         let _ = rx.wait_for(|&count| count == 0).await;
     }
 
-    /// Sign out by invalidating any in-flight token refreshes and deleting `path`.
+    /// Sign out by deleting `path` and invalidating any in-flight token refreshes.
     ///
-    /// Bumps `auth_generation`, acquires the in-process `save_lock` and the
-    /// cross-process auth file lock (neither ever held across HTTP), and removes
-    /// `auth.json` so neither this process nor another process running a
-    /// concurrent token refresh can recreate `auth.json`.
+    /// Acquires the in-process `save_lock`, then the cross-process auth file lock
+    /// (neither is ever held across HTTP), removes `auth.json`, and then bumps
+    /// `auth_generation` while still holding `save_lock`. A refresh in this process
+    /// checks the generation under `save_lock` before saving, and one in another
+    /// process re-reads `auth.json` under the file lock, so neither can recreate
+    /// `auth.json` after sign-out.
     pub async fn sign_out(&self, path: &Path) -> Result<(), NebulaError> {
         #[cfg(unix)]
         let timeout = AUTH_SAVE_LOCK_TIMEOUT;
