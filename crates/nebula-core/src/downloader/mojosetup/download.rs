@@ -17,7 +17,7 @@ use crate::library::{
 use super::extract::extract_mojosetup_archive_async;
 use super::{verify_file_md5_async, MojoSetupExtractResult};
 use crate::downloader::fs_safety::check_available_space;
-use crate::downloader::{DownloadPhase, ProgressReporter};
+use crate::downloader::{until_cancelled, DownloadPhase, ProgressReporter};
 
 fn sanitize_part_id(raw: &str) -> String {
     let cleaned: String = raw
@@ -441,8 +441,11 @@ pub(in crate::downloader) async fn download_and_extract_mojosetup_installer<
     let mut merged_md5s = BTreeMap::new();
 
     for file_item in &installer.files {
-        let resolved =
-            resolve_installer_file(library_client, file_item, tokens, auth_refresher).await?;
+        let resolved = until_cancelled(
+            cancel,
+            resolve_installer_file(library_client, file_item, tokens, auth_refresher),
+        )
+        .await?;
         let part_path = prepare_part_file(
             install_dir,
             installer,
