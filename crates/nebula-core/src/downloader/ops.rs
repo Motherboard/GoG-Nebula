@@ -115,7 +115,7 @@ pub async fn install_game<F: Future<Output = ()>>(
     } else {
         let latest = latest_opt.ok_or_else(|| {
             NebulaError::BuildNotFound(format!(
-                "no public Gen 2 {} build found for `{}`",
+                "no public Gen 2 {} build found for {}",
                 options.os.as_gog_os(),
                 owned.title
             ))
@@ -223,7 +223,7 @@ pub async fn update_game<F: Future<Output = ()>>(
     let gog_id = game
         .gog_id
         .as_deref()
-        .ok_or_else(|| NebulaError::Config(format!("game `{slug}` has no `gog_id` configured")))?;
+        .ok_or_else(|| NebulaError::Config(format!("game {slug} has no gog_id configured")))?;
     let install_dir = game
         .resolve_install_dir()
         .ok_or_else(|| unresolved_install_dir_error(slug, game))?;
@@ -277,7 +277,7 @@ pub async fn update_game<F: Future<Output = ()>>(
     } else {
         let latest = latest_opt.ok_or_else(|| {
             NebulaError::BuildNotFound(format!(
-                "no public Gen 2 {} build found for `{slug}`",
+                "no public Gen 2 {} build found for {slug}",
                 game.os.as_gog_os()
             ))
         })?;
@@ -356,7 +356,7 @@ pub async fn verify_game<F: Future<Output = ()>>(
     let gog_id = game
         .gog_id
         .as_deref()
-        .ok_or_else(|| NebulaError::Config(format!("game `{slug}` has no `gog_id` configured")))?;
+        .ok_or_else(|| NebulaError::Config(format!("game {slug} has no gog_id configured")))?;
     let install_dir = game
         .resolve_install_dir()
         .ok_or_else(|| unresolved_install_dir_error(slug, game))?;
@@ -370,7 +370,7 @@ pub async fn verify_game<F: Future<Output = ()>>(
     let prior_record = load_install_record(&install_dir)?;
     let local = read_local_build_info(&install_dir, gog_id)?.ok_or_else(|| {
         NebulaError::BuildNotFound(format!(
-            "cannot detect installed build_id for `{slug}` — update the game first"
+            "cannot detect installed build_id for {slug} — update the game first"
         ))
     })?;
 

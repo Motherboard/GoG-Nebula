@@ -136,7 +136,7 @@ pub(super) fn validate_relative_symlink_target(
             Component::ParentDir => {
                 if seen_normal {
                     return Err(NebulaError::Protocol(format!(
-                        "symlink target may only use `..` as a leading prefix: {target}"
+                        "symlink target may only use '..' as a leading prefix: {target}"
                     )));
                 }
                 if depth == 0 {

@@ -259,12 +259,12 @@ pub(super) fn ensure_product_owned(
 ) -> Result<(), NebulaError> {
     let product_id = gog_id.trim().parse::<u64>().map_err(|_| {
         NebulaError::Config(format!(
-            "game `{slug}` has an invalid GOG ID in config.toml (expected a number)"
+            "game {slug} has an invalid GOG ID in config.toml (expected a number)"
         ))
     })?;
     if !owned_ids.contains(&product_id) {
         return Err(NebulaError::Config(format!(
-            "game `{slug}` is not owned by the current GOG account ({context}) — sync your library if you recently purchased it"
+            "game {slug} is not owned by the current GOG account ({context}) — sync your library if you recently purchased it"
         )));
     }
     Ok(())

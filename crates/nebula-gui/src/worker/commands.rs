@@ -237,7 +237,7 @@ impl WorkerState {
                 }
                 if self.is_job_on_configured_slug(&slug) {
                     self.banner_err(format!(
-                        "Cannot check for updates for `{slug}` while an active job is running on it."
+                        "Cannot check for updates for {slug} while an active job is running on it."
                     ));
                     return true;
                 }
@@ -248,12 +248,12 @@ impl WorkerState {
             }
             UiCommand::LaunchGame { slug, offline } => {
                 if self.running_games.contains_key(&slug) {
-                    self.banner_err(format!("Game `{slug}` is already running."));
+                    self.banner_err(format!("Game {slug} is already running."));
                     return true;
                 }
                 if self.is_job_on_configured_slug(&slug) {
                     self.banner_err(format!(
-                        "Cannot launch `{slug}` while an install/update/verify job is running on it."
+                        "Cannot launch {slug} while an install/update/verify job is running on it."
                     ));
                     return true;
                 }
@@ -377,7 +377,7 @@ impl WorkerState {
                     });
                 if conflicting_running {
                     self.banner_err(format!(
-                        "Cannot install `{}` while it is running.",
+                        "Cannot install {} while it is running.",
                         owned.title
                     ));
                     return true;
@@ -541,7 +541,7 @@ impl WorkerState {
                 {
                     self.sink.push_modal_error(
                         ModalKind::AddExisting,
-                        format!("Cannot modify `{slug}` while it is running or has an active job."),
+                        format!("Cannot modify {slug} while it is running or has an active job."),
                     );
                     return true;
                 }
@@ -551,7 +551,7 @@ impl WorkerState {
                 let updated = AppConfig::update_locked(&self.cfg_path(), move |candidate| {
                     if candidate.games.contains_key(&slug_for_update) {
                         return Err(NebulaError::Config(format!(
-                            "A game with slug `{slug_for_update}` already exists — edit it in Launch Options, or choose a different slug."
+                            "A game with slug {slug_for_update} already exists — edit it in Launch Options, or choose a different slug."
                         )));
                     }
                     candidate.add_game(
@@ -592,7 +592,7 @@ impl WorkerState {
                 self.tab = TabKind::Installed;
                 self.selected_key = Some(GameKey::Installed(slug.clone()));
                 self.sink.push_modal_closed(ModalKind::AddExisting);
-                self.banner_ok(format!("Added `{name}` ({slug}) to GoG-Nebula."));
+                self.banner_ok(format!("Added {name} ({slug}) to GoG-Nebula."));
                 self.push_snapshot_and_maybe_cover();
             }
             UiCommand::OpenLaunchOptions(slug) => {
@@ -608,7 +608,7 @@ impl WorkerState {
                 self.push_snapshot_and_maybe_cover();
                 if self.running_games.contains_key(&slug) || self.is_job_on_configured_slug(&slug) {
                     self.banner_err(format!(
-                        "Cannot edit Launch Options for `{slug}` while it is running or has an active job."
+                        "Cannot edit Launch Options for {slug} while it is running or has an active job."
                     ));
                     return true;
                 }
@@ -616,7 +616,7 @@ impl WorkerState {
                     self.sink
                         .push_launch_options(LaunchOptionsDraft::from_game(&slug, game));
                 } else {
-                    self.banner_err(format!("Game `{slug}` is no longer in config.toml."));
+                    self.banner_err(format!("Game {slug} is no longer in config.toml."));
                 }
             }
             UiCommand::SaveLaunchOptions(draft) => {
@@ -625,7 +625,7 @@ impl WorkerState {
                     self.sink.push_modal_error(
                         ModalKind::LaunchOptions,
                         format!(
-                            "Cannot save Launch Options for `{slug}` while it is running or has an active job."
+                            "Cannot save Launch Options for {slug} while it is running or has an active job."
                         ),
                     );
                     return true;
@@ -683,7 +683,7 @@ impl WorkerState {
                     Err(NebulaError::GameNotFound(_)) => {
                         self.sink.push_modal_error(
                             ModalKind::LaunchOptions,
-                            format!("Game `{slug}` is no longer in config.toml."),
+                            format!("Game {slug} is no longer in config.toml."),
                         );
                         return true;
                     }
@@ -704,30 +704,28 @@ impl WorkerState {
                 self.invalidate_update_state_for_slug(&slug);
                 self.refresh_local_builds();
                 self.sink.push_modal_closed(ModalKind::LaunchOptions);
-                self.banner_ok(format!("Saved launch options for `{name}`."));
+                self.banner_ok(format!("Saved launch options for {name}."));
                 self.push_snapshot_and_maybe_cover();
             }
             UiCommand::RemoveGame { slug } => {
                 if self.running_games.contains_key(&slug) {
                     self.sink.push_modal_error(
                         ModalKind::LaunchOptions,
-                        format!("Cannot remove `{slug}` while it is running."),
+                        format!("Cannot remove {slug} while it is running."),
                     );
                     return true;
                 }
                 if self.is_job_on_configured_slug(&slug) {
                     self.sink.push_modal_error(
                         ModalKind::LaunchOptions,
-                        format!("Cannot remove `{slug}` while an active job is running on it."),
+                        format!("Cannot remove {slug} while an active job is running on it."),
                     );
                     return true;
                 }
                 let slug_for_update = slug.clone();
                 let updated = AppConfig::update_locked(&self.cfg_path(), move |candidate| {
                     candidate.remove_game(&slug_for_update).ok_or_else(|| {
-                        NebulaError::Config(format!(
-                            "Game `{slug_for_update}` not found in config."
-                        ))
+                        NebulaError::Config(format!("Game {slug_for_update} not found in config."))
                     })
                 });
                 let (candidate, removed) = match updated {
@@ -749,7 +747,7 @@ impl WorkerState {
                 self.refresh_local_builds();
                 self.sink.push_modal_closed(ModalKind::LaunchOptions);
                 self.banner_ok(format!(
-                    "Removed `{}` from Nebula (game files on disk were not deleted).",
+                    "Removed {} from Nebula (game files on disk were not deleted).",
                     removed.name
                 ));
                 self.invalidate_update_state_for_slug(&slug);

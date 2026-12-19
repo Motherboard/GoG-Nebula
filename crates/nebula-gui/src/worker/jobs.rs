@@ -79,13 +79,13 @@ impl WorkerState {
         }
         if self.running_games.contains_key(&slug) {
             self.banner_err(format!(
-                "Cannot {} `{slug}` while it is running.",
+                "Cannot {} {slug} while it is running.",
                 kind.verb().to_ascii_lowercase()
             ));
             return;
         }
         let Some(game) = self.config.games.get(&slug).cloned() else {
-            self.banner_err(format!("Game `{slug}` not found."));
+            self.banner_err(format!("Game {slug} not found."));
             return;
         };
         // Update checks ownership and Verify picks the owned DLCs from the library;

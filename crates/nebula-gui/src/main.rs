@@ -1336,7 +1336,7 @@ mod tests {
         );
         let mut picked = current.clone();
         picked.exe = "/games/other/other.exe".into();
-        let not_owned = "`Other` isn't in your GOG library. If you bought it recently, use Sync Library and try again.";
+        let not_owned = "Other isn't in your GOG library. If you bought it recently, use Sync Library and try again.";
         let refused = AddDetection::Refused {
             message: not_owned.into(),
             exe_without_metadata: false,

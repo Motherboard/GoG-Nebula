@@ -795,7 +795,7 @@ fn test_cli_add_refuses_unless_signed_in_account_owns_the_game() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("`Unreal Gold` isn't in your GOG library")
+        stderr.contains("Unreal Gold isn't in your GOG library")
             && stderr.contains("gog-nebula library --refresh"),
         "stderr: {stderr}"
     );
