@@ -24,7 +24,9 @@ use nebula_core::launcher::{launch_game, LaunchOptions};
 use nebula_core::library::{
     load_library_cache, save_library_cache_atomic, LibraryClient, UpdateCheckStatus,
 };
-use nebula_core::manifest::{detect_wine_prefix, require_addable_gog_game, slugify_game_name};
+use nebula_core::manifest::{
+    detect_gog_install_in_dir, detect_wine_prefix, require_addable_gog_game, slugify_game_name,
+};
 use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -794,9 +796,19 @@ fn resolve_add_args(
     // The GOG ID always comes from the detected metadata.
     let resolved_gog_id = detected.gog_id.clone();
 
+    // The install dir must be a folder of the game whose GOG ID is saved, or a
+    // later `update` would write another game's files into it. Keep an existing
+    // one only if it is still this game's.
     let resolved_install_dir = dir
         .map(absolutize)
-        .or_else(|| existing.as_ref().and_then(|g| g.install_dir.clone()))
+        .or_else(|| {
+            existing
+                .as_ref()
+                .and_then(|g| g.install_dir.clone())
+                .filter(|d| {
+                    detect_gog_install_in_dir(d).is_some_and(|g| g.gog_id == resolved_gog_id)
+                })
+        })
         .or_else(|| Some(detected.install_dir.clone()));
 
     let resolved_working_dir = working_dir
@@ -1055,6 +1067,62 @@ mod tests {
         assert_eq!(
             updated.env.get("SDL_VIDEODRIVER").map(String::as_str),
             Some("wayland")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_add_args_saves_the_install_dir_of_the_detected_game() {
+        // Updating slug `foo` (game A) with only the executable of game B: the
+        // saved install_dir must be B's folder, not A's, or a later `update`
+        // would write B's files into A's folder.
+        let dir = temp_dir("install_dir_matches_id");
+        let game_a = dir.join("a");
+        let game_b = dir.join("b");
+        for (folder, id) in [(&game_a, "111"), (&game_b, "222")] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(
+                folder.join(format!("goggame-{id}.info")),
+                format!(r#"{{"gameId":"{id}","rootGameId":"{id}","name":"Game {id}"}}"#),
+            )
+            .unwrap();
+        }
+        let exe_b = game_b.join("b.sh");
+        std::fs::write(&exe_b, "#!/bin/sh\n").unwrap();
+        sign_in_owning(&dir, &[111, 222]);
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.add_game(
+            "foo".into(),
+            GameConfig {
+                name: "Game 111".into(),
+                gog_id: Some("111".into()),
+                os: GameOs::Linux,
+                exe: game_a.join("a.sh"),
+                prefix: PathBuf::new(),
+                install_dir: Some(game_a.clone()),
+                working_dir: None,
+                args: Vec::new(),
+                env: BTreeMap::new(),
+            },
+        );
+
+        let (_, _, game) = resolve_add_args(
+            &dir,
+            AddArgs {
+                slug: Some("foo".into()),
+                exe: Some(exe_b),
+                ..Default::default()
+            },
+            || Ok(cfg.clone()),
+        )
+        .unwrap();
+        assert_eq!(game.gog_id.as_deref(), Some("222"));
+        let saved_dir = game.install_dir.expect("install_dir");
+        assert_eq!(
+            detect_gog_install_in_dir(&saved_dir).and_then(|d| d.gog_id),
+            game.gog_id
         );
 
         let _ = std::fs::remove_dir_all(&dir);
