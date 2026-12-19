@@ -795,7 +795,7 @@ pub fn detect_gog_install_from_exe(exe: &Path) -> Option<DetectedGogInstall> {
 /// checked. With both, an executable without GOG metadata (e.g. a wrapper script)
 /// is fine, but one with metadata must belong to the same game as the folder, or
 /// the game is refused with `NebulaError::DifferentGame`.
-pub fn require_gog_install(
+fn require_gog_install(
     dir: Option<&Path>,
     exe: Option<&Path>,
 ) -> Result<DetectedGogInstall, NebulaError> {
@@ -824,7 +824,7 @@ pub fn require_gog_install(
 /// from `auth.json` and `library_cache.json` in `config_dir` (no network). Refuses
 /// with `LibraryNotSynced` when signed out or the cache is missing or belongs to
 /// another (or an unknown) account, and with `NotOwned` otherwise.
-pub fn require_owned(config_dir: &Path, install: &DetectedGogInstall) -> Result<(), NebulaError> {
+fn require_owned(config_dir: &Path, install: &DetectedGogInstall) -> Result<(), NebulaError> {
     let user_id = crate::auth::load_tokens(&crate::config::auth_file_path(config_dir))
         .map_err(|_| NebulaError::LibraryNotSynced)?
         .user_id;

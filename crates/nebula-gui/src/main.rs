@@ -18,8 +18,8 @@ use tracing_subscriber::EnvFilter;
 
 use crate::covers::DecodedCover;
 use crate::state::{
-    AddDetection, AddExistingDraft, BannerMessage, DetectSource, GameKey, JobView,
-    LaunchOptionsDraft, RunnerSettingsDraft, TabKind,
+    AddDetection, AddExistingDraft, BannerMessage, GameKey, JobView, LaunchOptionsDraft,
+    RunnerSettingsDraft, TabKind,
 };
 use crate::worker::{
     spawn_worker, ModalKind, PickContext, PickerTarget, UiCommand, UiSink, UiSnapshot,
@@ -112,19 +112,24 @@ fn reconcile_add_draft(
     prev: &AddAutoFill,
     detection: &AddDetection,
 ) -> (AddExistingDraft, AddAutoFill) {
-    let incoming = &detection.draft;
-    if !detection.found_game {
-        let wrapper = detection.source == DetectSource::Exe && prev.identity_from_metadata;
-        let mut merged = current.clone();
-        if !wrapper {
-            merged.detected_summary = incoming.detected_summary.clone();
+    let incoming = match detection {
+        AddDetection::Found { draft } => draft,
+        AddDetection::Refused {
+            message,
+            exe_without_metadata,
+        } => {
+            let wrapper = *exe_without_metadata && prev.identity_from_metadata;
+            let mut merged = current.clone();
+            if !wrapper {
+                merged.detected_summary = message.clone();
+            }
+            let auto_filled = AddAutoFill {
+                identity_from_metadata: wrapper,
+                ..prev.clone()
+            };
+            return (merged, auto_filled);
         }
-        let auto_filled = AddAutoFill {
-            identity_from_metadata: wrapper,
-            ..prev.clone()
-        };
-        return (merged, auto_filled);
-    }
+    };
     let (dir, dir_auto) = merge_add_field(&current.dir, &prev.dir, &incoming.dir);
     let (exe, exe_auto) = merge_add_field(&current.exe, &prev.exe, &incoming.exe);
     let (slug, slug_auto) = merge_add_field(&current.slug, &prev.slug, &incoming.slug);
@@ -1181,20 +1186,14 @@ mod tests {
     const NOT_GOG: &str = "This isn't a GOG game: no GOG metadata found";
 
     fn no_meta(source: DetectSource) -> AddDetection {
-        AddDetection {
-            draft: AddExistingDraft {
-                detected_summary: NOT_GOG.into(),
-                ..AddExistingDraft::default()
-            },
-            source,
-            found_game: false,
+        AddDetection::Refused {
+            message: NOT_GOG.into(),
+            exe_without_metadata: source == DetectSource::Exe,
         }
     }
 
     fn detected_bg3() -> AddDetection {
-        AddDetection {
-            source: DetectSource::Dir,
-            found_game: true,
+        AddDetection::Found {
             draft: AddExistingDraft {
                 dir: "/games/bg3".into(),
                 exe: "/games/bg3/bin/bg3.exe".into(),
@@ -1211,9 +1210,7 @@ mod tests {
 
     /// A GOG folder whose primary executable couldn't be found.
     fn detected_gog_dir_without_exe(dir: &str) -> AddDetection {
-        AddDetection {
-            source: DetectSource::Dir,
-            found_game: true,
+        AddDetection::Found {
             draft: AddExistingDraft {
                 dir: dir.into(),
                 slug: "hollow-knight".into(),
@@ -1322,6 +1319,27 @@ mod tests {
     }
 
     #[test]
+    fn test_reconcile_add_draft_unowned_exe_after_owned_folder_shows_its_refusal() {
+        // Only an executable without GOG metadata can be a wrapper script: one
+        // of a game the account doesn't own is refused, even after an owned folder.
+        let (current, record) = reconcile_add_draft(
+            &AddExistingDraft::default(),
+            &AddAutoFill::default(),
+            &detected_bg3(),
+        );
+        let mut picked = current.clone();
+        picked.exe = "/games/other/other.exe".into();
+        let not_owned = "`Other` isn't in your GOG library. If you bought it recently, use Sync Library and try again.";
+        let refused = AddDetection::Refused {
+            message: not_owned.into(),
+            exe_without_metadata: false,
+        };
+        let (merged, record) = reconcile_add_draft(&picked, &record, &refused);
+        assert_eq!(merged.detected_summary, not_owned);
+        assert!(!record.identity_from_metadata);
+    }
+
+    #[test]
     fn test_reconcile_add_draft_no_metadata_folder_ends_the_wrapper_exception() {
         // GOG folder A, then a folder without metadata (the message shows), then a
         // no-metadata script: no earlier detection vouches for the game any more,
@@ -1354,8 +1372,9 @@ mod tests {
             ..AddExistingDraft::default()
         };
         let mut exe = detected_gog_dir_without_exe("/games/hk");
-        exe.source = DetectSource::Exe;
-        exe.draft.exe = "/games/hk/hk.x86_64".into();
+        if let AddDetection::Found { draft } = &mut exe {
+            draft.exe = "/games/hk/hk.x86_64".into();
+        }
         let (current, record) = reconcile_add_draft(&typed, &AddAutoFill::default(), &exe);
         assert_eq!(current.exe, "/games/hk/hk.x86_64");
         let (merged, _) = reconcile_add_draft(

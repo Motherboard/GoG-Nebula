@@ -9,8 +9,8 @@ use nebula_core::error::NebulaError;
 use nebula_core::launcher::LaunchProgress;
 use nebula_core::library::{LibraryCache, OwnedGame, UpdateCheckStatus, WorksOn};
 use nebula_core::manifest::{
-    detect_gog_install_from_exe, detect_gog_install_in_dir, detect_wine_prefix, require_owned,
-    slugify_game_name, DetectedGogInstall, LocalBuildInfo,
+    detect_wine_prefix, require_addable_gog_game, slugify_game_name, DetectedGogInstall,
+    LocalBuildInfo,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -896,12 +896,16 @@ fn guess_os(has_prefix: bool, exe: Option<&Path>) -> GameOs {
 
 /// An Add Existing detection result.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AddDetection {
-    pub draft: AddExistingDraft,
-    pub source: DetectSource,
-    /// Whether a GOG game the signed-in account owns was found. Otherwise the
-    /// draft holds only the refusal message.
-    pub found_game: bool,
+pub enum AddDetection {
+    /// A GOG game the signed-in account owns: the draft to merge into the form.
+    Found { draft: AddExistingDraft },
+    /// Refused by the shared check, with the message to show.
+    /// `exe_without_metadata`: an executable without GOG metadata, which may be
+    /// a wrapper script for a game an earlier detection found.
+    Refused {
+        message: String,
+        exe_without_metadata: bool,
+    },
 }
 
 /// The Add Existing message for a refusal from the shared `nebula-core` check,
@@ -918,35 +922,28 @@ pub fn add_refusal_text(e: &NebulaError) -> String {
 
 /// Add Existing auto-detection for a folder or an executable. Blocking (reads the
 /// filesystem). Every entry point (Detect buttons and both Browse pickers) uses
-/// this, so they produce the same draft. GOG games the signed-in account owns
-/// only (checked offline against `config_dir`'s auth and library cache): any other
-/// game fills nothing and gets the refusal message.
+/// this, so they produce the same result. It runs the shared check Save and CLI
+/// `add` run (`require_addable_gog_game`, offline against `config_dir`'s auth
+/// and library cache), so detection and Save can't disagree.
 pub fn detect_add_existing(config_dir: &Path, source: DetectSource, path: &Path) -> AddDetection {
-    let detected = match source {
-        DetectSource::Dir => detect_gog_install_in_dir(path),
-        DetectSource::Exe => detect_gog_install_from_exe(path).map(|mut det| {
-            det.primary_exe = Some(path.to_path_buf());
-            det
-        }),
+    let (dir, exe) = match source {
+        DetectSource::Dir => (Some(path), None),
+        DetectSource::Exe => (None, Some(path)),
     };
-    let checked = match detected {
-        Some(det) => require_owned(config_dir, &det).map(|()| det),
-        None => Err(NebulaError::NotAGogGame {
-            path: path.to_path_buf(),
-        }),
-    };
-    let found_game = checked.is_ok();
-    let draft = match checked {
-        Ok(det) => draft_from_detected(&det, detect_wine_prefix(path)),
-        Err(e) => AddExistingDraft {
-            detected_summary: add_refusal_text(&e),
-            ..AddExistingDraft::default()
+    match require_addable_gog_game(config_dir, dir, exe) {
+        Ok(mut det) => {
+            if source == DetectSource::Exe {
+                det.primary_exe = Some(path.to_path_buf());
+            }
+            AddDetection::Found {
+                draft: draft_from_detected(&det, detect_wine_prefix(path)),
+            }
+        }
+        Err(e) => AddDetection::Refused {
+            exe_without_metadata: source == DetectSource::Exe
+                && matches!(e, NebulaError::NotAGogGame { .. }),
+            message: add_refusal_text(&e),
         },
-    };
-    AddDetection {
-        draft,
-        source,
-        found_game,
     }
 }
 

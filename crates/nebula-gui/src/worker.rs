@@ -2481,7 +2481,7 @@ mod tests {
             self.notify.notify_waiters();
         }
         fn push_add_draft(&self, _generation: u64, detection: AddDetection) {
-            let draft = detection.draft;
+            let draft = detection_draft(detection);
             self.drafts.lock().unwrap().push(draft);
             self.notify.notify_waiters();
         }
@@ -5904,6 +5904,17 @@ mod tests {
         }
     }
 
+    /// What the form shows for a detection: its draft, or a refusal's message.
+    fn detection_draft(detection: AddDetection) -> AddExistingDraft {
+        match detection {
+            AddDetection::Found { draft } => draft,
+            AddDetection::Refused { message, .. } => AddExistingDraft {
+                detected_summary: message,
+                ..AddExistingDraft::default()
+            },
+        }
+    }
+
     /// Signs the config in `dir` in (offline: expired tokens) with a library
     /// cache of the same account owning `owned`.
     fn sign_in_owning(dir: &Path, owned: &[u64]) {
@@ -5932,13 +5943,11 @@ mod tests {
         )
         .unwrap();
         let refused = |summary: &str| {
-            let detection = detect_add_existing(&cfg_dir, DetectSource::Dir, &game);
-            assert!(!detection.found_game);
             assert_eq!(
-                detection.draft,
-                AddExistingDraft {
-                    detected_summary: summary.into(),
-                    ..AddExistingDraft::default()
+                detect_add_existing(&cfg_dir, DetectSource::Dir, &game),
+                AddDetection::Refused {
+                    message: summary.into(),
+                    exe_without_metadata: false,
                 }
             );
         };
@@ -5950,8 +5959,10 @@ mod tests {
         );
         sign_in_owning(&cfg_dir, &[1207658924]);
         let detection = detect_add_existing(&cfg_dir, DetectSource::Dir, &game);
-        assert!(detection.found_game);
-        assert_eq!(detection.draft.name, "Unreal Gold");
+        assert!(
+            matches!(&detection, AddDetection::Found { draft } if draft.name == "Unreal Gold"),
+            "{detection:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&cfg_dir);
     }
@@ -5970,8 +5981,17 @@ mod tests {
         // `detect_add_existing`; without GOG metadata it fills nothing (no OS or
         // prefix guess) and says the game isn't a GOG game.
         let detection = detect_add_existing(&cfg_dir, DetectSource::Exe, &exe);
-        assert!(!detection.found_game);
-        let expected = detection.draft;
+        assert!(
+            matches!(
+                detection,
+                AddDetection::Refused {
+                    exe_without_metadata: true,
+                    ..
+                }
+            ),
+            "{detection:?}"
+        );
+        let expected = detection_draft(detection);
         assert_eq!(
             expected,
             AddExistingDraft {
