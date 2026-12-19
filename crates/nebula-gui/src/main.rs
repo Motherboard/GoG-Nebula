@@ -490,6 +490,10 @@ impl UiSink for SlintUiSink {
             ui.set_add_prefix(SharedString::from(merged.prefix));
             ui.set_add_working_dir(SharedString::from(merged.working_dir));
             ui.set_add_detected_summary(SharedString::from(merged.detected_summary));
+            // A game was found: an earlier error (e.g. a refused Save) no longer applies.
+            if matches!(detection, AddDetection::Found { .. }) {
+                ui.set_add_error_text(SharedString::new());
+            }
         });
     }
 
