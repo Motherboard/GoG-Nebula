@@ -331,18 +331,13 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                     cfg.validate_game(&slug)?;
                     Ok((slug, name, os, gog_id))
                 })?;
-            match resolved_gog_id {
-                Some(id) => println!(
-                    "Saved game `{resolved_slug}` ({resolved_name}, {}, gog_id: {id}) to {}",
-                    resolved_os.as_gog_os(),
-                    cfg_path.display()
-                ),
-                None => println!(
-                    "Saved game `{resolved_slug}` ({resolved_name}, {}) to {}",
-                    resolved_os.as_gog_os(),
-                    cfg_path.display()
-                ),
-            }
+            // The ownership check guarantees a GOG ID.
+            println!(
+                "Saved game `{resolved_slug}` ({resolved_name}, {}, gog_id: {}) to {}",
+                resolved_os.as_gog_os(),
+                resolved_gog_id.unwrap_or_default(),
+                cfg_path.display()
+            );
             Ok(0)
         }
         Commands::Play { game, offline } => {
@@ -732,9 +727,7 @@ fn resolve_add_args(
         .or_else(|| existing_by_slug.as_ref().map(|g| g.name.clone()))
         .or_else(|| detected.name.clone())
         .ok_or_else(|| {
-            NebulaError::Config(
-                "--name is required when game metadata cannot be auto-detected".into(),
-            )
+            NebulaError::Config("--name is required: the game's GOG metadata has no name".into())
         })?;
 
     let resolved_slug = match slug {
