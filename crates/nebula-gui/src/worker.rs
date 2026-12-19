@@ -1377,17 +1377,24 @@ impl WorkerState {
                 let slug_for_update = slug.clone();
                 let name_for_update = name.clone();
                 let updated = AppConfig::update_locked(&self.cfg_path(), move |candidate| {
-                    let existing = candidate.games.get(&slug_for_update);
-                    let args = match existing {
-                        Some(g) if draft.args == format_args_lines(&g.args) => g.args.clone(),
-                        _ => parse_args_lines(&draft.args),
+                    // Removed while the form was open: saving would re-add it
+                    // without its GOG ID (the form has none).
+                    let existing = candidate
+                        .games
+                        .get(&slug_for_update)
+                        .ok_or_else(|| NebulaError::GameNotFound(slug_for_update.clone()))?;
+                    let args = if draft.args == format_args_lines(&existing.args) {
+                        existing.args.clone()
+                    } else {
+                        parse_args_lines(&draft.args)
                     };
-                    let env = match existing {
-                        Some(g) if draft.env == format_env_lines(&g.env) => g.env.clone(),
-                        _ => parse_env_lines(&draft.env).map_err(NebulaError::Config)?,
+                    let env = if draft.env == format_env_lines(&existing.env) {
+                        existing.env.clone()
+                    } else {
+                        parse_env_lines(&draft.env).map_err(NebulaError::Config)?
                     };
                     // The GOG ID isn't in the form (never shown): keep the stored one.
-                    let gog_id = existing.and_then(|g| g.gog_id.clone());
+                    let gog_id = existing.gog_id.clone();
                     candidate.add_game(
                         slug_for_update.clone(),
                         GameConfig {
@@ -1409,6 +1416,13 @@ impl WorkerState {
                 });
                 let candidate = match updated {
                     Ok((cfg, ())) => cfg,
+                    Err(NebulaError::GameNotFound(_)) => {
+                        self.sink.push_modal_error(
+                            ModalKind::LaunchOptions,
+                            format!("Game `{slug}` is no longer in config.toml."),
+                        );
+                        return true;
+                    }
                     Err(NebulaError::TomlDe(e)) => {
                         self.sink.push_modal_error(
                             ModalKind::LaunchOptions,
@@ -5968,6 +5982,63 @@ mod tests {
         let g1 = saved.get_game("g1").unwrap();
         assert_eq!(g1.args, vec!["--windowed".to_string()]);
         assert_eq!(g1.gog_id.as_deref(), Some("1207658924"));
+
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[tokio::test]
+    async fn test_save_launch_options_of_a_removed_game_doesnt_re_add_it() {
+        let cfg_dir = temp_dir("launch_save_removed");
+        let exe = cfg_dir.join("start.sh");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.updates.auto_check_updates = false;
+        cfg.add_game(
+            "g1".into(),
+            GameConfig {
+                name: "Game One".into(),
+                gog_id: Some("1207658924".into()),
+                os: GameOs::Linux,
+                exe,
+                prefix: PathBuf::new(),
+                install_dir: Some(cfg_dir.clone()),
+                working_dir: None,
+                args: Vec::new(),
+                env: BTreeMap::new(),
+            },
+        );
+        cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+        let sink = Arc::new(MockSink::default());
+        let mut state = bare_state(&cfg_dir, sink.clone());
+        state.config = cfg.clone();
+        let draft = LaunchOptionsDraft::from_game("g1", cfg.get_game("g1").unwrap());
+
+        // The game is removed from config.toml (by hand, or another window)
+        // while its Launch Options are open.
+        let mut on_disk = cfg.clone();
+        on_disk.remove_game("g1");
+        on_disk.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+        let before = std::fs::read_to_string(config_file_path(&cfg_dir)).unwrap();
+        state
+            .handle_command(UiCommand::SaveLaunchOptions(draft))
+            .await;
+
+        let errors = sink.modal_errors.lock().unwrap().clone();
+        assert!(
+            errors.iter().any(|(m, msg)| *m == ModalKind::LaunchOptions
+                && msg == "Game `g1` is no longer in config.toml."),
+            "{errors:?}"
+        );
+        assert!(!sink
+            .modals_closed
+            .lock()
+            .unwrap()
+            .contains(&ModalKind::LaunchOptions));
+        assert_eq!(
+            std::fs::read_to_string(config_file_path(&cfg_dir)).unwrap(),
+            before
+        );
 
         let _ = std::fs::remove_dir_all(&cfg_dir);
     }
