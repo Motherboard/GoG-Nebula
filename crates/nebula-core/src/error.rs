@@ -68,6 +68,10 @@ pub enum NebulaError {
     )]
     NotAGogGame { path: PathBuf },
 
+    /// Adding a game was asked with neither its folder nor its executable.
+    #[error("Choose the game's folder or executable.")]
+    NoGamePath,
+
     /// The executable has GOG metadata of a different game than the folder.
     #[error("{} belongs to a different game than {}.", exe.display(), dir.display())]
     DifferentGame { exe: PathBuf, dir: PathBuf },

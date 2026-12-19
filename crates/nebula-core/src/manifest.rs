@@ -802,7 +802,7 @@ fn require_gog_install(
     let (path, found) = match (dir, exe) {
         (Some(dir), _) => (dir, detect_gog_install_in_dir(dir)),
         (None, Some(exe)) => (exe, detect_gog_install_from_exe(exe)),
-        (None, None) => (Path::new(""), None),
+        (None, None) => return Err(NebulaError::NoGamePath),
     };
     let found = found.ok_or_else(|| NebulaError::NotAGogGame {
         path: path.to_path_buf(),
@@ -1096,6 +1096,10 @@ mod tests {
         assert!(!err.to_string().contains("1207658924"), "{err}");
         // An executable inside the folder is the same game.
         assert!(require_gog_install(Some(&game), Some(&game_exe)).is_ok());
+
+        // Neither a folder nor an executable (GUI Save with both fields empty).
+        let err = require_gog_install(None, None).unwrap_err();
+        assert_eq!(err.to_string(), "Choose the game's folder or executable.");
 
         let _ = std::fs::remove_dir_all(&root);
     }
