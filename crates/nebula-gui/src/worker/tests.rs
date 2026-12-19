@@ -3560,3 +3560,45 @@ async fn test_update_and_verify_refuse_without_library_cache() {
     wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
     let _ = std::fs::remove_dir_all(&cfg_dir);
 }
+
+#[tokio::test]
+async fn test_worker_save_added_game_stores_detected_install_dir_when_dir_empty() {
+    let cfg_dir = temp_dir("add_stores_detected_dir");
+    let game = cfg_dir.join("game");
+    let bin = game.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join("start.sh");
+    std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+    std::fs::write(
+        game.join("goggame-1207658924.info"),
+        r#"{"gameId":"1207658924","rootGameId":"1207658924","name":"Unreal Gold"}"#,
+    )
+    .unwrap();
+    sign_in_owning(&cfg_dir, &[1207658924]);
+
+    let mut cfg = AppConfig::default_for_host();
+    cfg.games.clear();
+    cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+
+    let sink = Arc::new(MockSink::default());
+    let mut state = WorkerState {
+        config: cfg,
+        ..test_state(&cfg_dir, sink)
+    };
+    let draft = AddExistingDraft {
+        dir: String::new(),
+        exe: exe.to_string_lossy().into_owned(),
+        slug: "unreal-gold".into(),
+        name: "Unreal Gold".into(),
+        os: GameOs::Linux,
+        ..AddExistingDraft::default()
+    };
+    state.handle_command(UiCommand::SaveAddedGame(draft)).await;
+
+    let saved = AppConfig::load_or_init(&config_file_path(&cfg_dir)).unwrap();
+    let stored = saved.get_game("unreal-gold").unwrap();
+    assert_eq!(stored.install_dir.as_deref(), Some(game.as_path()));
+    assert_eq!(stored.gog_id.as_deref(), Some("1207658924"));
+
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
