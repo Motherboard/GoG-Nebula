@@ -104,8 +104,9 @@ struct AddAutoFill {
 /// Owned GOG games only: a detection that found one merges into every field. Any
 /// other changes no field and shows its refusal message ("isn't a GOG game",
 /// "isn't in your GOG library", ...), except an executable without GOG metadata
-/// after a detection that found the game (e.g. a wrapper script outside the game
-/// folder): the field already holds it, so the form, summary included, stays.
+/// after a detection that found the game, while the game folder is still set
+/// (e.g. a wrapper script outside the game folder): the field already holds it,
+/// so the form, summary included, stays.
 fn reconcile_add_draft(
     current: &AddExistingDraft,
     prev: &AddAutoFill,
@@ -117,7 +118,10 @@ fn reconcile_add_draft(
             message,
             exe_without_metadata,
         } => {
-            let wrapper = *exe_without_metadata && prev.identity_from_metadata;
+            // A wrapper goes with the game folder: without one, Save refuses it.
+            let wrapper = *exe_without_metadata
+                && prev.identity_from_metadata
+                && !current.dir.trim().is_empty();
             let mut merged = current.clone();
             if !wrapper {
                 merged.detected_summary = message.clone();
@@ -1335,6 +1339,24 @@ mod tests {
         };
         let (merged, record) = reconcile_add_draft(&picked, &record, &refused);
         assert_eq!(merged.detected_summary, not_owned);
+        assert!(!record.identity_from_metadata);
+    }
+
+    #[test]
+    fn test_reconcile_add_draft_cleared_folder_ends_the_wrapper_exception() {
+        // GOG folder found, then the user clears Game Folder and picks a script
+        // without GOG metadata: nothing vouches for it (Save would refuse it),
+        // so the "isn't a GOG game" message shows.
+        let (current, record) = reconcile_add_draft(
+            &AddExistingDraft::default(),
+            &AddAutoFill::default(),
+            &detected_bg3(),
+        );
+        let mut picked = current.clone();
+        picked.dir = String::new();
+        picked.exe = "/home/me/run.sh".into();
+        let (merged, record) = reconcile_add_draft(&picked, &record, &no_meta(DetectSource::Exe));
+        assert_eq!(merged.detected_summary, NOT_GOG);
         assert!(!record.identity_from_metadata);
     }
 
