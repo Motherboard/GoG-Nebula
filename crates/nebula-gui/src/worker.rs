@@ -2794,21 +2794,31 @@ mod tests {
         })
         .await;
 
-        // 4. Invalid AddExisting (missing exe, no GOG metadata) -> emits inline AddExisting error, does NOT close modal
+        // 4. Invalid AddExisting (an owned GOG game whose exe is missing) -> passes the
+        // GOG/ownership check, then emits the inline exe error, does NOT close the
+        // modal and doesn't touch config.toml
+        let owned = cfg_dir.join("owned");
+        std::fs::create_dir_all(&owned).unwrap();
+        std::fs::write(
+            owned.join("goggame-1207658924.info"),
+            r#"{"gameId":"1207658924","rootGameId":"1207658924","name":"Unreal Gold"}"#,
+        )
+        .unwrap();
+        sign_in_owning(&cfg_dir, &[1207658924]);
+        let before = std::fs::read_to_string(config_file_path(&cfg_dir)).unwrap();
         tx.send(UiCommand::SaveAddedGame(AddExistingDraft {
+            dir: owned.to_string_lossy().into_owned(),
             slug: "bad".into(),
             name: "Bad".into(),
             os: GameOs::Linux,
-            exe: "/nonexistent/nope.sh".into(),
+            exe: owned.join("nope.sh").to_string_lossy().into_owned(),
             ..AddExistingDraft::default()
         }))
         .unwrap();
         wait_until(&sink, || {
-            sink.modal_errors
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(m, _)| *m == ModalKind::AddExisting)
+            sink.modal_errors.lock().unwrap().iter().any(|(m, msg)| {
+                *m == ModalKind::AddExisting && msg.contains("invalid path for `exe`")
+            })
         })
         .await;
         assert!(!sink
@@ -2816,6 +2826,10 @@ mod tests {
             .lock()
             .unwrap()
             .contains(&ModalKind::AddExisting));
+        assert_eq!(
+            std::fs::read_to_string(config_file_path(&cfg_dir)).unwrap(),
+            before
+        );
 
         tx.send(UiCommand::RequestQuit { force_stop: true })
             .unwrap();
