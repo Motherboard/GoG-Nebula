@@ -21,7 +21,9 @@ use crate::state::{
     AddExistingDraft, BannerMessage, GameKey, JobView, LaunchOptionsDraft, RunnerSettingsDraft,
     TabKind,
 };
-use crate::worker::{spawn_worker, ModalKind, PickerTarget, UiCommand, UiSink, UiSnapshot};
+use crate::worker::{
+    spawn_worker, ModalKind, PickContext, PickerTarget, UiCommand, UiSink, UiSnapshot,
+};
 
 slint::include_modules!();
 
@@ -147,12 +149,42 @@ fn should_apply_add_draft(modal_open: bool, generation: u64, latest_generation: 
     modal_open && generation == latest_generation
 }
 
+/// The UI state a picked path is checked against when the dialog returns.
+#[derive(Debug, Clone)]
+struct PickState {
+    selected_key: String,
+    add_modal_open: bool,
+    add_session: u64,
+    add_generation: u64,
+    launch_modal_open: bool,
+    launch_slug: String,
+    runner_modal_open: bool,
+}
+
+/// Whether a path picked for `context` still belongs in the form that is open now.
+fn should_apply_picked_path(context: &PickContext, now: &PickState) -> bool {
+    match context {
+        PickContext::InstallDir { selected_key } => *selected_key == now.selected_key,
+        PickContext::AddExisting {
+            session,
+            generation,
+        } => {
+            now.add_modal_open
+                && *session == now.add_session
+                && generation.is_none_or(|g| g == now.add_generation)
+        }
+        PickContext::LaunchOptions { slug } => now.launch_modal_open && *slug == now.launch_slug,
+        PickContext::RunnerSettings => now.runner_modal_open,
+    }
+}
+
 struct SlintUiSink {
     weak: slint::Weak<MainWindow>,
     last_cover_gen: Arc<AtomicU64>,
     last_selected_key: Arc<Mutex<Option<String>>>,
     last_default_install_dir: Arc<Mutex<Option<String>>>,
     add_detect_gen: Arc<AtomicU64>,
+    add_session: Arc<AtomicU64>,
     last_add_draft: Arc<Mutex<Option<AddExistingDraft>>>,
 }
 
@@ -160,6 +192,7 @@ impl SlintUiSink {
     fn new(
         weak: slint::Weak<MainWindow>,
         add_detect_gen: Arc<AtomicU64>,
+        add_session: Arc<AtomicU64>,
         last_add_draft: Arc<Mutex<Option<AddExistingDraft>>>,
     ) -> Self {
         Self {
@@ -168,6 +201,7 @@ impl SlintUiSink {
             last_selected_key: Arc::new(Mutex::new(None)),
             last_default_install_dir: Arc::new(Mutex::new(None)),
             add_detect_gen,
+            add_session,
             last_add_draft,
         }
     }
@@ -460,12 +494,26 @@ impl UiSink for SlintUiSink {
         });
     }
 
-    fn push_picked_path(&self, target: PickerTarget, path: String) {
+    fn push_picked_path(&self, target: PickerTarget, context: PickContext, path: String) {
         let weak = self.weak.clone();
+        let add_detect_gen = self.add_detect_gen.clone();
+        let add_session = self.add_session.clone();
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
+            let now = PickState {
+                selected_key: ui.get_selected_key().to_string(),
+                add_modal_open: ui.get_add_modal_open(),
+                add_session: add_session.load(Ordering::SeqCst),
+                add_generation: add_detect_gen.load(Ordering::SeqCst),
+                launch_modal_open: ui.get_launch_modal_open(),
+                launch_slug: ui.get_launch_slug().to_string(),
+                runner_modal_open: ui.get_runner_modal_open(),
+            };
+            if !should_apply_picked_path(&context, &now) {
+                return;
+            }
             let s = SharedString::from(path);
             match target {
                 PickerTarget::InstallDir => ui.set_install_dir_override(s),
@@ -580,9 +628,11 @@ fn main() {
 
     let add_detect_gen = Arc::new(AtomicU64::new(0));
     let last_add_draft: Arc<Mutex<Option<AddExistingDraft>>> = Arc::new(Mutex::new(None));
+    let add_session = Arc::new(AtomicU64::new(0));
     let sink: Arc<dyn UiSink> = Arc::new(SlintUiSink::new(
         ui.as_weak(),
         add_detect_gen.clone(),
+        add_session.clone(),
         last_add_draft.clone(),
     ));
     let cmd_tx = spawn_worker(config_dir, cache_dir, sink);
@@ -751,19 +801,26 @@ fn main() {
     }
     {
         let tx = cmd_tx.clone();
+        let weak = ui.as_weak();
         ui.on_browse_install_dir(move || {
-            let _ = tx.send(UiCommand::PickPath {
-                target: PickerTarget::InstallDir,
-                generation: 0,
-            });
+            if let Some(u) = weak.upgrade() {
+                let _ = tx.send(UiCommand::PickPath {
+                    target: PickerTarget::InstallDir,
+                    context: PickContext::InstallDir {
+                        selected_key: u.get_selected_key().to_string(),
+                    },
+                });
+            }
         });
     }
     {
         let weak = ui.as_weak();
         let detect_gen = add_detect_gen.clone();
+        let session = add_session.clone();
         let last_draft = last_add_draft.clone();
         ui.on_open_add_existing(move || {
             detect_gen.fetch_add(1, Ordering::SeqCst);
+            session.fetch_add(1, Ordering::SeqCst);
             *last_draft.lock().unwrap() = None;
             if let Some(u) = weak.upgrade() {
                 u.set_add_dir(SharedString::new());
@@ -784,31 +841,43 @@ fn main() {
     {
         let tx = cmd_tx.clone();
         let detect_gen = add_detect_gen.clone();
+        let session = add_session.clone();
         ui.on_browse_add_dir(move || {
             let generation = detect_gen.fetch_add(1, Ordering::SeqCst) + 1;
             let _ = tx.send(UiCommand::PickPath {
                 target: PickerTarget::AddDir,
-                generation,
+                context: PickContext::AddExisting {
+                    session: session.load(Ordering::SeqCst),
+                    generation: Some(generation),
+                },
             });
         });
     }
     {
         let tx = cmd_tx.clone();
         let detect_gen = add_detect_gen.clone();
+        let session = add_session.clone();
         ui.on_browse_add_exe(move || {
             let generation = detect_gen.fetch_add(1, Ordering::SeqCst) + 1;
             let _ = tx.send(UiCommand::PickPath {
                 target: PickerTarget::AddExe,
-                generation,
+                context: PickContext::AddExisting {
+                    session: session.load(Ordering::SeqCst),
+                    generation: Some(generation),
+                },
             });
         });
     }
     {
         let tx = cmd_tx.clone();
+        let session = add_session.clone();
         ui.on_browse_add_prefix(move || {
             let _ = tx.send(UiCommand::PickPath {
                 target: PickerTarget::AddPrefix,
-                generation: 0,
+                context: PickContext::AddExisting {
+                    session: session.load(Ordering::SeqCst),
+                    generation: None,
+                },
             });
         });
     }
@@ -879,29 +948,44 @@ fn main() {
     }
     {
         let tx = cmd_tx.clone();
+        let weak = ui.as_weak();
         ui.on_browse_launch_exe(move || {
-            let _ = tx.send(UiCommand::PickPath {
-                target: PickerTarget::LaunchExe,
-                generation: 0,
-            });
+            if let Some(u) = weak.upgrade() {
+                let _ = tx.send(UiCommand::PickPath {
+                    target: PickerTarget::LaunchExe,
+                    context: PickContext::LaunchOptions {
+                        slug: u.get_launch_slug().to_string(),
+                    },
+                });
+            }
         });
     }
     {
         let tx = cmd_tx.clone();
+        let weak = ui.as_weak();
         ui.on_browse_launch_prefix(move || {
-            let _ = tx.send(UiCommand::PickPath {
-                target: PickerTarget::LaunchPrefix,
-                generation: 0,
-            });
+            if let Some(u) = weak.upgrade() {
+                let _ = tx.send(UiCommand::PickPath {
+                    target: PickerTarget::LaunchPrefix,
+                    context: PickContext::LaunchOptions {
+                        slug: u.get_launch_slug().to_string(),
+                    },
+                });
+            }
         });
     }
     {
         let tx = cmd_tx.clone();
+        let weak = ui.as_weak();
         ui.on_browse_launch_working_dir(move || {
-            let _ = tx.send(UiCommand::PickPath {
-                target: PickerTarget::LaunchWorkingDir,
-                generation: 0,
-            });
+            if let Some(u) = weak.upgrade() {
+                let _ = tx.send(UiCommand::PickPath {
+                    target: PickerTarget::LaunchWorkingDir,
+                    context: PickContext::LaunchOptions {
+                        slug: u.get_launch_slug().to_string(),
+                    },
+                });
+            }
         });
     }
     {
@@ -952,7 +1036,7 @@ fn main() {
         ui.on_browse_runner_umu(move || {
             let _ = tx.send(UiCommand::PickPath {
                 target: PickerTarget::RunnerUmuPath,
-                generation: 0,
+                context: PickContext::RunnerSettings,
             });
         });
     }
@@ -961,7 +1045,7 @@ fn main() {
         ui.on_browse_runner_install_root(move || {
             let _ = tx.send(UiCommand::PickPath {
                 target: PickerTarget::RunnerInstallRoot,
-                generation: 0,
+                context: PickContext::RunnerSettings,
             });
         });
     }
@@ -1038,8 +1122,10 @@ mod tests {
 
     use super::{
         changed_rows, reconcile_add_draft, reconcile_install_dir_override, should_apply_add_draft,
+        should_apply_picked_path, PickState,
     };
     use crate::state::AddExistingDraft;
+    use crate::worker::PickContext;
 
     #[test]
     fn test_reconcile_install_dir_override_updates_when_install_root_changes() {
@@ -1209,5 +1295,105 @@ mod tests {
         assert_eq!(changed_rows(&[1, 2, 3], &[1, 9, 3]), Some(vec![1]));
         assert_eq!(changed_rows(&[1, 2, 3], &[0, 2, 4]), Some(vec![0, 2]));
         assert_eq!(changed_rows::<i32>(&[], &[]), Some(vec![]));
+    }
+
+    fn pick_state() -> PickState {
+        PickState {
+            selected_key: "library:111".into(),
+            add_modal_open: false,
+            add_session: 4,
+            add_generation: 9,
+            launch_modal_open: false,
+            launch_slug: String::new(),
+            runner_modal_open: false,
+        }
+    }
+
+    #[test]
+    fn test_picked_install_dir_applies_only_to_the_game_it_was_picked_for() {
+        let ctx = PickContext::InstallDir {
+            selected_key: "library:111".into(),
+        };
+        assert!(should_apply_picked_path(&ctx, &pick_state()));
+        // Game B selected while the dialog was open.
+        let now = PickState {
+            selected_key: "library:222".into(),
+            ..pick_state()
+        };
+        assert!(!should_apply_picked_path(&ctx, &now));
+    }
+
+    #[test]
+    fn test_picked_launch_path_applies_only_to_the_same_open_game_form() {
+        let ctx = PickContext::LaunchOptions { slug: "a".into() };
+        let open_a = PickState {
+            launch_modal_open: true,
+            launch_slug: "a".into(),
+            ..pick_state()
+        };
+        assert!(should_apply_picked_path(&ctx, &open_a));
+        let open_b = PickState {
+            launch_slug: "b".into(),
+            ..open_a.clone()
+        };
+        assert!(!should_apply_picked_path(&ctx, &open_b));
+        let closed = PickState {
+            launch_modal_open: false,
+            ..open_a
+        };
+        assert!(!should_apply_picked_path(&ctx, &closed));
+    }
+
+    #[test]
+    fn test_picked_runner_path_needs_the_settings_modal_open() {
+        let open = PickState {
+            runner_modal_open: true,
+            ..pick_state()
+        };
+        assert!(should_apply_picked_path(
+            &PickContext::RunnerSettings,
+            &open
+        ));
+        assert!(!should_apply_picked_path(
+            &PickContext::RunnerSettings,
+            &pick_state()
+        ));
+    }
+
+    #[test]
+    fn test_picked_add_path_dropped_after_a_newer_detection_or_reopen() {
+        let open = PickState {
+            add_modal_open: true,
+            ..pick_state()
+        };
+        // Folder Browse started detection 9, still the latest.
+        let folder = PickContext::AddExisting {
+            session: 4,
+            generation: Some(9),
+        };
+        assert!(should_apply_picked_path(&folder, &open));
+        // The user typed a folder and clicked Detect (generation 10) meanwhile.
+        let newer = PickState {
+            add_generation: 10,
+            ..open.clone()
+        };
+        assert!(!should_apply_picked_path(&folder, &newer));
+        // A prefix pick starts no detection: only the dialog session matters.
+        let prefix = PickContext::AddExisting {
+            session: 4,
+            generation: None,
+        };
+        assert!(should_apply_picked_path(&prefix, &newer));
+        // Dialog closed, or closed and reopened.
+        let closed = PickState {
+            add_modal_open: false,
+            ..open.clone()
+        };
+        assert!(!should_apply_picked_path(&prefix, &closed));
+        let reopened = PickState {
+            add_session: 5,
+            ..open
+        };
+        assert!(!should_apply_picked_path(&prefix, &reopened));
     }
 }

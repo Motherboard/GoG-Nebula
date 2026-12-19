@@ -63,6 +63,28 @@ pub enum PickerTarget {
     RunnerInstallRoot,
 }
 
+/// What a Browse click was for, captured when it was clicked. The file dialog has
+/// no parent window, so the UI can change while it is open; the UI drops the
+/// picked path if the form it was for is gone when the dialog returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickContext {
+    /// The install-folder field of the game selected at click time (encoded key).
+    InstallDir {
+        selected_key: String,
+    },
+    /// The Add Existing dialog opened as `session`. A folder or executable pick
+    /// also starts detection `generation`, which must still be the latest.
+    AddExisting {
+        session: u64,
+        generation: Option<u64>,
+    },
+    /// The Launch Options form of game `slug`.
+    LaunchOptions {
+        slug: String,
+    },
+    RunnerSettings,
+}
+
 impl PickerTarget {
     /// The Add Existing detection a pick for this target runs, if any.
     pub fn add_detect_source(self) -> Option<DetectSource> {
@@ -112,7 +134,7 @@ pub trait UiSink: Send + Sync + 'static {
     fn push_add_draft(&self, generation: u64, draft: AddExistingDraft);
     fn push_launch_options(&self, draft: LaunchOptionsDraft);
     fn push_runner_settings(&self, draft: RunnerSettingsDraft);
-    fn push_picked_path(&self, target: PickerTarget, path: String);
+    fn push_picked_path(&self, target: PickerTarget, context: PickContext, path: String);
     fn push_modal_error(&self, modal: ModalKind, message: String);
     fn push_modal_closed(&self, modal: ModalKind);
     fn push_login_busy(&self, busy: bool);
@@ -174,7 +196,7 @@ pub enum UiCommand {
     SaveRunnerSettings(RunnerSettingsDraft),
     PickPath {
         target: PickerTarget,
-        generation: u64,
+        context: PickContext,
     },
     RequestQuit {
         force_stop: bool,
@@ -1491,7 +1513,7 @@ impl WorkerState {
                 }
                 self.push_snapshot_and_maybe_cover();
             }
-            UiCommand::PickPath { target, generation } => {
+            UiCommand::PickPath { target, context } => {
                 let sink = self.sink.clone();
                 let ev_tx = self.ev_tx.clone();
                 tokio::spawn(async move {
@@ -1516,8 +1538,17 @@ impl WorkerState {
                             .map(|h| h.path().to_path_buf())
                     };
                     if let Some(path) = picked {
-                        sink.push_picked_path(target, path.to_string_lossy().into_owned());
-                        if let Some(source) = target.add_detect_source() {
+                        let detect_generation = match context {
+                            PickContext::AddExisting {
+                                generation: Some(generation),
+                                ..
+                            } => Some(generation),
+                            _ => None,
+                        };
+                        sink.push_picked_path(target, context, path.to_string_lossy().into_owned());
+                        if let (Some(source), Some(generation)) =
+                            (target.add_detect_source(), detect_generation)
+                        {
                             spawn_add_detect(ev_tx, source, path, generation);
                         }
                     }
@@ -2427,7 +2458,7 @@ mod tests {
             self.runner_settings.lock().unwrap().push(draft);
             self.notify.notify_waiters();
         }
-        fn push_picked_path(&self, _target: PickerTarget, _path: String) {
+        fn push_picked_path(&self, _target: PickerTarget, _context: PickContext, _path: String) {
             self.notify.notify_waiters();
         }
         fn push_modal_error(&self, modal: ModalKind, message: String) {
