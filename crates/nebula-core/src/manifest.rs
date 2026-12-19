@@ -789,19 +789,23 @@ pub fn detect_gog_install_from_exe(exe: &Path) -> Option<DetectedGogInstall> {
     None
 }
 
-/// GOG games only: the GOG install a game being added belongs to, from GOG
-/// metadata in `dir` or, failing that, next to `exe`. Without metadata the game is
-/// refused with `NebulaError::NotAGogGame`, naming `dir` (or `exe` if no folder was
-/// given). The GUI's Add Existing and the CLI's `add` both use this check.
+/// GOG games only: the GOG install a game being added belongs to. With a folder,
+/// the GOG metadata must be in that folder (the executable may then be anything,
+/// e.g. a wrapper script); without one, it must be next to `exe`. Otherwise the
+/// game is refused with `NebulaError::NotAGogGame`, naming the path checked. The
+/// GUI's Add Existing and the CLI's `add` both use this check.
 pub fn require_gog_install(
     dir: Option<&Path>,
     exe: Option<&Path>,
 ) -> Result<DetectedGogInstall, NebulaError> {
-    dir.and_then(detect_gog_install_in_dir)
-        .or_else(|| exe.and_then(detect_gog_install_from_exe))
-        .ok_or_else(|| NebulaError::NotAGogGame {
-            path: dir.or(exe).map(Path::to_path_buf).unwrap_or_default(),
-        })
+    let (path, found) = match (dir, exe) {
+        (Some(dir), _) => (dir, detect_gog_install_in_dir(dir)),
+        (None, Some(exe)) => (exe, detect_gog_install_from_exe(exe)),
+        (None, None) => (Path::new(""), None),
+    };
+    found.ok_or_else(|| NebulaError::NotAGogGame {
+        path: path.to_path_buf(),
+    })
 }
 
 pub fn detect_wine_prefix(path: &Path) -> Option<PathBuf> {
@@ -1013,6 +1017,10 @@ mod tests {
             .starts_with("This isn't a GOG game: no GOG metadata found"));
         let err = require_gog_install(None, Some(&wrapper)).unwrap_err();
         assert!(matches!(err, NebulaError::NotAGogGame { ref path } if path == &wrapper));
+        // A given folder must hold the metadata itself: a GOG executable doesn't
+        // vouch for an unrelated folder (it would be saved as the install dir).
+        let err = require_gog_install(Some(&other), Some(&game_exe)).unwrap_err();
+        assert!(matches!(err, NebulaError::NotAGogGame { ref path } if path == &other));
 
         let _ = std::fs::remove_dir_all(&root);
     }
