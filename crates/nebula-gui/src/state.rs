@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use nebula_core::config::{
     AppConfig, GameConfig, GameOs, MAX_PARALLEL_UPDATE_CHECKS, MIN_PARALLEL_UPDATE_CHECKS,
@@ -7,7 +7,10 @@ use nebula_core::config::{
 use nebula_core::downloader::{DownloadPhase, DownloadProgress};
 use nebula_core::launcher::LaunchProgress;
 use nebula_core::library::{LibraryCache, OwnedGame, UpdateCheckStatus, WorksOn};
-use nebula_core::manifest::{slugify_game_name, DetectedGogInstall, LocalBuildInfo};
+use nebula_core::manifest::{
+    detect_gog_install_from_exe, detect_gog_install_in_dir, detect_wine_prefix, slugify_game_name,
+    DetectedGogInstall, LocalBuildInfo,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateCheckRecord {
@@ -875,6 +878,68 @@ pub fn phase_label(phase: DownloadPhase) -> &'static str {
     }
 }
 
+/// Which Add Existing field a detection started from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectSource {
+    Dir,
+    Exe,
+}
+
+/// Guesses the game OS when no metadata says it: a Wine prefix or a `.exe`
+/// executable means Windows.
+fn guess_os(has_prefix: bool, exe: Option<&Path>) -> GameOs {
+    let is_exe = exe
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    if has_prefix || is_exe {
+        GameOs::Windows
+    } else {
+        GameOs::Linux
+    }
+}
+
+/// Add Existing auto-detection for a folder or an executable. Blocking (reads the
+/// filesystem). Every entry point (Detect buttons and both Browse pickers) uses
+/// this, so they produce the same draft, including the no-metadata fallback.
+pub fn detect_add_existing(source: DetectSource, path: &Path) -> AddExistingDraft {
+    let prefix = detect_wine_prefix(path);
+    let detected = match source {
+        DetectSource::Dir => detect_gog_install_in_dir(path),
+        DetectSource::Exe => detect_gog_install_from_exe(path).map(|mut det| {
+            det.primary_exe = Some(path.to_path_buf());
+            det
+        }),
+    };
+    let exe = (source == DetectSource::Exe).then(|| path.to_path_buf());
+    if let Some(det) = detected {
+        return draft_from_detected(&det, prefix, exe);
+    }
+    let path_text = path.to_string_lossy().into_owned();
+    let (dir, exe_text, summary) = match source {
+        DetectSource::Dir => (
+            path_text,
+            String::new(),
+            "No GOG metadata found in folder — fill in name & executable manually.",
+        ),
+        DetectSource::Exe => (
+            String::new(),
+            path_text,
+            "No GOG metadata found near executable — fill in name manually.",
+        ),
+    };
+    AddExistingDraft {
+        os: guess_os(prefix.is_some(), exe.as_deref()),
+        dir,
+        exe: exe_text,
+        prefix: prefix
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        detected_summary: summary.into(),
+        ..AddExistingDraft::default()
+    }
+}
+
 pub fn draft_from_detected(
     detected: &DetectedGogInstall,
     detected_prefix: Option<PathBuf>,
@@ -887,19 +952,9 @@ pub fn draft_from_detected(
         String::new()
     };
     let exe_path = detected.primary_exe.clone().or(fallback_exe);
-    let os = detected.os.unwrap_or_else(|| {
-        let looks_win = detected_prefix.is_some()
-            || exe_path
-                .as_ref()
-                .and_then(|p| p.extension())
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
-        if looks_win {
-            GameOs::Windows
-        } else {
-            GameOs::Linux
-        }
-    });
+    let os = detected
+        .os
+        .unwrap_or_else(|| guess_os(detected_prefix.is_some(), exe_path.as_deref()));
     let gog_id = detected.gog_id.clone().unwrap_or_default();
     let summary = if !gog_id.is_empty() {
         format!("Detected GOG #{gog_id} ({})", os.as_gog_os())

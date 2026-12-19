@@ -23,20 +23,17 @@ use nebula_core::launcher::{
 use nebula_core::library::{
     load_library_cache, save_library_cache_atomic, LibraryCache, LibraryClient, UpdateCheckStatus,
 };
-use nebula_core::manifest::{
-    detect_gog_install_from_exe, detect_gog_install_in_dir, detect_wine_prefix,
-    read_local_build_info, slugify_game_name, LocalBuildInfo,
-};
+use nebula_core::manifest::{read_local_build_info, slugify_game_name, LocalBuildInfo};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::covers::{load_or_fetch_cover, DecodedCover};
 use crate::state::{
-    default_tab, draft_from_detected, format_args_lines, format_bytes, format_env_lines,
+    default_tab, detect_add_existing, format_args_lines, format_bytes, format_env_lines,
     parse_args_lines, parse_env_lines, parse_parallel_update_checks, project_detail, project_rows,
-    AddExistingDraft, AuthView, BannerMessage, GameDetailView, GameKey, GameRowView, JobKind,
-    JobView, LaunchOptionsDraft, RunnerSettingsDraft, TabKind, UpdateCheckRecord,
+    AddExistingDraft, AuthView, BannerMessage, DetectSource, GameDetailView, GameKey, GameRowView,
+    JobKind, JobView, LaunchOptionsDraft, RunnerSettingsDraft, TabKind, UpdateCheckRecord,
 };
 
 const PROGRESS_THROTTLE_MS: u64 = 100;
@@ -63,6 +60,32 @@ pub enum PickerTarget {
     LaunchPrefix,
     RunnerUmuPath,
     RunnerInstallRoot,
+}
+
+impl PickerTarget {
+    /// The Add Existing detection a pick for this target runs, if any.
+    pub fn add_detect_source(self) -> Option<DetectSource> {
+        match self {
+            PickerTarget::AddDir => Some(DetectSource::Dir),
+            PickerTarget::AddExe => Some(DetectSource::Exe),
+            _ => None,
+        }
+    }
+}
+
+/// Runs Add Existing detection off the worker loop and sends `AutoDetectReady`.
+fn spawn_add_detect(
+    ev_tx: mpsc::UnboundedSender<InternalEvent>,
+    source: DetectSource,
+    path: PathBuf,
+    generation: u64,
+) {
+    tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(move || detect_add_existing(source, &path))
+            .await
+            .map_err(|e| format!("auto-detect task failed: {e}"));
+        let _ = ev_tx.send(InternalEvent::AutoDetectReady { generation, result });
+    });
 }
 
 #[derive(Debug, Clone)]
@@ -1143,86 +1166,11 @@ impl WorkerState {
                     }
                 }
             }
-            UiCommand::DetectExistingDir {
-                generation,
-                path: dir,
-            } => {
-                let ev_tx = self.ev_tx.clone();
-                tokio::spawn(async move {
-                    let res = tokio::task::spawn_blocking(move || {
-                        let prefix = detect_wine_prefix(&dir);
-                        match detect_gog_install_in_dir(&dir) {
-                            Some(det) => Ok(draft_from_detected(&det, prefix, None)),
-                            None => Ok(AddExistingDraft {
-                                dir: dir.to_string_lossy().into_owned(),
-                                prefix: prefix
-                                    .as_ref()
-                                    .map(|p| p.to_string_lossy().into_owned())
-                                    .unwrap_or_default(),
-                                os: if prefix.is_some() {
-                                    GameOs::Windows
-                                } else {
-                                    GameOs::Linux
-                                },
-                                detected_summary:
-                                    "No GOG metadata found in folder — fill in name & executable manually."
-                                        .into(),
-                                ..AddExistingDraft::default()
-                            }),
-                        }
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(format!("auto-detect task failed: {e}")));
-                    let _ = ev_tx.send(InternalEvent::AutoDetectReady {
-                        generation,
-                        result: res,
-                    });
-                });
+            UiCommand::DetectExistingDir { generation, path } => {
+                spawn_add_detect(self.ev_tx.clone(), DetectSource::Dir, path, generation);
             }
-            UiCommand::DetectExistingExe {
-                generation,
-                path: exe,
-            } => {
-                let ev_tx = self.ev_tx.clone();
-                tokio::spawn(async move {
-                    let res = tokio::task::spawn_blocking(move || {
-                        let prefix = detect_wine_prefix(&exe);
-                        match detect_gog_install_from_exe(&exe) {
-                            Some(mut det) => {
-                                det.primary_exe = Some(exe.clone());
-                                Ok(draft_from_detected(&det, prefix, Some(exe)))
-                            }
-                            None => {
-                                let looks_win = prefix.is_some()
-                                    || exe
-                                        .extension()
-                                        .and_then(|e| e.to_str())
-                                        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
-                                Ok(AddExistingDraft {
-                                    exe: exe.to_string_lossy().into_owned(),
-                                    prefix: prefix
-                                        .map(|p| p.to_string_lossy().into_owned())
-                                        .unwrap_or_default(),
-                                    os: if looks_win {
-                                        GameOs::Windows
-                                    } else {
-                                        GameOs::Linux
-                                    },
-                                    detected_summary:
-                                        "No GOG metadata found near executable — fill in name manually."
-                                            .into(),
-                                    ..AddExistingDraft::default()
-                                })
-                            }
-                        }
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(format!("auto-detect task failed: {e}")));
-                    let _ = ev_tx.send(InternalEvent::AutoDetectReady {
-                        generation,
-                        result: res,
-                    });
-                });
+            UiCommand::DetectExistingExe { generation, path } => {
+                spawn_add_detect(self.ev_tx.clone(), DetectSource::Exe, path, generation);
             }
             UiCommand::SaveAddedGame(draft) => {
                 let name = draft.name.trim().to_string();
@@ -1553,56 +1501,9 @@ impl WorkerState {
                             .map(|h| h.path().to_path_buf())
                     };
                     if let Some(path) = picked {
-                        let s = path.to_string_lossy().into_owned();
-                        sink.push_picked_path(target, s);
-                        if target == PickerTarget::AddDir {
-                            let draft = tokio::task::spawn_blocking(move || {
-                                let prefix = detect_wine_prefix(&path);
-                                match detect_gog_install_in_dir(&path) {
-                                    Some(det) => draft_from_detected(&det, prefix, None),
-                                    None => AddExistingDraft {
-                                        dir: path.to_string_lossy().into_owned(),
-                                        prefix: prefix
-                                            .as_ref()
-                                            .map(|p| p.to_string_lossy().into_owned())
-                                            .unwrap_or_default(),
-                                        os: if prefix.is_some() {
-                                            GameOs::Windows
-                                        } else {
-                                            GameOs::Linux
-                                        },
-                                        detected_summary:
-                                            "No GOG metadata found in folder — fill in name & executable manually."
-                                                .into(),
-                                        ..AddExistingDraft::default()
-                                    },
-                                }
-                            })
-                            .await
-                            .ok();
-                            if let Some(draft) = draft {
-                                let _ = ev_tx.send(InternalEvent::AutoDetectReady {
-                                    generation,
-                                    result: Ok(draft),
-                                });
-                            }
-                        } else if target == PickerTarget::AddExe {
-                            let draft = tokio::task::spawn_blocking(move || {
-                                let prefix = detect_wine_prefix(&path);
-                                detect_gog_install_from_exe(&path).map(|mut det| {
-                                    det.primary_exe = Some(path.clone());
-                                    draft_from_detected(&det, prefix, Some(path))
-                                })
-                            })
-                            .await
-                            .ok()
-                            .flatten();
-                            if let Some(draft) = draft {
-                                let _ = ev_tx.send(InternalEvent::AutoDetectReady {
-                                    generation,
-                                    result: Ok(draft),
-                                });
-                            }
+                        sink.push_picked_path(target, path.to_string_lossy().into_owned());
+                        if let Some(source) = target.add_detect_source() {
+                            spawn_add_detect(ev_tx, source, path, generation);
                         }
                     }
                 });
@@ -5580,6 +5481,70 @@ mod tests {
             .expect("worker loop did not exit on shutdown signal")
             .unwrap();
 
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[test]
+    fn test_add_pickers_use_the_same_detection_as_detect() {
+        assert_eq!(
+            PickerTarget::AddDir.add_detect_source(),
+            Some(DetectSource::Dir)
+        );
+        assert_eq!(
+            PickerTarget::AddExe.add_detect_source(),
+            Some(DetectSource::Exe)
+        );
+        for other in [
+            PickerTarget::InstallDir,
+            PickerTarget::AddPrefix,
+            PickerTarget::LaunchExe,
+            PickerTarget::LaunchWorkingDir,
+            PickerTarget::LaunchPrefix,
+            PickerTarget::RunnerUmuPath,
+            PickerTarget::RunnerInstallRoot,
+        ] {
+            assert_eq!(other.add_detect_source(), None, "{other:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_no_metadata_exe_detect_sends_fallback_draft_from_shared_detection() {
+        let cfg_dir = temp_dir("detect_no_meta_exe");
+        let cache_dir = cfg_dir.join("cache");
+        let game_dir = cfg_dir.join("indie");
+        std::fs::create_dir_all(&game_dir).unwrap();
+        let exe = game_dir.join("run.sh");
+        std::fs::write(&exe, b"#!/bin/sh\n").unwrap();
+
+        // Browse (picker) and Detect both go through `detect_add_existing`; a
+        // no-metadata executable yields the fallback draft, not nothing.
+        let expected = detect_add_existing(DetectSource::Exe, &exe);
+        assert_eq!(expected.exe, exe.to_string_lossy());
+        assert_eq!(expected.os, GameOs::Linux);
+        assert!(expected.detected_summary.contains("No GOG metadata"));
+        assert_eq!(expected.dir, "");
+        assert_eq!(expected.gog_id, "");
+
+        let mut init_cfg = AppConfig::default_for_host();
+        init_cfg.games.clear();
+        init_cfg.updates.auto_check_updates = false;
+        init_cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+        let sink = Arc::new(MockSink::default());
+        let tx = spawn_worker(cfg_dir.clone(), cache_dir, sink.clone());
+        tx.send(UiCommand::Init).unwrap();
+        wait_until(&sink, || !sink.snapshots.lock().unwrap().is_empty()).await;
+        tx.send(UiCommand::DetectExistingExe {
+            generation: 7,
+            path: exe.clone(),
+        })
+        .unwrap();
+        wait_until(&sink, || !sink.drafts.lock().unwrap().is_empty()).await;
+        let draft = sink.drafts.lock().unwrap().last().unwrap().clone();
+        assert_eq!(draft, expected);
+
+        tx.send(UiCommand::RequestQuit { force_stop: true })
+            .unwrap();
+        wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
         let _ = std::fs::remove_dir_all(&cfg_dir);
     }
 }
