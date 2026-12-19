@@ -5,6 +5,7 @@ use nebula_core::config::{
     AppConfig, GameConfig, GameOs, MAX_PARALLEL_UPDATE_CHECKS, MIN_PARALLEL_UPDATE_CHECKS,
 };
 use nebula_core::downloader::{DownloadPhase, DownloadProgress};
+use nebula_core::error::NebulaError;
 use nebula_core::launcher::LaunchProgress;
 use nebula_core::library::{LibraryCache, OwnedGame, UpdateCheckStatus, WorksOn};
 use nebula_core::manifest::{
@@ -904,23 +905,16 @@ fn guess_os(has_prefix: bool, exe: Option<&Path>) -> GameOs {
 pub struct AddDetection {
     pub draft: AddExistingDraft,
     pub source: DetectSource,
-    /// Whether GOG metadata was found, so the draft carries a game identity.
+    /// Whether GOG metadata was found. Without it the draft holds only the
+    /// "isn't a GOG game" message.
     pub found_metadata: bool,
-}
-
-impl AddDetection {
-    /// An executable detection that found no GOG metadata: it identifies nothing,
-    /// so it must not replace an identity an earlier detection found.
-    pub fn exe_without_metadata(&self) -> bool {
-        self.source == DetectSource::Exe && !self.found_metadata
-    }
 }
 
 /// Add Existing auto-detection for a folder or an executable. Blocking (reads the
 /// filesystem). Every entry point (Detect buttons and both Browse pickers) uses
-/// this, so they produce the same draft, including the no-metadata fallback.
+/// this, so they produce the same draft. GOG games only: without GOG metadata it
+/// fills nothing and says the game isn't a GOG game.
 pub fn detect_add_existing(source: DetectSource, path: &Path) -> AddDetection {
-    let prefix = detect_wine_prefix(path);
     let detected = match source {
         DetectSource::Dir => detect_gog_install_in_dir(path),
         DetectSource::Exe => detect_gog_install_from_exe(path).map(|mut det| {
@@ -928,40 +922,21 @@ pub fn detect_add_existing(source: DetectSource, path: &Path) -> AddDetection {
             det
         }),
     };
-    if let Some(det) = detected {
-        return AddDetection {
-            draft: draft_from_detected(&det, prefix),
-            source,
-            found_metadata: true,
-        };
-    }
-    let exe = (source == DetectSource::Exe).then_some(path);
-    let path_text = path.to_string_lossy().into_owned();
-    let (dir, exe_text, summary) = match source {
-        DetectSource::Dir => (
-            path_text,
-            String::new(),
-            "No GOG metadata found in folder — fill in name & executable manually.",
-        ),
-        DetectSource::Exe => (
-            String::new(),
-            path_text,
-            "No GOG metadata found near executable — fill in name manually.",
-        ),
-    };
-    AddDetection {
-        draft: AddExistingDraft {
-            os: guess_os(prefix.is_some(), exe),
-            dir,
-            exe: exe_text,
-            prefix: prefix
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            detected_summary: summary.into(),
+    let found_metadata = detected.is_some();
+    let draft = match detected {
+        Some(det) => draft_from_detected(&det, detect_wine_prefix(path)),
+        None => AddExistingDraft {
+            detected_summary: NebulaError::NotAGogGame {
+                path: path.to_path_buf(),
+            }
+            .to_string(),
             ..AddExistingDraft::default()
         },
+    };
+    AddDetection {
+        draft,
         source,
-        found_metadata: false,
+        found_metadata,
     }
 }
 

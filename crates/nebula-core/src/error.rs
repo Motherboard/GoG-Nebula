@@ -63,7 +63,7 @@ pub enum NebulaError {
     },
 
     #[error(
-        "This isn't a GOG game: no GOG metadata found in {}. Only GOG games can be added.",
+        "This isn't a GOG game: no GOG metadata found for {}. Only GOG games can be added.",
         path.display()
     )]
     NotAGogGame { path: PathBuf },

@@ -5676,24 +5676,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_no_metadata_exe_detect_sends_fallback_draft_from_shared_detection() {
+    async fn test_no_metadata_exe_detect_sends_not_a_gog_game_message_and_fills_nothing() {
         let cfg_dir = temp_dir("detect_no_meta_exe");
         let cache_dir = cfg_dir.join("cache");
-        let game_dir = cfg_dir.join("indie");
+        let prefix = cfg_dir.join("pfx");
+        let game_dir = prefix.join("drive_c/indie");
         std::fs::create_dir_all(&game_dir).unwrap();
-        let exe = game_dir.join("run.sh");
-        std::fs::write(&exe, b"#!/bin/sh\n").unwrap();
+        let exe = game_dir.join("indie.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
 
-        // Browse (picker) and Detect both go through `detect_add_existing`; a
-        // no-metadata executable yields the fallback draft, not nothing.
+        // GOG games only: Browse (picker) and Detect both go through
+        // `detect_add_existing`; without GOG metadata it fills nothing (no OS or
+        // prefix guess) and says the game isn't a GOG game.
         let detection = detect_add_existing(DetectSource::Exe, &exe);
-        assert!(detection.exe_without_metadata());
+        assert!(!detection.found_metadata);
         let expected = detection.draft;
-        assert_eq!(expected.exe, exe.to_string_lossy());
-        assert_eq!(expected.os, GameOs::Linux);
-        assert!(expected.detected_summary.contains("No GOG metadata"));
-        assert_eq!(expected.dir, "");
-        assert_eq!(expected.gog_id, "");
+        assert_eq!(
+            expected,
+            AddExistingDraft {
+                detected_summary: expected.detected_summary.clone(),
+                ..AddExistingDraft::default()
+            }
+        );
+        assert!(
+            expected
+                .detected_summary
+                .starts_with("This isn't a GOG game: no GOG metadata found"),
+            "{}",
+            expected.detected_summary
+        );
 
         let mut init_cfg = AppConfig::default_for_host();
         init_cfg.games.clear();
