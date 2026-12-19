@@ -842,10 +842,10 @@ fn require_owned(config_dir: &Path, install: &DetectedGogInstall) -> Result<(), 
         return Ok(());
     }
     Err(NebulaError::NotOwned {
+        // Never the GOG ID (not shown to users): the folder when unnamed.
         name: install
             .name
             .clone()
-            .or_else(|| install.gog_id.clone())
             .unwrap_or_else(|| install.install_dir.display().to_string()),
     })
 }
@@ -1196,6 +1196,15 @@ mod tests {
         .unwrap();
         let ok = require_addable_gog_game(&cfg, Some(&dlc), None).unwrap();
         assert_eq!(ok.gog_id.as_deref(), Some("1207658924"));
+
+        // Unowned, and the metadata doesn't name the base game: the refusal names
+        // the folder, never the GOG ID.
+        write_library(&cfg, Some("111"), &[1456460669]);
+        let err = require_addable_gog_game(&cfg, Some(&dlc), None).unwrap_err();
+        assert!(
+            matches!(err, NebulaError::NotOwned { ref name } if name == &dlc.display().to_string()),
+            "{err:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
