@@ -54,7 +54,7 @@ pub(super) enum InternalEvent {
 }
 
 impl WorkerState {
-    pub(super) fn handle_internal(&mut self, ev: InternalEvent) {
+    pub(super) async fn handle_internal(&mut self, ev: InternalEvent) {
         match ev {
             InternalEvent::LoginFinished(Ok(tokens)) => {
                 self.login_in_flight = false;
@@ -94,8 +94,16 @@ impl WorkerState {
                 }
                 match result {
                     Ok(cache) => {
-                        if let Err(e) = save_library_cache_atomic(&self.cache_path(), &cache) {
-                            warn!("failed to save library_cache.json: {e}");
+                        let cache_path = self.cache_path();
+                        let cache_to_save = cache.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            save_library_cache_atomic(&cache_path, &cache_to_save)
+                        })
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => warn!("failed to save library_cache.json: {e}"),
+                            Err(e) => warn!("library_cache.json save task failed: {e}"),
                         }
                         let count = cache.games.len();
                         self.library_cache = Some(cache);
@@ -238,10 +246,14 @@ impl WorkerState {
                 self.sink.push_job(None);
                 match outcome {
                     JobOutcome::Done(summary) => {
-                        if let Ok(reloaded) = AppConfig::load_or_init(&self.cfg_path()) {
+                        let cfg_path = self.cfg_path();
+                        if let Ok(Ok(reloaded)) =
+                            tokio::task::spawn_blocking(move || AppConfig::load_or_init(&cfg_path))
+                                .await
+                        {
                             self.config = reloaded;
                         }
-                        self.refresh_local_builds();
+                        self.refresh_local_builds().await;
                         if kind == JobKind::Install {
                             self.tab = TabKind::Installed;
                             self.selected_key = Some(GameKey::Installed(summary.slug.clone()));

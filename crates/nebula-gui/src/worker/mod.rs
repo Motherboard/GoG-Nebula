@@ -341,16 +341,30 @@ impl WorkerState {
         library_cache_path(&self.config_dir)
     }
 
-    fn refresh_local_builds(&mut self) {
-        self.local_builds.clear();
-        for (slug, game) in &self.config.games {
-            if let (Some(gog_id), Some(dir)) = (game.gog_id.as_deref(), game.resolve_install_dir())
-            {
-                if let Ok(Some(info)) = read_local_build_info(&dir, gog_id) {
-                    self.local_builds.insert(slug.clone(), info);
+    pub(super) async fn refresh_local_builds(&mut self) {
+        let games: Vec<(String, nebula_core::config::GameConfig)> = self
+            .config
+            .games
+            .iter()
+            .filter(|(_, game)| game.gog_id.is_some())
+            .map(|(slug, game)| (slug.clone(), game.clone()))
+            .collect();
+        let builds = tokio::task::spawn_blocking(move || {
+            let mut out = HashMap::new();
+            for (slug, game) in games {
+                if let (Some(gog_id), Some(dir)) =
+                    (game.gog_id.as_deref(), game.resolve_install_dir())
+                {
+                    if let Ok(Some(info)) = read_local_build_info(&dir, gog_id) {
+                        out.insert(slug, info);
+                    }
                 }
             }
-        }
+            out
+        })
+        .await
+        .unwrap_or_default();
+        self.local_builds = builds;
     }
 
     fn running_status_map(&self) -> HashMap<String, RunningGameStatus> {
@@ -805,7 +819,7 @@ async fn run_worker_loop_with_shutdown<F: Future<Output = ()>>(
             }
             maybe_ev = ev_rx.recv() => {
                 if let Some(ev) = maybe_ev {
-                    state.handle_internal(ev);
+                    state.handle_internal(ev).await;
                 }
             }
             _ = auto_update_tick.tick() => {

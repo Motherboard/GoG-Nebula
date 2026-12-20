@@ -1087,12 +1087,14 @@ async fn test_job_failure_mentioning_cancelled_shows_error_banner() {
     let sink = Arc::new(MockSink::default());
     let mut state = test_state(&cfg_dir, sink.clone());
 
-    state.handle_internal(InternalEvent::JobFinished {
-        job_id: 1,
-        kind: JobKind::Verify,
-        slug: "bg3".into(),
-        outcome: JobOutcome::Failed("blocking task failed: task 12 was cancelled".into()),
-    });
+    state
+        .handle_internal(InternalEvent::JobFinished {
+            job_id: 1,
+            kind: JobKind::Verify,
+            slug: "bg3".into(),
+            outcome: JobOutcome::Failed("blocking task failed: task 12 was cancelled".into()),
+        })
+        .await;
     let last = sink.banners.lock().unwrap().last().cloned().unwrap();
     assert!(
         last.is_error,
@@ -1100,12 +1102,14 @@ async fn test_job_failure_mentioning_cancelled_shows_error_banner() {
     );
     assert!(last.text.contains("failed"), "{last:?}");
 
-    state.handle_internal(InternalEvent::JobFinished {
-        job_id: 2,
-        kind: JobKind::Verify,
-        slug: "bg3".into(),
-        outcome: JobOutcome::from(Err(NebulaError::Cancelled)),
-    });
+    state
+        .handle_internal(InternalEvent::JobFinished {
+            job_id: 2,
+            kind: JobKind::Verify,
+            slug: "bg3".into(),
+            outcome: JobOutcome::from(Err(NebulaError::Cancelled)),
+        })
+        .await;
     let last = sink.banners.lock().unwrap().last().cloned().unwrap();
     assert!(!last.is_error, "{last:?}");
     assert_eq!(last.text, "Verifying bg3 cancelled.");
@@ -1147,20 +1151,24 @@ async fn test_worker_drops_late_job_progress_after_job_finished() {
     });
 
     // Job finishes -> clears panel (push_job(None))
-    state.handle_internal(InternalEvent::JobFinished {
-        job_id: 1,
-        kind: JobKind::Update,
-        slug: "bg3".into(),
-        outcome: JobOutcome::Cancelled,
-    });
+    state
+        .handle_internal(InternalEvent::JobFinished {
+            job_id: 1,
+            kind: JobKind::Update,
+            slug: "bg3".into(),
+            outcome: JobOutcome::Cancelled,
+        })
+        .await;
     assert!(sink.jobs.lock().unwrap().last().unwrap().is_none());
 
     // Late 100% progress event arrives afterwards -> must be ignored!
-    state.handle_internal(InternalEvent::JobProgress {
-        job_id: 1,
-        view: view_done,
-        update_snapshot: true,
-    });
+    state
+        .handle_internal(InternalEvent::JobProgress {
+            job_id: 1,
+            view: view_done,
+            update_snapshot: true,
+        })
+        .await;
     assert!(
         sink.jobs.lock().unwrap().last().unwrap().is_none(),
         "late JobProgress after JobFinished must not re-open progress panel"
@@ -1499,15 +1507,17 @@ async fn test_worker_stale_update_result_after_remove_does_not_resurrect_badge_o
     state.update_scheduler.cancel_slug("removed_game");
 
     // Late result from check_id=1 arrives -> must NOT resurrect updates map entry
-    state.handle_internal(InternalEvent::UpdateCheckFinished {
-        check_id: id1,
-        slug: "removed_game".into(),
-        result: Ok(UpdateCheckStatus::UpdateAvailable {
-            installed_build_id: "1".into(),
-            latest_build_id: "2".into(),
-            latest_version_name: "v2".into(),
-        }),
-    });
+    state
+        .handle_internal(InternalEvent::UpdateCheckFinished {
+            check_id: id1,
+            slug: "removed_game".into(),
+            result: Ok(UpdateCheckStatus::UpdateAvailable {
+                installed_build_id: "1".into(),
+                latest_build_id: "2".into(),
+                latest_version_name: "v2".into(),
+            }),
+        })
+        .await;
     assert!(
         !state.updates.contains_key("removed_game"),
         "late UpdateCheckFinished for removed game must not resurrect update badge"
@@ -1750,7 +1760,6 @@ async fn test_worker_save_launch_options_clears_stale_update_badge() {
             os: GameOs::Linux,
             exe: exe.to_string_lossy().into_owned(),
             prefix: String::new(),
-            install_dir: cfg_dir.to_string_lossy().into_owned(),
             working_dir: String::new(),
             args: String::new(),
             env: String::new(),
@@ -1759,15 +1768,17 @@ async fn test_worker_save_launch_options_clears_stale_update_badge() {
     assert!(!state.updates.contains_key("g1"));
 
     // Late result from cancelled check id1 must NOT stamp badge back
-    state.handle_internal(InternalEvent::UpdateCheckFinished {
-        check_id: id1,
-        slug: "g1".into(),
-        result: Ok(UpdateCheckStatus::UpdateAvailable {
-            installed_build_id: "1".into(),
-            latest_build_id: "2".into(),
-            latest_version_name: "v2".into(),
-        }),
-    });
+    state
+        .handle_internal(InternalEvent::UpdateCheckFinished {
+            check_id: id1,
+            slug: "g1".into(),
+            result: Ok(UpdateCheckStatus::UpdateAvailable {
+                installed_build_id: "1".into(),
+                latest_build_id: "2".into(),
+                latest_version_name: "v2".into(),
+            }),
+        })
+        .await;
     assert!(!state.updates.contains_key("g1"));
 
     let _ = std::fs::remove_dir_all(&cfg_dir);
@@ -2125,33 +2136,37 @@ async fn test_worker_job_finished_keeps_up_to_date_against_late_update_check() {
     );
 
     // Update job completes with build 200
-    state.handle_internal(InternalEvent::JobFinished {
-        job_id: 1,
-        kind: JobKind::Update,
-        slug: "bg3".into(),
-        outcome: JobOutcome::Done(InstallSummary {
+    state
+        .handle_internal(InternalEvent::JobFinished {
+            job_id: 1,
+            kind: JobKind::Update,
             slug: "bg3".into(),
-            name: "Baldur's Gate 3".into(),
-            build_id: "200".into(),
-            version_name: "v2.0".into(),
-            install_dir: cfg_dir.clone(),
-            exe,
-            bytes_downloaded: 100,
-            bytes_reused: 0,
-            files_removed: 0,
-        }),
-    });
+            outcome: JobOutcome::Done(InstallSummary {
+                slug: "bg3".into(),
+                name: "Baldur's Gate 3".into(),
+                build_id: "200".into(),
+                version_name: "v2.0".into(),
+                install_dir: cfg_dir.clone(),
+                exe,
+                bytes_downloaded: 100,
+                bytes_reused: 0,
+                files_removed: 0,
+            }),
+        })
+        .await;
 
     // Late check started before Update finished reports stale UpdateAvailable
-    state.handle_internal(InternalEvent::UpdateCheckFinished {
-        check_id,
-        slug: "bg3".into(),
-        result: Ok(UpdateCheckStatus::UpdateAvailable {
-            installed_build_id: "100".into(),
-            latest_build_id: "200".into(),
-            latest_version_name: "v2.0".into(),
-        }),
-    });
+    state
+        .handle_internal(InternalEvent::UpdateCheckFinished {
+            check_id,
+            slug: "bg3".into(),
+            result: Ok(UpdateCheckStatus::UpdateAvailable {
+                installed_build_id: "100".into(),
+                latest_build_id: "200".into(),
+                latest_version_name: "v2.0".into(),
+            }),
+        })
+        .await;
 
     assert_eq!(
         state.updates.get("bg3"),
@@ -2571,13 +2586,15 @@ async fn test_worker_login_account_switch_clears_library_while_same_or_unknown_k
     save_library_cache_atomic(&cache_path, state.library_cache.as_ref().unwrap()).unwrap();
 
     // 1. Sign in as DIFFERENT user "222": clears cache & file BEFORE syncing, and starts sync
-    state.handle_internal(InternalEvent::LoginFinished(Ok(AuthTokens {
-        user_id: "222".into(),
-        username: "acct_b".into(),
-        access_token: "tok_b".into(),
-        refresh_token: "ref_b".into(),
-        expires_at: current_unix_secs() + 3600,
-    })));
+    state
+        .handle_internal(InternalEvent::LoginFinished(Ok(AuthTokens {
+            user_id: "222".into(),
+            username: "acct_b".into(),
+            access_token: "tok_b".into(),
+            refresh_token: "ref_b".into(),
+            expires_at: current_unix_secs() + 3600,
+        })))
+        .await;
     assert!(state.library_cache.is_none());
     assert!(!cache_path.exists());
     assert!(state.sync_slot.is_running());
@@ -2586,13 +2603,15 @@ async fn test_worker_login_account_switch_clears_library_while_same_or_unknown_k
     // 2. Sign in as SAME user "222": keeps cache visible while STILL starting a sync
     state.library_cache = Some(make_cache(Some("222")));
     save_library_cache_atomic(&cache_path, state.library_cache.as_ref().unwrap()).unwrap();
-    state.handle_internal(InternalEvent::LoginFinished(Ok(AuthTokens {
-        user_id: "222".into(),
-        username: "acct_b".into(),
-        access_token: "tok_b2".into(),
-        refresh_token: "ref_b2".into(),
-        expires_at: current_unix_secs() + 3600,
-    })));
+    state
+        .handle_internal(InternalEvent::LoginFinished(Ok(AuthTokens {
+            user_id: "222".into(),
+            username: "acct_b".into(),
+            access_token: "tok_b2".into(),
+            refresh_token: "ref_b2".into(),
+            expires_at: current_unix_secs() + 3600,
+        })))
+        .await;
     assert!(state.library_cache.is_some());
     assert!(cache_path.exists());
     assert!(state.sync_slot.is_running());
@@ -2601,13 +2620,15 @@ async fn test_worker_login_account_switch_clears_library_while_same_or_unknown_k
     // 3. Sign in with UNKNOWN owner (legacy cache with user_id = None): keeps cache and starts sync
     state.library_cache = Some(make_cache(None));
     save_library_cache_atomic(&cache_path, state.library_cache.as_ref().unwrap()).unwrap();
-    state.handle_internal(InternalEvent::LoginFinished(Ok(AuthTokens {
-        user_id: "333".into(),
-        username: "acct_c".into(),
-        access_token: "tok_c".into(),
-        refresh_token: "ref_c".into(),
-        expires_at: current_unix_secs() + 3600,
-    })));
+    state
+        .handle_internal(InternalEvent::LoginFinished(Ok(AuthTokens {
+            user_id: "333".into(),
+            username: "acct_c".into(),
+            access_token: "tok_c".into(),
+            refresh_token: "ref_c".into(),
+            expires_at: current_unix_secs() + 3600,
+        })))
+        .await;
     assert!(state.library_cache.is_some());
     assert!(cache_path.exists());
     assert!(state.sync_slot.is_running());
@@ -2671,14 +2692,16 @@ async fn test_worker_sign_out_resets_cover_and_discards_late_cover_for_local_gam
     assert!(state.cover_gen > gen_before, "SignOut must bump cover_gen");
 
     // Late CoverReady from pre-signout generation must be ignored
-    state.handle_internal(InternalEvent::CoverReady {
-        generation: gen_before,
-        cover: Some(DecodedCover {
-            width: 1,
-            height: 1,
-            rgba: vec![255, 0, 0, 255],
-        }),
-    });
+    state
+        .handle_internal(InternalEvent::CoverReady {
+            generation: gen_before,
+            cover: Some(DecodedCover {
+                width: 1,
+                height: 1,
+                rgba: vec![255, 0, 0, 255],
+            }),
+        })
+        .await;
     assert!(
         sink.covers
             .lock()
@@ -3027,10 +3050,12 @@ async fn test_worker_sync_finished_stale_generation_does_not_recreate_library_ca
     assert!(state.library_cache.is_none());
 
     // Simulate a SyncFinished event that had already been queued just before SignOut
-    state.handle_internal(InternalEvent::SyncFinished {
-        generation: gen_before_signout,
-        result: Ok(cache),
-    });
+    state
+        .handle_internal(InternalEvent::SyncFinished {
+            generation: gen_before_signout,
+            result: Ok(cache),
+        })
+        .await;
     assert!(
         !cache_path.exists(),
         "stale SyncFinished must not recreate library_cache.json after SignOut"
@@ -3657,15 +3682,17 @@ async fn test_worker_update_or_verify_cancels_inflight_update_check_for_same_gam
 
         // Even if an UpdateCheckFinished event was already queued before abort, it must be ignored.
         sink.banners.lock().unwrap().clear();
-        state.handle_internal(InternalEvent::UpdateCheckFinished {
-            check_id,
-            slug: "bg3".into(),
-            result: Ok(UpdateCheckStatus::UpdateAvailable {
-                installed_build_id: "b1".into(),
-                latest_build_id: "b2".into(),
-                latest_version_name: "v2.0".into(),
-            }),
-        });
+        state
+            .handle_internal(InternalEvent::UpdateCheckFinished {
+                check_id,
+                slug: "bg3".into(),
+                result: Ok(UpdateCheckStatus::UpdateAvailable {
+                    installed_build_id: "b1".into(),
+                    latest_build_id: "b2".into(),
+                    latest_version_name: "v2.0".into(),
+                }),
+            })
+            .await;
         assert!(
             !state.updates.contains_key("bg3"),
             "cancelled update check must not overwrite badge mid-{kind:?}"
@@ -3725,11 +3752,13 @@ async fn test_worker_cancel_active_job_is_ignored_during_critical_phase() {
         0,
     );
     assert!(!critical_view.can_cancel);
-    state.handle_internal(InternalEvent::JobProgress {
-        job_id: 1,
-        view: critical_view,
-        update_snapshot: false,
-    });
+    state
+        .handle_internal(InternalEvent::JobProgress {
+            job_id: 1,
+            view: critical_view,
+            update_snapshot: false,
+        })
+        .await;
 
     state.handle_command(UiCommand::CancelActiveJob).await;
     assert!(
@@ -3774,12 +3803,14 @@ async fn test_worker_cancelled_gen2_update_warns_game_unplayable() {
         latest_view: unplayable_view,
     });
 
-    state.handle_internal(InternalEvent::JobFinished {
-        job_id: 1,
-        kind: JobKind::Update,
-        slug: "bg3".into(),
-        outcome: JobOutcome::Cancelled,
-    });
+    state
+        .handle_internal(InternalEvent::JobFinished {
+            job_id: 1,
+            kind: JobKind::Update,
+            slug: "bg3".into(),
+            outcome: JobOutcome::Cancelled,
+        })
+        .await;
 
     let banner = sink.banners.lock().unwrap().last().cloned().unwrap();
     assert!(
@@ -3818,12 +3849,14 @@ async fn test_worker_cancelled_gen2_update_warns_game_unplayable() {
         join: tokio::spawn(async {}),
         latest_view: safe_view,
     });
-    state.handle_internal(InternalEvent::JobFinished {
-        job_id: 2,
-        kind: JobKind::Update,
-        slug: "linux_game".into(),
-        outcome: JobOutcome::Cancelled,
-    });
+    state
+        .handle_internal(InternalEvent::JobFinished {
+            job_id: 2,
+            kind: JobKind::Update,
+            slug: "linux_game".into(),
+            outcome: JobOutcome::Cancelled,
+        })
+        .await;
     let safe_banner = sink.banners.lock().unwrap().last().cloned().unwrap();
     assert!(!safe_banner.is_error, "{safe_banner:?}");
     assert_eq!(safe_banner.text, "Updating linux_game cancelled.");
@@ -3967,4 +4000,36 @@ async fn test_worker_perform_quit_waits_when_job_enters_critical_phase_during_qu
     assert!(*sink.quit_ready.lock().unwrap());
 
     let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
+#[tokio::test]
+async fn test_update_scheduler_grants_express_slot_when_limit_lowered_below_active() {
+    let mut sched = UpdateScheduler::default();
+    for slug in ["g1", "g2", "g3"] {
+        let id = sched.alloc_check_id();
+        sched.mark_started(
+            id,
+            slug.into(),
+            UpdatePriority::Low,
+            false,
+            tokio::spawn(async {}),
+        );
+    }
+
+    // Limit lowered to 1 while 3 low-priority checks are already in flight (`active > limit`):
+    // another low-priority check must wait, while a high-priority manual check still gets 1 express slot.
+    sched.enqueue("g4".into(), UpdatePriority::Low, false);
+    assert!(sched.pop_next_runnable(1).is_none());
+
+    sched.enqueue("g5".into(), UpdatePriority::High, true);
+    let (item, prio) = sched
+        .pop_next_runnable(1)
+        .expect("manual check must get express slot even when active > limit");
+    assert_eq!((item.slug.as_str(), prio), ("g5", UpdatePriority::High));
+    let id = sched.alloc_check_id();
+    sched.mark_started(id, item.slug, prio, item.manual, tokio::spawn(async {}));
+
+    // Only one high-priority express slot at a time while over limit.
+    sched.enqueue("g6".into(), UpdatePriority::High, true);
+    assert!(sched.pop_next_runnable(1).is_none());
 }
