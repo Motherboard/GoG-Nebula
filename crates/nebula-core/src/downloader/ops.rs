@@ -65,15 +65,24 @@ pub async fn install_game<F: Future<Output = ()>>(
     cancel: F,
 ) -> Result<InstallSummary, NebulaError> {
     tokio::pin!(cancel);
-    // Validate existing config.toml up front so a syntax error fails in
-    // milliseconds instead of after downloading gigabytes of game data.
-    if tokio::fs::try_exists(config_path).await? {
-        AppConfig::load_or_init(config_path).map_err(|e| {
-            NebulaError::Config(format!(
+    // Validate existing config.toml up front without creating a default file so
+    // a syntax error fails in milliseconds instead of after downloading gigabytes.
+    match tokio::fs::read_to_string(config_path).await {
+        Ok(raw) => {
+            toml::from_str::<AppConfig>(&raw).map_err(|e| {
+                NebulaError::Config(format!(
+                    "cannot start install while {} is invalid: {e}",
+                    config_path.display()
+                ))
+            })?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(NebulaError::Config(format!(
                 "cannot start install while {} is invalid: {e}",
                 config_path.display()
-            ))
-        })?;
+            )));
+        }
     }
     let owned = cache
         .resolve_game(id_or_slug)
@@ -151,39 +160,34 @@ pub async fn install_game<F: Future<Output = ()>>(
     } else {
         PathBuf::new()
     };
+    let mut new_game = GameConfig {
+        name: owned.title.clone(),
+        gog_id: Some(product_id),
+        os: options.os,
+        exe: outcome.exe.clone(),
+        prefix,
+        install_dir: Some(outcome.install_dir.clone()),
+        working_dir: outcome.working_dir,
+        args: Vec::new(),
+        env: BTreeMap::new(),
+    };
     let cfg_path_owned = config_path.to_path_buf();
     let fallback_cfg = config.clone();
     let slug_owned = owned.slug.clone();
-    let title_owned = owned.title.clone();
-    let product_id_owned = product_id.clone();
-    let install_dir_for_cfg = outcome.install_dir.clone();
-    let exe_for_cfg = outcome.exe.clone();
-    let working_dir_for_cfg = outcome.working_dir;
-    let os_for_cfg = options.os;
+    let install_dir_display = outcome.install_dir.display().to_string();
     let (fresh_config, ()) = tokio::task::spawn_blocking(move || {
         AppConfig::update_locked_with_fallback(&cfg_path_owned, fallback_cfg, |fresh_config| {
+            let pid = new_game.gog_id.as_deref().unwrap_or_default();
             let (existing_env, existing_args) =
-                existing_launch_overrides(fresh_config, &slug_owned, &product_id_owned);
-            fresh_config.add_game(
-                slug_owned,
-                GameConfig {
-                    name: title_owned,
-                    gog_id: Some(product_id_owned),
-                    os: os_for_cfg,
-                    exe: exe_for_cfg,
-                    prefix,
-                    install_dir: Some(install_dir_for_cfg.clone()),
-                    working_dir: working_dir_for_cfg,
-                    args: existing_args,
-                    env: existing_env,
-                },
-            );
+                existing_launch_overrides(fresh_config, &slug_owned, pid);
+            new_game.args = existing_args;
+            new_game.env = existing_env;
+            fresh_config.add_game(slug_owned, new_game);
             Ok(())
         })
         .map_err(|e| {
             NebulaError::Config(format!(
-                "game files were installed to {}, but {} could not be updated to register the game ({e}); fix config.toml and add the folder without re-downloading",
-                install_dir_for_cfg.display(),
+                "game files were installed to {install_dir_display}, but {} could not be updated to register the game ({e}); fix config.toml and add the folder without re-downloading",
                 cfg_path_owned.display()
             ))
         })
