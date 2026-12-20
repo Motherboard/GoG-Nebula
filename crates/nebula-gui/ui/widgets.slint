@@ -248,6 +248,7 @@ export component ProgressCard inherits Rectangle {
     in property <string> speed-label;
     in property <string> eta-label;
     in property <string> concurrency-label;
+    in property <bool> can-cancel: true;
     callback cancel-clicked();
 
     border-radius: 8px;
@@ -275,6 +276,7 @@ export component ProgressCard inherits Rectangle {
                 label: "Cancel";
                 compact: true;
                 danger: true;
+                enabled: root.can-cancel;
                 clicked => { root.cancel-clicked(); }
             }
         }

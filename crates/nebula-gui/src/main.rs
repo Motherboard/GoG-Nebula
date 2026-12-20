@@ -422,15 +422,24 @@ impl UiSink for SlintUiSink {
                         j.kind.verb(),
                         j.title
                     )));
+                    ui.set_job_title(SharedString::from(j.title));
                     ui.set_job_phase(SharedString::from(j.phase_label));
                     ui.set_job_fraction_milli(j.progress_fraction_milli);
                     ui.set_job_bytes_label(SharedString::from(j.bytes_label));
                     ui.set_job_speed_label(SharedString::from(j.speed_label));
                     ui.set_job_eta_label(SharedString::from(j.eta_label));
                     ui.set_job_concurrency_label(SharedString::from(j.concurrency_label));
+                    ui.set_job_can_cancel(j.can_cancel);
+                    ui.set_job_cancel_warns_unplayable(j.cancel_leaves_unplayable);
+                    if !j.can_cancel {
+                        ui.set_confirm_cancel_update_open(false);
+                    }
                 }
                 None => {
                     ui.set_has_active_job(false);
+                    ui.set_job_can_cancel(false);
+                    ui.set_job_cancel_warns_unplayable(false);
+                    ui.set_confirm_cancel_update_open(false);
                 }
             }
         });

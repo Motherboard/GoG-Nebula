@@ -220,8 +220,8 @@ impl WorkerState {
                         return;
                     }
                     self.sink.push_job(Some(view.clone()));
+                    job.latest_view = view;
                     if update_snapshot {
-                        job.latest_view = view;
                         self.push_snapshot_and_maybe_cover();
                     }
                 }
@@ -232,13 +232,17 @@ impl WorkerState {
                 slug,
                 outcome,
             } => {
-                if let Some(job) = self.active_job.take() {
-                    if job.id != job_id {
+                let finished_job = match self.active_job.take() {
+                    Some(job) if job.id != job_id => {
                         self.active_job = Some(job);
                         return;
                     }
-                    job.progress_task.abort();
-                }
+                    Some(job) => {
+                        job.progress_task.abort();
+                        Some(job)
+                    }
+                    None => None,
+                };
                 self.sink.push_job(None);
                 match outcome {
                     JobOutcome::Done(summary) => {
@@ -270,7 +274,22 @@ impl WorkerState {
                         ));
                     }
                     JobOutcome::Cancelled => {
-                        self.banner_ok(format!("{} {slug} cancelled.", kind.verb()));
+                        if kind == JobKind::Update
+                            && finished_job
+                                .as_ref()
+                                .is_some_and(super::jobs::ActiveJobHandle::cancel_leaves_unplayable)
+                        {
+                            let title = finished_job
+                                .as_ref()
+                                .map(|j| j.latest_view.title.as_str())
+                                .filter(|t| !t.is_empty())
+                                .unwrap_or(&slug);
+                            self.banner_err(format!(
+                                "Updating {title} cancelled. The game will not be playable until the update is resumed and completed."
+                            ));
+                        } else {
+                            self.banner_ok(format!("{} {slug} cancelled.", kind.verb()));
+                        }
                     }
                     JobOutcome::Failed(msg) => {
                         self.banner_err(format!("{} {slug} failed: {msg}", kind.verb()));

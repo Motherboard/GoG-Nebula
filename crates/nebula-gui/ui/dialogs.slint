@@ -517,6 +517,7 @@ export component RunnerSettingsModal inherits Rectangle {
 
 export component ConfirmCloseModal inherits Rectangle {
     in property <string> status-summary;
+    in property <bool> cancel-warns-unplayable: false;
     callback keep-open();
     callback stop-and-quit();
 
@@ -553,7 +554,9 @@ export component ConfirmCloseModal inherits Rectangle {
                     width: confirm-sv.visible-width;
                     padding-right: 8px;
                     Text {
-                        text: "Closing GoG-Nebula will stop active game sessions (including the local 127.0.0.1:9977 Galaxy service) and cancel any active download.\n\n" + root.status-summary;
+                        text: "Closing GoG-Nebula will stop active game sessions (including the local 127.0.0.1:9977 Galaxy service) and cancel any active download."
+                            + (root.cancel-warns-unplayable ? "\n\nWarning: cancelling this update will leave the game unplayable until you resume and complete the update." : "")
+                            + "\n\n" + root.status-summary;
                         color: Theme.text-muted;
                         font-size: 12px;
                         wrap: word-wrap;
@@ -565,6 +568,61 @@ export component ConfirmCloseModal inherits Rectangle {
                 alignment: end;
                 NebulaButton { label: "Keep Open"; primary: true; clicked => { root.keep-open(); } }
                 NebulaButton { label: "Stop & Quit"; danger: true; clicked => { root.stop-and-quit(); } }
+            }
+        }
+    }
+}
+
+export component ConfirmCancelUpdateModal inherits Rectangle {
+    in property <string> game-title;
+    callback keep-updating();
+    callback confirm-cancel();
+
+    init => { modal-focus.focus(); }
+
+    modal-focus := FocusScope {}
+    ModalBackdrop { width: 100%; height: 100%; }
+
+    Rectangle {
+        width: Math.min(440px, parent.width - 24px);
+        height: Math.min(
+            Math.max(180px, header.preferred-height + body-box.preferred-height + footer.preferred-height + 68px),
+            parent.height - 24px
+        );
+        border-radius: 10px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border;
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            header := Text {
+                text: "Cancel Update?";
+                color: Theme.text;
+                font-size: 17px;
+                font-weight: 700;
+            }
+            cancel-sv := ScrollView {
+                vertical-stretch: 1;
+                content-width: self.visible-width;
+                body-box := VerticalLayout {
+                    width: cancel-sv.visible-width;
+                    padding-right: 8px;
+                    Text {
+                        text: "Cancelling the update for " + root.game-title + " will leave it unplayable until you resume and complete the update.";
+                        color: Theme.text-muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+            footer := HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                NebulaButton { label: "Keep Updating"; primary: true; clicked => { root.keep-updating(); } }
+                NebulaButton { label: "Cancel Update"; danger: true; clicked => { root.confirm-cancel(); } }
             }
         }
     }

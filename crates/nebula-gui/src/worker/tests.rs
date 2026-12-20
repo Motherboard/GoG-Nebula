@@ -1062,6 +1062,7 @@ async fn test_is_job_on_game_matches_slug_or_same_non_empty_gog_id() {
         gog_id: Some("1456460669".into()),
         kind: JobKind::Update,
         cancel_tx: None,
+        progress_rx: None,
         progress_task: tokio::spawn(async {}),
         join: tokio::spawn(async {}),
         latest_view: JobView::from_progress(
@@ -1139,6 +1140,7 @@ async fn test_worker_drops_late_job_progress_after_job_finished() {
         gog_id: None,
         kind: JobKind::Update,
         cancel_tx: None,
+        progress_rx: None,
         progress_task: tokio::spawn(async {}),
         join: tokio::spawn(async {}),
         latest_view: view_done.clone(),
@@ -2189,6 +2191,7 @@ async fn test_worker_job_guard_blocks_same_gog_id_under_different_slug() {
             gog_id: Some("9999".into()),
             kind: JobKind::Install,
             cancel_tx: None,
+            progress_rx: None,
             progress_task: tokio::spawn(async {}),
             join: tokio::spawn(async {}),
             latest_view: JobView::from_progress(
@@ -2933,6 +2936,7 @@ async fn test_worker_check_updates_rejects_or_skips_game_with_active_job() {
             gog_id: Some("1456460669".into()),
             kind: JobKind::Update,
             cancel_tx: None,
+            progress_rx: None,
             progress_task: tokio::spawn(async {}),
             join: tokio::spawn(async {}),
             latest_view: JobView::from_progress(
@@ -3687,4 +3691,152 @@ async fn test_worker_update_or_verify_cancels_inflight_update_check_for_same_gam
         }
         let _ = std::fs::remove_dir_all(&cfg_dir);
     }
+}
+
+#[tokio::test]
+async fn test_worker_cancel_active_job_is_ignored_during_critical_phase() {
+    let cfg_dir = temp_dir("cancel_ignored_critical");
+    let sink = Arc::new(MockSink::default());
+    let mut state = test_state(&cfg_dir, sink.clone());
+
+    let (cancel_tx, mut cancel_rx) = oneshot::channel();
+    let initial_view = JobView::from_progress(
+        "bg3".into(),
+        Some("1456460669".into()),
+        "Baldur's Gate 3".into(),
+        JobKind::Update,
+        &DownloadProgress::default(),
+        0,
+    );
+    state.active_job = Some(ActiveJobHandle {
+        id: 1,
+        slug: "bg3".into(),
+        gog_id: Some("1456460669".into()),
+        kind: JobKind::Update,
+        cancel_tx: Some(cancel_tx),
+        progress_rx: None,
+        progress_task: tokio::spawn(async {}),
+        join: tokio::spawn(async {}),
+        latest_view: initial_view,
+    });
+
+    // Critical phase progress update (even with update_snapshot=false) must make cancel_active_job a no-op.
+    let critical_view = JobView::from_progress(
+        "bg3".into(),
+        Some("1456460669".into()),
+        "Baldur's Gate 3".into(),
+        JobKind::Update,
+        &DownloadProgress {
+            phase: DownloadPhase::Finalizing,
+            in_critical_phase: true,
+            cancel_leaves_unplayable: true,
+            ..DownloadProgress::default()
+        },
+        0,
+    );
+    assert!(!critical_view.can_cancel);
+    state.handle_internal(InternalEvent::JobProgress {
+        job_id: 1,
+        view: critical_view,
+        update_snapshot: false,
+    });
+
+    state.handle_command(UiCommand::CancelActiveJob).await;
+    assert!(
+        cancel_rx.try_recv().is_err(),
+        "CancelActiveJob must not fire cancel_tx during a critical phase"
+    );
+    assert!(
+        sink.banners.lock().unwrap().is_empty(),
+        "CancelActiveJob must not emit 'Cancelling active job...' during a critical phase"
+    );
+
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
+#[tokio::test]
+async fn test_worker_cancelled_gen2_update_warns_game_unplayable() {
+    let cfg_dir = temp_dir("cancel_update_warns_unplayable");
+    let sink = Arc::new(MockSink::default());
+    let mut state = test_state(&cfg_dir, sink.clone());
+
+    let unplayable_view = JobView::from_progress(
+        "bg3".into(),
+        Some("1456460669".into()),
+        "Baldur's Gate 3".into(),
+        JobKind::Update,
+        &DownloadProgress {
+            phase: DownloadPhase::Downloading,
+            cancel_leaves_unplayable: true,
+            ..DownloadProgress::default()
+        },
+        0,
+    );
+    state.active_job = Some(ActiveJobHandle {
+        id: 1,
+        slug: "bg3".into(),
+        gog_id: Some("1456460669".into()),
+        kind: JobKind::Update,
+        cancel_tx: None,
+        progress_rx: None,
+        progress_task: tokio::spawn(async {}),
+        join: tokio::spawn(async {}),
+        latest_view: unplayable_view,
+    });
+
+    state.handle_internal(InternalEvent::JobFinished {
+        job_id: 1,
+        kind: JobKind::Update,
+        slug: "bg3".into(),
+        outcome: JobOutcome::Cancelled,
+    });
+
+    let banner = sink.banners.lock().unwrap().last().cloned().unwrap();
+    assert!(
+        banner.is_error,
+        "cancelled Gen 2 update must show a warning/error banner: {banner:?}"
+    );
+    assert!(
+        banner
+            .text
+            .contains("will not be playable until the update is resumed and completed"),
+        "banner must warn that the game is unplayable until resumed: {banner:?}"
+    );
+    assert!(!banner.text.contains('`'), "{banner:?}");
+
+    // Safe cancel (e.g. Gen 1 Linux .part download or pre-write Gen 2) stays neutral.
+    let safe_view = JobView::from_progress(
+        "linux_game".into(),
+        Some("1234".into()),
+        "Linux Game".into(),
+        JobKind::Update,
+        &DownloadProgress {
+            phase: DownloadPhase::Downloading,
+            cancel_leaves_unplayable: false,
+            ..DownloadProgress::default()
+        },
+        0,
+    );
+    state.active_job = Some(ActiveJobHandle {
+        id: 2,
+        slug: "linux_game".into(),
+        gog_id: Some("1234".into()),
+        kind: JobKind::Update,
+        cancel_tx: None,
+        progress_rx: None,
+        progress_task: tokio::spawn(async {}),
+        join: tokio::spawn(async {}),
+        latest_view: safe_view,
+    });
+    state.handle_internal(InternalEvent::JobFinished {
+        job_id: 2,
+        kind: JobKind::Update,
+        slug: "linux_game".into(),
+        outcome: JobOutcome::Cancelled,
+    });
+    let safe_banner = sink.banners.lock().unwrap().last().cloned().unwrap();
+    assert!(!safe_banner.is_error, "{safe_banner:?}");
+    assert_eq!(safe_banner.text, "Updating linux_game cancelled.");
+
+    let _ = std::fs::remove_dir_all(&cfg_dir);
 }

@@ -386,6 +386,7 @@ impl WorkerState {
                 let job_id = self.alloc_job_id();
                 let (cancel_tx, cancel_rx) = oneshot::channel();
                 let (prog_tx, prog_rx) = watch::channel(DownloadProgress::default());
+                let state_progress_rx = prog_tx.subscribe();
                 let initial_view = JobView::from_progress(
                     owned.slug.clone(),
                     Some(id_str.clone()),
@@ -457,6 +458,7 @@ impl WorkerState {
                     gog_id: Some(id_str),
                     kind: JobKind::Install,
                     cancel_tx: Some(cancel_tx),
+                    progress_rx: Some(state_progress_rx),
                     progress_task,
                     join,
                     latest_view: initial_view,
@@ -472,6 +474,9 @@ impl WorkerState {
             }
             UiCommand::CancelActiveJob => {
                 if let Some(ref mut job) = self.active_job {
+                    if job.is_in_critical_phase() {
+                        return true;
+                    }
                     if let Some(tx) = job.cancel_tx.take() {
                         let _ = tx.send(());
                         self.banner_ok("Cancelling active job...");
