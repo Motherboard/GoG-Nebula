@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio::sync::{broadcast, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 
 use crate::auth::AuthClient;
@@ -16,8 +16,11 @@ use crate::comm::{CommEvent, CommServer, DEFAULT_COMM_ADDR};
 use crate::config::{AppConfig, GameConfig, GameOs, RunnerConfig};
 use crate::error::NebulaError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub const CANCELLED_EXIT_CODE: i32 = 130;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LaunchPhase {
+    #[default]
     Validating,
     Authenticating,
     StartingGalaxyService,
@@ -29,55 +32,30 @@ pub enum LaunchPhase {
 }
 
 impl LaunchPhase {
-    pub fn progress_milli(self) -> i32 {
-        match self {
-            Self::Validating => 100,
-            Self::Authenticating => 200,
-            Self::StartingGalaxyService => 300,
-            Self::PreparingRuntime => 450,
-            Self::StartingProton => 600,
-            Self::LaunchingExecutable => 750,
-            Self::ConnectingGalaxy => 900,
-            Self::Running => 1000,
-        }
-    }
-
-    pub fn default_label(self) -> &'static str {
-        match self {
-            Self::Validating => "Validating game configuration...",
-            Self::Authenticating => "Authenticating with GOG...",
-            Self::StartingGalaxyService => "Starting Galaxy service...",
-            Self::PreparingRuntime => "Preparing Proton runtime...",
-            Self::StartingProton => "Starting Proton environment...",
-            Self::LaunchingExecutable => "Launching game executable...",
-            Self::ConnectingGalaxy => "Connecting to GOG Galaxy...",
-            Self::Running => "Running",
-        }
-    }
-
     pub fn is_running(self) -> bool {
         matches!(self, Self::Running)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LaunchProgress {
-    pub phase: LaunchPhase,
-    pub detail: String,
+struct CommTask {
+    shutdown_tx: oneshot::Sender<()>,
+    handle: JoinHandle<()>,
 }
 
-impl LaunchProgress {
-    pub fn new(phase: LaunchPhase) -> Self {
-        Self {
-            phase,
-            detail: phase.default_label().to_string(),
-        }
+impl CommTask {
+    async fn stop(self) {
+        let _ = self.shutdown_tx.send(());
+        let _ = self.handle.await;
     }
 }
 
-impl Default for LaunchProgress {
-    fn default() -> Self {
-        Self::new(LaunchPhase::Validating)
+async fn teardown(background: &mut JoinSet<()>, comm: Option<CommTask>) {
+    // Abort monitors before stopping comm so `monitor_launch_completion` cannot
+    // observe the comm broadcast channel closing and report `Running` after exit.
+    background.abort_all();
+    while background.join_next().await.is_some() {}
+    if let Some(comm) = comm {
+        comm.stop().await;
     }
 }
 
@@ -126,16 +104,17 @@ pub fn classify_runtime_line(line: &str) -> Option<LaunchPhase> {
     }
 }
 
-fn advance_phase(tx: &watch::Sender<LaunchProgress>, phase: LaunchPhase, detail: Option<String>) {
-    tx.send_if_modified(|cur| {
-        if phase > cur.phase {
-            cur.phase = phase;
-            cur.detail = detail.unwrap_or_else(|| phase.default_label().to_string());
-            true
-        } else {
-            false
-        }
-    });
+fn advance_phase(tx: Option<&watch::Sender<LaunchPhase>>, phase: LaunchPhase) {
+    if let Some(tx) = tx {
+        tx.send_if_modified(|cur| {
+            if phase > *cur {
+                *cur = phase;
+                true
+            } else {
+                false
+            }
+        });
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -238,7 +217,7 @@ pub async fn launch_game_with_progress<F: Future<Output = ()>>(
     auth_client: &AuthClient,
     auth_path: &Path,
     options: LaunchOptions,
-    progress_tx: Option<watch::Sender<LaunchProgress>>,
+    progress_tx: Option<watch::Sender<LaunchPhase>>,
     shutdown: F,
 ) -> Result<i32, NebulaError> {
     launch_game_inner(
@@ -261,12 +240,12 @@ async fn launch_game_inner<F: Future<Output = ()>>(
     auth_client: &AuthClient,
     auth_path: &Path,
     options: LaunchOptions,
-    progress_tx: Option<watch::Sender<LaunchProgress>>,
+    progress_tx: Option<watch::Sender<LaunchPhase>>,
     settle: LaunchSettleTimings,
     shutdown: F,
 ) -> Result<i32, NebulaError> {
     if let Some(ref tx) = progress_tx {
-        let _ = tx.send(LaunchProgress::new(LaunchPhase::Validating));
+        let _ = tx.send(LaunchPhase::Validating);
     }
 
     let game = config.validate_game(slug)?;
@@ -280,45 +259,33 @@ async fn launch_game_inner<F: Future<Output = ()>>(
         });
     }
 
-    let mut comm_handle = None;
-    let mut comm_shutdown_tx = None;
+    let mut comm_task = None;
     let mut comm_events_rx = None;
-    let mut background_handles: Vec<JoinHandle<()>> = Vec::new();
+    let mut background: JoinSet<()> = JoinSet::new();
     tokio::pin!(shutdown);
 
     if !options.offline {
-        if let Some(ref tx) = progress_tx {
-            advance_phase(tx, LaunchPhase::Authenticating, None);
-        }
-        // Refresh expired tokens before spawning the game so online launches
-        // fail fast on revoked tokens or network outages instead of starting a
-        // game with broken online features. Fresh tokens return immediately
-        // with zero HTTP calls; in-flight refreshes are shielded inside
-        // AuthClient so cancellation never loses a rotated refresh token.
-        let tokens = tokio::select! {
-            biased;
-            _ = &mut shutdown => {
-                info!("launch cancelled while authenticating");
-                return Ok(130);
-            }
-            res = auth_client.ensure_fresh_tokens(auth_path) => res?,
-        };
-
-        if let Some(ref tx) = progress_tx {
-            advance_phase(tx, LaunchPhase::StartingGalaxyService, None);
-        }
+        // Refresh expired tokens and bind the Galaxy comm server under one
+        // shutdown race so online launches fail fast on revoked tokens or
+        // cancellation; in-flight refreshes remain shielded inside AuthClient.
         let server = tokio::select! {
             biased;
             _ = &mut shutdown => {
-                info!("launch cancelled while starting Galaxy comm service");
-                return Ok(130);
+                info!("launch cancelled during online setup");
+                return Ok(CANCELLED_EXIT_CODE);
             }
-            res = CommServer::bind(
-                options.comm_addr,
-                auth_client.clone(),
-                tokens,
-                Some(auth_path.to_path_buf()),
-            ) => res?,
+            res = async {
+                advance_phase(progress_tx.as_ref(), LaunchPhase::Authenticating);
+                let tokens = auth_client.ensure_fresh_tokens(auth_path).await?;
+                advance_phase(progress_tx.as_ref(), LaunchPhase::StartingGalaxyService);
+                CommServer::bind(
+                    options.comm_addr,
+                    auth_client.clone(),
+                    tokens,
+                    Some(auth_path.to_path_buf()),
+                )
+                .await
+            } => res?,
         };
         if progress_tx.is_some() {
             comm_events_rx = Some(server.event_sender().subscribe());
@@ -334,19 +301,21 @@ async fn launch_game_inner<F: Future<Output = ()>>(
                 warn!("Galaxy comm server exited with error: {e}");
             }
         });
-        comm_shutdown_tx = Some(tx);
-        comm_handle = Some(handle);
+        comm_task = Some(CommTask {
+            shutdown_tx: tx,
+            handle,
+        });
     } else {
         info!(game = %game.name, "launching in offline mode (skipping GOG auth and comm server)");
     }
 
-    // Abort cleanly before spawning if shutdown already fired during setup.
+    // Abort cleanly before spawning if shutdown already fired during setup (including offline).
     tokio::select! {
         biased;
         _ = &mut shutdown => {
             info!("launch cancelled before spawning game process");
-            stop_comm(comm_shutdown_tx, comm_handle).await;
-            return Ok(130);
+            teardown(&mut background, comm_task).await;
+            return Ok(CANCELLED_EXIT_CODE);
         }
         _ = std::future::ready(()) => {}
     }
@@ -358,16 +327,10 @@ async fn launch_game_inner<F: Future<Output = ()>>(
         cmd.stderr(Stdio::piped());
     }
 
-    if let Some(ref tx) = progress_tx {
-        if game.os == GameOs::Windows {
-            advance_phase(
-                tx,
-                LaunchPhase::PreparingRuntime,
-                Some(format!("Preparing {}...", config.runner.proton_path)),
-            );
-        } else {
-            advance_phase(tx, LaunchPhase::LaunchingExecutable, None);
-        }
+    if game.os == GameOs::Windows {
+        advance_phase(progress_tx.as_ref(), LaunchPhase::PreparingRuntime);
+    } else {
+        advance_phase(progress_tx.as_ref(), LaunchPhase::LaunchingExecutable);
     }
 
     debug!(
@@ -380,7 +343,7 @@ async fn launch_game_inner<F: Future<Output = ()>>(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            stop_comm(comm_shutdown_tx, comm_handle).await;
+            teardown(&mut background, comm_task).await;
             return Err(NebulaError::Io(e));
         }
     };
@@ -388,46 +351,34 @@ async fn launch_game_inner<F: Future<Output = ()>>(
     if let Some(tx) = progress_tx {
         if pipe_runtime_output {
             if let Some(stdout) = child.stdout.take() {
-                background_handles.push(tokio::spawn(monitor_runtime_stream(stdout, tx.clone())));
+                background.spawn(monitor_runtime_stream(stdout, tx.clone()));
             }
             if let Some(stderr) = child.stderr.take() {
-                background_handles.push(tokio::spawn(monitor_runtime_stream(stderr, tx.clone())));
+                background.spawn(monitor_runtime_stream(stderr, tx.clone()));
             }
         }
-        background_handles.push(tokio::spawn(monitor_launch_completion(
+        background.spawn(monitor_launch_completion(
             tx,
             comm_events_rx,
             game.os == GameOs::Windows,
             options.offline,
             settle,
-        )));
+        ));
     }
 
-    let exit_code = tokio::select! {
-        wait_res = child.wait() => {
-            match wait_res {
-                Ok(status) => status.code().unwrap_or(1),
-                Err(e) => {
-                    for h in background_handles {
-                        h.abort();
-                    }
-                    stop_comm(comm_shutdown_tx, comm_handle).await;
-                    return Err(NebulaError::Io(e));
-                }
-            }
+    let wait_res = tokio::select! {
+        res = child.wait() => {
+            res.map(|status| status.code().unwrap_or(1)).map_err(NebulaError::Io)
         }
         _ = &mut shutdown => {
             info!("received shutdown signal; stopping child process and Galaxy comm server");
             terminate_child_gracefully(&mut child).await;
-            130
+            Ok(CANCELLED_EXIT_CODE)
         }
     };
 
-    for h in background_handles {
-        h.abort();
-    }
-    stop_comm(comm_shutdown_tx, comm_handle).await;
-    Ok(exit_code)
+    teardown(&mut background, comm_task).await;
+    wait_res
 }
 
 async fn read_bounded_line<R: AsyncRead + Unpin>(
@@ -461,12 +412,12 @@ async fn read_bounded_line<R: AsyncRead + Unpin>(
 
 async fn monitor_runtime_stream<R: AsyncRead + Unpin>(
     reader: R,
-    progress_tx: watch::Sender<LaunchProgress>,
+    progress_tx: watch::Sender<LaunchPhase>,
 ) {
     let mut buf_reader = BufReader::new(reader);
     let mut line = Vec::with_capacity(256);
     loop {
-        if progress_tx.borrow().phase >= LaunchPhase::Running {
+        if *progress_tx.borrow() >= LaunchPhase::Running {
             let _ = tokio::io::copy(&mut buf_reader, &mut tokio::io::sink()).await;
             break;
         }
@@ -479,7 +430,7 @@ async fn monitor_runtime_stream<R: AsyncRead + Unpin>(
                 if !trimmed.is_empty() {
                     debug!(target: "nebula_core::game_output", "{trimmed}");
                     if let Some(phase) = classify_runtime_line(trimmed) {
-                        advance_phase(&progress_tx, phase, None);
+                        advance_phase(Some(&progress_tx), phase);
                     }
                 }
             }
@@ -489,40 +440,41 @@ async fn monitor_runtime_stream<R: AsyncRead + Unpin>(
 }
 
 async fn monitor_launch_completion(
-    progress_tx: watch::Sender<LaunchProgress>,
+    progress_tx: watch::Sender<LaunchPhase>,
     mut comm_events_rx: Option<broadcast::Receiver<CommEvent>>,
     is_windows: bool,
     offline: bool,
     settle: LaunchSettleTimings,
 ) {
-    if offline && !is_windows {
-        tokio::time::sleep(settle.linux_offline_settle).await;
-        advance_phase(&progress_tx, LaunchPhase::Running, None);
-        return;
-    }
-
-    let now = tokio::time::Instant::now();
-    let max_timeout = match (is_windows, offline) {
-        (true, true) => settle.windows_offline_max,
-        (true, false) => settle.windows_online_max,
-        (false, false) => settle.linux_online_fallback,
-        (false, true) => settle.linux_offline_settle,
+    let (max_timeout, after_exec_delay) = match (is_windows, offline) {
+        (false, true) => {
+            tokio::time::sleep(settle.linux_offline_settle).await;
+            advance_phase(Some(&progress_tx), LaunchPhase::Running);
+            return;
+        }
+        (false, false) => (settle.linux_online_fallback, None),
+        (true, true) => (
+            settle.windows_offline_max,
+            Some(settle.windows_offline_after_exec),
+        ),
+        (true, false) => (
+            settle.windows_online_max,
+            Some(settle.windows_online_after_exec),
+        ),
     };
-    let max_deadline = now + max_timeout;
+
+    let max_deadline = tokio::time::Instant::now() + max_timeout;
     let mut post_exec_deadline: Option<tokio::time::Instant> = None;
     let mut progress_rx = progress_tx.subscribe();
 
-    if is_windows && progress_rx.borrow().phase >= LaunchPhase::LaunchingExecutable {
-        let delay = if offline {
-            settle.windows_offline_after_exec
-        } else {
-            settle.windows_online_after_exec
-        };
-        post_exec_deadline = Some((tokio::time::Instant::now() + delay).min(max_deadline));
+    if let Some(delay) = after_exec_delay {
+        if *progress_rx.borrow() >= LaunchPhase::LaunchingExecutable {
+            post_exec_deadline = Some((tokio::time::Instant::now() + delay).min(max_deadline));
+        }
     }
 
     loop {
-        if progress_tx.borrow().phase >= LaunchPhase::Running {
+        if *progress_tx.borrow() >= LaunchPhase::Running {
             break;
         }
         let next_deadline = post_exec_deadline
@@ -531,24 +483,21 @@ async fn monitor_launch_completion(
 
         tokio::select! {
             _ = tokio::time::sleep_until(next_deadline) => {
-                advance_phase(&progress_tx, LaunchPhase::Running, None);
+                advance_phase(Some(&progress_tx), LaunchPhase::Running);
                 break;
             }
             changed = progress_rx.changed() => {
                 if changed.is_err() {
                     break;
                 }
-                let phase = progress_rx.borrow().phase;
+                let phase = *progress_rx.borrow();
                 if phase >= LaunchPhase::Running {
                     break;
                 }
-                if is_windows && phase >= LaunchPhase::LaunchingExecutable && post_exec_deadline.is_none() {
-                    let delay = if offline {
-                        settle.windows_offline_after_exec
-                    } else {
-                        settle.windows_online_after_exec
-                    };
-                    post_exec_deadline = Some((tokio::time::Instant::now() + delay).min(max_deadline));
+                if let Some(delay) = after_exec_delay {
+                    if phase >= LaunchPhase::LaunchingExecutable && post_exec_deadline.is_none() {
+                        post_exec_deadline = Some((tokio::time::Instant::now() + delay).min(max_deadline));
+                    }
                 }
             }
             ev = async {
@@ -559,10 +508,10 @@ async fn monitor_launch_completion(
             } => {
                 match ev {
                     Ok(CommEvent::ClientConnected) => {
-                        advance_phase(&progress_tx, LaunchPhase::ConnectingGalaxy, None);
+                        advance_phase(Some(&progress_tx), LaunchPhase::ConnectingGalaxy);
                     }
                     Ok(CommEvent::ClientAuthenticated { .. } | CommEvent::GameSessionStarted { .. }) => {
-                        advance_phase(&progress_tx, LaunchPhase::Running, None);
+                        advance_phase(Some(&progress_tx), LaunchPhase::Running);
                         break;
                     }
                     Ok(_) => {}
@@ -596,15 +545,6 @@ async fn terminate_child_gracefully(child: &mut tokio::process::Child) {
     }
     let _ = child.kill().await;
     let _ = child.wait().await;
-}
-
-async fn stop_comm(tx: Option<oneshot::Sender<()>>, handle: Option<tokio::task::JoinHandle<()>>) {
-    if let Some(tx) = tx {
-        let _ = tx.send(());
-    }
-    if let Some(handle) = handle {
-        let _ = handle.await;
-    }
 }
 
 #[cfg(test)]
@@ -1032,15 +972,15 @@ mod tests {
 
         let cfg = make_stub_config(script, dir.clone());
         let auth_client = AuthClient::new().unwrap();
-        let (prog_tx, mut prog_rx) = watch::channel(LaunchProgress::default());
+        let (prog_tx, mut prog_rx) = watch::channel(LaunchPhase::default());
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
 
         let observer = tokio::spawn(async move {
-            let mut seen = vec![prog_rx.borrow().phase];
+            let mut seen = vec![*prog_rx.borrow()];
             let mut connected = false;
             let mut held_stream = None;
             while prog_rx.changed().await.is_ok() {
-                let p = prog_rx.borrow().phase;
+                let p = *prog_rx.borrow();
                 if seen.last().copied() != Some(p) {
                     seen.push(p);
                 }
@@ -1121,12 +1061,12 @@ mod tests {
 
         let cfg = make_stub_config(script, dir.clone());
         let auth_client = AuthClient::new().unwrap();
-        let (prog_tx, mut prog_rx) = watch::channel(LaunchProgress::default());
+        let (prog_tx, mut prog_rx) = watch::channel(LaunchPhase::default());
 
         let observer = tokio::spawn(async move {
-            let mut seen = vec![prog_rx.borrow().phase];
+            let mut seen = vec![*prog_rx.borrow()];
             while prog_rx.changed().await.is_ok() {
-                let p = prog_rx.borrow().phase;
+                let p = *prog_rx.borrow();
                 if seen.last().copied() != Some(p) {
                     seen.push(p);
                 }

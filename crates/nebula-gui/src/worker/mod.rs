@@ -19,7 +19,7 @@ use nebula_core::config::{
     auth_file_path, config_file_path, covers_cache_dir, library_cache_path, AppConfig, GameOs,
 };
 use nebula_core::downloader::DownloadPhase;
-use nebula_core::launcher::LaunchProgress;
+use nebula_core::launcher::LaunchPhase;
 use nebula_core::library::{LibraryCache, LibraryClient};
 use nebula_core::manifest::{read_local_build_info, LocalBuildInfo};
 use tokio::sync::{mpsc, oneshot};
@@ -28,10 +28,10 @@ use tracing::{info, warn};
 
 use crate::covers::{load_or_fetch_cover, DecodedCover};
 use crate::state::{
-    compute_action_guards, project_detail, project_rows, ActionGuards, AddDetection,
-    AddExistingDraft, AuthView, BannerMessage, DetectSource, GameDetailView, GameKey, GameRowView,
-    JobView, LaunchOptionsDraft, ProjectionContext, RunnerSettingsDraft, RunningGameStatus,
-    TabKind, UpdateCheckRecord,
+    compute_action_guards, launch_phase_label, launch_phase_progress_milli, project_detail,
+    project_rows, ActionGuards, AddDetection, AddExistingDraft, AuthView, BannerMessage,
+    DetectSource, GameDetailView, GameKey, GameRowView, JobView, LaunchOptionsDraft,
+    ProjectionContext, RunnerSettingsDraft, RunningGameStatus, TabKind, UpdateCheckRecord,
 };
 
 use self::events::InternalEvent;
@@ -236,7 +236,7 @@ impl TaskSlot {
 struct RunningGameHandle {
     online: bool,
     name: String,
-    launch_progress: LaunchProgress,
+    launch_phase: LaunchPhase,
     stop_requested: bool,
     stop_tx: Option<oneshot::Sender<()>>,
     join: JoinHandle<()>,
@@ -361,7 +361,7 @@ impl WorkerState {
                     slug.clone(),
                     RunningGameStatus {
                         online: h.online,
-                        launch_progress: h.launch_progress.clone(),
+                        launch_phase: h.launch_phase,
                     },
                 )
             })
@@ -402,12 +402,12 @@ impl WorkerState {
         let running_count = self.running_games.len();
         if running_count == 1 {
             if let Some((_, h)) = self.running_games.iter().next() {
-                if !h.launch_progress.phase.is_running() {
+                if !h.launch_phase.is_running() {
                     parts.push(format!(
                         "Launching {}: {} ({}%)",
                         h.name,
-                        h.launch_progress.detail,
-                        h.launch_progress.phase.progress_milli() / 10
+                        launch_phase_label(h.launch_phase, &self.config.runner.proton_path),
+                        launch_phase_progress_milli(h.launch_phase) / 10
                     ));
                 } else if h.online {
                     parts.push(format!("{DEFAULT_COMM_ADDR} active for {}", h.name));

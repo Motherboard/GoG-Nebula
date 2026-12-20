@@ -8,9 +8,7 @@ use nebula_core::comm::DEFAULT_COMM_ADDR;
 use nebula_core::config::AppConfig;
 use nebula_core::downloader::{install_game, ConcurrencyMode, DownloadOptions};
 use nebula_core::error::NebulaError;
-use nebula_core::launcher::{
-    launch_game_with_progress, LaunchOptions, LaunchPhase, LaunchProgress,
-};
+use nebula_core::launcher::{launch_game_with_progress, LaunchOptions, LaunchPhase};
 use nebula_core::library::load_library_cache;
 use nebula_core::manifest::require_addable_gog_game;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -308,17 +306,17 @@ impl WorkerState {
                 }
 
                 let (stop_tx, stop_rx) = oneshot::channel();
-                let initial_progress = LaunchProgress::new(LaunchPhase::Validating);
-                let (prog_tx, mut prog_rx) = watch::channel(initial_progress.clone());
+                let initial_phase = LaunchPhase::Validating;
+                let (prog_tx, mut prog_rx) = watch::channel(initial_phase);
                 let slug_for_prog = slug.clone();
                 let ev_tx_prog = self.ev_tx.clone();
                 tokio::spawn(async move {
                     while prog_rx.changed().await.is_ok() {
-                        let progress = prog_rx.borrow().clone();
+                        let phase = *prog_rx.borrow();
                         if ev_tx_prog
                             .send(InternalEvent::LaunchProgress {
                                 slug: slug_for_prog.clone(),
-                                progress,
+                                phase,
                             })
                             .is_err()
                         {
@@ -362,7 +360,7 @@ impl WorkerState {
                     RunningGameHandle {
                         online: !offline,
                         name: game_name.clone(),
-                        launch_progress: initial_progress,
+                        launch_phase: initial_phase,
                         stop_requested: false,
                         stop_tx: Some(stop_tx),
                         join,

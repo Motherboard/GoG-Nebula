@@ -1,6 +1,6 @@
 use nebula_core::auth::AuthTokens;
 use nebula_core::config::AppConfig;
-use nebula_core::launcher::LaunchProgress;
+use nebula_core::launcher::LaunchPhase;
 use nebula_core::library::{save_library_cache_atomic, LibraryCache, UpdateCheckStatus};
 use tracing::{debug, warn};
 
@@ -26,7 +26,7 @@ pub(super) enum InternalEvent {
     },
     LaunchProgress {
         slug: String,
-        progress: LaunchProgress,
+        phase: LaunchPhase,
     },
     GameExited {
         slug: String,
@@ -177,10 +177,10 @@ impl WorkerState {
                 self.drain_update_queue();
                 self.push_snapshot_and_maybe_cover();
             }
-            InternalEvent::LaunchProgress { slug, progress } => {
+            InternalEvent::LaunchProgress { slug, phase } => {
                 if let Some(handle) = self.running_games.get_mut(&slug) {
-                    if handle.launch_progress != progress {
-                        handle.launch_progress = progress;
+                    if handle.launch_phase != phase {
+                        handle.launch_phase = phase;
                         self.push_snapshot_and_maybe_cover();
                     }
                 }

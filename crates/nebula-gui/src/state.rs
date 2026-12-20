@@ -6,7 +6,7 @@ use nebula_core::config::{
 };
 use nebula_core::downloader::{DownloadPhase, DownloadProgress};
 use nebula_core::error::NebulaError;
-use nebula_core::launcher::LaunchProgress;
+use nebula_core::launcher::LaunchPhase;
 use nebula_core::library::{LibraryCache, OwnedGame, UpdateCheckStatus, WorksOn};
 use nebula_core::manifest::{
     detect_wine_prefix, require_addable_gog_game, slugify_game_name, DetectedGogInstall,
@@ -444,10 +444,42 @@ pub(crate) fn job_matches_game(job: &JobRef, slug: Option<&str>, gog_id: Option<
     false
 }
 
+pub fn launch_phase_progress_milli(phase: LaunchPhase) -> i32 {
+    match phase {
+        LaunchPhase::Validating => 100,
+        LaunchPhase::Authenticating => 200,
+        LaunchPhase::StartingGalaxyService => 300,
+        LaunchPhase::PreparingRuntime => 450,
+        LaunchPhase::StartingProton => 600,
+        LaunchPhase::LaunchingExecutable => 750,
+        LaunchPhase::ConnectingGalaxy => 900,
+        LaunchPhase::Running => 1000,
+    }
+}
+
+pub fn launch_phase_label(phase: LaunchPhase, proton_path: &str) -> String {
+    match phase {
+        LaunchPhase::Validating => "Validating game configuration...".to_string(),
+        LaunchPhase::Authenticating => "Authenticating with GOG...".to_string(),
+        LaunchPhase::StartingGalaxyService => "Starting Galaxy service...".to_string(),
+        LaunchPhase::PreparingRuntime => {
+            if proton_path.is_empty() {
+                "Preparing Proton runtime...".to_string()
+            } else {
+                format!("Preparing {proton_path}...")
+            }
+        }
+        LaunchPhase::StartingProton => "Starting Proton environment...".to_string(),
+        LaunchPhase::LaunchingExecutable => "Launching game executable...".to_string(),
+        LaunchPhase::ConnectingGalaxy => "Connecting to GOG Galaxy...".to_string(),
+        LaunchPhase::Running => "Running".to_string(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunningGameStatus {
     pub online: bool,
-    pub launch_progress: LaunchProgress,
+    pub launch_phase: LaunchPhase,
 }
 
 impl RunningGameStatus {
@@ -455,7 +487,7 @@ impl RunningGameStatus {
     pub fn running(online: bool) -> Self {
         Self {
             online,
-            launch_progress: LaunchProgress::new(nebula_core::launcher::LaunchPhase::Running),
+            launch_phase: LaunchPhase::Running,
         }
     }
 }
@@ -559,10 +591,10 @@ pub fn project_rows(tab: TabKind, search: &str, ctx: &ProjectionContext<'_>) -> 
                 let status_label = if let Some(js) = job_status {
                     js
                 } else if let Some(rs) = run_state {
-                    if !rs.launch_progress.phase.is_running() {
+                    if !rs.launch_phase.is_running() {
                         format!(
                             "Starting {}%",
-                            rs.launch_progress.phase.progress_milli() / 10
+                            launch_phase_progress_milli(rs.launch_phase) / 10
                         )
                     } else if rs.online {
                         "Running (Online)".to_string()
@@ -640,10 +672,10 @@ pub fn project_rows(tab: TabKind, search: &str, ctx: &ProjectionContext<'_>) -> 
                     let status_label = if let Some(js) = job_status {
                         js
                     } else if let Some(rs) = run_state {
-                        if !rs.launch_progress.phase.is_running() {
+                        if !rs.launch_phase.is_running() {
                             format!(
                                 "Starting {}%",
-                                rs.launch_progress.phase.progress_milli() / 10
+                                launch_phase_progress_milli(rs.launch_phase) / 10
                             )
                         } else {
                             "Running".to_string()
@@ -708,12 +740,12 @@ pub fn project_detail(
             let run_state = ctx.running.get(slug);
             let is_running = run_state.is_some();
             let running_online = run_state.is_some_and(|rs| rs.online);
-            let active_launch = run_state.filter(|rs| !rs.launch_progress.phase.is_running());
+            let active_launch = run_state.filter(|rs| !rs.launch_phase.is_running());
             let (is_launching, launch_phase_label, launch_progress_milli) = match active_launch {
                 Some(rs) => (
                     true,
-                    rs.launch_progress.detail.clone(),
-                    rs.launch_progress.phase.progress_milli(),
+                    launch_phase_label(rs.launch_phase, &ctx.config.runner.proton_path),
+                    launch_phase_progress_milli(rs.launch_phase),
                 ),
                 None => (false, String::new(), 0),
             };
@@ -1265,9 +1297,7 @@ mod tests {
             "bg3".to_string(),
             RunningGameStatus {
                 online: true,
-                launch_progress: LaunchProgress::new(
-                    nebula_core::launcher::LaunchPhase::StartingProton,
-                ),
+                launch_phase: LaunchPhase::StartingProton,
             },
         );
         let ctx = ProjectionContext {
