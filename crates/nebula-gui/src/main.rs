@@ -517,7 +517,6 @@ impl UiSink for SlintUiSink {
             ui.set_launch_is_linux(draft.os == GameOs::Linux);
             ui.set_launch_exe(SharedString::from(draft.exe));
             ui.set_launch_prefix(SharedString::from(draft.prefix));
-            ui.set_launch_install_dir(SharedString::from(draft.install_dir));
             ui.set_launch_working_dir(SharedString::from(draft.working_dir));
             ui.set_launch_args(SharedString::from(draft.args));
             ui.set_launch_env(SharedString::from(draft.env));
@@ -1052,7 +1051,6 @@ fn main() {
                     },
                     exe: u.get_launch_exe().to_string(),
                     prefix: u.get_launch_prefix().to_string(),
-                    install_dir: u.get_launch_install_dir().to_string(),
                     working_dir: u.get_launch_working_dir().to_string(),
                     args: u.get_launch_args().to_string(),
                     env: u.get_launch_env().to_string(),

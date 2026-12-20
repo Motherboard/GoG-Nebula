@@ -72,6 +72,7 @@ export component DarkInput inherits Rectangle {
     in-out property <string> text;
     in property <string> placeholder: "";
     in property <bool> read-only: false;
+    in property <bool> enabled: true;
     callback edited(string);
     callback accepted();
     forward-focus: input;
@@ -108,6 +109,7 @@ export component DarkInput inherits Rectangle {
             input := TextInput {
                 text <=> root.text;
                 read-only: root.read-only;
+                enabled: root.enabled;
                 color: Theme.text;
                 selection-background-color: Theme.accent;
                 selection-foreground-color: #ffffff;
@@ -126,6 +128,7 @@ export component DarkInput inherits Rectangle {
 export component DarkMultilineInput inherits Rectangle {
     in-out property <string> text;
     in property <string> placeholder: "";
+    in property <bool> enabled: true;
     forward-focus: input;
 
     min-height: 68px;
@@ -152,6 +155,7 @@ export component DarkMultilineInput inherits Rectangle {
         width: parent.width - 20px;
         height: parent.height - 12px;
         text <=> root.text;
+        enabled: root.enabled;
         color: Theme.text;
         selection-background-color: Theme.accent;
         selection-foreground-color: #ffffff;
@@ -245,6 +249,7 @@ export component FormField inherits VerticalLayout {
     in-out property <string> text;
     in property <string> placeholder: "";
     in property <bool> read-only: false;
+    in property <bool> enabled: true;
     callback edited(string);
     callback accepted();
     forward-focus: input;
@@ -260,6 +265,7 @@ export component FormField inherits VerticalLayout {
         text <=> root.text;
         placeholder: root.placeholder;
         read-only: root.read-only;
+        enabled: root.enabled;
         edited(val) => { root.edited(val); }
         accepted => { root.accepted(); }
     }
@@ -270,6 +276,7 @@ export component PathField inherits VerticalLayout {
     in-out property <string> text;
     in property <string> placeholder: "";
     in property <bool> show-detect: false;
+    in property <bool> enabled: true;
     callback detect(string);
     callback browse();
     forward-focus: input;
@@ -286,6 +293,7 @@ export component PathField inherits VerticalLayout {
         input := DarkInput {
             text <=> root.text;
             placeholder: root.placeholder;
+            enabled: root.enabled;
             horizontal-stretch: 1;
         }
         if root.show-detect: NebulaButton {
@@ -306,6 +314,7 @@ export component MultilineFormField inherits VerticalLayout {
     in-out property <string> text;
     in property <string> placeholder: "";
     in property <length> input-height: 68px;
+    in property <bool> enabled: true;
     forward-focus: input;
 
     spacing: 4px;
@@ -318,6 +327,7 @@ export component MultilineFormField inherits VerticalLayout {
     input := DarkMultilineInput {
         text <=> root.text;
         placeholder: root.placeholder;
+        enabled: root.enabled;
         height: root.input-height;
     }
 }

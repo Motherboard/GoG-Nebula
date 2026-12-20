@@ -43,43 +43,58 @@ fn spawn_add_detect(
 }
 
 impl WorkerState {
-    fn load_fresh_config_for_open(&self) -> Result<AppConfig, String> {
-        AppConfig::load_or_init(&self.cfg_path())
+    async fn load_fresh_config_for_open(&self) -> Result<AppConfig, String> {
+        let cfg_path = self.cfg_path();
+        tokio::task::spawn_blocking(move || AppConfig::load_or_init(&cfg_path))
+            .await
+            .map_err(|e| format!("Cannot read config.toml: {e}"))?
             .map_err(|e| format!("Cannot read config.toml: {e}"))
     }
 
-    fn commit_config_edit<T, F>(
+    async fn commit_config_edit<T, F>(
         &mut self,
         modal: ModalKind,
         other_error_prefix: Option<&str>,
         mutator: F,
     ) -> Option<T>
     where
-        F: FnOnce(&mut AppConfig) -> Result<T, NebulaError>,
+        T: Send + 'static,
+        F: FnOnce(&mut AppConfig) -> Result<T, NebulaError> + Send + 'static,
     {
-        match AppConfig::update_locked(&self.cfg_path(), mutator) {
-            Ok((candidate, out)) => {
+        let cfg_path = self.cfg_path();
+        let res =
+            tokio::task::spawn_blocking(move || AppConfig::update_locked(&cfg_path, mutator)).await;
+        match res {
+            Ok(Ok((candidate, out))) => {
                 self.config = candidate;
-                self.refresh_local_builds();
+                self.refresh_local_builds().await;
                 self.sink.push_modal_closed(modal);
                 Some(out)
             }
-            Err(NebulaError::GameNotFound(slug)) => {
+            Ok(Err(NebulaError::GameNotFound(slug))) => {
                 self.sink
                     .push_modal_error(modal, format!("Game {slug} is no longer in config.toml."));
                 None
             }
-            Err(NebulaError::TomlDe(e)) => {
+            Ok(Err(NebulaError::TomlDe(e))) => {
                 self.sink.push_modal_error(
                     modal,
                     format!("Cannot save while config.toml is unreadable or invalid: {e}"),
                 );
                 None
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 let msg = match other_error_prefix {
                     Some(prefix) => format!("{prefix}: {e}"),
                     None => e.to_string(),
+                };
+                self.sink.push_modal_error(modal, msg);
+                None
+            }
+            Err(e) => {
+                let msg = match other_error_prefix {
+                    Some(prefix) => format!("{prefix}: {e}"),
+                    None => format!("Config save task failed: {e}"),
                 };
                 self.sink.push_modal_error(modal, msg);
                 None
@@ -90,14 +105,28 @@ impl WorkerState {
     pub(super) async fn handle_command(&mut self, cmd: UiCommand) -> bool {
         match cmd {
             UiCommand::Init => {
-                match AppConfig::load_or_init(&self.cfg_path()) {
+                let cfg_path = self.cfg_path();
+                let cache_path = self.cache_path();
+                let (cfg_res, cache_opt) = tokio::task::spawn_blocking(move || {
+                    let cfg_res = AppConfig::load_or_init(&cfg_path);
+                    let cache_opt = load_library_cache(&cache_path).ok().flatten();
+                    (cfg_res, cache_opt)
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    (
+                        Err(NebulaError::Config(format!("Init task failed: {e}"))),
+                        None,
+                    )
+                });
+                match cfg_res {
                     Ok(cfg) => self.config = cfg,
                     Err(e) => {
                         self.config.games.clear();
                         self.banner_err(format!("Failed to load config.toml: {e}"));
                     }
                 }
-                self.library_cache = load_library_cache(&self.cache_path()).ok().flatten();
+                self.library_cache = cache_opt;
                 self.reload_auth_view();
                 let cache_owner_mismatch = self.auth_view.logged_in
                     && self
@@ -107,7 +136,7 @@ impl WorkerState {
                 if cache_owner_mismatch {
                     self.drop_library_cache("another account's");
                 }
-                self.refresh_local_builds();
+                self.refresh_local_builds().await;
                 self.tab = default_tab(&self.config);
                 self.push_snapshot_and_maybe_cover();
                 if cache_owner_mismatch {
@@ -498,16 +527,24 @@ impl WorkerState {
 
                 // Owned GOG games only: the same check as CLI `add`. The GOG ID and
                 // install folder stored are the ones this check finds.
-                let exe_given = (!draft.exe.trim().is_empty()).then_some(game_cfg.exe.as_path());
-                let install = match require_addable_gog_game(
-                    &self.config_dir,
-                    form_dir.as_deref(),
-                    exe_given,
-                ) {
-                    Ok(install) => install,
-                    Err(e) => {
+                let exe_given = (!draft.exe.trim().is_empty()).then(|| game_cfg.exe.clone());
+                let cfg_dir = self.config_dir.clone();
+                let install_res = tokio::task::spawn_blocking(move || {
+                    require_addable_gog_game(&cfg_dir, form_dir.as_deref(), exe_given.as_deref())
+                })
+                .await;
+                let install = match install_res {
+                    Ok(Ok(install)) => install,
+                    Ok(Err(e)) => {
                         self.sink
                             .push_modal_error(ModalKind::AddExisting, add_refusal_text(&e));
+                        return true;
+                    }
+                    Err(e) => {
+                        self.sink.push_modal_error(
+                            ModalKind::AddExisting,
+                            format!("Game detection task failed: {e}"),
+                        );
                         return true;
                     }
                 };
@@ -538,6 +575,7 @@ impl WorkerState {
                         candidate.validate_game(&slug_for_update)?;
                         Ok(())
                     })
+                    .await
                     .is_none()
                 {
                     return true;
@@ -549,7 +587,7 @@ impl WorkerState {
                 self.push_snapshot_and_maybe_cover();
             }
             UiCommand::OpenLaunchOptions(slug) => {
-                let fresh = match self.load_fresh_config_for_open() {
+                let fresh = match self.load_fresh_config_for_open().await {
                     Ok(cfg) => cfg,
                     Err(msg) => {
                         self.banner_err(msg);
@@ -557,7 +595,7 @@ impl WorkerState {
                     }
                 };
                 self.config = fresh;
-                self.refresh_local_builds();
+                self.refresh_local_builds().await;
                 self.push_snapshot_and_maybe_cover();
                 if !self
                     .session_guards_for_configured_slug(&slug)
@@ -613,6 +651,7 @@ impl WorkerState {
                         candidate.validate_game(&slug_for_update)?;
                         Ok(())
                     })
+                    .await
                     .is_none()
                 {
                     return true;
@@ -632,14 +671,15 @@ impl WorkerState {
                     return true;
                 }
                 let slug_for_update = slug.clone();
-                let Some(removed) =
-                    self.commit_config_edit(ModalKind::LaunchOptions, None, move |candidate| {
+                let Some(removed) = self
+                    .commit_config_edit(ModalKind::LaunchOptions, None, move |candidate| {
                         candidate.remove_game(&slug_for_update).ok_or_else(|| {
                             NebulaError::Config(format!(
                                 "Game {slug_for_update} not found in config."
                             ))
                         })
                     })
+                    .await
                 else {
                     return true;
                 };
@@ -651,7 +691,7 @@ impl WorkerState {
                 self.push_snapshot_and_maybe_cover();
             }
             UiCommand::OpenRunnerSettings => {
-                let fresh = match self.load_fresh_config_for_open() {
+                let fresh = match self.load_fresh_config_for_open().await {
                     Ok(cfg) => cfg,
                     Err(msg) => {
                         self.banner_err(msg);
@@ -659,7 +699,7 @@ impl WorkerState {
                     }
                 };
                 self.config = fresh;
-                self.refresh_local_builds();
+                self.refresh_local_builds().await;
                 self.push_snapshot_and_maybe_cover();
                 self.sink
                     .push_runner_settings(RunnerSettingsDraft::from_config(&self.config));
@@ -696,6 +736,7 @@ impl WorkerState {
                             Ok(())
                         },
                     )
+                    .await
                     .is_none()
                 {
                     return true;

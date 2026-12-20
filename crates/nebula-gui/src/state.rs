@@ -257,15 +257,14 @@ impl AddExistingDraft {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-/// The Launch Options form. The game's GOG ID isn't part of it: it is never
-/// shown, and saving keeps the stored one.
+/// The Launch Options form. The game's GOG ID and install folder aren't editable
+/// here, so saving keeps the stored values from disk.
 pub struct LaunchOptionsDraft {
     pub slug: String,
     pub name: String,
     pub os: GameOs,
     pub exe: String,
     pub prefix: String,
-    pub install_dir: String,
     pub working_dir: String,
     pub args: String,
     pub env: String,
@@ -279,11 +278,6 @@ impl LaunchOptionsDraft {
             os: game.os,
             exe: game.exe.to_string_lossy().into_owned(),
             prefix: game.prefix.to_string_lossy().into_owned(),
-            install_dir: game
-                .install_dir
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default(),
             working_dir: game
                 .working_dir
                 .as_ref()
@@ -311,13 +305,12 @@ impl LaunchOptionsDraft {
         };
         Ok(GameConfig {
             name,
-            // The GOG ID isn't in the form (never shown): keep the stored one.
+            // Neither GOG ID nor install_dir is editable in Launch Options: keep the stored ones.
             gog_id: existing.gog_id.clone(),
             os: self.os,
             exe: PathBuf::from(self.exe.trim()),
             prefix: PathBuf::from(self.prefix.trim()),
-            install_dir: (!self.install_dir.trim().is_empty())
-                .then(|| PathBuf::from(self.install_dir.trim())),
+            install_dir: existing.install_dir.clone(),
             working_dir: (!self.working_dir.trim().is_empty())
                 .then(|| PathBuf::from(self.working_dir.trim())),
             args,
@@ -1561,9 +1554,15 @@ mod tests {
         };
         let mut edit = LaunchOptionsDraft::from_game("bg3", &existing);
         edit.name = "Renamed".into();
-        let updated = edit.to_game_config(&existing).unwrap();
+        let mut moved_on_disk = existing.clone();
+        moved_on_disk.install_dir = Some(PathBuf::from("/games/bg3-moved"));
+        let updated = edit.to_game_config(&moved_on_disk).unwrap();
         assert_eq!(updated.name, "Renamed");
         assert_eq!(updated.gog_id.as_deref(), Some("1456460669"));
+        assert_eq!(
+            updated.install_dir.as_deref(),
+            Some(Path::new("/games/bg3-moved"))
+        );
         assert_eq!(updated.args, existing.args);
         assert_eq!(updated.env, existing_env);
 

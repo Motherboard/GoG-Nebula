@@ -59,12 +59,13 @@ component ConfirmDialogShell inherits Rectangle {
     in property <string> keep-label;
     in property <string> confirm-label;
     in property <bool> confirm-enabled: true;
+    in property <bool> focus-active: true;
     callback keep-clicked();
     callback confirm-clicked();
 
     init => { modal-focus.focus(); }
 
-    modal-focus := FocusScope {}
+    modal-focus := FocusScope { enabled: root.focus-active; }
 
     ModalShell {
         width: 100%;
@@ -132,6 +133,7 @@ export component LoginModal inherits Rectangle {
     in-out property <string> code-input;
     in property <bool> submitting: false;
     in property <string> error-text: "";
+    in property <bool> inputs-enabled: true;
     callback open-browser();
     callback submit(string);
     callback close();
@@ -173,6 +175,7 @@ export component LoginModal inherits Rectangle {
             DarkInput {
                 text: root.auth-url;
                 read-only: true;
+                enabled: root.inputs-enabled;
             }
             Text {
                 text: "2. Paste the redirected URL or authorization code:";
@@ -182,6 +185,7 @@ export component LoginModal inherits Rectangle {
             code-field := DarkInput {
                 text <=> root.code-input;
                 placeholder: "https://embed.gog.com/on_login_success?origin=client&code=...";
+                enabled: root.inputs-enabled;
                 accepted => {
                     if (!root.submitting && root.code-input != "") {
                         root.submit(root.code-input);
@@ -213,12 +217,13 @@ export component AccountModal inherits Rectangle {
     in property <string> username;
     in property <string> user-id;
     in property <string> token-status;
+    in property <bool> focus-active: true;
     callback sign-out();
     callback close();
 
     init => { modal-focus.focus(); }
 
-    modal-focus := FocusScope {}
+    modal-focus := FocusScope { enabled: root.focus-active; }
 
     ModalShell {
         width: 100%;
@@ -259,6 +264,7 @@ export component AddExistingModal inherits Rectangle {
     in-out property <string> args;
     in property <string> detected-summary;
     in property <string> error-text: "";
+    in property <bool> inputs-enabled: true;
     callback browse-dir();
     callback browse-exe();
     callback browse-prefix();
@@ -292,6 +298,7 @@ export component AddExistingModal inherits Rectangle {
                 text <=> root.dir;
                 placeholder: "/path/to/Baldurs Gate 3";
                 show-detect: true;
+                enabled: root.inputs-enabled;
                 detect(d) => { root.detect-dir(d); }
                 browse => { root.browse-dir(); }
             }
@@ -301,6 +308,7 @@ export component AddExistingModal inherits Rectangle {
                 text <=> root.exe;
                 placeholder: "/path/to/game.exe or start.sh";
                 show-detect: true;
+                enabled: root.inputs-enabled;
                 detect(e) => { root.detect-exe(e); }
                 browse => { root.browse-exe(); }
             }
@@ -312,12 +320,14 @@ export component AddExistingModal inherits Rectangle {
                     label: "Display Name";
                     text <=> root.name;
                     placeholder: "Baldur's Gate 3";
+                    enabled: root.inputs-enabled;
                 }
                 FormField {
                     horizontal-stretch: 1;
                     label: "Slug";
                     text <=> root.slug;
                     placeholder: "bg3";
+                    enabled: root.inputs-enabled;
                 }
             }
 
@@ -332,6 +342,7 @@ export component AddExistingModal inherits Rectangle {
                 label: "Wine/Proton Prefix (Windows games)";
                 text <=> root.prefix;
                 placeholder: "/home/user/Games/gog/game-prefix";
+                enabled: root.inputs-enabled;
                 browse => { root.browse-prefix(); }
             }
 
@@ -339,6 +350,7 @@ export component AddExistingModal inherits Rectangle {
                 label: "Working Directory (optional)";
                 text <=> root.working-dir;
                 placeholder: "Defaults to executable parent";
+                enabled: root.inputs-enabled;
             }
 
             MultilineFormField {
@@ -346,6 +358,7 @@ export component AddExistingModal inherits Rectangle {
                 text <=> root.args;
                 input-height: 68px;
                 placeholder: "--skip-launcher";
+                enabled: root.inputs-enabled;
             }
         }
 
@@ -365,11 +378,11 @@ export component LaunchOptionsModal inherits Rectangle {
     in-out property <bool> is-linux;
     in-out property <string> exe;
     in-out property <string> prefix;
-    in-out property <string> install-dir;
     in-out property <string> working-dir;
     in-out property <string> args;
     in-out property <string> env;
     in property <string> error-text: "";
+    in property <bool> inputs-enabled: true;
     callback browse-exe();
     callback browse-prefix();
     callback browse-working-dir();
@@ -393,6 +406,7 @@ export component LaunchOptionsModal inherits Rectangle {
             name-field := FormField {
                 label: "Display Name";
                 text <=> root.name;
+                enabled: root.inputs-enabled;
             }
 
             HorizontalLayout {
@@ -405,18 +419,21 @@ export component LaunchOptionsModal inherits Rectangle {
             PathField {
                 label: "Executable";
                 text <=> root.exe;
+                enabled: root.inputs-enabled;
                 browse => { root.browse-exe(); }
             }
 
             PathField {
                 label: "Wine/Proton Prefix (Windows)";
                 text <=> root.prefix;
+                enabled: root.inputs-enabled;
                 browse => { root.browse-prefix(); }
             }
 
             PathField {
                 label: "Working Directory (optional)";
                 text <=> root.working-dir;
+                enabled: root.inputs-enabled;
                 browse => { root.browse-working-dir(); }
             }
 
@@ -428,6 +445,7 @@ export component LaunchOptionsModal inherits Rectangle {
                     text <=> root.args;
                     input-height: 92px;
                     placeholder: "--skip-launcher";
+                    enabled: root.inputs-enabled;
                 }
                 MultilineFormField {
                     horizontal-stretch: 1;
@@ -435,6 +453,7 @@ export component LaunchOptionsModal inherits Rectangle {
                     text <=> root.env;
                     input-height: 92px;
                     placeholder: "MANGOHUD=1";
+                    enabled: root.inputs-enabled;
                 }
             }
         }
@@ -475,6 +494,7 @@ export component RunnerSettingsModal inherits Rectangle {
     in-out property <bool> auto-check-updates: true;
     in-out property <string> max-parallel-update-checks: "4";
     in property <string> error-text: "";
+    in property <bool> inputs-enabled: true;
     callback browse-umu();
     callback browse-install-root();
     callback save();
@@ -496,17 +516,20 @@ export component RunnerSettingsModal inherits Rectangle {
             umu-field := PathField {
                 label: "umu-run Executable Path";
                 text <=> root.umu-path;
+                enabled: root.inputs-enabled;
                 browse => { root.browse-umu(); }
             }
 
             FormField {
                 label: "Proton Path (PROTONPATH, e.g. GE-Proton)";
                 text <=> root.proton-path;
+                enabled: root.inputs-enabled;
             }
 
             PathField {
                 label: "Default Game Install Folder";
                 text <=> root.install-root;
+                enabled: root.inputs-enabled;
                 browse => { root.browse-install-root(); }
             }
 
@@ -515,6 +538,7 @@ export component RunnerSettingsModal inherits Rectangle {
                 text <=> root.env;
                 input-height: 84px;
                 placeholder: "DXVK_HUD=fps";
+                enabled: root.inputs-enabled;
             }
 
             Rectangle { height: 1px; background: Theme.border; }
@@ -536,6 +560,7 @@ export component RunnerSettingsModal inherits Rectangle {
                     width: 72px;
                     text <=> root.max-parallel-update-checks;
                     placeholder: "4";
+                    enabled: root.inputs-enabled;
                 }
             }
         }
@@ -554,6 +579,7 @@ export component ConfirmCloseModal inherits Rectangle {
     in property <string> status-summary;
     in property <bool> in-critical-phase: false;
     in property <bool> cancel-warns-unplayable: false;
+    in property <bool> focus-active: true;
     callback keep-open();
     callback stop-and-quit();
 
@@ -569,6 +595,7 @@ export component ConfirmCloseModal inherits Rectangle {
         keep-label: "Keep Open";
         confirm-label: "Stop & Quit";
         confirm-enabled: !root.in-critical-phase;
+        focus-active: root.focus-active;
         keep-clicked => { root.keep-open(); }
         confirm-clicked => { root.stop-and-quit(); }
     }
@@ -576,6 +603,7 @@ export component ConfirmCloseModal inherits Rectangle {
 
 export component ConfirmCancelUpdateModal inherits Rectangle {
     in property <string> game-title;
+    in property <bool> focus-active: true;
     callback keep-updating();
     callback confirm-cancel();
 
@@ -586,6 +614,7 @@ export component ConfirmCancelUpdateModal inherits Rectangle {
         body-text: "Cancelling the update for " + root.game-title + " will leave it unplayable until you resume and complete the update.";
         keep-label: "Keep Updating";
         confirm-label: "Cancel Update";
+        focus-active: root.focus-active;
         keep-clicked => { root.keep-updating(); }
         confirm-clicked => { root.confirm-cancel(); }
     }
@@ -595,12 +624,13 @@ export component SignOutModal inherits Rectangle {
     in property <string> username;
     in property <int> library-count: 0;
     in-out property <bool> remove-library: false;
+    in property <bool> focus-active: true;
     callback confirm(bool);
     callback close();
 
     init => { modal-focus.focus(); }
 
-    modal-focus := FocusScope {}
+    modal-focus := FocusScope { enabled: root.focus-active; }
 
     ModalShell {
         width: 100%;

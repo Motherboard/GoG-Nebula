@@ -263,7 +263,6 @@ export component MainWindow inherits Window {
     in-out property <bool> launch-is-linux: false;
     in-out property <string> launch-exe: "";
     in-out property <string> launch-prefix: "";
-    in-out property <string> launch-install-dir: "";
     in-out property <string> launch-working-dir: "";
     in-out property <string> launch-args: "";
     in-out property <string> launch-env: "";
@@ -280,6 +279,19 @@ export component MainWindow inherits Window {
 
     in-out property <bool> confirm-close-open: false;
     in-out property <bool> confirm-cancel-update-open: false;
+
+    // Layer visibility for modal Tab-focus trapping (keeps keyboard focus inside the topmost modal).
+    property <bool> confirm-cancel-visible: root.confirm-cancel-update-open && root.has-active-job && root.job-can-cancel && !root.shutting-down;
+    property <bool> confirm-close-visible: root.confirm-close-open && !root.shutting-down;
+    property <bool> overlay-above-modals: root.confirm-cancel-visible || root.confirm-close-visible || root.shutting-down;
+    property <bool> any-modal-open:
+        root.login-modal-open
+        || root.account-modal-open
+        || root.sign-out-modal-open
+        || root.add-modal-open
+        || root.launch-modal-open
+        || root.runner-modal-open
+        || root.overlay-above-modals;
 
     // Callbacks into Rust controller
     callback tab-changed(int);
@@ -436,6 +448,7 @@ export component MainWindow inherits Window {
                         DarkInput {
                             text <=> root.search-query;
                             placeholder: "Search games...";
+                            enabled: !root.any-modal-open;
                             horizontal-stretch: 1;
                             edited(val) => { root.search-changed(val); }
                         }
@@ -710,12 +723,6 @@ export component MainWindow inherits Window {
                                         enabled: root.can-edit-launch-options;
                                         clicked => { root.open-launch-options(); }
                                     }
-                                    if !root.logged-in && root.detail-gog-id == "": Text {
-                                        text: "Sign in to play online";
-                                        color: Theme.text-dim;
-                                        font-size: 12px;
-                                        vertical-alignment: center;
-                                    }
                                 }
 
                                 if root.detail-gog-id != "": HorizontalLayout {
@@ -740,12 +747,15 @@ export component MainWindow inherits Window {
                                         enabled: root.can-verify;
                                         clicked => { root.verify-game(); }
                                     }
-                                    if !root.logged-in: Text {
-                                        text: "Sign in to play online, update, or verify";
-                                        color: Theme.text-dim;
-                                        font-size: 12px;
-                                        vertical-alignment: center;
-                                    }
+                                }
+
+                                if !root.logged-in: Text {
+                                    text: root.detail-gog-id != ""
+                                        ? "Sign in to play online, update, or verify."
+                                        : "Sign in to play online.";
+                                    color: Theme.text-dim;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
                                 }
                             }
 
@@ -793,11 +803,13 @@ export component MainWindow inherits Window {
                                             label: "Language";
                                             text <=> root.install-lang;
                                             placeholder: "en-US";
+                                            enabled: !root.any-modal-open;
                                         }
                                         PathField {
                                             horizontal-stretch: 1;
                                             label: "Install Folder";
                                             text <=> root.install-dir-override;
+                                            enabled: !root.any-modal-open;
                                             browse => { root.browse-install-dir(); }
                                         }
                                     }
@@ -896,6 +908,7 @@ export component MainWindow inherits Window {
         code-input <=> root.login-code-input;
         submitting: root.login-submitting;
         error-text: root.login-error-text;
+        inputs-enabled: !root.overlay-above-modals;
         open-browser => { root.open-browser-login(); }
         submit(code) => { root.submit-login-code(code); }
         close => {
@@ -910,6 +923,7 @@ export component MainWindow inherits Window {
         username: root.auth-username;
         user-id: root.auth-user-id;
         token-status: root.auth-token-status;
+        focus-active: !root.overlay-above-modals;
         sign-out => {
             root.account-modal-open = false;
             root.sign-out-remove-library = false;
@@ -924,6 +938,7 @@ export component MainWindow inherits Window {
         username: root.auth-username;
         library-count: root.library-count;
         remove-library <=> root.sign-out-remove-library;
+        focus-active: !root.overlay-above-modals;
         confirm(remove) => {
             root.sign-out-modal-open = false;
             root.sign-out(remove);
@@ -944,6 +959,7 @@ export component MainWindow inherits Window {
         args <=> root.add-args;
         detected-summary: root.add-detected-summary;
         error-text: root.add-error-text;
+        inputs-enabled: !root.overlay-above-modals;
         browse-dir => { root.browse-add-dir(); }
         browse-exe => { root.browse-add-exe(); }
         browse-prefix => { root.browse-add-prefix(); }
@@ -967,11 +983,11 @@ export component MainWindow inherits Window {
         is-linux <=> root.launch-is-linux;
         exe <=> root.launch-exe;
         prefix <=> root.launch-prefix;
-        install-dir <=> root.launch-install-dir;
         working-dir <=> root.launch-working-dir;
         args <=> root.launch-args;
         env <=> root.launch-env;
         error-text: root.launch-error-text;
+        inputs-enabled: !root.overlay-above-modals;
         browse-exe => { root.browse-launch-exe(); }
         browse-prefix => { root.browse-launch-prefix(); }
         browse-working-dir => { root.browse-launch-working-dir(); }
@@ -999,6 +1015,7 @@ export component MainWindow inherits Window {
         auto-check-updates <=> root.runner-auto-check-updates;
         max-parallel-update-checks <=> root.runner-max-parallel-update-checks;
         error-text: root.runner-error-text;
+        inputs-enabled: !root.overlay-above-modals;
         browse-umu => { root.browse-runner-umu(); }
         browse-install-root => { root.browse-runner-install-root(); }
         save => {
@@ -1011,10 +1028,11 @@ export component MainWindow inherits Window {
         }
     }
 
-    if root.confirm-cancel-update-open && root.has-active-job && root.job-can-cancel && !root.shutting-down: ConfirmCancelUpdateModal {
+    if root.confirm-cancel-visible: ConfirmCancelUpdateModal {
         width: 100%;
         height: 100%;
         game-title: root.job-title;
+        focus-active: !root.confirm-close-visible && !root.shutting-down;
         keep-updating => { root.confirm-cancel-update-open = false; }
         confirm-cancel => {
             root.confirm-cancel-update-open = false;
@@ -1022,12 +1040,13 @@ export component MainWindow inherits Window {
         }
     }
 
-    if root.confirm-close-open && !root.shutting-down: ConfirmCloseModal {
+    if root.confirm-close-visible: ConfirmCloseModal {
         width: 100%;
         height: 100%;
         status-summary: root.footer-status;
         in-critical-phase: root.has-active-job && !root.job-can-cancel;
         cancel-warns-unplayable: root.has-active-job && root.job-can-cancel && root.job-cancel-warns-unplayable;
+        focus-active: !root.shutting-down;
         keep-open => { root.confirm-close-open = false; }
         stop-and-quit => {
             root.confirm-close-open = false;

@@ -108,9 +108,10 @@ impl UpdateScheduler {
             .values()
             .any(|c| c.priority == UpdatePriority::High);
         // High-priority manual requests go first and receive 1 express slot if all regular
-        // slots are currently occupied by low-priority background checks.
+        // slots are currently occupied by low-priority background checks (including when
+        // `max_parallel_checks` was lowered while more background checks were already running).
         if !self.high_queue.is_empty()
-            && (active < limit || (active == limit && !has_high_in_flight))
+            && (active < limit || (active >= limit && !has_high_in_flight))
         {
             return self
                 .high_queue
