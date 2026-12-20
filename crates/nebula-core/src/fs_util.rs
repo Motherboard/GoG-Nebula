@@ -1,15 +1,72 @@
+use std::collections::hash_map::RandomState;
 use std::fs::{self, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
 static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static PROCESS_NONCE: OnceLock<u64> = OnceLock::new();
+const MAX_TMP_CREATE_ATTEMPTS: usize = 16;
+
+fn process_nonce() -> u64 {
+    *PROCESS_NONCE.get_or_init(|| {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u32(std::process::id());
+        h.finish()
+    })
+}
+
+fn temp_file_path(parent: &Path, file_name: &str, seq: u64) -> PathBuf {
+    parent.join(format!(
+        ".{file_name}.tmp.{}.{:016x}.{seq}",
+        std::process::id(),
+        process_nonce()
+    ))
+}
+
+fn create_unique_temp_file(
+    parent: &Path,
+    file_name: &str,
+    private: bool,
+) -> io::Result<(fs::File, PathBuf)> {
+    for _ in 0..MAX_TMP_CREATE_ATTEMPTS {
+        let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = temp_file_path(parent, file_name, seq);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp_path) {
+            Ok(file) => {
+                #[cfg(unix)]
+                if private {
+                    if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(e);
+                    }
+                }
+                return Ok((file, tmp_path));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("could not allocate a unique temporary file for {file_name}"),
+    ))
+}
 
 fn ensure_parent_dir(path: &Path, private: bool) -> io::Result<&Path> {
     let parent = path
@@ -56,30 +113,16 @@ fn write_file_atomic_inner(
     private: bool,
 ) -> io::Result<()> {
     let parent = ensure_parent_dir(path, private)?;
-    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(default_name);
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let (mut file, tmp_path) = create_unique_temp_file(parent, file_name, private)?;
 
     let write_res = (|| -> io::Result<()> {
-        {
-            let mut file = if private {
-                let mut opts = OpenOptions::new();
-                opts.write(true).create_new(true);
-                #[cfg(unix)]
-                opts.mode(0o600);
-                let file = opts.open(&tmp_path)?;
-                #[cfg(unix)]
-                file.set_permissions(fs::Permissions::from_mode(0o600))?;
-                file
-            } else {
-                fs::File::create(&tmp_path)?
-            };
-            file.write_all(bytes)?;
-            file.sync_all()?;
-        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
         fs::rename(&tmp_path, path)?;
         Ok(())
     })();
@@ -192,5 +235,36 @@ pub(crate) fn acquire_sibling_file_lock(
             continue;
         }
         return Err(LockWaitError::Io(err));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::unique_test_dir;
+
+    #[test]
+    fn test_write_file_atomic_private_recovers_from_stale_temp_file_collision() {
+        let dir = unique_test_dir("fs_util_eexist");
+        let target = dir.join("auth.json");
+        let next_seq = ATOMIC_TMP_COUNTER.load(Ordering::Relaxed);
+        // Pre-create the exact next candidate temp file path to force an EEXIST
+        // collision and verify create_unique_temp_file retries cleanly.
+        let stale_tmp = temp_file_path(&dir, "auth.json", next_seq);
+        fs::write(&stale_tmp, b"stale").unwrap();
+
+        write_file_atomic_private(&target, br#"{"ok":true}"#)
+            .expect("atomic private write must recover from a pre-existing temp file");
+        assert_eq!(fs::read(&target).unwrap(), br#"{"ok":true}"#);
+        assert!(
+            stale_tmp.exists(),
+            "recovery must pick a fresh temp name rather than deleting an unrelated file"
+        );
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
