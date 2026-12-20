@@ -38,6 +38,17 @@ fn ensure_parent_dir(path: &Path, private: bool) -> io::Result<&Path> {
     Ok(parent)
 }
 
+#[cfg(unix)]
+fn sync_parent_dir(parent: &Path) -> io::Result<()> {
+    let dir = fs::File::open(parent)?;
+    match dir.sync_all() {
+        Ok(()) => Ok(()),
+        // Some filesystems (e.g. certain network/virtual mounts) reject fsync on directories.
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 fn write_file_atomic_inner(
     path: &Path,
     bytes: &[u8],
@@ -74,8 +85,11 @@ fn write_file_atomic_inner(
     })();
     if write_res.is_err() {
         let _ = fs::remove_file(&tmp_path);
+        return write_res;
     }
-    write_res
+    #[cfg(unix)]
+    sync_parent_dir(parent)?;
+    Ok(())
 }
 
 /// Atomically writes `bytes` to `path` via a sibling temporary file, fsyncing
