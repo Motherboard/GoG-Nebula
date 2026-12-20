@@ -17,6 +17,7 @@ use nebula_core::auth::{AuthClient, AUTH_HTTP_TIMEOUT_SECS};
 use nebula_core::config::{
     auth_file_path, config_file_path, covers_cache_dir, library_cache_path, AppConfig, GameOs,
 };
+use nebula_core::downloader::DownloadPhase;
 use nebula_core::launcher::LaunchProgress;
 use nebula_core::library::{LibraryCache, LibraryClient};
 use nebula_core::manifest::{read_local_build_info, LocalBuildInfo};
@@ -504,9 +505,14 @@ impl WorkerState {
     }
 
     async fn perform_quit(&mut self) {
+        self.perform_quit_with_timeout(Duration::from_secs(QUIT_SHUTDOWN_TIMEOUT_SECS))
+            .await;
+    }
+
+    async fn perform_quit_with_timeout(&mut self, shutdown_timeout: Duration) {
         // Prevent any new refreshes (including ones from dying games/jobs
-        // during the 5s teardown) from starting, while still waiting for
-        // any already in-flight refresh to persist its rotated token.
+        // during teardown) from starting, while still waiting for any already
+        // in-flight refresh to persist its rotated token.
         self.auth_client.begin_shutdown();
         if let Some(h) = self.cover_task.take() {
             h.abort();
@@ -515,26 +521,72 @@ impl WorkerState {
             h.abort();
         }
         self.update_scheduler.abort_all();
-        let mut joins: Vec<JoinHandle<()>> = Vec::new();
+        let mut game_joins: Vec<JoinHandle<()>> = Vec::new();
         for (_, mut g) in self.running_games.drain() {
             if let Some(tx) = g.stop_tx.take() {
                 let _ = tx.send(());
             }
-            joins.push(g.join);
+            game_joins.push(g.join);
         }
-        if let Some(mut job) = self.active_job.take() {
-            job.progress_task.abort();
-            if let Some(tx) = job.cancel_tx.take() {
-                let _ = tx.send(());
-            }
-            joins.push(job.join);
-        }
-        let _ = tokio::time::timeout(Duration::from_secs(QUIT_SHUTDOWN_TIMEOUT_SECS), async {
-            for j in joins {
-                let _ = j.await;
-            }
+
+        // Handle active job separately so critical-phase extraction / Gen 2
+        // finalization is never cancelled and never cut short by the quit
+        // timeout (which would exit the process mid-write).
+        let (mut remaining_job_join, job_progress_rx, job_was_critical, _held_cancel_tx) =
+            if let Some(mut job) = self.active_job.take() {
+                job.progress_task.abort();
+                let was_critical = job.is_in_critical_phase();
+                let held_cancel_tx = if was_critical {
+                    // Keep `cancel_tx` alive (unsent) until `job.join` finishes
+                    // so `cancel_rx` does not resolve via sender drop.
+                    job.cancel_tx.take()
+                } else {
+                    if let Some(tx) = job.cancel_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    None
+                };
+                (
+                    Some(job.join),
+                    job.progress_rx,
+                    was_critical,
+                    held_cancel_tx,
+                )
+            } else {
+                (None, None, false, None)
+            };
+
+        let _ = tokio::time::timeout(shutdown_timeout, async {
+            let games_fut = async {
+                for j in game_joins {
+                    let _ = j.await;
+                }
+            };
+            let job_fut = async {
+                if !job_was_critical {
+                    if let Some(j) = remaining_job_join.as_mut() {
+                        let _ = j.await;
+                        remaining_job_join = None;
+                    }
+                }
+            };
+            tokio::join!(games_fut, job_fut);
         })
         .await;
+
+        // If the active job was already in a critical phase, or raced into one
+        // while we were cancelling/waiting, wait for it to finish cleanly
+        // instead of exiting the process mid-write.
+        if let Some(j) = remaining_job_join {
+            let now_critical = job_was_critical
+                || job_progress_rx.as_ref().is_some_and(|rx| {
+                    let p = rx.borrow();
+                    p.in_critical_phase || p.phase == DownloadPhase::Completed
+                });
+            if now_critical {
+                let _ = j.await;
+            }
+        }
         let warm_task = self.token_warm_task.take();
         let auth_client = self.auth_client.clone();
         let _ = tokio::time::timeout(Duration::from_secs(QUIT_AUTH_REFRESH_TIMEOUT_SECS), async {

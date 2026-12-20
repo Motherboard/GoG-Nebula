@@ -3840,3 +3840,141 @@ async fn test_worker_cancelled_gen2_update_warns_game_unplayable() {
 
     let _ = std::fs::remove_dir_all(&cfg_dir);
 }
+
+#[tokio::test]
+async fn test_worker_perform_quit_waits_for_critical_phase_job_without_cancelling_or_timing_out() {
+    use std::sync::atomic::AtomicBool;
+
+    let cfg_dir = temp_dir("quit_critical_phase");
+    let sink = Arc::new(MockSink::default());
+    let mut state = test_state(&cfg_dir, sink.clone());
+
+    let (cancel_tx, mut cancel_rx) = oneshot::channel();
+    let critical_progress = DownloadProgress {
+        phase: DownloadPhase::Finalizing,
+        in_critical_phase: true,
+        cancel_leaves_unplayable: true,
+        ..DownloadProgress::default()
+    };
+    let (_prog_tx, prog_rx) = watch::channel(critical_progress.clone());
+    let cancel_resolved = Arc::new(AtomicBool::new(false));
+    let job_completed = Arc::new(AtomicBool::new(false));
+
+    let cancel_resolved_task = cancel_resolved.clone();
+    let job_completed_task = job_completed.clone();
+    let join = tokio::spawn(async move {
+        let timer = tokio::time::sleep(Duration::from_millis(150));
+        tokio::pin!(timer);
+        tokio::select! {
+            _ = &mut timer => {
+                job_completed_task.store(true, Ordering::SeqCst);
+            }
+            _ = &mut cancel_rx => {
+                // Record that cancel_tx was sent OR dropped during critical phase,
+                // then continue finishing the critical work.
+                cancel_resolved_task.store(true, Ordering::SeqCst);
+                timer.as_mut().await;
+                job_completed_task.store(true, Ordering::SeqCst);
+            }
+        }
+    });
+
+    state.active_job = Some(ActiveJobHandle {
+        id: 1,
+        slug: "bg3".into(),
+        gog_id: Some("1456460669".into()),
+        kind: JobKind::Update,
+        cancel_tx: Some(cancel_tx),
+        progress_rx: Some(prog_rx),
+        progress_task: tokio::spawn(async {}),
+        join,
+        latest_view: JobView::from_progress(
+            "bg3".into(),
+            Some("1456460669".into()),
+            "Baldur's Gate 3".into(),
+            JobKind::Update,
+            &critical_progress,
+            0,
+        ),
+    });
+
+    // Timeout is much shorter than the 150ms critical step: quit MUST wait for
+    // completion without firing cancel_tx and without exiting at the 40ms timeout.
+    state
+        .perform_quit_with_timeout(Duration::from_millis(40))
+        .await;
+
+    assert!(
+        !cancel_resolved.load(Ordering::SeqCst),
+        "perform_quit must neither send nor drop cancel_tx while a critical phase is running"
+    );
+    assert!(
+        job_completed.load(Ordering::SeqCst),
+        "perform_quit must wait for an in-progress critical phase to finish instead of exiting on timeout"
+    );
+    assert!(*sink.quit_ready.lock().unwrap());
+
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
+#[tokio::test]
+async fn test_worker_perform_quit_waits_when_job_enters_critical_phase_during_quit() {
+    use std::sync::atomic::AtomicBool;
+
+    let cfg_dir = temp_dir("quit_enters_critical_phase");
+    let sink = Arc::new(MockSink::default());
+    let mut state = test_state(&cfg_dir, sink.clone());
+
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    let initial_progress = DownloadProgress {
+        phase: DownloadPhase::Downloading,
+        in_critical_phase: false,
+        cancel_leaves_unplayable: true,
+        ..DownloadProgress::default()
+    };
+    let (prog_tx, prog_rx) = watch::channel(initial_progress.clone());
+    let job_completed = Arc::new(AtomicBool::new(false));
+
+    let job_completed_task = job_completed.clone();
+    let join = tokio::spawn(async move {
+        // Simulate racing into a critical phase just as quit sends cancel_tx.
+        let _ = cancel_rx.await;
+        prog_tx.send_modify(|p| {
+            p.phase = DownloadPhase::Finalizing;
+            p.in_critical_phase = true;
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        job_completed_task.store(true, Ordering::SeqCst);
+    });
+
+    state.active_job = Some(ActiveJobHandle {
+        id: 2,
+        slug: "bg3".into(),
+        gog_id: Some("1456460669".into()),
+        kind: JobKind::Update,
+        cancel_tx: Some(cancel_tx),
+        progress_rx: Some(prog_rx),
+        progress_task: tokio::spawn(async {}),
+        join,
+        latest_view: JobView::from_progress(
+            "bg3".into(),
+            Some("1456460669".into()),
+            "Baldur's Gate 3".into(),
+            JobKind::Update,
+            &initial_progress,
+            0,
+        ),
+    });
+
+    state
+        .perform_quit_with_timeout(Duration::from_millis(40))
+        .await;
+
+    assert!(
+        job_completed.load(Ordering::SeqCst),
+        "perform_quit must keep waiting if the job entered a critical phase before exiting"
+    );
+    assert!(*sink.quit_ready.lock().unwrap());
+
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}

@@ -1034,6 +1034,7 @@ export component MainWindow inherits Window {
         width: 100%;
         height: 100%;
         status-summary: root.footer-status;
+        in-critical-phase: root.has-active-job && !root.job-can-cancel;
         cancel-warns-unplayable: root.has-active-job && root.job-can-cancel && root.job-cancel-warns-unplayable;
         keep-open => { root.confirm-close-open = false; }
         stop-and-quit => {
