@@ -240,21 +240,101 @@ export component OsToggle inherits Rectangle {
     }
 }
 
-export component ProgressCard inherits Rectangle {
+export component FormField inherits VerticalLayout {
+    in property <string> label;
+    in-out property <string> text;
+    in property <string> placeholder: "";
+    in property <bool> read-only: false;
+    callback edited(string);
+    callback accepted();
+    forward-focus: input;
+
+    spacing: 4px;
+
+    Text {
+        text: root.label;
+        color: Theme.text-muted;
+        font-size: 11px;
+    }
+    input := DarkInput {
+        text <=> root.text;
+        placeholder: root.placeholder;
+        read-only: root.read-only;
+        edited(val) => { root.edited(val); }
+        accepted => { root.accepted(); }
+    }
+}
+
+export component PathField inherits VerticalLayout {
+    in property <string> label;
+    in-out property <string> text;
+    in property <string> placeholder: "";
+    in property <bool> show-detect: false;
+    callback detect(string);
+    callback browse();
+    forward-focus: input;
+
+    spacing: 4px;
+
+    Text {
+        text: root.label;
+        color: Theme.text-muted;
+        font-size: 11px;
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        input := DarkInput {
+            text <=> root.text;
+            placeholder: root.placeholder;
+            horizontal-stretch: 1;
+        }
+        if root.show-detect: NebulaButton {
+            label: "Detect";
+            compact: true;
+            clicked => { root.detect(root.text); }
+        }
+        NebulaButton {
+            label: "Browse...";
+            compact: true;
+            clicked => { root.browse(); }
+        }
+    }
+}
+
+export component MultilineFormField inherits VerticalLayout {
+    in property <string> label;
+    in-out property <string> text;
+    in property <string> placeholder: "";
+    in property <length> input-height: 68px;
+    forward-focus: input;
+
+    spacing: 4px;
+
+    Text {
+        text: root.label;
+        color: Theme.text-muted;
+        font-size: 11px;
+    }
+    input := DarkMultilineInput {
+        text <=> root.text;
+        placeholder: root.placeholder;
+        height: root.input-height;
+    }
+}
+
+component ProgressCardShell inherits Rectangle {
     in property <string> heading;
-    in property <string> phase;
     in property <int> fraction-milli: 0;
-    in property <string> bytes-label;
-    in property <string> speed-label;
-    in property <string> eta-label;
-    in property <string> concurrency-label;
-    in property <bool> can-cancel: true;
-    callback cancel-clicked();
+    in property <string> action-label;
+    in property <bool> action-enabled: true;
+    in property <color> accent-border-color: Theme.border;
+    in property <bool> animate-fill: false;
+    callback action-clicked();
 
     border-radius: 8px;
     background: Theme.surface-alt;
     border-width: 1px;
-    border-color: Theme.border;
+    border-color: root.accent-border-color;
 
     VerticalLayout {
         padding: 12px;
@@ -273,11 +353,11 @@ export component ProgressCard inherits Rectangle {
                 horizontal-stretch: 1;
             }
             NebulaButton {
-                label: "Cancel";
+                label: root.action-label;
                 compact: true;
                 danger: true;
-                enabled: root.can-cancel;
-                clicked => { root.cancel-clicked(); }
+                enabled: root.action-enabled;
+                clicked => { root.action-clicked(); }
             }
         }
 
@@ -287,7 +367,7 @@ export component ProgressCard inherits Rectangle {
             background: Theme.bg;
             clip: true;
 
-            Rectangle {
+            if !root.animate-fill: Rectangle {
                 x: 0px;
                 y: 0px;
                 height: 100%;
@@ -295,7 +375,39 @@ export component ProgressCard inherits Rectangle {
                 border-radius: 4px;
                 background: Theme.accent;
             }
+            if root.animate-fill: Rectangle {
+                x: 0px;
+                y: 0px;
+                height: 100%;
+                width: parent.width * (Math.clamp(root.fraction-milli, 0, 1000) / 1000.0);
+                border-radius: 4px;
+                background: Theme.accent;
+
+                animate width { duration: 180ms; easing: ease-out; }
+            }
         }
+
+        @children
+    }
+}
+
+export component ProgressCard inherits VerticalLayout {
+    in property <string> heading;
+    in property <string> phase;
+    in property <int> fraction-milli: 0;
+    in property <string> bytes-label;
+    in property <string> speed-label;
+    in property <string> eta-label;
+    in property <string> concurrency-label;
+    in property <bool> can-cancel: true;
+    callback cancel-clicked();
+
+    ProgressCardShell {
+        heading: root.heading;
+        fraction-milli: root.fraction-milli;
+        action-label: "Cancel";
+        action-enabled: root.can-cancel;
+        action-clicked => { root.cancel-clicked(); }
 
         HorizontalLayout {
             spacing: 12px;
@@ -322,58 +434,19 @@ export component ProgressCard inherits Rectangle {
     }
 }
 
-export component LaunchProgressCard inherits Rectangle {
+export component LaunchProgressCard inherits VerticalLayout {
     in property <string> heading;
     in property <string> phase;
     in property <int> fraction-milli: 0;
     callback stop-clicked();
 
-    border-radius: 8px;
-    background: Theme.surface-alt;
-    border-width: 1px;
-    border-color: Theme.accent;
-
-    VerticalLayout {
-        padding: 12px;
-        spacing: 8px;
-
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: space-between;
-            Text {
-                text: root.heading;
-                color: Theme.text;
-                font-size: 13px;
-                font-weight: 600;
-                vertical-alignment: center;
-                overflow: elide;
-                horizontal-stretch: 1;
-            }
-            NebulaButton {
-                label: "Stop";
-                compact: true;
-                danger: true;
-                clicked => { root.stop-clicked(); }
-            }
-        }
-
-        Rectangle {
-            height: 8px;
-            border-radius: 4px;
-            background: Theme.bg;
-            clip: true;
-
-            Rectangle {
-                x: 0px;
-                y: 0px;
-                height: 100%;
-                width: parent.width * (Math.clamp(root.fraction-milli, 0, 1000) / 1000.0);
-                border-radius: 4px;
-                background: Theme.accent;
-
-                animate width { duration: 180ms; easing: ease-out; }
-            }
-        }
+    ProgressCardShell {
+        heading: root.heading;
+        fraction-milli: root.fraction-milli;
+        action-label: "Stop";
+        accent-border-color: Theme.accent;
+        animate-fill: true;
+        action-clicked => { root.stop-clicked(); }
 
         HorizontalLayout {
             spacing: 8px;
