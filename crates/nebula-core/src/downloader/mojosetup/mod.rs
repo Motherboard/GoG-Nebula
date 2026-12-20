@@ -19,7 +19,7 @@ use crate::manifest::{
     LocalBuildInfo,
 };
 
-use download::download_and_extract_mojosetup_installer;
+use download::{download_mojosetup_parts, extract_mojosetup_parts};
 #[cfg(test)]
 pub(super) use download::{installer_part_name, MAX_INSTALLER_TRANSIENT_RETRIES};
 
@@ -81,7 +81,14 @@ async fn collect_mojosetup_installers(
     include_dlcs: bool,
     tokens: &mut AuthTokens,
     auth_refresher: Option<(&AuthClient, Option<&Path>)>,
-) -> Result<(ProductInstaller, Vec<ProductInstaller>, Vec<String>), NebulaError> {
+) -> Result<
+    (
+        ProductInstaller,
+        Vec<(String, ProductInstaller)>,
+        Vec<String>,
+    ),
+    NebulaError,
+> {
     let base_dl =
         fetch_product_downloads_with_refresh(library_client, product_id, tokens, auth_refresher)
             .await?;
@@ -106,7 +113,7 @@ async fn collect_mojosetup_installers(
             .await
             {
                 if let Some(inst) = select_linux_installer(&dlc_dl.installers, lang) {
-                    dlc_installers.push(inst.clone());
+                    dlc_installers.push((dlc_str.clone(), inst.clone()));
                     installed_dlcs.push(dlc_str);
                 }
             }
@@ -188,47 +195,49 @@ fn same_install_prefs(
 async fn install_mojosetup_set<F: Future<Output = ()> + Unpin>(
     library_client: &LibraryClient,
     base_installer: &ProductInstaller,
-    dlc_installers: &[ProductInstaller],
+    dlc_installers: &[(String, ProductInstaller)],
     install_dir: &Path,
     tokens: &mut AuthTokens,
     auth_refresher: Option<(&AuthClient, Option<&Path>)>,
     progress: &ProgressReporter,
     cancel: &mut F,
 ) -> Result<(u64, u64, MojoSetupExtractResult), NebulaError> {
-    let (mut bytes_downloaded, mut bytes_reused, mut extracted) =
-        download_and_extract_mojosetup_installer(
-            library_client,
-            base_installer,
-            install_dir,
-            tokens,
-            auth_refresher,
-            progress,
-            cancel,
-        )
-        .await?;
+    // Download & MD5-verify every installer `.part` file first while honoring
+    // cancellation so cancelling leaves the existing game directory untouched.
+    let (mut bytes_downloaded, mut bytes_reused, mut part_paths) = download_mojosetup_parts(
+        library_client,
+        base_installer,
+        None,
+        install_dir,
+        tokens,
+        auth_refresher,
+        progress,
+        0,
+        cancel,
+    )
+    .await?;
 
-    for dlc in dlc_installers {
-        let (dl, reused, dlc_ext) = download_and_extract_mojosetup_installer(
+    for (dlc_id, dlc) in dlc_installers {
+        let (dl, reused, dlc_parts) = download_mojosetup_parts(
             library_client,
             dlc,
+            Some(dlc_id.as_str()),
             install_dir,
             tokens,
             auth_refresher,
             progress,
+            bytes_reused,
             cancel,
         )
         .await?;
         bytes_downloaded = bytes_downloaded.saturating_add(dl);
         bytes_reused = bytes_reused.saturating_add(reused);
-        extracted.tracked_files.extend(dlc_ext.tracked_files);
-        extracted.file_md5s.extend(dlc_ext.file_md5s);
+        part_paths.extend(dlc_parts);
     }
-    extracted.tracked_files = extracted
-        .tracked_files
-        .into_iter()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+
+    // Critical phase: all `.part` files are complete; extract them without
+    // honoring cancellation so files are never left half-overwritten.
+    let extracted = extract_mojosetup_parts(&part_paths, install_dir, progress).await?;
 
     Ok((bytes_downloaded, bytes_reused, extracted))
 }
@@ -371,11 +380,19 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     )
     .await?;
 
-    progress.phase(DownloadPhase::Finalizing);
-    let files_removed = prior_record
-        .as_ref()
-        .map(|prev| remove_obsolete_files(install_dir, &prev.files, &extracted.tracked_files))
-        .unwrap_or(0);
+    progress.enter_critical_phase(DownloadPhase::Finalizing);
+    let files_removed = match prior_record {
+        Some(prev) => {
+            let dir_owned = install_dir.to_path_buf();
+            let tracked = extracted.tracked_files.clone();
+            tokio::task::spawn_blocking(move || {
+                remove_obsolete_files(&dir_owned, &prev.files, &tracked)
+            })
+            .await
+            .map_err(|e| NebulaError::Download(format!("obsolete cleanup task failed: {e}")))?
+        }
+        None => 0,
+    };
 
     let record = InstallRecord {
         product_id: gog_id.to_string(),

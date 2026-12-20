@@ -13,7 +13,7 @@ use crate::manifest::{
     DepotManifestEnvelope, InstallRecord, InstallSource, LocalBuildInfo,
 };
 
-use super::delta::{execute_delta_plan, plan_delta_async, DeltaPlan};
+use super::delta::{execute_delta_plan_with_mode, plan_delta_async, DeltaExecutionMode, DeltaPlan};
 use super::fs_safety::{check_available_space, remove_obsolete_files};
 use super::secure_link::make_secure_link_cache;
 use super::{
@@ -87,6 +87,7 @@ async fn run_delta_plan<F: Future<Output = ()> + Unpin>(
     auth_refresher: Option<(&AuthClient, Option<&Path>)>,
     concurrency: ConcurrencyMode,
     progress: &ProgressReporter,
+    mode: DeltaExecutionMode,
     cancel: &mut F,
 ) -> Result<DownloadProgress, NebulaError> {
     let space_needed = plan.total_installed_bytes.saturating_sub(plan.bytes_reused);
@@ -101,7 +102,7 @@ async fn run_delta_plan<F: Future<Output = ()> + Unpin>(
         .as_ref()
         .map(|s| (build_manifest.base_product_id.as_str(), s));
 
-    execute_delta_plan(
+    execute_delta_plan_with_mode(
         install_dir,
         plan,
         sfc_arg,
@@ -109,6 +110,7 @@ async fn run_delta_plan<F: Future<Output = ()> + Unpin>(
         library_client.http_client(),
         concurrency,
         progress.sender(),
+        mode,
         &mut *cancel,
     )
     .await
@@ -164,6 +166,7 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
         auth_refresher,
         options.concurrency,
         progress,
+        DeltaExecutionMode::Install,
         cancel,
     )
     .await?;
@@ -255,15 +258,24 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
         auth_refresher,
         concurrency,
         progress,
+        DeltaExecutionMode::Update,
         cancel,
     )
     .await?;
 
-    progress.phase(DownloadPhase::Finalizing);
-    let files_removed = prior_record
-        .as_ref()
-        .map(|prev| remove_obsolete_files(install_dir, &prev.files, &plan.tracked_relative_paths))
-        .unwrap_or(0);
+    progress.enter_critical_phase(DownloadPhase::Finalizing);
+    let files_removed = match prior_record {
+        Some(prev) => {
+            let dir_owned = install_dir.to_path_buf();
+            let tracked = plan.tracked_relative_paths.clone();
+            tokio::task::spawn_blocking(move || {
+                remove_obsolete_files(&dir_owned, &prev.files, &tracked)
+            })
+            .await
+            .map_err(|e| NebulaError::Download(format!("obsolete cleanup task failed: {e}")))?
+        }
+        None => 0,
+    };
 
     let record = InstallRecord {
         product_id: gog_id.to_string(),
@@ -359,6 +371,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
         auth_refresher,
         concurrency,
         progress,
+        DeltaExecutionMode::Verify,
         cancel,
     )
     .await?;

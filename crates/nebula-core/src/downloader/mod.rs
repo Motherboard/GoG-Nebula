@@ -69,6 +69,13 @@ pub struct DownloadProgress {
     pub chunks_total: usize,
     pub files_total: usize,
     pub active_concurrency: usize,
+    /// True once the job is in an uninterruptible critical phase (e.g. Gen 1 Linux
+    /// extraction after `.part` downloads finish, or Gen 2 cleanup/finalization)
+    /// where cancellation is ignored to avoid half-applied state.
+    pub in_critical_phase: bool,
+    /// True once a Gen 2 update has begun writing files into the install directory,
+    /// so cancelling leaves the game unplayable until the update is resumed and completed.
+    pub cancel_leaves_unplayable: bool,
 }
 
 impl Default for DownloadProgress {
@@ -82,6 +89,8 @@ impl Default for DownloadProgress {
             chunks_total: 0,
             files_total: 0,
             active_concurrency: 0,
+            in_critical_phase: false,
+            cancel_leaves_unplayable: false,
         }
     }
 }
@@ -192,6 +201,27 @@ impl ProgressReporter {
         if let Some(ref tx) = self.tx {
             let mut p = tx.borrow().clone();
             p.phase = phase;
+            if phase == DownloadPhase::Completed {
+                p.in_critical_phase = false;
+                p.cancel_leaves_unplayable = false;
+            }
+            let _ = tx.send(p);
+        }
+    }
+
+    pub(super) fn enter_critical_phase(&self, phase: DownloadPhase) {
+        if let Some(ref tx) = self.tx {
+            let mut p = tx.borrow().clone();
+            p.phase = phase;
+            p.in_critical_phase = true;
+            let _ = tx.send(p);
+        }
+    }
+
+    pub(super) fn mark_cancel_leaves_unplayable(&self) {
+        if let Some(ref tx) = self.tx {
+            let mut p = tx.borrow().clone();
+            p.cancel_leaves_unplayable = true;
             let _ = tx.send(p);
         }
     }
@@ -203,6 +233,14 @@ impl ProgressReporter {
         chunks_completed: usize,
         active_concurrency: usize,
     ) -> DownloadProgress {
+        let (in_critical_phase, cancel_leaves_unplayable) = self
+            .tx
+            .as_ref()
+            .map(|tx| {
+                let cur = tx.borrow();
+                (cur.in_critical_phase, cur.cancel_leaves_unplayable)
+            })
+            .unwrap_or((false, false));
         DownloadProgress {
             phase,
             bytes_downloaded,
@@ -212,6 +250,16 @@ impl ProgressReporter {
             chunks_total: self.chunks_total,
             files_total: self.files_total,
             active_concurrency,
+            in_critical_phase: if phase == DownloadPhase::Completed {
+                false
+            } else {
+                in_critical_phase
+            },
+            cancel_leaves_unplayable: if phase == DownloadPhase::Completed {
+                false
+            } else {
+                cancel_leaves_unplayable
+            },
         }
     }
 

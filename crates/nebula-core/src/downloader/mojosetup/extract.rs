@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::future::Future;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -13,7 +12,6 @@ use crate::error::NebulaError;
 use crate::manifest::{hex_encode, sanitize_depot_path};
 
 use super::MojoSetupExtractResult;
-use crate::downloader::blocking::run_blocking_cancellable;
 use crate::downloader::fs_safety::{
     check_available_space, ensure_existing_ancestors_within, prepare_contained_parent,
     validate_relative_symlink_target,
@@ -180,17 +178,21 @@ fn extract_mojosetup_archive_cancellable(
     })
 }
 
-pub(super) async fn extract_mojosetup_archive_async<F: Future<Output = ()> + Unpin>(
+/// Extracts a completed MojoSetup installer archive without honoring cancellation:
+/// once `.part` download & verification have finished, extraction is a critical phase
+/// that must finish cleanly rather than leaving files half-overwritten on disk.
+pub(super) async fn extract_mojosetup_archive_async(
     archive_path: &Path,
     install_dir: &Path,
-    cancel: &mut F,
 ) -> Result<MojoSetupExtractResult, NebulaError> {
     let arch = archive_path.to_path_buf();
     let dir = install_dir.to_path_buf();
-    run_blocking_cancellable(cancel, "MojoSetup extraction", move |flag| {
-        extract_mojosetup_archive_cancellable(&arch, &dir, flag)
+    tokio::task::spawn_blocking(move || {
+        let never_cancel = AtomicBool::new(false);
+        extract_mojosetup_archive_cancellable(&arch, &dir, &never_cancel)
     })
     .await
+    .map_err(|e| NebulaError::Download(format!("MojoSetup extraction task failed: {e}")))?
 }
 
 #[cfg(test)]
