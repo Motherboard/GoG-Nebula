@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::auth::current_unix_secs;
+use crate::auth::{current_unix_secs, AuthTokens};
 use crate::config::{GameConfig, GameOs};
 use crate::error::NebulaError;
 use crate::fs_util::write_file_atomic;
@@ -90,6 +90,12 @@ impl LibraryCache {
     pub fn owned_id_set(&self) -> HashSet<u64> {
         self.owned_ids.iter().copied().collect()
     }
+
+    /// Returns `true` when this cache is stamped with a different GOG user ID
+    /// than `user_id`. Legacy caches without a `user_id` stamp return `false`.
+    pub fn owned_by_other(&self, user_id: &str) -> bool {
+        self.user_id.as_deref().is_some_and(|uid| uid != user_id)
+    }
 }
 
 pub fn cover_image_urls(image_prefix: &str) -> Vec<String> {
@@ -136,6 +142,15 @@ pub fn save_library_cache_atomic(path: &Path, cache: &LibraryCache) -> Result<()
     let serialized = serde_json::to_string_pretty(cache)?;
     write_file_atomic(path, serialized.as_bytes())?;
     Ok(())
+}
+
+/// Removes `library_cache.json` if present, treating `NotFound` as success.
+pub fn remove_library_cache(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -444,6 +459,14 @@ impl LibraryClient {
             games,
             owned_ids: owned_resp.owned,
         })
+    }
+
+    /// Syncs the GOG library for `tokens` and stamps the returned cache with
+    /// `tokens.user_id` so cross-account ownership checks always apply.
+    pub async fn sync_library_for(&self, tokens: &AuthTokens) -> Result<LibraryCache, NebulaError> {
+        let mut cache = self.sync_library(&tokens.access_token).await?;
+        cache.user_id = Some(tokens.user_id.clone());
+        Ok(cache)
     }
 
     pub async fn fetch_builds(
