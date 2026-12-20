@@ -4,6 +4,7 @@ use nebula_core::auth::{
     authorization_url, current_unix_secs, extract_auth_code, load_tokens, save_tokens_atomic,
     AuthTokens,
 };
+use nebula_core::comm::DEFAULT_COMM_ADDR;
 use nebula_core::config::AppConfig;
 use nebula_core::downloader::{install_game, ConcurrencyMode, DownloadOptions};
 use nebula_core::error::NebulaError;
@@ -66,10 +67,8 @@ impl WorkerState {
                 Some(out)
             }
             Err(NebulaError::GameNotFound(slug)) => {
-                self.sink.push_modal_error(
-                    modal,
-                    format!("Game {slug} is no longer in config.toml."),
-                );
+                self.sink
+                    .push_modal_error(modal, format!("Game {slug} is no longer in config.toml."));
                 None
             }
             Err(NebulaError::TomlDe(e)) => {
@@ -214,11 +213,7 @@ impl WorkerState {
                     self.banner_err(format!("Failed to remove auth.json: {e}"));
                     return true;
                 }
-                self.sync_gen = self.sync_gen.wrapping_add(1);
-                if let Some(handle) = self.sync_task.take() {
-                    handle.abort();
-                }
-                self.syncing_library = false;
+                self.sync_slot.cancel();
                 if remove_library {
                     self.drop_library_cache("signed-out");
                 }
@@ -295,9 +290,9 @@ impl WorkerState {
                             "Cannot launch {slug} while an install/update/verify job is running on it."
                         ));
                     } else {
-                        self.banner_err(
-                            "Another game is already running online on 127.0.0.1:9977. Stop it first or use Play Offline.",
-                        );
+                        self.banner_err(format!(
+                            "Another game is already running online on {DEFAULT_COMM_ADDR}. Stop it first or use Play Offline."
+                        ));
                     }
                     return true;
                 }

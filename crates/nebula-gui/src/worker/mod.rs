@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nebula_core::auth::{AuthClient, AUTH_HTTP_TIMEOUT_SECS};
+use nebula_core::comm::DEFAULT_COMM_ADDR;
 use nebula_core::config::{
     auth_file_path, config_file_path, covers_cache_dir, library_cache_path, AppConfig, GameOs,
 };
@@ -29,7 +30,8 @@ use crate::covers::{load_or_fetch_cover, DecodedCover};
 use crate::state::{
     compute_action_guards, project_detail, project_rows, ActionGuards, AddDetection,
     AddExistingDraft, AuthView, BannerMessage, DetectSource, GameDetailView, GameKey, GameRowView,
-    JobView, LaunchOptionsDraft, RunnerSettingsDraft, TabKind, UpdateCheckRecord,
+    JobView, LaunchOptionsDraft, ProjectionContext, RunnerSettingsDraft, RunningGameStatus,
+    TabKind, UpdateCheckRecord,
 };
 
 use self::events::InternalEvent;
@@ -190,6 +192,49 @@ pub enum UiCommand {
     },
 }
 
+#[derive(Default)]
+struct TaskSlot {
+    generation: u64,
+    task: Option<JoinHandle<()>>,
+}
+
+impl TaskSlot {
+    fn is_running(&self) -> bool {
+        self.task.is_some()
+    }
+
+    #[cfg(test)]
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn start<F>(&mut self, spawn: F) -> u64
+    where
+        F: FnOnce(u64) -> JoinHandle<()>,
+    {
+        self.cancel();
+        let generation = self.generation;
+        self.task = Some(spawn(generation));
+        generation
+    }
+
+    fn cancel(&mut self) -> u64 {
+        if let Some(handle) = self.task.take() {
+            handle.abort();
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    fn finish_if_current(&mut self, generation: u64) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.task = None;
+        true
+    }
+}
+
 struct RunningGameHandle {
     online: bool,
     name: String,
@@ -231,9 +276,7 @@ struct WorkerState {
     selected_key: Option<GameKey>,
     auth_view: AuthView,
     login_in_flight: bool,
-    syncing_library: bool,
-    sync_gen: u64,
-    sync_task: Option<JoinHandle<()>>,
+    sync_slot: TaskSlot,
     update_scheduler: UpdateScheduler,
     running_games: HashMap<String, RunningGameHandle>,
     active_job: Option<ActiveJobHandle>,
@@ -271,9 +314,7 @@ impl WorkerState {
             selected_key: None,
             auth_view: AuthView::default(),
             login_in_flight: false,
-            syncing_library: false,
-            sync_gen: 0,
-            sync_task: None,
+            sync_slot: TaskSlot::default(),
             update_scheduler: UpdateScheduler::default(),
             running_games: HashMap::new(),
             active_job: None,
@@ -314,17 +355,18 @@ impl WorkerState {
         }
     }
 
-    fn running_map(&self) -> HashMap<String, bool> {
+    fn running_status_map(&self) -> HashMap<String, RunningGameStatus> {
         self.running_games
             .iter()
-            .map(|(slug, h)| (slug.clone(), h.online))
-            .collect()
-    }
-
-    fn launching_map(&self) -> HashMap<String, LaunchProgress> {
-        self.running_games
-            .iter()
-            .map(|(slug, h)| (slug.clone(), h.launch_progress.clone()))
+            .map(|(slug, h)| {
+                (
+                    slug.clone(),
+                    RunningGameStatus {
+                        online: h.online,
+                        launch_progress: h.launch_progress.clone(),
+                    },
+                )
+            })
             .collect()
     }
 
@@ -334,16 +376,9 @@ impl WorkerState {
         gog_id: Option<&str>,
         is_installed: bool,
     ) -> ActionGuards {
-        let running_map = self.running_map();
+        let running = self.running_status_map();
         let job_ref = self.active_job.as_ref().map(ActiveJobHandle::as_job_ref);
-        compute_action_guards(
-            slug,
-            gog_id,
-            is_installed,
-            true,
-            &running_map,
-            job_ref.as_ref(),
-        )
+        compute_action_guards(slug, gog_id, is_installed, true, &running, job_ref.as_ref())
     }
 
     pub(super) fn session_guards_for_configured_slug(&self, slug: &str) -> ActionGuards {
@@ -377,7 +412,7 @@ impl WorkerState {
                         h.launch_progress.phase.progress_milli() / 10
                     ));
                 } else if h.online {
-                    parts.push(format!("127.0.0.1:9977 active for {}", h.name));
+                    parts.push(format!("{DEFAULT_COMM_ADDR} active for {}", h.name));
                 } else {
                     parts.push(format!("Running {} (offline)", h.name));
                 }
@@ -385,7 +420,7 @@ impl WorkerState {
         } else if running_count > 1 {
             if let Some((_, online_h)) = self.running_games.iter().find(|(_, h)| h.online) {
                 parts.push(format!(
-                    "{running_count} games running (127.0.0.1:9977 active for {})",
+                    "{running_count} games running ({DEFAULT_COMM_ADDR} active for {})",
                     online_h.name
                 ));
             } else {
@@ -432,36 +467,34 @@ impl WorkerState {
     }
 
     fn push_snapshot_and_maybe_cover(&mut self) {
-        let running_map = self.running_map();
-        let launching_map = self.launching_map();
+        let running = self.running_status_map();
         let job_view = self.active_job.as_ref().map(|j| j.latest_view.clone());
-        let rows = project_rows(
-            self.tab,
-            &self.search,
-            &self.config,
-            self.library_cache.as_ref(),
-            &self.updates,
-            &running_map,
-            &launching_map,
-            job_view.as_ref(),
-        );
+        let rows = {
+            let ctx = ProjectionContext {
+                config: &self.config,
+                cache: self.library_cache.as_ref(),
+                updates: &self.updates,
+                running: &running,
+                active_job: job_view.as_ref(),
+                logged_in: self.auth_view.logged_in,
+            };
+            project_rows(self.tab, &self.search, &ctx)
+        };
         self.ensure_valid_selection(&rows);
 
         let local_build = self.selected_key.as_ref().and_then(|k| match k {
             GameKey::Installed(slug) => self.local_builds.get(slug),
             GameKey::Library(_) => None,
         });
-        let detail = project_detail(
-            self.selected_key.as_ref(),
-            &self.config,
-            self.library_cache.as_ref(),
-            local_build,
-            &self.updates,
-            &running_map,
-            &launching_map,
-            job_view.as_ref(),
-            self.auth_view.logged_in,
-        );
+        let ctx = ProjectionContext {
+            config: &self.config,
+            cache: self.library_cache.as_ref(),
+            updates: &self.updates,
+            running: &running,
+            active_job: job_view.as_ref(),
+            logged_in: self.auth_view.logged_in,
+        };
+        let detail = project_detail(self.selected_key.as_ref(), local_build, &ctx);
 
         let cover_target = detail
             .as_ref()
@@ -480,7 +513,7 @@ impl WorkerState {
             selected_key: self.selected_key.clone(),
             detail,
             auth: self.auth_view.clone(),
-            syncing_library: self.syncing_library,
+            syncing_library: self.sync_slot.is_running(),
             checking_updates: self.update_scheduler.has_manual_pending(),
             has_active_work: !self.running_games.is_empty() || self.active_job.is_some(),
             footer_status: self.footer_status(),
@@ -542,9 +575,7 @@ impl WorkerState {
         if let Some(h) = self.cover_task.take() {
             h.abort();
         }
-        if let Some(h) = self.sync_task.take() {
-            h.abort();
-        }
+        self.sync_slot.cancel();
         self.update_scheduler.abort_all();
         let mut game_joins: Vec<JoinHandle<()>> = Vec::new();
         for (_, mut g) in self.running_games.drain() {

@@ -40,31 +40,30 @@ impl WorkerState {
     }
 
     pub(super) fn start_library_sync(&mut self) -> bool {
-        if self.syncing_library {
+        if self.sync_slot.is_running() {
             return false;
         }
-        self.syncing_library = true;
-        self.sync_gen = self.sync_gen.wrapping_add(1);
-        let generation = self.sync_gen;
-        self.push_snapshot_and_maybe_cover();
         let auth_client = self.auth_client.clone();
         let lib_client = self.library_client.clone();
         let auth_path = self.auth_path();
         let ev_tx = self.ev_tx.clone();
-        self.sync_task = Some(tokio::spawn(async move {
-            let res = async {
-                let tokens = auth_client.ensure_fresh_tokens(&auth_path).await?;
-                let mut cache = lib_client.sync_library(&tokens.access_token).await?;
-                cache.user_id = Some(tokens.user_id.clone());
-                Ok::<LibraryCache, NebulaError>(cache)
-            }
-            .await
-            .map_err(|e| e.to_string());
-            let _ = ev_tx.send(InternalEvent::SyncFinished {
-                generation,
-                result: res,
-            });
-        }));
+        self.sync_slot.start(move |generation| {
+            tokio::spawn(async move {
+                let res = async {
+                    let tokens = auth_client.ensure_fresh_tokens(&auth_path).await?;
+                    let mut cache = lib_client.sync_library(&tokens.access_token).await?;
+                    cache.user_id = Some(tokens.user_id.clone());
+                    Ok::<LibraryCache, NebulaError>(cache)
+                }
+                .await
+                .map_err(|e| e.to_string());
+                let _ = ev_tx.send(InternalEvent::SyncFinished {
+                    generation,
+                    result: res,
+                });
+            })
+        });
+        self.push_snapshot_and_maybe_cover();
         true
     }
 }

@@ -2580,11 +2580,8 @@ async fn test_worker_login_account_switch_clears_library_while_same_or_unknown_k
     })));
     assert!(state.library_cache.is_none());
     assert!(!cache_path.exists());
-    assert!(state.syncing_library);
-    if let Some(h) = state.sync_task.take() {
-        h.abort();
-    }
-    state.syncing_library = false;
+    assert!(state.sync_slot.is_running());
+    state.sync_slot.cancel();
 
     // 2. Sign in as SAME user "222": keeps cache visible while STILL starting a sync
     state.library_cache = Some(make_cache(Some("222")));
@@ -2598,11 +2595,8 @@ async fn test_worker_login_account_switch_clears_library_while_same_or_unknown_k
     })));
     assert!(state.library_cache.is_some());
     assert!(cache_path.exists());
-    assert!(state.syncing_library);
-    if let Some(h) = state.sync_task.take() {
-        h.abort();
-    }
-    state.syncing_library = false;
+    assert!(state.sync_slot.is_running());
+    state.sync_slot.cancel();
 
     // 3. Sign in with UNKNOWN owner (legacy cache with user_id = None): keeps cache and starts sync
     state.library_cache = Some(make_cache(None));
@@ -2616,10 +2610,8 @@ async fn test_worker_login_account_switch_clears_library_while_same_or_unknown_k
     })));
     assert!(state.library_cache.is_some());
     assert!(cache_path.exists());
-    assert!(state.syncing_library);
-    if let Some(h) = state.sync_task.take() {
-        h.abort();
-    }
+    assert!(state.sync_slot.is_running());
+    state.sync_slot.cancel();
 
     let _ = std::fs::remove_dir_all(&cfg_dir);
 }
@@ -2900,12 +2892,10 @@ async fn test_worker_init_clears_mismatched_account_library_cache_and_syncs() {
         "Init must remove mismatched library_cache.json from disk"
     );
     assert!(
-        state.syncing_library,
+        state.sync_slot.is_running(),
         "Init must trigger a fresh library sync after clearing mismatched cache"
     );
-    if let Some(h) = state.sync_task.take() {
-        h.abort();
-    }
+    state.sync_slot.cancel();
     let _ = std::fs::remove_dir_all(&cfg_dir);
 }
 
@@ -3022,12 +3012,12 @@ async fn test_worker_sync_finished_stale_generation_does_not_recreate_library_ca
         config: cfg,
         library_cache: Some(cache.clone()),
         tab: TabKind::Library,
-        syncing_library: true,
-        sync_gen: 1,
         ..test_state(&cfg_dir, sink)
     };
-
-    let gen_before_signout = state.sync_gen;
+    let gen_before_signout = state
+        .sync_slot
+        .start(|_| tokio::spawn(std::future::pending()));
+    assert_eq!(gen_before_signout, state.sync_slot.generation());
     state
         .handle_command(UiCommand::SignOut {
             remove_library: true,
