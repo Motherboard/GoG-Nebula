@@ -438,6 +438,21 @@ async fn download_with_resume<F: Future<Output = ()> + Unpin>(
     })
 }
 
+/// Returns the retained on-disk size of a completed `.part` file for subsequent
+/// multi-part / DLC extraction headroom checks. Uses `expected_size` when known;
+/// otherwise reads the actual `.part` length on disk so clean restarts (`RestartClean`)
+/// don't over-count cumulative downloaded bytes.
+async fn retained_part_size_bytes(expected_size: u64, part_path: &Path, dl: &FileDownload) -> u64 {
+    if expected_size > 0 {
+        expected_size
+    } else {
+        fs::metadata(part_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or_else(|_| dl.bytes_downloaded.saturating_add(dl.bytes_reused))
+    }
+}
+
 /// Downloads and MD5-verifies all `.part` files for `installer` while honoring `cancel`.
 /// Does not overwrite any game files in `install_dir`.
 #[allow(clippy::too_many_arguments)]
@@ -483,11 +498,7 @@ pub(super) async fn download_mojosetup_parts<F: Future<Output = ()> + Unpin>(
         };
         let dl =
             download_with_resume(library_client.http_client(), &target, progress, cancel).await?;
-        let retained_size = if resolved.expected_size > 0 {
-            resolved.expected_size
-        } else {
-            dl.bytes_downloaded.saturating_add(dl.bytes_reused)
-        };
+        let retained_size = retained_part_size_bytes(resolved.expected_size, &part_path, &dl).await;
         *retained_extract_headroom = retained_extract_headroom.saturating_add(retained_size);
         total_downloaded = total_downloaded.saturating_add(dl.bytes_downloaded);
         total_reused = total_reused.saturating_add(dl.bytes_reused);
@@ -866,5 +877,27 @@ mod tests {
         // must reserve remaining bytes + this part's extract headroom + base extract headroom.
         assert_eq!(required_part_space_bytes(2000, 0, 10_000), 14_000);
         assert_eq!(required_part_space_bytes(2000, 500, 10_000), 13_500);
+    }
+
+    #[tokio::test]
+    async fn test_retained_part_size_bytes_uses_actual_file_len_when_expected_size_unknown() {
+        let dir = crate::test_support::unique_test_dir("mojo_retained_size");
+        let part_path = dir.join("installer.part");
+        std::fs::write(&part_path, vec![0u8; 1234]).unwrap();
+
+        // Simulate `RestartClean` where cumulative downloaded bytes exceeded the final file size.
+        let dl = FileDownload {
+            bytes_downloaded: 3000,
+            bytes_reused: 500,
+        };
+        assert_eq!(
+            retained_part_size_bytes(0, &part_path, &dl).await,
+            1234,
+            "unknown expected_size must use actual on-disk .part size rather than cumulative bytes"
+        );
+        // Known expected_size is returned directly without relying on cumulative counters.
+        assert_eq!(retained_part_size_bytes(4096, &part_path, &dl).await, 4096);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
