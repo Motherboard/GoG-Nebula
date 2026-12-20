@@ -9,7 +9,7 @@ use crate::config::GameOs;
 use crate::error::NebulaError;
 use crate::library::LibraryClient;
 use crate::manifest::{
-    detect_primary_executable_for_os, sanitize_depot_path, select_depots, BuildItem,
+    detect_primary_executable_for_os, sanitize_depot_path, select_depots, BuildItem, BuildManifest,
     DepotManifestEnvelope, InstallRecord, InstallSource, LocalBuildInfo,
 };
 
@@ -21,6 +21,32 @@ use super::{
     DownloadPhase, DownloadProgress, InstallOutcome, ProgressReporter, UpdateOutcome,
     VerifyOutcome,
 };
+
+async fn fetch_build_and_depots(
+    library_client: &LibraryClient,
+    build_link: &str,
+    owned_ids: &HashSet<u64>,
+    language: &str,
+    include_dlcs: bool,
+) -> Result<
+    (
+        BuildManifest,
+        Vec<(String, DepotManifestEnvelope)>,
+        Vec<String>,
+    ),
+    NebulaError,
+> {
+    let build_manifest = library_client.fetch_build_manifest(build_link).await?;
+    let (depots, installed_dlcs) = fetch_selected_depots(
+        library_client,
+        &build_manifest,
+        owned_ids,
+        language,
+        include_dlcs,
+    )
+    .await?;
+    Ok((build_manifest, depots, installed_dlcs))
+}
 
 async fn fetch_selected_depots(
     library_client: &LibraryClient,
@@ -130,13 +156,11 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     progress: &ProgressReporter,
     cancel: &mut F,
 ) -> Result<InstallOutcome, NebulaError> {
-    let build_manifest =
-        until_cancelled(cancel, library_client.fetch_build_manifest(&latest.link)).await?;
-    let (depots, installed_dlcs) = until_cancelled(
+    let (build_manifest, depots, installed_dlcs) = until_cancelled(
         cancel,
-        fetch_selected_depots(
+        fetch_build_and_depots(
             library_client,
-            &build_manifest,
+            &latest.link,
             owned_ids,
             &options.lang,
             options.include_dlcs,
@@ -231,13 +255,11 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     progress: &ProgressReporter,
     cancel: &mut F,
 ) -> Result<UpdateOutcome, NebulaError> {
-    let build_manifest =
-        until_cancelled(cancel, library_client.fetch_build_manifest(&latest.link)).await?;
-    let (depots, installed_dlcs) = until_cancelled(
+    let (build_manifest, depots, installed_dlcs) = until_cancelled(
         cancel,
-        fetch_selected_depots(
+        fetch_build_and_depots(
             library_client,
-            &build_manifest,
+            &latest.link,
             owned_ids,
             &effective_lang,
             effective_include_dlcs,
@@ -326,11 +348,6 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
             ))
         })?;
 
-    let build_manifest = until_cancelled(
-        cancel,
-        library_client.fetch_build_manifest(&target_build.link),
-    )
-    .await?;
     let lang = local
         .language
         .clone()
@@ -338,11 +355,11 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
     let include_dlcs = local.include_dlcs.unwrap_or(true);
     let verify_ids = product_ids_for_local(gog_id, &local, owned_ids);
 
-    let (depots, _) = until_cancelled(
+    let (build_manifest, depots, _) = until_cancelled(
         cancel,
-        fetch_selected_depots(
+        fetch_build_and_depots(
             library_client,
-            &build_manifest,
+            &target_build.link,
             &verify_ids,
             &lang,
             include_dlcs,
