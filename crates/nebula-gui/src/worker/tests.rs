@@ -3609,7 +3609,7 @@ async fn test_worker_save_added_game_stores_detected_install_dir_when_dir_empty(
 
 #[tokio::test]
 async fn test_worker_update_or_verify_cancels_inflight_update_check_for_same_game() {
-    for kind in [JobKind::Update, JobKind::Verify] {
+    for kind in [jobs::ExistingJobKind::Update, jobs::ExistingJobKind::Verify] {
         let cfg_dir = temp_dir("job_cancels_update_check");
         let exe = cfg_dir.join("start.sh");
         std::fs::write(&exe, "#!/bin/sh\n").unwrap();
