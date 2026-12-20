@@ -287,20 +287,24 @@ impl WorkerState {
                 self.push_snapshot_and_maybe_cover();
             }
             UiCommand::LaunchGame { slug, offline } => {
-                if self.running_games.contains_key(&slug) {
-                    self.banner_err(format!("Game {slug} is already running."));
-                    return true;
-                }
-                if self.is_job_on_configured_slug(&slug) {
-                    self.banner_err(format!(
-                        "Cannot launch {slug} while an install/update/verify job is running on it."
-                    ));
-                    return true;
-                }
-                if !offline && self.running_games.values().any(|h| h.online) {
-                    self.banner_err(
-                        "Another game is already running online on 127.0.0.1:9977. Stop it first or use Play Offline.",
-                    );
+                let guards = self.session_guards_for_configured_slug(&slug);
+                let allowed = if offline {
+                    guards.can_play_offline
+                } else {
+                    guards.can_play_online
+                };
+                if !allowed {
+                    if self.running_games.contains_key(&slug) {
+                        self.banner_err(format!("Game {slug} is already running."));
+                    } else if self.is_job_on_configured_slug(&slug) {
+                        self.banner_err(format!(
+                            "Cannot launch {slug} while an install/update/verify job is running on it."
+                        ));
+                    } else {
+                        self.banner_err(
+                            "Another game is already running online on 127.0.0.1:9977. Stop it first or use Play Offline.",
+                        );
+                    }
                     return true;
                 }
                 let game_name = match self.config.get_game(&slug) {
@@ -411,15 +415,19 @@ impl WorkerState {
                     return true;
                 };
                 let id_str = owned.id.to_string();
-                let conflicting_running = self.running_games.contains_key(&owned.slug)
-                    || self.config.games.iter().any(|(s, g)| {
-                        g.gog_id.as_deref() == Some(&id_str) && self.running_games.contains_key(s)
-                    });
-                if conflicting_running {
-                    self.banner_err(format!(
-                        "Cannot install {} while it is running.",
-                        owned.title
-                    ));
+                let guards = self.session_guards(Some(&owned.slug), Some(&id_str), false);
+                let conflicting_gog_running = self.config.games.iter().any(|(s, g)| {
+                    g.gog_id.as_deref() == Some(&id_str) && self.running_games.contains_key(s)
+                });
+                if !guards.can_install || conflicting_gog_running {
+                    if self.active_job.is_some() {
+                        self.banner_err("Another download/verify job is already running.");
+                    } else {
+                        self.banner_err(format!(
+                            "Cannot install {} while it is running.",
+                            owned.title
+                        ));
+                    }
                     return true;
                 }
 
@@ -524,8 +532,9 @@ impl WorkerState {
                 game_cfg.gog_id = install.gog_id;
                 game_cfg.install_dir = Some(install.install_dir);
 
-                if self.running_games.contains_key(&slug)
-                    || self.is_job_on_game(&slug, game_cfg.gog_id.as_deref())
+                if !self
+                    .session_guards(Some(&slug), game_cfg.gog_id.as_deref(), true)
+                    .can_edit_launch_options
                 {
                     self.sink.push_modal_error(
                         ModalKind::AddExisting,
@@ -568,7 +577,10 @@ impl WorkerState {
                 self.config = fresh;
                 self.refresh_local_builds();
                 self.push_snapshot_and_maybe_cover();
-                if self.running_games.contains_key(&slug) || self.is_job_on_configured_slug(&slug) {
+                if !self
+                    .session_guards_for_configured_slug(&slug)
+                    .can_edit_launch_options
+                {
                     self.banner_err(format!(
                         "Cannot edit Launch Options for {slug} while it is running or has an active job."
                     ));
@@ -583,7 +595,10 @@ impl WorkerState {
             }
             UiCommand::SaveLaunchOptions(draft) => {
                 let slug = draft.slug.trim().to_string();
-                if self.running_games.contains_key(&slug) || self.is_job_on_configured_slug(&slug) {
+                if !self
+                    .session_guards_for_configured_slug(&slug)
+                    .can_edit_launch_options
+                {
                     self.sink.push_modal_error(
                         ModalKind::LaunchOptions,
                         format!(
@@ -625,18 +640,13 @@ impl WorkerState {
                 self.push_snapshot_and_maybe_cover();
             }
             UiCommand::RemoveGame { slug } => {
-                if self.running_games.contains_key(&slug) {
-                    self.sink.push_modal_error(
-                        ModalKind::LaunchOptions,
-                        format!("Cannot remove {slug} while it is running."),
-                    );
-                    return true;
-                }
-                if self.is_job_on_configured_slug(&slug) {
-                    self.sink.push_modal_error(
-                        ModalKind::LaunchOptions,
-                        format!("Cannot remove {slug} while an active job is running on it."),
-                    );
+                if !self.session_guards_for_configured_slug(&slug).can_remove {
+                    let msg = if self.running_games.contains_key(&slug) {
+                        format!("Cannot remove {slug} while it is running.")
+                    } else {
+                        format!("Cannot remove {slug} while an active job is running on it.")
+                    };
+                    self.sink.push_modal_error(ModalKind::LaunchOptions, msg);
                     return true;
                 }
                 let slug_for_update = slug.clone();

@@ -53,6 +53,14 @@ pub(super) struct ActiveJobHandle {
 }
 
 impl ActiveJobHandle {
+    pub(super) fn as_job_ref(&self) -> JobRef {
+        JobRef {
+            slug: self.slug.clone(),
+            gog_id: self.gog_id.clone(),
+            kind: self.kind,
+        }
+    }
+
     pub(super) fn is_in_critical_phase(&self) -> bool {
         let from_rx = self.progress_rx.as_ref().is_some_and(|rx| {
             let p = rx.borrow();
@@ -91,14 +99,9 @@ impl From<Result<InstallSummary, NebulaError>> for JobOutcome {
 
 impl WorkerState {
     pub(super) fn is_job_on_game(&self, slug: &str, gog_id: Option<&str>) -> bool {
-        self.active_job.as_ref().is_some_and(|job| {
-            let job_ref = JobRef {
-                slug: job.slug.clone(),
-                gog_id: job.gog_id.clone(),
-                kind: job.kind,
-            };
-            job_matches_game(&job_ref, Some(slug), gog_id)
-        })
+        self.active_job
+            .as_ref()
+            .is_some_and(|job| job_matches_game(&job.as_job_ref(), Some(slug), gog_id))
     }
 
     pub(super) fn is_job_on_configured_slug(&self, slug: &str) -> bool {
@@ -189,15 +192,20 @@ impl WorkerState {
 
     pub(super) fn start_existing_game_job(&mut self, slug: String, existing_kind: ExistingJobKind) {
         let kind = existing_kind.as_job_kind();
-        if self.active_job.is_some() {
-            self.banner_err("Another download/verify job is already running.");
-            return;
-        }
-        if self.running_games.contains_key(&slug) {
-            self.banner_err(format!(
-                "Cannot {} {slug} while it is running.",
-                kind.verb().to_ascii_lowercase()
-            ));
+        let guards = self.session_guards_for_configured_slug(&slug);
+        let allowed = match existing_kind {
+            ExistingJobKind::Update => guards.can_update,
+            ExistingJobKind::Verify => guards.can_verify,
+        };
+        if !allowed {
+            if self.active_job.is_some() {
+                self.banner_err("Another download/verify job is already running.");
+            } else {
+                self.banner_err(format!(
+                    "Cannot {} {slug} while it is running.",
+                    kind.verb().to_ascii_lowercase()
+                ));
+            }
             return;
         }
         let Some(game) = self.config.games.get(&slug).cloned() else {
