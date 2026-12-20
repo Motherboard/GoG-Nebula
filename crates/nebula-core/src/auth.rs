@@ -32,6 +32,7 @@ const AUTH_SAVE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTH_REFRESH_LOCK_TIMEOUT: Duration = Duration::from_secs(AUTH_HTTP_TIMEOUT_SECS + 2);
 #[cfg(unix)]
 const AUTH_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const AUTH_SAVE_RETRY_DELAY: Duration = Duration::from_millis(25);
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AuthTokens {
@@ -259,6 +260,12 @@ async fn acquire_refresh_file_lock_off_runtime(
 fn save_tokens_atomic_unlocked(path: &Path, tokens: &AuthTokens) -> Result<(), NebulaError> {
     #[cfg(test)]
     save_delay_hook::apply(path);
+    #[cfg(test)]
+    if save_fail_hook::take(path) {
+        return Err(NebulaError::Io(std::io::Error::other(
+            "injected transient token save failure",
+        )));
+    }
 
     if path
         .parent()
@@ -352,7 +359,17 @@ async fn persist_refreshed_tokens_off_runtime(
         }
         match save_tokens_atomic_unlocked(&path, &tokens) {
             Ok(()) => PersistRefreshOutcome::Saved,
-            Err(e) => PersistRefreshOutcome::SaveError(e),
+            Err(first_err) => {
+                // GOG has already rotated the refresh token; retry once while still
+                // holding the cross-process auth file lock so a transient save error
+                // doesn't leave the previous (now-invalid) refresh token on disk.
+                warn!("retrying failed refreshed auth token save once: {first_err}");
+                std::thread::sleep(AUTH_SAVE_RETRY_DELAY);
+                match save_tokens_atomic_unlocked(&path, &tokens) {
+                    Ok(()) => PersistRefreshOutcome::Saved,
+                    Err(e) => PersistRefreshOutcome::SaveError(e),
+                }
+            }
         }
     })
     .await
@@ -374,6 +391,31 @@ pub(crate) mod reread_fail_hook {
 
     pub(crate) fn take(path: &Path) -> bool {
         let mut paths = FAIL_ONCE.lock().unwrap();
+        match paths.iter().position(|p| p == path) {
+            Some(i) => {
+                paths.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Test-only seam: makes `save_tokens_atomic_unlocked` fail once (or N times)
+/// for one specific path.
+#[cfg(test)]
+pub(crate) mod save_fail_hook {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static FAIL_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(crate) fn set(path: &Path) {
+        FAIL_PATHS.lock().unwrap().push(path.to_path_buf());
+    }
+
+    pub(crate) fn take(path: &Path) -> bool {
+        let mut paths = FAIL_PATHS.lock().unwrap();
         match paths.iter().position(|p| p == path) {
             Some(i) => {
                 paths.remove(i);
@@ -1941,6 +1983,63 @@ mod tests {
         assert_eq!(
             saved.refresh_token, "ref_new",
             "failed sign_out must not discard a newly rotated refresh token"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_refresh_retries_transient_save_failure_once() {
+        // 1. One transient save failure must be retried once and persist the rotated token.
+        let (base, _) = spawn_mock_http(vec![(
+            200,
+            r#"{"access_token":"acc_new","refresh_token":"ref_new","expires_in":3600,"user_id":"42"}"#
+                .into(),
+        )])
+        .await;
+        let dir = unique_test_dir("auth_save_retry_once");
+        let auth_path = dir.join("auth.json");
+        let initial = AuthTokens {
+            user_id: "42".into(),
+            username: "user".into(),
+            access_token: "acc_old".into(),
+            refresh_token: "ref_old".into(),
+            expires_at: 1,
+        };
+        save_tokens_atomic(&auth_path, &initial).unwrap();
+        save_fail_hook::set(&auth_path);
+
+        let client = AuthClient::with_base_urls(base.clone(), base).unwrap();
+        let refreshed = client
+            .ensure_fresh_tokens(&auth_path)
+            .await
+            .expect("a single transient save failure must succeed on retry");
+        assert_eq!(refreshed.refresh_token, "ref_new");
+        assert_eq!(
+            load_tokens(&auth_path).unwrap().refresh_token,
+            "ref_new",
+            "rotated refresh token must be persisted on retry"
+        );
+
+        // 2. Two consecutive save failures exceed the single retry and still surface an error.
+        let (base2, _) = spawn_mock_http(vec![(
+            200,
+            r#"{"access_token":"acc_new2","refresh_token":"ref_new2","expires_in":3600,"user_id":"42"}"#
+                .into(),
+        )])
+        .await;
+        let expired2 = AuthTokens {
+            expires_at: 1,
+            ..refreshed
+        };
+        save_tokens_atomic(&auth_path, &expired2).unwrap();
+        save_fail_hook::set(&auth_path);
+        save_fail_hook::set(&auth_path);
+
+        let client2 = AuthClient::with_base_urls(base2.clone(), base2).unwrap();
+        assert!(
+            client2.ensure_fresh_tokens(&auth_path).await.is_err(),
+            "persistent save failures must still surface an error after exhausting the single retry"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
