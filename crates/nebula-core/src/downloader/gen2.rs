@@ -50,7 +50,7 @@ async fn fetch_build_and_depots(
 
 async fn fetch_selected_depots(
     library_client: &LibraryClient,
-    build_manifest: &crate::manifest::BuildManifest,
+    build_manifest: &BuildManifest,
     owned_ids: &HashSet<u64>,
     language: &str,
     include_dlcs: bool,
@@ -107,7 +107,7 @@ async fn run_delta_plan<F: Future<Output = ()> + Unpin>(
     install_dir: &Path,
     prepare_dir: Option<&Path>,
     plan: &DeltaPlan,
-    build_manifest: &crate::manifest::BuildManifest,
+    build_manifest: &BuildManifest,
     library_client: &LibraryClient,
     tokens: &AuthTokens,
     auth_refresher: Option<(&AuthClient, Option<&Path>)>,

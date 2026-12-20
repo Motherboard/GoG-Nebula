@@ -279,10 +279,11 @@ pub fn save_tokens_atomic(path: &Path, tokens: &AuthTokens) -> Result<(), Nebula
         .parent()
         .ok_or_else(|| NebulaError::Auth("auth file path has no parent directory".into()))?;
     if !parent.exists() {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)?;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder.create(parent)?;
     }
     #[cfg(unix)]
     let _file_lock = acquire_auth_file_lock(path)?;
