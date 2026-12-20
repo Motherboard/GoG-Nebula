@@ -115,7 +115,7 @@ pub(crate) enum LockWaitError {
 }
 
 /// Acquires an exclusive advisory `flock` on a sibling lock file next to
-/// `target_path` (`..<file_name>.<suffix>`) using non-blocking retries up to
+/// `target_path` (`.<file_name>.<suffix>`) using non-blocking retries up to
 /// `timeout`. The lock file is never unlinked so concurrent threads and
 /// processes always synchronize on the same inode even while `target_path` is
 /// atomically renamed or deleted.
