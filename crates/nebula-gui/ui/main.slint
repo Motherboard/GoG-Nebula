@@ -5,6 +5,150 @@ import { LoginModal, AccountModal, SignOutModal, AddExistingModal, LaunchOptions
 
 export { SlintGameRow }
 
+component DetailCoverBox inherits Rectangle {
+    in property <bool> has-cover;
+    in property <image> cover-image;
+    in property <string> monogram;
+    in property <length> monogram-size: 36px;
+    in property <bool> is-local-only: false;
+
+    border-radius: 10px;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.border;
+    clip: true;
+
+    if root.has-cover: Image {
+        width: 100%;
+        height: 100%;
+        source: root.cover-image;
+        image-fit: cover;
+    }
+
+    if !root.has-cover: VerticalLayout {
+        alignment: center;
+        Text {
+            text: root.monogram;
+            color: Theme.accent;
+            font-size: root.monogram-size;
+            font-weight: 800;
+            horizontal-alignment: center;
+        }
+        // The GOG ID is never shown; only legacy entries without one get a label.
+        if root.is-local-only: Text {
+            text: "Local Game";
+            color: Theme.text-dim;
+            font-size: 11px;
+            horizontal-alignment: center;
+        }
+    }
+}
+
+component DetailStatusBadge inherits HorizontalLayout {
+    in property <bool> is-running;
+    in property <bool> is-launching;
+    in property <bool> running-online;
+    in property <bool> has-update;
+    in property <bool> update-failed;
+    in property <bool> compact: false;
+
+    spacing: 6px;
+    alignment: start;
+
+    if root.is-running: PillBadge {
+        label: root.is-launching
+            ? "● Starting..."
+            : (root.running-online
+                ? (root.compact ? "● Running" : "● Running (Online)")
+                : (root.compact ? "● Offline" : "● Running (Offline)"));
+        bg-color: root.is-launching ? Theme.surface-selected : Theme.emerald-bg;
+        fg-color: root.is-launching ? Theme.accent-hover : Theme.emerald;
+        stroke-color: root.is-launching ? Theme.accent : Theme.emerald;
+    }
+    if root.has-update && !root.is-running: PillBadge {
+        label: root.compact ? "Update" : "Update Available";
+        bg-color: Theme.amber-bg;
+        fg-color: Theme.amber;
+        stroke-color: Theme.amber;
+    }
+    if root.update-failed && !root.is-running && !root.has-update: PillBadge {
+        label: root.compact ? "Check Failed" : "Update Check Failed";
+        bg-color: Theme.crimson-bg;
+        fg-color: Theme.crimson;
+        stroke-color: Theme.crimson;
+    }
+}
+
+component DetailHeaderInfo inherits VerticalLayout {
+    in property <string> title;
+    in property <string> runner-label;
+    in property <bool> is-running;
+    in property <bool> is-launching;
+    in property <bool> running-online;
+    in property <bool> has-update;
+    in property <bool> update-failed;
+    in property <string> build-label;
+    in property <string> update-label;
+    in property <string> install-dir;
+    in property <bool> compact: false;
+
+    spacing: root.compact ? 10px : 8px;
+    alignment: start;
+
+    Text {
+        text: root.title;
+        color: Theme.text;
+        font-size: root.compact ? 20px : 22px;
+        font-weight: 700;
+        wrap: word-wrap;
+    }
+
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+        PillBadge { label: root.runner-label; }
+        if root.compact && (root.is-running || root.has-update || root.update-failed): DetailStatusBadge {
+            is-running: root.is-running;
+            is-launching: root.is-launching;
+            running-online: root.running-online;
+            has-update: root.has-update;
+            update-failed: root.update-failed;
+            compact: true;
+        }
+    }
+
+    if !root.compact && (root.is-running || root.has-update || root.update-failed): DetailStatusBadge {
+        is-running: root.is-running;
+        is-launching: root.is-launching;
+        running-online: root.running-online;
+        has-update: root.has-update;
+        update-failed: root.update-failed;
+        compact: false;
+    }
+
+    if root.build-label != "": Text {
+        text: root.build-label;
+        color: Theme.text-muted;
+        font-size: 12px;
+    }
+
+    if root.update-label != "": Text {
+        text: root.update-label;
+        color: root.has-update ? Theme.amber
+            : root.update-failed ? Theme.crimson
+            : Theme.text-muted;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+
+    if root.install-dir != "": Text {
+        text: root.install-dir;
+        color: Theme.text-dim;
+        font-size: 11px;
+        overflow: elide;
+    }
+}
+
 export component MainWindow inherits Window {
     title: "GoG-Nebula";
     preferred-width: 1040px;
@@ -481,106 +625,29 @@ export component MainWindow inherits Window {
                                 spacing: 18px;
                                 alignment: start;
 
-                                Rectangle {
+                                DetailCoverBox {
                                     width: 300px;
                                     height: 142px;
-                                    border-radius: 10px;
-                                    background: Theme.surface;
-                                    border-width: 1px;
-                                    border-color: Theme.border;
-                                    clip: true;
-
-                                    if root.has-cover: Image {
-                                        width: 100%;
-                                        height: 100%;
-                                        source: root.cover-image;
-                                        image-fit: cover;
-                                    }
-
-                                    if !root.has-cover: VerticalLayout {
-                                        alignment: center;
-                                        Text {
-                                            text: root.detail-monogram;
-                                            color: Theme.accent;
-                                            font-size: 36px;
-                                            font-weight: 800;
-                                            horizontal-alignment: center;
-                                        }
-                                        // The GOG ID is never shown; only legacy entries without one get a label.
-                                        if root.detail-gog-id == "": Text {
-                                            text: "Local Game";
-                                            color: Theme.text-dim;
-                                            font-size: 11px;
-                                            horizontal-alignment: center;
-                                        }
-                                    }
+                                    has-cover: root.has-cover;
+                                    cover-image: root.cover-image;
+                                    monogram: root.detail-monogram;
+                                    monogram-size: 36px;
+                                    is-local-only: root.detail-gog-id == "";
                                 }
 
-                                VerticalLayout {
+                                DetailHeaderInfo {
                                     horizontal-stretch: 1;
-                                    spacing: 8px;
-                                    alignment: start;
-
-                                    Text {
-                                        text: root.detail-title;
-                                        color: Theme.text;
-                                        font-size: 22px;
-                                        font-weight: 700;
-                                        wrap: word-wrap;
-                                    }
-
-                                    HorizontalLayout {
-                                        spacing: 6px;
-                                        alignment: start;
-                                        PillBadge { label: root.detail-runner-label; }
-                                    }
-
-                                    if root.detail-is-running || root.detail-has-update || root.detail-update-failed: HorizontalLayout {
-                                        spacing: 6px;
-                                        alignment: start;
-                                        if root.detail-is-running: PillBadge {
-                                            label: root.detail-is-launching
-                                                ? "● Starting..."
-                                                : (root.detail-running-online ? "● Running (Online)" : "● Running (Offline)");
-                                            bg-color: root.detail-is-launching ? Theme.surface-selected : Theme.emerald-bg;
-                                            fg-color: root.detail-is-launching ? Theme.accent-hover : Theme.emerald;
-                                            stroke-color: root.detail-is-launching ? Theme.accent : Theme.emerald;
-                                        }
-                                        if root.detail-has-update && !root.detail-is-running: PillBadge {
-                                            label: "Update Available";
-                                            bg-color: Theme.amber-bg;
-                                            fg-color: Theme.amber;
-                                            stroke-color: Theme.amber;
-                                        }
-                                        if root.detail-update-failed && !root.detail-is-running && !root.detail-has-update: PillBadge {
-                                            label: "Update Check Failed";
-                                            bg-color: Theme.crimson-bg;
-                                            fg-color: Theme.crimson;
-                                            stroke-color: Theme.crimson;
-                                        }
-                                    }
-
-                                    if root.detail-build-label != "": Text {
-                                        text: root.detail-build-label;
-                                        color: Theme.text-muted;
-                                        font-size: 12px;
-                                    }
-
-                                    if root.detail-update-label != "": Text {
-                                        text: root.detail-update-label;
-                                        color: root.detail-has-update ? Theme.amber
-                                            : root.detail-update-failed ? Theme.crimson
-                                            : Theme.text-muted;
-                                        font-size: 12px;
-                                        wrap: word-wrap;
-                                    }
-
-                                    if root.detail-install-dir != "": Text {
-                                        text: root.detail-install-dir;
-                                        color: Theme.text-dim;
-                                        font-size: 11px;
-                                        overflow: elide;
-                                    }
+                                    title: root.detail-title;
+                                    runner-label: root.detail-runner-label;
+                                    is-running: root.detail-is-running;
+                                    is-launching: root.detail-is-launching;
+                                    running-online: root.detail-running-online;
+                                    has-update: root.detail-has-update;
+                                    update-failed: root.detail-update-failed;
+                                    build-label: root.detail-build-label;
+                                    update-label: root.detail-update-label;
+                                    install-dir: root.detail-install-dir;
+                                    compact: false;
                                 }
                             }
 
@@ -588,95 +655,28 @@ export component MainWindow inherits Window {
                                 spacing: 10px;
                                 alignment: start;
 
-                                Rectangle {
+                                DetailCoverBox {
                                     width: Math.min(320px, detail-pane.width - 44px);
                                     height: 136px;
-                                    border-radius: 10px;
-                                    background: Theme.surface;
-                                    border-width: 1px;
-                                    border-color: Theme.border;
-                                    clip: true;
-
-                                    if root.has-cover: Image {
-                                        width: 100%;
-                                        height: 100%;
-                                        source: root.cover-image;
-                                        image-fit: cover;
-                                    }
-
-                                    if !root.has-cover: VerticalLayout {
-                                        alignment: center;
-                                        Text {
-                                            text: root.detail-monogram;
-                                            color: Theme.accent;
-                                            font-size: 32px;
-                                            font-weight: 800;
-                                            horizontal-alignment: center;
-                                        }
-                                        // The GOG ID is never shown; only legacy entries without one get a label.
-                                        if root.detail-gog-id == "": Text {
-                                            text: "Local Game";
-                                            color: Theme.text-dim;
-                                            font-size: 11px;
-                                            horizontal-alignment: center;
-                                        }
-                                    }
+                                    has-cover: root.has-cover;
+                                    cover-image: root.cover-image;
+                                    monogram: root.detail-monogram;
+                                    monogram-size: 32px;
+                                    is-local-only: root.detail-gog-id == "";
                                 }
 
-                                Text {
-                                    text: root.detail-title;
-                                    color: Theme.text;
-                                    font-size: 20px;
-                                    font-weight: 700;
-                                    wrap: word-wrap;
-                                }
-
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    alignment: start;
-                                    PillBadge { label: root.detail-runner-label; }
-                                    if root.detail-is-running: PillBadge {
-                                        label: root.detail-is-launching
-                                            ? "● Starting..."
-                                            : (root.detail-running-online ? "● Running" : "● Offline");
-                                        bg-color: root.detail-is-launching ? Theme.surface-selected : Theme.emerald-bg;
-                                        fg-color: root.detail-is-launching ? Theme.accent-hover : Theme.emerald;
-                                        stroke-color: root.detail-is-launching ? Theme.accent : Theme.emerald;
-                                    }
-                                    if root.detail-has-update && !root.detail-is-running: PillBadge {
-                                        label: "Update";
-                                        bg-color: Theme.amber-bg;
-                                        fg-color: Theme.amber;
-                                        stroke-color: Theme.amber;
-                                    }
-                                    if root.detail-update-failed && !root.detail-is-running && !root.detail-has-update: PillBadge {
-                                        label: "Check Failed";
-                                        bg-color: Theme.crimson-bg;
-                                        fg-color: Theme.crimson;
-                                        stroke-color: Theme.crimson;
-                                    }
-                                }
-
-                                if root.detail-build-label != "": Text {
-                                    text: root.detail-build-label;
-                                    color: Theme.text-muted;
-                                    font-size: 12px;
-                                }
-
-                                if root.detail-update-label != "": Text {
-                                    text: root.detail-update-label;
-                                    color: root.detail-has-update ? Theme.amber
-                                        : root.detail-update-failed ? Theme.crimson
-                                        : Theme.text-muted;
-                                    font-size: 12px;
-                                    wrap: word-wrap;
-                                }
-
-                                if root.detail-install-dir != "": Text {
-                                    text: root.detail-install-dir;
-                                    color: Theme.text-dim;
-                                    font-size: 11px;
-                                    overflow: elide;
+                                DetailHeaderInfo {
+                                    title: root.detail-title;
+                                    runner-label: root.detail-runner-label;
+                                    is-running: root.detail-is-running;
+                                    is-launching: root.detail-is-launching;
+                                    running-online: root.detail-running-online;
+                                    has-update: root.detail-has-update;
+                                    update-failed: root.detail-update-failed;
+                                    build-label: root.detail-build-label;
+                                    update-label: root.detail-update-label;
+                                    install-dir: root.detail-install-dir;
+                                    compact: true;
                                 }
                             }
 
