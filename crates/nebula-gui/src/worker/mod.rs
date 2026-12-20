@@ -27,9 +27,9 @@ use tracing::{info, warn};
 
 use crate::covers::{load_or_fetch_cover, DecodedCover};
 use crate::state::{
-    project_detail, project_rows, AddDetection, AddExistingDraft, AuthView, BannerMessage,
-    DetectSource, GameDetailView, GameKey, GameRowView, JobView, LaunchOptionsDraft,
-    RunnerSettingsDraft, TabKind, UpdateCheckRecord,
+    compute_action_guards, project_detail, project_rows, ActionGuards, AddDetection,
+    AddExistingDraft, AuthView, BannerMessage, DetectSource, GameDetailView, GameKey, GameRowView,
+    JobView, LaunchOptionsDraft, RunnerSettingsDraft, TabKind, UpdateCheckRecord,
 };
 
 use self::events::InternalEvent;
@@ -328,6 +328,33 @@ impl WorkerState {
             .iter()
             .map(|(slug, h)| (slug.clone(), h.launch_progress.clone()))
             .collect()
+    }
+
+    pub(super) fn session_guards(
+        &self,
+        slug: Option<&str>,
+        gog_id: Option<&str>,
+        is_installed: bool,
+    ) -> ActionGuards {
+        let running_map = self.running_map();
+        let job_ref = self.active_job.as_ref().map(ActiveJobHandle::as_job_ref);
+        compute_action_guards(
+            slug,
+            gog_id,
+            is_installed,
+            true,
+            &running_map,
+            job_ref.as_ref(),
+        )
+    }
+
+    pub(super) fn session_guards_for_configured_slug(&self, slug: &str) -> ActionGuards {
+        let gog_id = self
+            .config
+            .games
+            .get(slug)
+            .and_then(|g| g.gog_id.as_deref());
+        self.session_guards(Some(slug), gog_id, true)
     }
 
     fn reset_cover(&mut self) {
