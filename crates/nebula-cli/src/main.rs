@@ -3,12 +3,11 @@ use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use nebula_core::auth::{
     authorization_url, current_unix_secs, extract_auth_code, load_tokens, save_tokens_atomic,
-    AuthClient, AUTH_HTTP_TIMEOUT_SECS,
+    AuthClient,
 };
 use nebula_core::comm::CommServer;
 use nebula_core::config::{
@@ -421,24 +420,26 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                 return Ok(0);
             }
 
+            let auth_client = AuthClient::new().ok();
             let mut linux_token_cache: Option<Option<String>> = None;
             let mut had_error = false;
             for slug in slugs {
                 let g = cfg.get_game(&slug)?;
                 let token_slot = &mut linux_token_cache;
+                let auth_client_ref = auth_client.as_ref();
                 let auth_path_ref = &auth_path;
                 match lib_client
                     .check_update_with_token_provider(g, || async move {
                         if let Some(cached) = token_slot.as_ref() {
                             return cached.clone();
                         }
-                        let fetched = match AuthClient::new() {
-                            Ok(auth_client) => auth_client
+                        let fetched = match auth_client_ref {
+                            Some(client) => client
                                 .ensure_fresh_tokens(auth_path_ref)
                                 .await
                                 .ok()
                                 .map(|t| t.access_token),
-                            Err(_) => None,
+                            None => None,
                         };
                         *token_slot = Some(fetched.clone());
                         fetched
@@ -620,12 +621,9 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
 /// Prevent new refreshes and wait up to the auth HTTP timeout for any already
 /// in-flight shielded token refresh to persist its rotated token before exit.
 async fn finish_auth_shutdown(client: &AuthClient) {
-    client.begin_shutdown();
-    let _ = tokio::time::timeout(
-        Duration::from_secs(AUTH_HTTP_TIMEOUT_SECS + 2),
-        client.wait_for_inflight_refresh(),
-    )
-    .await;
+    client
+        .shutdown_and_wait(AuthClient::SHUTDOWN_WAIT_TIMEOUT)
+        .await;
 }
 
 struct DownloadContext {
@@ -873,12 +871,9 @@ async fn load_or_sync_library(
 ) -> Result<nebula_core::library::LibraryCache, NebulaError> {
     if !force_refresh {
         if let Some(cached) = load_library_cache(cache_path)? {
-            let owner_mismatch = load_tokens(auth_path).ok().is_some_and(|tokens| {
-                cached
-                    .user_id
-                    .as_deref()
-                    .is_some_and(|uid| uid != tokens.user_id)
-            });
+            let owner_mismatch = load_tokens(auth_path)
+                .ok()
+                .is_some_and(|tokens| cached.owned_by_other(&tokens.user_id));
             if !owner_mismatch {
                 return Ok(cached);
             }
@@ -887,8 +882,7 @@ async fn load_or_sync_library(
     let auth_client = AuthClient::new()?;
     let tokens = auth_client.ensure_fresh_tokens(auth_path).await?;
     let lib_client = LibraryClient::new()?;
-    let mut cache = lib_client.sync_library(&tokens.access_token).await?;
-    cache.user_id = Some(tokens.user_id.clone());
+    let cache = lib_client.sync_library_for(&tokens).await?;
     save_library_cache_atomic(cache_path, &cache)?;
     Ok(cache)
 }

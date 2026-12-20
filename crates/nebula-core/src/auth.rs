@@ -2,7 +2,7 @@ use std::fmt;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -173,13 +173,26 @@ pub fn load_tokens(path: &Path) -> Result<AuthTokens, NebulaError> {
     Ok(tokens)
 }
 
+enum RefreshMode {
+    /// Load current tokens from `path`, refresh if still expired, and propagate any save error.
+    FromDisk { path: PathBuf },
+    /// Refresh an active session's tokens, optionally persisting to `path` (best-effort save).
+    Session {
+        tokens: AuthTokens,
+        path: Option<PathBuf>,
+    },
+}
+
 pub(crate) async fn refresh_and_persist(
     auth: &AuthClient,
     tokens: &AuthTokens,
     path: Option<&Path>,
 ) -> Result<AuthTokens, NebulaError> {
-    auth.refresh_shielded(Some(tokens.clone()), path.map(Path::to_path_buf), false)
-        .await
+    auth.refresh_shielded(RefreshMode::Session {
+        tokens: tokens.clone(),
+        path: path.map(Path::to_path_buf),
+    })
+    .await
 }
 
 #[cfg(unix)]
@@ -454,6 +467,10 @@ impl AuthClient {
         })
     }
 
+    /// Default grace window for an in-flight token refresh to finish and persist
+    /// its rotated token during shutdown (HTTP timeout + 2s save margin).
+    pub const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(AUTH_HTTP_TIMEOUT_SECS + 2);
+
     /// Prevent any new token refreshes from starting (including refreshes still
     /// waiting on in-process or cross-process locks) while allowing any HTTP
     /// refresh already sent to GOG to finish and persist its rotated token.
@@ -466,6 +483,13 @@ impl AuthClient {
     pub async fn wait_for_inflight_refresh(&self) {
         let mut rx = self.inflight_tx.subscribe();
         let _ = rx.wait_for(|&count| count == 0).await;
+    }
+
+    /// Prevent any new token refreshes from starting and wait up to `timeout`
+    /// for any already in-flight refresh to persist its rotated token.
+    pub async fn shutdown_and_wait(&self, timeout: Duration) {
+        self.begin_shutdown();
+        let _ = tokio::time::timeout(timeout, self.wait_for_inflight_refresh()).await;
     }
 
     /// Sign out by deleting `path` and invalidating any in-flight token refreshes.
@@ -567,8 +591,10 @@ impl AuthClient {
         if !tokens.is_expired_or_near(current_unix_secs()) {
             return Ok(tokens);
         }
-        self.refresh_shielded(None, Some(path.to_path_buf()), true)
-            .await
+        self.refresh_shielded(RefreshMode::FromDisk {
+            path: path.to_path_buf(),
+        })
+        .await
     }
 
     /// Runs the locked token refresh + atomic save inside a spawned task so
@@ -577,12 +603,7 @@ impl AuthClient {
     ///
     /// If `sign_out` ran before or during the refresh, refuses to recreate
     /// `auth.json` and returns `NebulaError::NotLoggedIn`.
-    async fn refresh_shielded(
-        &self,
-        caller_tokens: Option<AuthTokens>,
-        path: Option<std::path::PathBuf>,
-        propagate_save_error: bool,
-    ) -> Result<AuthTokens, NebulaError> {
+    async fn refresh_shielded(&self, mode: RefreshMode) -> Result<AuthTokens, NebulaError> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(NebulaError::Auth("auth client is shutting down".into()));
         }
@@ -600,6 +621,10 @@ impl AuthClient {
         let handle = tokio::spawn(async move {
             let _inflight_guard = inflight_guard;
             let _guard = guard;
+            let (path, propagate_save_error, caller_tokens) = match mode {
+                RefreshMode::FromDisk { path } => (Some(path), true, None),
+                RefreshMode::Session { tokens, path } => (path, false, Some(tokens)),
+            };
             #[cfg(unix)]
             let _refresh_file_lock = if let Some(p) = path.as_deref() {
                 acquire_refresh_file_lock_off_runtime(p, auth.shutting_down.clone()).await?
@@ -640,7 +665,7 @@ impl AuthClient {
                     }
                 }
                 (None, Some(caller)) => caller,
-                (None, None) => return Err(NebulaError::NotLoggedIn),
+                (None, None) => unreachable!("FromDisk always has a path"),
             };
 
             let refreshed = auth.refresh_galaxy_token(&effective).await?;

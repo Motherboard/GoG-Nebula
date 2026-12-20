@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nebula_core::auth::{AuthClient, AUTH_HTTP_TIMEOUT_SECS};
+use nebula_core::auth::AuthClient;
 use nebula_core::comm::DEFAULT_COMM_ADDR;
 use nebula_core::config::{
     auth_file_path, config_file_path, covers_cache_dir, library_cache_path, AppConfig, GameOs,
@@ -43,7 +43,6 @@ use self::updates::UpdatePriority;
 use self::updates::UpdateScheduler;
 
 const QUIT_SHUTDOWN_TIMEOUT_SECS: u64 = 5;
-const QUIT_AUTH_REFRESH_TIMEOUT_SECS: u64 = AUTH_HTTP_TIMEOUT_SECS + 2;
 const AUTO_UPDATE_INTERVAL_SECS: u64 = 3600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -644,7 +643,7 @@ impl WorkerState {
         }
         let warm_task = self.token_warm_task.take();
         let auth_client = self.auth_client.clone();
-        let _ = tokio::time::timeout(Duration::from_secs(QUIT_AUTH_REFRESH_TIMEOUT_SECS), async {
+        let _ = tokio::time::timeout(AuthClient::SHUTDOWN_WAIT_TIMEOUT, async {
             if let Some(warm) = warm_task {
                 let _ = warm.await;
             }

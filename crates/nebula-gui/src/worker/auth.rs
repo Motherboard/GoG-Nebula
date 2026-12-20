@@ -1,6 +1,6 @@
 use nebula_core::auth::{current_unix_secs, load_tokens};
 use nebula_core::error::NebulaError;
-use nebula_core::library::LibraryCache;
+use nebula_core::library::{remove_library_cache, LibraryCache};
 use tracing::warn;
 
 use crate::state::AuthView;
@@ -32,10 +32,8 @@ impl WorkerState {
     /// the cache in the warning if the delete fails.
     pub(super) fn drop_library_cache(&mut self, which: &str) {
         self.library_cache = None;
-        match std::fs::remove_file(self.cache_path()) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => warn!("failed to remove {which} library_cache.json: {e}"),
+        if let Err(e) = remove_library_cache(&self.cache_path()) {
+            warn!("failed to remove {which} library_cache.json: {e}");
         }
     }
 
@@ -51,8 +49,7 @@ impl WorkerState {
             tokio::spawn(async move {
                 let res = async {
                     let tokens = auth_client.ensure_fresh_tokens(&auth_path).await?;
-                    let mut cache = lib_client.sync_library(&tokens.access_token).await?;
-                    cache.user_id = Some(tokens.user_id.clone());
+                    let cache = lib_client.sync_library_for(&tokens).await?;
                     Ok::<LibraryCache, NebulaError>(cache)
                 }
                 .await

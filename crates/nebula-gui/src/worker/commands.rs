@@ -105,8 +105,7 @@ impl WorkerState {
                     && self
                         .library_cache
                         .as_ref()
-                        .and_then(|c| c.user_id.as_deref())
-                        .is_some_and(|uid| uid != self.auth_view.user_id);
+                        .is_some_and(|c| c.owned_by_other(&self.auth_view.user_id));
                 if cache_owner_mismatch {
                     self.drop_library_cache("another account's");
                 }

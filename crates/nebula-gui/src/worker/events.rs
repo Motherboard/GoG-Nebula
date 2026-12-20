@@ -65,8 +65,7 @@ impl WorkerState {
                 let different_owner = self
                     .library_cache
                     .as_ref()
-                    .and_then(|c| c.user_id.as_deref())
-                    .is_some_and(|uid| uid != tokens.user_id);
+                    .is_some_and(|c| c.owned_by_other(&tokens.user_id));
                 if different_owner {
                     self.drop_library_cache("previous account's");
                     self.reset_cover();
