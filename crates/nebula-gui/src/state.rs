@@ -220,6 +220,42 @@ pub struct AddExistingDraft {
     pub detected_summary: String,
 }
 
+impl AddExistingDraft {
+    pub fn to_game_config(
+        &self,
+        gog_id: Option<String>,
+        install_dir: Option<PathBuf>,
+    ) -> Result<(String, GameConfig), String> {
+        let name = self.name.trim().to_string();
+        if name.is_empty() {
+            return Err("Game name is required.".into());
+        }
+        let slug = if self.slug.trim().is_empty() {
+            slugify_game_name(&name)
+        } else {
+            self.slug.trim().to_string()
+        };
+        if slug.is_empty() {
+            return Err("Game slug is required.".into());
+        }
+        Ok((
+            slug,
+            GameConfig {
+                name,
+                gog_id,
+                os: self.os,
+                exe: PathBuf::from(self.exe.trim()),
+                prefix: PathBuf::from(self.prefix.trim()),
+                install_dir,
+                working_dir: (!self.working_dir.trim().is_empty())
+                    .then(|| PathBuf::from(self.working_dir.trim())),
+                args: parse_args_lines(&self.args),
+                env: BTreeMap::new(),
+            },
+        ))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 /// The Launch Options form. The game's GOG ID isn't part of it: it is never
 /// shown, and saving keeps the stored one.
@@ -256,6 +292,37 @@ impl LaunchOptionsDraft {
             args: format_args_lines(&game.args),
             env: format_env_lines(&game.env),
         }
+    }
+
+    pub fn to_game_config(&self, existing: &GameConfig) -> Result<GameConfig, String> {
+        let name = self.name.trim().to_string();
+        if name.is_empty() {
+            return Err("Game name cannot be empty.".into());
+        }
+        let args = if self.args == format_args_lines(&existing.args) {
+            existing.args.clone()
+        } else {
+            parse_args_lines(&self.args)
+        };
+        let env = if self.env == format_env_lines(&existing.env) {
+            existing.env.clone()
+        } else {
+            parse_env_lines(&self.env)?
+        };
+        Ok(GameConfig {
+            name,
+            // The GOG ID isn't in the form (never shown): keep the stored one.
+            gog_id: existing.gog_id.clone(),
+            os: self.os,
+            exe: PathBuf::from(self.exe.trim()),
+            prefix: PathBuf::from(self.prefix.trim()),
+            install_dir: (!self.install_dir.trim().is_empty())
+                .then(|| PathBuf::from(self.install_dir.trim())),
+            working_dir: (!self.working_dir.trim().is_empty())
+                .then(|| PathBuf::from(self.working_dir.trim())),
+            args,
+            env,
+        })
     }
 }
 
@@ -1458,5 +1525,76 @@ mod tests {
         let linux_draft = draft_from_detected(&linux_detected, None);
         assert_eq!(linux_draft.detected_summary, "Detected Test Quest (Linux)");
         assert_eq!(linux_draft.os, GameOs::Linux);
+    }
+
+    #[test]
+    fn test_add_existing_and_launch_options_draft_to_game_config() {
+        let add_draft = AddExistingDraft {
+            slug: String::new(),
+            name: "  Baldur's Gate 3  ".into(),
+            os: GameOs::Windows,
+            dir: "/games/bg3".into(),
+            exe: " /games/bg3/bin/bg3.exe ".into(),
+            prefix: " /pfx ".into(),
+            working_dir: " /games/bg3/bin ".into(),
+            args: "--skip-launcher\n-vulkan\n".into(),
+            detected_summary: String::new(),
+        };
+        let (slug, cfg) = add_draft
+            .to_game_config(Some("1456460669".into()), Some(PathBuf::from("/games/bg3")))
+            .unwrap();
+        assert_eq!(slug, "baldurs-gate-3");
+        assert_eq!(cfg.name, "Baldur's Gate 3");
+        assert_eq!(cfg.gog_id.as_deref(), Some("1456460669"));
+        assert_eq!(cfg.install_dir, Some(PathBuf::from("/games/bg3")));
+        assert_eq!(cfg.args, vec!["--skip-launcher", "-vulkan"]);
+
+        let empty_name = AddExistingDraft {
+            name: "   ".into(),
+            ..add_draft.clone()
+        };
+        assert_eq!(
+            empty_name.to_game_config(None, None).unwrap_err(),
+            "Game name is required."
+        );
+
+        // LaunchOptionsDraft preserves unchanged args/env verbatim (including whitespace/empty
+        // elements) and preserves the stored GOG ID.
+        let mut existing_env = BTreeMap::new();
+        existing_env.insert("TRAIL".into(), "val_with_space  ".into());
+        let existing = GameConfig {
+            install_dir: Some(PathBuf::from("/games/bg3")),
+            args: vec!["--flag".into(), String::new(), " spaced ".into()],
+            env: existing_env.clone(),
+            ..sample_game(
+                "Old Name",
+                Some("1456460669"),
+                GameOs::Linux,
+                PathBuf::from("/games/bg3/start.sh"),
+            )
+        };
+        let mut edit = LaunchOptionsDraft::from_game("bg3", &existing);
+        edit.name = "Renamed".into();
+        let updated = edit.to_game_config(&existing).unwrap();
+        assert_eq!(updated.name, "Renamed");
+        assert_eq!(updated.gog_id.as_deref(), Some("1456460669"));
+        assert_eq!(updated.args, existing.args);
+        assert_eq!(updated.env, existing_env);
+
+        // Changing args/env re-parses them and validates malformed env lines.
+        edit.args = "--new-flag\n".into();
+        edit.env = "MANGOHUD=1\n".into();
+        let reparsed = edit.to_game_config(&existing).unwrap();
+        assert_eq!(reparsed.args, vec!["--new-flag"]);
+        assert_eq!(reparsed.env.get("MANGOHUD").map(String::as_str), Some("1"));
+
+        edit.env = "BROKEN_LINE".into();
+        assert!(edit.to_game_config(&existing).is_err());
+
+        edit.name = "  ".into();
+        assert_eq!(
+            edit.to_game_config(&existing).unwrap_err(),
+            "Game name cannot be empty."
+        );
     }
 }

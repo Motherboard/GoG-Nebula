@@ -1,25 +1,24 @@
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use nebula_core::auth::{
     authorization_url, current_unix_secs, extract_auth_code, load_tokens, save_tokens_atomic,
     AuthTokens,
 };
-use nebula_core::config::{AppConfig, GameConfig};
+use nebula_core::config::AppConfig;
 use nebula_core::downloader::{install_game, ConcurrencyMode, DownloadOptions, DownloadProgress};
 use nebula_core::error::NebulaError;
 use nebula_core::launcher::{
     launch_game_with_progress, LaunchOptions, LaunchPhase, LaunchProgress,
 };
 use nebula_core::library::load_library_cache;
-use nebula_core::manifest::{require_addable_gog_game, slugify_game_name};
+use nebula_core::manifest::require_addable_gog_game;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::info;
 
 use crate::state::{
-    add_refusal_text, default_tab, detect_add_existing, format_args_lines, format_env_lines,
-    parse_args_lines, parse_env_lines, parse_parallel_update_checks, DetectSource, GameKey,
-    JobKind, JobView, LaunchOptionsDraft, RunnerSettingsDraft, TabKind,
+    add_refusal_text, default_tab, detect_add_existing, parse_env_lines,
+    parse_parallel_update_checks, DetectSource, GameKey, JobKind, JobView, LaunchOptionsDraft,
+    RunnerSettingsDraft, TabKind,
 };
 
 use super::events::InternalEvent;
@@ -48,6 +47,47 @@ impl WorkerState {
     fn load_fresh_config_for_open(&self) -> Result<AppConfig, String> {
         AppConfig::load_or_init(&self.cfg_path())
             .map_err(|e| format!("Cannot read config.toml: {e}"))
+    }
+
+    fn commit_config_edit<T, F>(
+        &mut self,
+        modal: ModalKind,
+        other_error_prefix: Option<&str>,
+        mutator: F,
+    ) -> Option<T>
+    where
+        F: FnOnce(&mut AppConfig) -> Result<T, NebulaError>,
+    {
+        match AppConfig::update_locked(&self.cfg_path(), mutator) {
+            Ok((candidate, out)) => {
+                self.config = candidate;
+                self.refresh_local_builds();
+                self.sink.push_modal_closed(modal);
+                Some(out)
+            }
+            Err(NebulaError::GameNotFound(slug)) => {
+                self.sink.push_modal_error(
+                    modal,
+                    format!("Game {slug} is no longer in config.toml."),
+                );
+                None
+            }
+            Err(NebulaError::TomlDe(e)) => {
+                self.sink.push_modal_error(
+                    modal,
+                    format!("Cannot save while config.toml is unreadable or invalid: {e}"),
+                );
+                None
+            }
+            Err(e) => {
+                let msg = match other_error_prefix {
+                    Some(prefix) => format!("{prefix}: {e}"),
+                    None => e.to_string(),
+                };
+                self.sink.push_modal_error(modal, msg);
+                None
+            }
+        }
     }
 
     pub(super) async fn handle_command(&mut self, cmd: UiCommand) -> bool {
@@ -502,33 +542,19 @@ impl WorkerState {
                 );
             }
             UiCommand::SaveAddedGame(draft) => {
-                let name = draft.name.trim().to_string();
-                if name.is_empty() {
-                    self.sink
-                        .push_modal_error(ModalKind::AddExisting, "Game name is required.".into());
-                    return true;
-                }
-                let slug = if draft.slug.trim().is_empty() {
-                    slugify_game_name(&name)
-                } else {
-                    draft.slug.trim().to_string()
+                let (slug, mut game_cfg) = match draft.to_game_config(None, None) {
+                    Ok(pair) => pair,
+                    Err(msg) => {
+                        self.sink.push_modal_error(ModalKind::AddExisting, msg);
+                        return true;
+                    }
                 };
-                if slug.is_empty() {
-                    self.sink
-                        .push_modal_error(ModalKind::AddExisting, "Game slug is required.".into());
-                    return true;
-                }
-                let exe = PathBuf::from(draft.exe.trim());
-                let prefix = PathBuf::from(draft.prefix.trim());
                 let form_dir =
                     (!draft.dir.trim().is_empty()).then(|| PathBuf::from(draft.dir.trim()));
-                let working_dir = (!draft.working_dir.trim().is_empty())
-                    .then(|| PathBuf::from(draft.working_dir.trim()));
-                let args = parse_args_lines(&draft.args);
 
                 // Owned GOG games only: the same check as CLI `add`. The GOG ID and
                 // install folder stored are the ones this check finds.
-                let exe_given = (!draft.exe.trim().is_empty()).then_some(exe.as_path());
+                let exe_given = (!draft.exe.trim().is_empty()).then_some(game_cfg.exe.as_path());
                 let install = match require_addable_gog_game(
                     &self.config_dir,
                     form_dir.as_deref(),
@@ -541,11 +567,11 @@ impl WorkerState {
                         return true;
                     }
                 };
-                let gog_id = install.gog_id;
-                let install_dir = Some(install.install_dir);
+                game_cfg.gog_id = install.gog_id;
+                game_cfg.install_dir = Some(install.install_dir);
 
                 if self.running_games.contains_key(&slug)
-                    || self.is_job_on_game(&slug, gog_id.as_deref())
+                    || self.is_job_on_game(&slug, game_cfg.gog_id.as_deref())
                 {
                     self.sink.push_modal_error(
                         ModalKind::AddExisting,
@@ -554,52 +580,26 @@ impl WorkerState {
                     return true;
                 }
 
+                let name = game_cfg.name.clone();
                 let slug_for_update = slug.clone();
-                let name_for_update = name.clone();
-                let updated = AppConfig::update_locked(&self.cfg_path(), move |candidate| {
-                    if candidate.games.contains_key(&slug_for_update) {
-                        return Err(NebulaError::Config(format!(
-                            "A game with slug {slug_for_update} already exists — edit it in Launch Options, or choose a different slug."
-                        )));
-                    }
-                    candidate.add_game(
-                        slug_for_update.clone(),
-                        GameConfig {
-                            name: name_for_update,
-                            gog_id,
-                            os: draft.os,
-                            exe,
-                            prefix,
-                            install_dir,
-                            working_dir,
-                            args,
-                            env: BTreeMap::new(),
-                        },
-                    );
-                    candidate.validate_game(&slug_for_update)?;
-                    Ok(())
-                });
-                let candidate = match updated {
-                    Ok((cfg, ())) => cfg,
-                    Err(NebulaError::TomlDe(e)) => {
-                        self.sink.push_modal_error(
-                            ModalKind::AddExisting,
-                            format!("Cannot save while config.toml is unreadable or invalid: {e}"),
-                        );
-                        return true;
-                    }
-                    Err(e) => {
-                        self.sink
-                            .push_modal_error(ModalKind::AddExisting, e.to_string());
-                        return true;
-                    }
-                };
-                self.config = candidate;
+                if self
+                    .commit_config_edit(ModalKind::AddExisting, None, move |candidate| {
+                        if candidate.games.contains_key(&slug_for_update) {
+                            return Err(NebulaError::Config(format!(
+                                "A game with slug {slug_for_update} already exists — edit it in Launch Options, or choose a different slug."
+                            )));
+                        }
+                        candidate.add_game(slug_for_update.clone(), game_cfg);
+                        candidate.validate_game(&slug_for_update)?;
+                        Ok(())
+                    })
+                    .is_none()
+                {
+                    return true;
+                }
                 self.invalidate_update_state_for_slug(&slug);
-                self.refresh_local_builds();
                 self.tab = TabKind::Installed;
                 self.selected_key = Some(GameKey::Installed(slug.clone()));
-                self.sink.push_modal_closed(ModalKind::AddExisting);
                 self.banner_ok(format!("Added {name} ({slug}) to GoG-Nebula."));
                 self.push_snapshot_and_maybe_cover();
             }
@@ -647,71 +647,26 @@ impl WorkerState {
                     return true;
                 }
                 let slug_for_update = slug.clone();
-                let name_for_update = name.clone();
-                let updated = AppConfig::update_locked(&self.cfg_path(), move |candidate| {
-                    // Removed while the form was open: saving would re-add it
-                    // without its GOG ID (the form has none).
-                    let existing = candidate
-                        .games
-                        .get(&slug_for_update)
-                        .ok_or_else(|| NebulaError::GameNotFound(slug_for_update.clone()))?;
-                    let args = if draft.args == format_args_lines(&existing.args) {
-                        existing.args.clone()
-                    } else {
-                        parse_args_lines(&draft.args)
-                    };
-                    let env = if draft.env == format_env_lines(&existing.env) {
-                        existing.env.clone()
-                    } else {
-                        parse_env_lines(&draft.env).map_err(NebulaError::Config)?
-                    };
-                    // The GOG ID isn't in the form (never shown): keep the stored one.
-                    let gog_id = existing.gog_id.clone();
-                    candidate.add_game(
-                        slug_for_update.clone(),
-                        GameConfig {
-                            name: name_for_update,
-                            gog_id,
-                            os: draft.os,
-                            exe: PathBuf::from(draft.exe.trim()),
-                            prefix: PathBuf::from(draft.prefix.trim()),
-                            install_dir: (!draft.install_dir.trim().is_empty())
-                                .then(|| PathBuf::from(draft.install_dir.trim())),
-                            working_dir: (!draft.working_dir.trim().is_empty())
-                                .then(|| PathBuf::from(draft.working_dir.trim())),
-                            args,
-                            env,
-                        },
-                    );
-                    candidate.validate_game(&slug_for_update)?;
-                    Ok(())
-                });
-                let candidate = match updated {
-                    Ok((cfg, ())) => cfg,
-                    Err(NebulaError::GameNotFound(_)) => {
-                        self.sink.push_modal_error(
-                            ModalKind::LaunchOptions,
-                            format!("Game {slug} is no longer in config.toml."),
-                        );
-                        return true;
-                    }
-                    Err(NebulaError::TomlDe(e)) => {
-                        self.sink.push_modal_error(
-                            ModalKind::LaunchOptions,
-                            format!("Cannot save while config.toml is unreadable or invalid: {e}"),
-                        );
-                        return true;
-                    }
-                    Err(e) => {
-                        self.sink
-                            .push_modal_error(ModalKind::LaunchOptions, e.to_string());
-                        return true;
-                    }
-                };
-                self.config = candidate;
+                if self
+                    .commit_config_edit(ModalKind::LaunchOptions, None, move |candidate| {
+                        // Removed while the form was open: saving would re-add it
+                        // without its GOG ID (the form has none).
+                        let existing = candidate
+                            .games
+                            .get(&slug_for_update)
+                            .ok_or_else(|| NebulaError::GameNotFound(slug_for_update.clone()))?;
+                        let updated_cfg = draft
+                            .to_game_config(existing)
+                            .map_err(NebulaError::Config)?;
+                        candidate.add_game(slug_for_update.clone(), updated_cfg);
+                        candidate.validate_game(&slug_for_update)?;
+                        Ok(())
+                    })
+                    .is_none()
+                {
+                    return true;
+                }
                 self.invalidate_update_state_for_slug(&slug);
-                self.refresh_local_builds();
-                self.sink.push_modal_closed(ModalKind::LaunchOptions);
                 self.banner_ok(format!("Saved launch options for {name}."));
                 self.push_snapshot_and_maybe_cover();
             }
@@ -731,29 +686,17 @@ impl WorkerState {
                     return true;
                 }
                 let slug_for_update = slug.clone();
-                let updated = AppConfig::update_locked(&self.cfg_path(), move |candidate| {
-                    candidate.remove_game(&slug_for_update).ok_or_else(|| {
-                        NebulaError::Config(format!("Game {slug_for_update} not found in config."))
+                let Some(removed) =
+                    self.commit_config_edit(ModalKind::LaunchOptions, None, move |candidate| {
+                        candidate.remove_game(&slug_for_update).ok_or_else(|| {
+                            NebulaError::Config(format!(
+                                "Game {slug_for_update} not found in config."
+                            ))
+                        })
                     })
-                });
-                let (candidate, removed) = match updated {
-                    Ok(pair) => pair,
-                    Err(NebulaError::TomlDe(e)) => {
-                        self.sink.push_modal_error(
-                            ModalKind::LaunchOptions,
-                            format!("Cannot save while config.toml is unreadable or invalid: {e}"),
-                        );
-                        return true;
-                    }
-                    Err(e) => {
-                        self.sink
-                            .push_modal_error(ModalKind::LaunchOptions, e.to_string());
-                        return true;
-                    }
+                else {
+                    return true;
                 };
-                self.config = candidate;
-                self.refresh_local_builds();
-                self.sink.push_modal_closed(ModalKind::LaunchOptions);
                 self.banner_ok(format!(
                     "Removed {} from Nebula (game files on disk were not deleted).",
                     removed.name
@@ -792,35 +735,25 @@ impl WorkerState {
                         }
                     };
                 let was_auto = self.config.updates.auto_check_updates;
-                let updated = AppConfig::update_locked(&self.cfg_path(), move |candidate| {
-                    candidate.runner.umu_path = PathBuf::from(draft.umu_path.trim());
-                    candidate.runner.proton_path = draft.proton_path.trim().to_string();
-                    candidate.runner.install_root = PathBuf::from(draft.install_root.trim());
-                    candidate.runner.env = env;
-                    candidate.updates.auto_check_updates = draft.auto_check_updates;
-                    candidate.updates.max_parallel_checks = max_parallel;
-                    Ok(())
-                });
-                let candidate = match updated {
-                    Ok((cfg, ())) => cfg,
-                    Err(NebulaError::TomlDe(e)) => {
-                        self.sink.push_modal_error(
-                            ModalKind::RunnerSettings,
-                            format!("Cannot save while config.toml is unreadable or invalid: {e}"),
-                        );
-                        return true;
-                    }
-                    Err(e) => {
-                        self.sink.push_modal_error(
-                            ModalKind::RunnerSettings,
-                            format!("Failed to save runner settings: {e}"),
-                        );
-                        return true;
-                    }
-                };
-                self.config = candidate;
-                self.refresh_local_builds();
-                self.sink.push_modal_closed(ModalKind::RunnerSettings);
+                if self
+                    .commit_config_edit(
+                        ModalKind::RunnerSettings,
+                        Some("Failed to save runner settings"),
+                        move |candidate| {
+                            candidate.runner.umu_path = PathBuf::from(draft.umu_path.trim());
+                            candidate.runner.proton_path = draft.proton_path.trim().to_string();
+                            candidate.runner.install_root =
+                                PathBuf::from(draft.install_root.trim());
+                            candidate.runner.env = env;
+                            candidate.updates.auto_check_updates = draft.auto_check_updates;
+                            candidate.updates.max_parallel_checks = max_parallel;
+                            Ok(())
+                        },
+                    )
+                    .is_none()
+                {
+                    return true;
+                }
                 self.banner_ok("Saved settings.");
                 if !was_auto && self.config.updates.auto_check_updates {
                     self.enqueue_auto_update_checks();
