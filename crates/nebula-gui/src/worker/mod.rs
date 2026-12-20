@@ -230,8 +230,7 @@ impl TaskSlot {
         if generation != self.generation {
             return false;
         }
-        self.task = None;
-        true
+        self.task.take().is_some()
     }
 }
 

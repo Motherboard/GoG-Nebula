@@ -409,14 +409,10 @@ impl WorkerState {
                     g.gog_id.as_deref() == Some(&id_str) && self.running_games.contains_key(s)
                 });
                 if !guards.can_install || conflicting_gog_running {
-                    if self.active_job.is_some() {
-                        self.banner_err("Another download/verify job is already running.");
-                    } else {
-                        self.banner_err(format!(
-                            "Cannot install {} while it is running.",
-                            owned.title
-                        ));
-                    }
+                    self.banner_err(format!(
+                        "Cannot install {} while it is running.",
+                        owned.title
+                    ));
                     return true;
                 }
 
