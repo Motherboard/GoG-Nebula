@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use flate2::read::ZlibDecoder;
 use md5::{Digest, Md5};
@@ -10,10 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::GameOs;
 use crate::error::NebulaError;
+use crate::fs_util::write_file_atomic;
 
 pub const INSTALL_RECORD_FILE: &str = "nebula-install.json";
-
-static MANIFEST_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct BuildsResponse {
@@ -331,23 +329,16 @@ pub fn meta_url(base_cdn: &str, manifest_hash: &str) -> Result<String, NebulaErr
 }
 
 fn write_json_atomic(path: &Path, content: &str) -> Result<(), NebulaError> {
-    let parent = path
+    if path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| NebulaError::Config("target JSON path has no parent directory".into()))?;
-    std::fs::create_dir_all(parent)?;
-    let seq = MANIFEST_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("record.json");
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+        .is_none()
     {
-        let mut f = std::fs::File::create(&tmp_path)?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
+        return Err(NebulaError::Config(
+            "target JSON path has no parent directory".into(),
+        ));
     }
-    std::fs::rename(&tmp_path, path)?;
+    write_file_atomic(path, content.as_bytes())?;
     Ok(())
 }
 

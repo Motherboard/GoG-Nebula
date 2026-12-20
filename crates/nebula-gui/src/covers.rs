@@ -1,18 +1,16 @@
 use std::fs;
-use std::io::{Cursor, Write};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use image::imageops::FilterType;
 use image::{ImageReader, Limits};
+use nebula_core::fs_util::write_file_atomic;
 use nebula_core::library::cover_image_urls;
 
 pub const MAX_COVER_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_COVER_WIDTH: u32 = 640;
 const MAX_DECODE_DIMENSION: u32 = 4096;
 const MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
-
-static COVER_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct DecodedCover {
@@ -60,18 +58,7 @@ fn decode_bytes(raw: &[u8]) -> Option<DecodedCover> {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let seq = COVER_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("jpg.tmp.{}.{seq}", std::process::id()));
-    {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, path)?;
-    Ok(())
+    write_file_atomic(path, bytes)
 }
 
 async fn fetch_bounded(http: &reqwest::Client, url: &str) -> Option<Vec<u8>> {

@@ -3,6 +3,7 @@ pub mod comm;
 pub mod config;
 pub mod downloader;
 pub mod error;
+pub mod fs_util;
 pub mod http;
 pub mod launcher;
 pub mod library;
