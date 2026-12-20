@@ -121,6 +121,9 @@ impl WorkerState {
                     return;
                 };
                 if !self.config.games.contains_key(&slug) {
+                    if let Some(finished) = self.update_scheduler.remove_from_batch(&slug) {
+                        self.report_finished_batch(finished);
+                    }
                     self.drain_update_queue();
                     self.push_snapshot_and_maybe_cover();
                     return;
@@ -137,19 +140,11 @@ impl WorkerState {
                 }
 
                 // Batch summary reporting for manual bulk `↑ Updates`
-                let mut handled_by_batch = false;
-                if let Some(ref mut batch) = self.manual_update_batch {
-                    if batch.remaining.remove(&slug) {
-                        handled_by_batch = true;
-                        batch.completed_count += 1;
-                        match &result {
-                            Ok(UpdateCheckStatus::UpdateAvailable { .. }) => batch.avail += 1,
-                            Err(e) => batch.errs.push(format!("{slug}: {e}")),
-                            Ok(_) => {}
-                        }
-                    }
+                let (handled_by_batch, finished_batch) =
+                    self.update_scheduler.record_batch_result(&slug, &result);
+                if let Some(finished) = finished_batch {
+                    self.report_finished_batch(finished);
                 }
-                self.finish_manual_batch_if_complete();
 
                 // Single-game manual Check Update reports immediately via banner;
                 // automatic background checks stay completely silent (badge only).
