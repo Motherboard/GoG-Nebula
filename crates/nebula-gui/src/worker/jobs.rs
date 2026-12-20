@@ -120,11 +120,7 @@ impl WorkerState {
 
     pub(super) fn spawn_job<Run, Fut>(&mut self, spec: JobSpec, run: Run)
     where
-        Run: FnOnce(
-                AuthTokens,
-                watch::Sender<DownloadProgress>,
-                oneshot::Receiver<()>,
-            ) -> Fut
+        Run: FnOnce(AuthTokens, watch::Sender<DownloadProgress>, oneshot::Receiver<()>) -> Fut
             + Send
             + 'static,
         Fut: Future<Output = Result<InstallSummary, NebulaError>> + Send,
