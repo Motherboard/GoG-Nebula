@@ -22,9 +22,28 @@ pub(super) struct ActiveJobHandle {
     pub(super) gog_id: Option<String>,
     pub(super) kind: JobKind,
     pub(super) cancel_tx: Option<oneshot::Sender<()>>,
+    pub(super) progress_rx: Option<watch::Receiver<DownloadProgress>>,
     pub(super) progress_task: JoinHandle<()>,
     pub(super) join: JoinHandle<()>,
     pub(super) latest_view: JobView,
+}
+
+impl ActiveJobHandle {
+    pub(super) fn is_in_critical_phase(&self) -> bool {
+        let from_rx = self.progress_rx.as_ref().is_some_and(|rx| {
+            let p = rx.borrow();
+            p.in_critical_phase || p.phase == DownloadPhase::Completed
+        });
+        from_rx || !self.latest_view.can_cancel
+    }
+
+    pub(super) fn cancel_leaves_unplayable(&self) -> bool {
+        let from_rx = self
+            .progress_rx
+            .as_ref()
+            .is_some_and(|rx| rx.borrow().cancel_leaves_unplayable);
+        from_rx || self.latest_view.cancel_leaves_unplayable
+    }
 }
 
 /// How a job ended. Cancellation is decided from the error type, never from the
@@ -101,6 +120,7 @@ impl WorkerState {
         let job_id = self.alloc_job_id();
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let (prog_tx, prog_rx) = watch::channel(DownloadProgress::default());
+        let state_progress_rx = prog_tx.subscribe();
         let initial_view = JobView::from_progress(
             slug.clone(),
             game.gog_id.clone(),
@@ -185,6 +205,7 @@ impl WorkerState {
             gog_id: game.gog_id.clone(),
             kind,
             cancel_tx: Some(cancel_tx),
+            progress_rx: Some(state_progress_rx),
             progress_task,
             join,
             latest_view: initial_view,
@@ -206,6 +227,8 @@ pub(super) fn spawn_progress_forwarder(
     tokio::spawn(async move {
         let mut last_emit: Option<tokio::time::Instant> = None;
         let mut last_phase = DownloadPhase::FetchingManifest;
+        let mut last_in_critical = false;
+        let mut last_cancel_unplayable = false;
         let mut last_emitted_pct: i32 = -1;
         let mut speed_anchor_time = tokio::time::Instant::now();
         let mut speed_anchor_bytes = 0u64;
@@ -240,13 +263,17 @@ pub(super) fn spawn_progress_forwarder(
                             stall_tick.reset();
                         }
                     }
-                    let phase_changed = snap.phase != last_phase;
+                    let phase_changed = snap.phase != last_phase
+                        || snap.in_critical_phase != last_in_critical
+                        || snap.cancel_leaves_unplayable != last_cancel_unplayable;
                     let throttle_ok = last_emit.is_none_or(|prev| {
                         now.duration_since(prev) >= Duration::from_millis(PROGRESS_THROTTLE_MS)
                     });
                     latest_snap = Some(snap.clone());
                     if phase_changed || throttle_ok || snap.phase == DownloadPhase::Completed {
                         last_phase = snap.phase;
+                        last_in_critical = snap.in_critical_phase;
+                        last_cancel_unplayable = snap.cancel_leaves_unplayable;
                         last_emit = Some(now);
                         let view = JobView::from_progress(
                             slug.clone(),

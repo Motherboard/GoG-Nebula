@@ -137,6 +137,8 @@ pub struct JobView {
     pub speed_label: String,
     pub eta_label: String,
     pub concurrency_label: String,
+    pub can_cancel: bool,
+    pub cancel_leaves_unplayable: bool,
 }
 
 impl JobView {
@@ -199,6 +201,8 @@ impl JobView {
             },
             eta_label: format_eta(remaining, speed_bps),
             concurrency_label,
+            can_cancel: !prog.in_critical_phase && prog.phase != DownloadPhase::Completed,
+            cancel_leaves_unplayable: prog.cancel_leaves_unplayable,
         }
     }
 }

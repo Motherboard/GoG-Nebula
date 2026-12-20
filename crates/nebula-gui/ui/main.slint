@@ -1,7 +1,7 @@
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme, SlintGameRow } from "theme.slint";
 import { PillBadge, NebulaButton, DarkInput, NebulaCheckBox, OsToggle, ProgressCard, LaunchProgressCard } from "widgets.slint";
-import { LoginModal, AccountModal, SignOutModal, AddExistingModal, LaunchOptionsModal, RunnerSettingsModal, ConfirmCloseModal, ShuttingDownOverlay } from "dialogs.slint";
+import { LoginModal, AccountModal, SignOutModal, AddExistingModal, LaunchOptionsModal, RunnerSettingsModal, ConfirmCancelUpdateModal, ConfirmCloseModal, ShuttingDownOverlay } from "dialogs.slint";
 
 export { SlintGameRow }
 
@@ -74,12 +74,15 @@ export component MainWindow inherits Window {
     // Active download/verify job
     in property <bool> has-active-job: false;
     in property <string> job-heading: "";
+    in property <string> job-title: "";
     in property <string> job-phase: "";
     in property <int> job-fraction-milli: 0;
     in property <string> job-bytes-label: "";
     in property <string> job-speed-label: "";
     in property <string> job-eta-label: "";
     in property <string> job-concurrency-label: "";
+    in property <bool> job-can-cancel: true;
+    in property <bool> job-cancel-warns-unplayable: false;
 
     // Banner & footer
     in-out property <bool> banner-visible: false;
@@ -132,6 +135,7 @@ export component MainWindow inherits Window {
     in-out property <string> runner-error-text: "";
 
     in-out property <bool> confirm-close-open: false;
+    in-out property <bool> confirm-cancel-update-open: false;
 
     // Callbacks into Rust controller
     callback tab-changed(int);
@@ -846,7 +850,14 @@ export component MainWindow inherits Window {
                             speed-label: root.job-speed-label;
                             eta-label: root.job-eta-label;
                             concurrency-label: root.job-concurrency-label;
-                            cancel-clicked => { root.cancel-job(); }
+                            can-cancel: root.job-can-cancel;
+                            cancel-clicked => {
+                                if (root.job-cancel-warns-unplayable) {
+                                    root.confirm-cancel-update-open = true;
+                                } else {
+                                    root.cancel-job();
+                                }
+                            }
                         }
                     }
                 }
@@ -1008,10 +1019,22 @@ export component MainWindow inherits Window {
         }
     }
 
+    if root.confirm-cancel-update-open && root.has-active-job && root.job-can-cancel && !root.shutting-down: ConfirmCancelUpdateModal {
+        width: 100%;
+        height: 100%;
+        game-title: root.job-title;
+        keep-updating => { root.confirm-cancel-update-open = false; }
+        confirm-cancel => {
+            root.confirm-cancel-update-open = false;
+            root.cancel-job();
+        }
+    }
+
     if root.confirm-close-open && !root.shutting-down: ConfirmCloseModal {
         width: 100%;
         height: 100%;
         status-summary: root.footer-status;
+        cancel-warns-unplayable: root.has-active-job && root.job-can-cancel && root.job-cancel-warns-unplayable;
         keep-open => { root.confirm-close-open = false; }
         stop-and-quit => {
             root.confirm-close-open = false;

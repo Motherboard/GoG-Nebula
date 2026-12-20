@@ -550,6 +550,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                 concurrency: concurrency_mode(concurrency),
             };
 
+            let progress_rx = ctx.progress_tx.subscribe();
             let res = update_game(
                 &ctx.cfg,
                 &game,
@@ -564,6 +565,13 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             .await;
             let _ = ctx.printer.await;
             finish_auth_shutdown(&ctx.auth_client).await;
+            if matches!(res, Err(NebulaError::Cancelled))
+                && progress_rx.borrow().cancel_leaves_unplayable
+            {
+                eprintln!(
+                    "Warning: `{game}` will not be playable until the update is resumed and completed (`gog-nebula update {game}`)."
+                );
+            }
             let summary = res?;
 
             println!(
@@ -911,7 +919,12 @@ fn spawn_progress_printer(
                 DownloadPhase::Finalizing => "Finalizing metadata...".to_string(),
                 DownloadPhase::Completed => "Done.".to_string(),
             };
-            eprint!("\r\x1b[2K{label}");
+            let suffix = if p.in_critical_phase {
+                " (finishing critical step)"
+            } else {
+                ""
+            };
+            eprint!("\r\x1b[2K{label}{suffix}");
             let _ = io::stderr().flush();
             printed_line = true;
         }
