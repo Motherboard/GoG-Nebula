@@ -62,6 +62,10 @@ pub(crate) mod test_support {
         listener.local_addr().unwrap()
     }
 
+    /// Running mock OAuth/token HTTP server. Dropping this handle aborts the
+    /// background accept loop, so bind it to a local variable for the duration
+    /// of the test rather than extracting `base_url` inline.
+    #[must_use = "keep the MockTokenServer handle alive for the duration of the test"]
     pub(crate) struct MockTokenServer {
         pub(crate) base_url: String,
         pub(crate) hits: Arc<AtomicUsize>,
