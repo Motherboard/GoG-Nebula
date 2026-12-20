@@ -451,19 +451,24 @@ pub(super) async fn spawn_mock_mojosetup_server(
     server
 }
 
-pub(super) fn mock_owned_linux_cache(product_id: u64, slug: &str) -> LibraryCache {
+pub(super) fn mock_owned_cache(
+    product_id: u64,
+    title: &str,
+    slug: &str,
+    os: GameOs,
+) -> LibraryCache {
     LibraryCache {
         synced_at: 1,
         user_id: None,
         games: vec![crate::library::OwnedGame {
             id: product_id,
-            title: "Mock Linux Game".into(),
+            title: title.into(),
             slug: slug.into(),
             image: None,
             works_on: crate::library::WorksOn {
-                windows: false,
+                windows: os == GameOs::Windows,
                 mac: false,
-                linux: true,
+                linux: os == GameOs::Linux,
             },
             dlc_count: 0,
         }],
@@ -496,7 +501,7 @@ pub(super) async fn install_mock_linux_game(
 ) -> Result<InstallSummary, NebulaError> {
     let mut cfg = AppConfig::default_for_host();
     cfg.games.clear();
-    let cache = mock_owned_linux_cache(product_id, "mock_game");
+    let cache = mock_owned_cache(product_id, "Mock Linux Game", "mock_game", GameOs::Linux);
     install_game(
         &mut cfg,
         &install_dir.parent().unwrap().join("config.toml"),

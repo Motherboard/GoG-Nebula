@@ -11,7 +11,7 @@ use tokio::net::TcpListener;
 use crate::config::{AppConfig, GameConfig, GameOs};
 use crate::downloader::mojosetup::{installer_part_name, MAX_INSTALLER_TRANSIENT_RETRIES};
 use crate::downloader::test_support::{
-    build_fake_mojosetup_sh, install_mock_linux_game, linux_install_opts, mock_owned_linux_cache,
+    build_fake_mojosetup_sh, install_mock_linux_game, linux_install_opts, mock_owned_cache,
     mock_tokens, mojo_v, spawn_mock_mojosetup_server, unique_test_dir, MockInstallerFault,
     MockMojoOffer,
 };
@@ -19,7 +19,7 @@ use crate::downloader::{
     install_game, update_game, verify_game, ConcurrencyMode, DownloadOptions, UpdateOptions,
 };
 use crate::error::NebulaError;
-use crate::library::{LibraryCache, LibraryClient};
+use crate::library::LibraryClient;
 use crate::manifest::{
     load_install_record, md5_hex, save_install_record_atomic, InstallRecord, InstallSource,
 };
@@ -214,23 +214,7 @@ async fn test_mojosetup_linux_install_resume_symlinks_verify_and_update() {
         LibraryClient::with_base_urls(base_url.clone(), base_url.clone(), base_url.clone())
             .unwrap()
             .with_api_base_url(base_url);
-    let cache = LibraryCache {
-        synced_at: 1,
-        user_id: None,
-        games: vec![crate::library::OwnedGame {
-            id: 9001,
-            title: "Linux Quest".into(),
-            slug: "linux_quest".into(),
-            image: None,
-            works_on: crate::library::WorksOn {
-                windows: false,
-                mac: false,
-                linux: true,
-            },
-            dlc_count: 0,
-        }],
-        owned_ids: vec![9001],
-    };
+    let cache = mock_owned_cache(9001, "Linux Quest", "linux_quest", GameOs::Linux);
 
     // 1. Install v1 (with Range resume)
     let summary = install_game(
@@ -376,7 +360,7 @@ async fn test_mojosetup_verify_refuses_to_repair_with_a_newer_installer() {
     let install_dir = root.join("game");
     let mut cfg = AppConfig::default_for_host();
     cfg.games.clear();
-    let cache = mock_owned_linux_cache(9101, "mock_game");
+    let cache = mock_owned_cache(9101, "Mock Linux Game", "mock_game", GameOs::Linux);
     let lib = srv.lib_client();
     install_game(
         &mut cfg,
@@ -693,7 +677,7 @@ async fn test_reinstall_keeps_custom_args_of_the_same_product() {
         &mut cfg,
         &root.join("config.toml"),
         &srv.lib_client(),
-        &mock_owned_linux_cache(9108, "mock_game"),
+        &mock_owned_cache(9108, "Mock Linux Game", "mock_game", GameOs::Linux),
         &mock_tokens(),
         None,
         "9108",
