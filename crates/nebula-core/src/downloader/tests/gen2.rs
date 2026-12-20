@@ -10,7 +10,8 @@ use tokio::sync::watch;
 
 use crate::config::{AppConfig, GameConfig, GameOs};
 use crate::downloader::test_support::{
-    make_chunk, mock_tokens, spawn_full_mock_gog_server, unique_test_dir, write_http, zlib_compress,
+    make_chunk, mock_tokens, spawn_full_mock_gog_server, spawn_route_server, unique_test_dir,
+    write_http, zlib_compress, RouteAction,
 };
 use crate::downloader::{
     install_game, update_game, verify_game, ConcurrencyMode, DownloadOptions, DownloadPhase,
@@ -1390,10 +1391,6 @@ async fn test_install_game_preserves_concurrent_config_edits() {
     let other_exe_for_server = other_exe.clone();
     let dir_for_server = dir.clone();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base = format!("http://{addr}");
-    let base_c = base.clone();
     let manifest_zlib = zlib_compress(manifest.to_string().as_bytes());
     let depot_zlib = zlib_compress(depot.to_string().as_bytes());
     let chunk_path = format!(
@@ -1405,83 +1402,75 @@ async fn test_install_game_preserves_concurrent_config_edits() {
     let chunk_path_c = chunk_path.clone();
     let mutated = Arc::new(AtomicUsize::new(0));
     let mutated_c = mutated.clone();
+    let depot_route = format!(
+        "/content-system/v2/meta/{}/{}/{}",
+        &depot_hash[0..2],
+        &depot_hash[2..4],
+        depot_hash
+    );
 
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            let base = base_c.clone();
-            let mz = manifest_zlib.clone();
-            let dz = depot_zlib.clone();
-            let ec = exe_comp.clone();
-            let cp = chunk_path_c.clone();
-            let cfg_p = cfg_path_for_server.clone();
-            let o_exe = other_exe_for_server.clone();
-            let d_srv = dir_for_server.clone();
-            let mut_flag = mutated_c.clone();
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 4096];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let line = req.lines().next().unwrap_or("");
-                if line.contains("/products/6001/os/windows/builds") {
-                    let body = format!(
-                        r#"{{"items":[{{"build_id":"2001","product_id":"6001","os":"windows","version_name":"1.0","generation":2,"link":"{base}/meta/m"}}]}}"#
-                    );
-                    write_http(&mut stream, "200 OK", body.as_bytes()).await;
-                } else if line.contains("/meta/m") {
-                    write_http(&mut stream, "200 OK", &mz).await;
-                } else if line.contains(depot_hash) {
-                    write_http(&mut stream, "200 OK", &dz).await;
-                } else if line.contains("/secure_link") {
-                    let body = format!(
-                        r#"{{"urls":[{{"url_format":"{base}/store/6001/{{path}}","parameters":{{"path":""}},"priority":1,"supports_generation":[2],"fallback_only":false}}]}}"#
-                    );
-                    write_http(&mut stream, "200 OK", body.as_bytes()).await;
-                } else if line.contains(&cp) {
-                    if mut_flag.fetch_add(1, Ordering::SeqCst) == 0 {
-                        let mut live = AppConfig::load_or_init(&cfg_p).unwrap();
-                        live.runner.proton_path = "GE-Proton-Custom".into();
-                        live.add_game(
-                            "other".into(),
-                            GameConfig {
-                                name: "Other Game".into(),
-                                gog_id: Some("9999".into()),
-                                os: GameOs::Windows,
-                                exe: o_exe,
-                                prefix: d_srv.clone(),
-                                install_dir: Some(d_srv.clone()),
-                                working_dir: None,
-                                args: vec![],
-                                env: BTreeMap::new(),
-                            },
-                        );
-                        let mut env = BTreeMap::new();
-                        env.insert("MANGOHUD".into(), "1".into());
-                        live.add_game(
-                            "concurrent_game".into(),
-                            GameConfig {
-                                name: "Concurrent Game".into(),
-                                gog_id: Some("6001".into()),
-                                os: GameOs::Windows,
-                                exe: d_srv.join("placeholder.exe"),
-                                prefix: d_srv,
-                                install_dir: None,
-                                working_dir: None,
-                                args: vec!["--skip-launcher".into()],
-                                env,
-                            },
-                        );
-                        live.save_atomic(&cfg_p).unwrap();
-                    }
-                    write_http(&mut stream, "200 OK", &ec).await;
-                } else {
-                    write_http(&mut stream, "404 Not Found", b"").await;
-                }
-            });
-        }
-    });
+    let base = spawn_route_server(
+        move |base| {
+            let mut routes = HashMap::new();
+            routes.insert(
+                "/products/6001/os/windows/builds".into(),
+                format!(
+                    r#"{{"items":[{{"build_id":"2001","product_id":"6001","os":"windows","version_name":"1.0","generation":2,"link":"{base}/meta/m"}}]}}"#
+                )
+                .into_bytes(),
+            );
+            routes.insert("/meta/m".into(), manifest_zlib);
+            routes.insert(depot_route, depot_zlib);
+            routes.insert(
+                "/secure_link".into(),
+                format!(
+                    r#"{{"urls":[{{"url_format":"{base}/store/6001/{{path}}","parameters":{{"path":""}},"priority":1,"supports_generation":[2],"fallback_only":false}}]}}"#
+                )
+                .into_bytes(),
+            );
+            routes.insert(chunk_path, exe_comp);
+            routes
+        },
+        move |line| {
+            if line.contains(&chunk_path_c) && mutated_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                let mut live = AppConfig::load_or_init(&cfg_path_for_server).unwrap();
+                live.runner.proton_path = "GE-Proton-Custom".into();
+                live.add_game(
+                    "other".into(),
+                    GameConfig {
+                        name: "Other Game".into(),
+                        gog_id: Some("9999".into()),
+                        os: GameOs::Windows,
+                        exe: other_exe_for_server.clone(),
+                        prefix: dir_for_server.clone(),
+                        install_dir: Some(dir_for_server.clone()),
+                        working_dir: None,
+                        args: vec![],
+                        env: BTreeMap::new(),
+                    },
+                );
+                let mut env = BTreeMap::new();
+                env.insert("MANGOHUD".into(), "1".into());
+                live.add_game(
+                    "concurrent_game".into(),
+                    GameConfig {
+                        name: "Concurrent Game".into(),
+                        gog_id: Some("6001".into()),
+                        os: GameOs::Windows,
+                        exe: dir_for_server.join("placeholder.exe"),
+                        prefix: dir_for_server.clone(),
+                        install_dir: None,
+                        working_dir: None,
+                        args: vec!["--skip-launcher".into()],
+                        env,
+                    },
+                );
+                live.save_atomic(&cfg_path_for_server).unwrap();
+            }
+            RouteAction::Serve
+        },
+    )
+    .await;
 
     let lib_client = LibraryClient::with_base_urls(base.clone(), base.clone(), base).unwrap();
     let cache = LibraryCache {

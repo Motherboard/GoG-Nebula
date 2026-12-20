@@ -13,13 +13,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
 use crate::config::{AppConfig, GameConfig, GameOs};
 use crate::downloader::test_support::{
-    make_chunk, mock_tokens, unique_test_dir, write_http, zlib_compress,
+    make_chunk, mock_tokens, spawn_route_server, unique_test_dir, zlib_compress, RouteAction,
 };
 use crate::downloader::{
     install_game, update_game, verify_game, ConcurrencyMode, DownloadOptions, InstallSummary,
@@ -59,39 +57,18 @@ async fn spawn_stalling_server(
     routes: impl FnOnce(&str) -> HashMap<String, Vec<u8>>,
     stall: &'static str,
 ) -> StallingServer {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let routes = Arc::new(routes(&base));
     let stalled = Arc::new(Notify::new());
     let stalled_tx = stalled.clone();
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            let routes = routes.clone();
-            let stalled_tx = stalled_tx.clone();
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 8192];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-                let line = req.lines().next().unwrap_or("");
-                if line.contains(stall) {
-                    // `notify_one` keeps a permit if cancel is not waiting yet.
-                    stalled_tx.notify_one();
-                    tokio::time::sleep(Duration::from_secs(120)).await;
-                    return;
-                }
-                let path = line.split_whitespace().nth(1).unwrap_or("");
-                let no_query = path.split('?').next().unwrap_or("");
-                match routes.get(path).or_else(|| routes.get(no_query)) {
-                    Some(body) => write_http(&mut stream, "200 OK", body).await,
-                    None => write_http(&mut stream, "404 Not Found", b"").await,
-                }
-                let _ = stream.shutdown().await;
-            });
+    let base = spawn_route_server(routes, move |line| {
+        if line.contains(stall) {
+            // `notify_one` keeps a permit if cancel is not waiting yet.
+            stalled_tx.notify_one();
+            RouteAction::Stall
+        } else {
+            RouteAction::Serve
         }
-    });
+    })
+    .await;
     StallingServer { base, stalled }
 }
 

@@ -3,6 +3,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
@@ -132,84 +133,97 @@ pub(super) async fn spawn_mock_cdn(
     (base, secure_link_calls, chunk_calls)
 }
 
-pub(super) async fn spawn_full_mock_gog_server(
-    routes: HashMap<String, Vec<u8>>,
-    product_id: &str,
-) -> String {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RouteAction {
+    Serve,
+    Stall,
+}
+
+/// Starts a mock HTTP route server. `routes_fn` receives the bound base URL
+/// (`http://127.0.0.1:<port>`) and returns a path -> body map (matched by exact
+/// path, path without query, or `"/secure_link"` fallback for `.../secure_link`).
+/// `on_request` runs synchronously on the request line before responding: return
+/// `RouteAction::Serve` to send the matched route (or 404), or `RouteAction::Stall`
+/// to hold the connection open without answering.
+pub(super) async fn spawn_route_server<R, H>(routes_fn: R, on_request: H) -> String
+where
+    R: FnOnce(&str) -> HashMap<String, Vec<u8>>,
+    H: Fn(&str) -> RouteAction + Send + Sync + 'static,
+{
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base = format!("http://{addr}");
-    let base_clone = base.clone();
-    let pid = product_id.to_string();
-    let routes = Arc::new(routes);
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let routes = Arc::new(routes_fn(&base));
+    let on_request = Arc::new(on_request);
 
     tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 break;
             };
-            let mut buf = vec![0u8; 8192];
-            let n = stream.read(&mut buf).await.unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let req_path = req
-                .lines()
-                .next()
-                .and_then(|l| l.split_whitespace().nth(1))
-                .unwrap_or("");
-
-            if req_path.contains("/secure_link") {
-                let body = format!(
-                    r#"{{
-                        "product_id": {pid},
-                        "urls": [{{
-                            "endpoint_name": "mock",
-                            "url_format": "{{base_url}}/{{path}}?wsSecret={{token}}",
-                            "parameters": {{
-                                "base_url": "{base_clone}",
-                                "path": "store/{pid}",
-                                "token": "tok123"
-                            }},
-                            "priority": 10,
-                            "supports_generation": [2],
-                            "fallback_only": false
-                        }}]
-                    }}"#
-                );
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
+            let routes = routes.clone();
+            let on_request = on_request.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let line = req.lines().next().unwrap_or("");
+                if on_request(line) == RouteAction::Stall {
+                    tokio::time::sleep(Duration::from_secs(120)).await;
+                    return;
+                }
+                let req_path = line.split_whitespace().nth(1).unwrap_or("");
+                let path_no_query = req_path.split('?').next().unwrap_or("");
+                let maybe = routes
+                    .get(req_path)
+                    .or_else(|| routes.get(path_no_query))
+                    .or_else(|| {
+                        path_no_query
+                            .ends_with("/secure_link")
+                            .then(|| routes.get("/secure_link"))
+                            .flatten()
+                    });
+                match maybe {
+                    Some(bytes) => write_http(&mut stream, "200 OK", bytes).await,
+                    None => write_http(&mut stream, "404 Not Found", b"").await,
+                }
                 let _ = stream.shutdown().await;
-                continue;
-            }
-
-            let path_no_query = req_path.split('?').next().unwrap_or("");
-            let maybe = routes
-                .get(req_path)
-                .or_else(|| routes.get(path_no_query))
-                .cloned();
-            match maybe {
-                Some(bytes) => {
-                    let hdr = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        bytes.len()
-                    );
-                    let _ = stream.write_all(hdr.as_bytes()).await;
-                    let _ = stream.write_all(&bytes).await;
-                    let _ = stream.shutdown().await;
-                }
-                None => {
-                    let resp =
-                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                    let _ = stream.shutdown().await;
-                }
-            }
+            });
         }
     });
 
     base
+}
+
+pub(super) async fn spawn_full_mock_gog_server(
+    mut routes: HashMap<String, Vec<u8>>,
+    product_id: &str,
+) -> String {
+    let pid = product_id.to_string();
+    spawn_route_server(
+        move |base| {
+            let secure_link_body = format!(
+                r#"{{
+                    "product_id": {pid},
+                    "urls": [{{
+                        "endpoint_name": "mock",
+                        "url_format": "{{base_url}}/{{path}}?wsSecret={{token}}",
+                        "parameters": {{
+                            "base_url": "{base}",
+                            "path": "store/{pid}",
+                            "token": "tok123"
+                        }},
+                        "priority": 10,
+                        "supports_generation": [2],
+                        "fallback_only": false
+                    }}]
+                }}"#
+            );
+            routes.insert("/secure_link".into(), secure_link_body.into_bytes());
+            routes
+        },
+        |_| RouteAction::Serve,
+    )
+    .await
 }
 
 pub(super) fn mock_tokens() -> AuthTokens {
