@@ -10,15 +10,15 @@ use tokio::sync::watch;
 
 use crate::config::{AppConfig, GameConfig, GameOs};
 use crate::downloader::test_support::{
-    make_chunk, mock_tokens, spawn_full_mock_gog_server, spawn_route_server, unique_test_dir,
-    write_http, zlib_compress, RouteAction,
+    make_chunk, mock_owned_cache, mock_tokens, spawn_full_mock_gog_server, spawn_route_server,
+    unique_test_dir, write_http, zlib_compress, RouteAction,
 };
 use crate::downloader::{
     install_game, update_game, verify_game, ConcurrencyMode, DownloadOptions, DownloadPhase,
     DownloadProgress, UpdateOptions,
 };
 use crate::error::NebulaError;
-use crate::library::{LibraryCache, LibraryClient};
+use crate::library::LibraryClient;
 use crate::manifest::{
     load_install_record, md5_hex, save_install_record_atomic, InstallRecord, InstallSource,
 };
@@ -216,23 +216,8 @@ async fn test_install_game_registers_windows_and_linux_games_in_config() {
     let lib_client =
         LibraryClient::with_base_urls(server_base.clone(), server_base.clone(), server_base)
             .unwrap();
-    let cache = LibraryCache {
-        synced_at: 1,
-        user_id: None,
-        games: vec![crate::library::OwnedGame {
-            id: 5001,
-            title: "Demo Game".into(),
-            slug: "demo_game".into(),
-            image: None,
-            works_on: crate::library::WorksOn {
-                windows: true,
-                mac: false,
-                linux: true,
-            },
-            dlc_count: 0,
-        }],
-        owned_ids: vec![5001],
-    };
+    let mut cache = mock_owned_cache(5001, "Demo Game", "demo_game", GameOs::Windows);
+    cache.games[0].works_on.linux = true;
 
     // 1. Windows install with --dir override (per-game container root)
     let win_container = dir.join("my_win_game");
@@ -1473,23 +1458,7 @@ async fn test_install_game_preserves_concurrent_config_edits() {
     .await;
 
     let lib_client = LibraryClient::with_base_urls(base.clone(), base.clone(), base).unwrap();
-    let cache = LibraryCache {
-        synced_at: 1,
-        user_id: None,
-        games: vec![crate::library::OwnedGame {
-            id: 6001,
-            title: "Concurrent Game".into(),
-            slug: "concurrent_game".into(),
-            image: None,
-            works_on: crate::library::WorksOn {
-                windows: true,
-                mac: false,
-                linux: false,
-            },
-            dlc_count: 0,
-        }],
-        owned_ids: vec![6001],
-    };
+    let cache = mock_owned_cache(6001, "Concurrent Game", "concurrent_game", GameOs::Windows);
 
     install_game(
         &mut cfg,
@@ -1545,23 +1514,7 @@ async fn test_install_game_fails_preflight_on_invalid_config_toml_without_downlo
     cfg.games.clear();
     cfg.runner.install_root = dir.join("games");
 
-    let cache = LibraryCache {
-        synced_at: 1,
-        user_id: None,
-        games: vec![crate::library::OwnedGame {
-            id: 6002,
-            title: "Preflight Test".into(),
-            slug: "preflight_test".into(),
-            image: None,
-            works_on: crate::library::WorksOn {
-                windows: true,
-                mac: false,
-                linux: false,
-            },
-            dlc_count: 0,
-        }],
-        owned_ids: vec![6002],
-    };
+    let cache = mock_owned_cache(6002, "Preflight Test", "preflight_test", GameOs::Windows);
 
     // Unreachable URL: proves preflight fails BEFORE any network request.
     let lib_client = LibraryClient::with_base_urls(
@@ -1570,13 +1523,7 @@ async fn test_install_game_fails_preflight_on_invalid_config_toml_without_downlo
         "http://127.0.0.1:1".into(),
     )
     .unwrap();
-    let tokens = crate::auth::AuthTokens {
-        user_id: "1".into(),
-        username: "u".into(),
-        access_token: "tok".into(),
-        refresh_token: "ref".into(),
-        expires_at: u64::MAX,
-    };
+    let tokens = mock_tokens();
 
     let err = install_game(
         &mut cfg,

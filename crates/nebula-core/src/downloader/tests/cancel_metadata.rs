@@ -17,14 +17,15 @@ use tokio::sync::Notify;
 
 use crate::config::{AppConfig, GameConfig, GameOs};
 use crate::downloader::test_support::{
-    make_chunk, mock_tokens, spawn_route_server, unique_test_dir, zlib_compress, RouteAction,
+    make_chunk, mock_owned_cache, mock_tokens, spawn_route_server, unique_test_dir, zlib_compress,
+    RouteAction,
 };
 use crate::downloader::{
     install_game, update_game, verify_game, ConcurrencyMode, DownloadOptions, InstallSummary,
     UpdateOptions,
 };
 use crate::error::NebulaError;
-use crate::library::{LibraryCache, LibraryClient, OwnedGame, WorksOn};
+use crate::library::{LibraryCache, LibraryClient};
 use crate::manifest::{md5_hex, save_install_record_atomic, InstallRecord, InstallSource};
 
 const PID: &str = "7301";
@@ -79,23 +80,7 @@ fn lib_client(base: &str) -> LibraryClient {
 }
 
 fn owned_cache(os: GameOs) -> LibraryCache {
-    LibraryCache {
-        synced_at: 1,
-        user_id: None,
-        games: vec![OwnedGame {
-            id: PID.parse().unwrap(),
-            title: "Cancel Game".into(),
-            slug: "cancel_game".into(),
-            image: None,
-            works_on: WorksOn {
-                windows: os == GameOs::Windows,
-                mac: false,
-                linux: os == GameOs::Linux,
-            },
-            dlc_count: 0,
-        }],
-        owned_ids: vec![PID.parse().unwrap()],
-    }
+    mock_owned_cache(PID.parse().unwrap(), "Cancel Game", "cancel_game", os)
 }
 
 fn owned_ids() -> HashSet<u64> {
