@@ -2037,9 +2037,19 @@ mod tests {
         save_fail_hook::set(&auth_path);
 
         let client2 = AuthClient::with_base_urls(base2.clone(), base2).unwrap();
+        let err = client2
+            .ensure_fresh_tokens(&auth_path)
+            .await
+            .expect_err("persistent save failures must still surface an error after exhausting the single retry");
         assert!(
-            client2.ensure_fresh_tokens(&auth_path).await.is_err(),
-            "persistent save failures must still surface an error after exhausting the single retry"
+            err.to_string()
+                .contains("injected transient token save failure"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            load_tokens(&auth_path).unwrap().refresh_token,
+            "ref_new",
+            "failed persistent save must leave previous on-disk token intact"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
