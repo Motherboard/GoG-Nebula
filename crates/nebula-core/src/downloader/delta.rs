@@ -785,6 +785,13 @@ async fn await_workers<F: Future<Output = ()> + Unpin>(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeltaExecutionMode {
+    Install,
+    Update,
+    Verify,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_delta_plan<F: Future<Output = ()>>(
     install_dir: &Path,
@@ -794,6 +801,32 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
     http: &reqwest::Client,
     concurrency_mode: ConcurrencyMode,
     progress_tx: Option<watch::Sender<DownloadProgress>>,
+    cancel: F,
+) -> Result<DownloadProgress, NebulaError> {
+    execute_delta_plan_with_mode(
+        install_dir,
+        plan,
+        sfc,
+        secure_links,
+        http,
+        concurrency_mode,
+        progress_tx,
+        DeltaExecutionMode::Verify,
+        cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_delta_plan_with_mode<F: Future<Output = ()>>(
+    install_dir: &Path,
+    plan: &DeltaPlan,
+    sfc: Option<(&str, &SmallFilesContainer)>,
+    secure_links: &SecureLinkCache,
+    http: &reqwest::Client,
+    concurrency_mode: ConcurrencyMode,
+    progress_tx: Option<watch::Sender<DownloadProgress>>,
+    mode: DeltaExecutionMode,
     cancel: F,
 ) -> Result<DownloadProgress, NebulaError> {
     tokio::pin!(cancel);
@@ -831,6 +864,14 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
         plan.files.len(),
     );
 
+    if mode == DeltaExecutionMode::Update
+        && (!plan.chunks_to_download.is_empty() || !plan.sfc_files_needed.is_empty())
+    {
+        // Once Gen 2 update begins writing chunks/small files into install_dir,
+        // cancelling leaves a mix of old and new build files until resumed.
+        progress.mark_cancel_leaves_unplayable();
+    }
+
     progress.downloading(0, 0, bounds.initial_target);
 
     let downloaded_bytes = Arc::new(AtomicU64::new(0));
@@ -855,9 +896,7 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
     )
     .await?;
 
-    finalize_file_sizes_and_modes(install_dir, &plan.files, &mut cancel).await?;
-
-    extract_small_files(
+    let extracted_sfc = download_and_extract_small_files(
         install_dir,
         &plan.sfc_files_needed,
         sfc,
@@ -867,6 +906,23 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
         &mut cancel,
     )
     .await?;
+
+    if mode == DeltaExecutionMode::Verify {
+        finalize_file_sizes_and_modes(install_dir, &plan.files, &mut cancel).await?;
+        if let Some(needed) = extracted_sfc {
+            verify_small_files(install_dir, needed, &mut cancel).await?;
+        }
+    } else {
+        // Critical finalization phase for Gen 2 install/update: all network
+        // downloads have succeeded; ignore cancel while truncating files,
+        // verifying extracted small files, and creating symlinks.
+        progress.enter_critical_phase(DownloadPhase::Finalizing);
+        let mut never_cancel = std::future::pending::<()>();
+        finalize_file_sizes_and_modes(install_dir, &plan.files, &mut never_cancel).await?;
+        if let Some(needed) = extracted_sfc {
+            verify_small_files(install_dir, needed, &mut never_cancel).await?;
+        }
+    }
 
     // Create symlinks last, so no file of this plan is ever written through one of them
     if !plan.links.is_empty() {
@@ -942,8 +998,8 @@ fn finalize_file_sizes_and_modes_cancellable(
     Ok(())
 }
 
-/// Extract needed `smallFilesContainer` files without holding all FDs open (avoids EMFILE).
-async fn extract_small_files<F: Future<Output = ()> + Unpin>(
+/// Download and extract needed `smallFilesContainer` files without holding all FDs open (avoids EMFILE).
+async fn download_and_extract_small_files<F: Future<Output = ()> + Unpin>(
     install_dir: &Path,
     sfc_files_needed: &[PlannedSfcFile],
     sfc: Option<(&str, &SmallFilesContainer)>,
@@ -951,9 +1007,9 @@ async fn extract_small_files<F: Future<Output = ()> + Unpin>(
     secure_links: &SecureLinkCache,
     transfer: &DeltaTransfer,
     cancel: &mut F,
-) -> Result<(), NebulaError> {
+) -> Result<Option<Arc<Vec<PlannedSfcFile>>>, NebulaError> {
     if sfc_files_needed.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
 
     let Some((sfc_product_id, container)) = sfc else {
@@ -1061,7 +1117,7 @@ async fn extract_small_files<F: Future<Output = ()> + Unpin>(
             .report(DownloadPhase::ExtractingSmallFiles, dl, done, 1);
     }
 
-    verify_small_files(install_dir, needed, cancel).await
+    Ok(Some(needed))
 }
 
 async fn verify_small_files<F: Future<Output = ()> + Unpin>(

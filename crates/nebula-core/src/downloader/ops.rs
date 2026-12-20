@@ -136,7 +136,7 @@ pub async fn install_game<F: Future<Output = ()>>(
         .await?
     };
 
-    progress.phase(DownloadPhase::Finalizing);
+    progress.enter_critical_phase(DownloadPhase::Finalizing);
     save_install_record_atomic(&outcome.install_dir, &outcome.record)?;
     if outcome.record.source == InstallSource::Gen2 {
         let _ = update_goggame_info_build_id(
@@ -409,7 +409,7 @@ pub async fn verify_game<F: Future<Output = ()>>(
     };
 
     if let Some(ref record) = outcome.record {
-        progress.phase(DownloadPhase::Finalizing);
+        progress.enter_critical_phase(DownloadPhase::Finalizing);
         save_install_record_atomic(&install_dir, record)?;
     }
     progress.phase(DownloadPhase::Completed);

@@ -1621,3 +1621,188 @@ async fn test_install_game_fails_preflight_on_invalid_config_toml_without_downlo
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_gen2_update_marks_cancel_leaves_unplayable_and_ignores_cancel_in_finalizing() {
+    let new_raw = b"new-build-200-payload".to_vec();
+    let new_md5 = md5_hex(&new_raw);
+    let new_comp = zlib_compress(&new_raw);
+    let new_comp_md5 = md5_hex(&new_comp);
+
+    let depot_json = format!(
+        r#"{{"depot":{{"items":[{{"type":"DepotFile","path":"game.bin","flags":[],"chunks":[{{"md5":"{new_md5}","size":{},"compressedMd5":"{new_comp_md5}","compressedSize":{}}}]}}]}}}}"#,
+        new_raw.len(),
+        new_comp.len()
+    );
+    let depot_hash = "aa11bb22cc33dd44ee55ff6600112233";
+    let bm_json = format!(
+        r#"{{"version":2,"baseProductId":"7788","installDirectory":"CritGame","depots":[{{"productId":"7788","languages":["*"],"manifest":"{depot_hash}","size":{}}}]}}"#,
+        new_raw.len()
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_url = format!("http://{addr}");
+    let srv_url_clone = srv_url.clone();
+    let new_comp_clone = new_comp;
+    let new_comp_md5_clone = new_comp_md5;
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let srv = srv_url_clone.clone();
+            let bm = bm_json.clone();
+            let dep = depot_json.clone();
+            let chunk = new_comp_clone.clone();
+            let chunk_md5 = new_comp_md5_clone.clone();
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (status, body) = if path.contains("/builds") {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"items":[{{"build_id":"200","product_id":"7788","version_name":"2.0","os":"windows","public":true,"generation":2,"link":"{srv}/meta/bm200"}}]}}"#
+                        )
+                        .into_bytes(),
+                    )
+                } else if path.contains("/meta/bm200") {
+                    ("200 OK", zlib_compress(bm.as_bytes()))
+                } else if path.contains(depot_hash) {
+                    ("200 OK", zlib_compress(dep.as_bytes()))
+                } else if path.contains("/secure_link") {
+                    (
+                        "200 OK",
+                        format!(r#"{{"urls":[{{"url_format":"{srv}/cdn/{{path}}","parameters":{{"path":"chunks"}}}}]}}"#)
+                            .into_bytes(),
+                    )
+                } else if path.contains(&chunk_md5) {
+                    ("200 OK", chunk)
+                } else {
+                    ("404 Not Found", b"not found".to_vec())
+                };
+                write_http(&mut stream, status, &body).await;
+            });
+        }
+    });
+
+    let dir = unique_test_dir("gen2_crit_finalizing");
+    fs::write(dir.join("game.bin"), b"old-build-100").unwrap();
+    let mut prior_files = vec!["game.bin".to_string()];
+    for i in 0..500 {
+        let name = format!("obsolete_{i:04}.dat");
+        fs::write(dir.join(&name), b"remove-me").unwrap();
+        prior_files.push(name);
+    }
+    let prior = InstallRecord {
+        product_id: "7788".into(),
+        build_id: "100".into(),
+        version_name: "1.0".into(),
+        os: GameOs::Windows,
+        language: "en-US".into(),
+        source: InstallSource::Gen2,
+        installer_id: None,
+        include_dlcs: true,
+        installed_dlcs: vec![],
+        files: prior_files,
+        file_md5s: BTreeMap::new(),
+    };
+    save_install_record_atomic(&dir, &prior).unwrap();
+
+    let mut cfg = AppConfig::default_for_host();
+    cfg.games.clear();
+    cfg.add_game(
+        "crit".into(),
+        GameConfig {
+            name: "Crit Game".into(),
+            gog_id: Some("7788".into()),
+            os: GameOs::Windows,
+            exe: dir.join("game.bin"),
+            prefix: dir.clone(),
+            install_dir: Some(dir.clone()),
+            working_dir: None,
+            args: vec![],
+            env: BTreeMap::new(),
+        },
+    );
+
+    let lib_client =
+        LibraryClient::with_base_urls(srv_url.clone(), srv_url.clone(), srv_url).unwrap();
+    let owned: HashSet<u64> = [7788].into_iter().collect();
+
+    let (tx, mut rx) = watch::channel(DownloadProgress::default());
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let cancel_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_fired_clone = cancel_fired.clone();
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let snapshots_clone = snapshots.clone();
+    let watcher = tokio::spawn(async move {
+        let mut cancel_tx = Some(cancel_tx);
+        while rx.changed().await.is_ok() {
+            let p = rx.borrow().clone();
+            if p.phase == DownloadPhase::Finalizing {
+                if let Some(tx) = cancel_tx.take() {
+                    let _ = tx.send(());
+                    cancel_fired_clone.store(true, Ordering::Relaxed);
+                }
+            }
+            snapshots_clone.lock().unwrap().push((
+                p.phase,
+                p.in_critical_phase,
+                p.cancel_leaves_unplayable,
+            ));
+        }
+    });
+
+    let summary = update_game(
+        &cfg,
+        "crit",
+        &lib_client,
+        &owned,
+        &mock_tokens(),
+        None,
+        UpdateOptions {
+            concurrency: ConcurrencyMode::Fixed(1),
+            ..Default::default()
+        },
+        Some(tx),
+        async move {
+            let _ = cancel_rx.await;
+        },
+    )
+    .await
+    .expect("cancel during Gen 2 Finalizing/cleanup must be ignored");
+    let _ = watcher.await;
+
+    assert!(
+        cancel_fired.load(Ordering::Relaxed),
+        "test must actually fire cancel during Finalizing"
+    );
+    assert_eq!(summary.build_id, "200");
+    assert_eq!(summary.files_removed, 500);
+    assert!(!dir.join("obsolete_0000.dat").exists());
+    assert!(!dir.join("obsolete_0499.dat").exists());
+    assert_eq!(fs::read(dir.join("game.bin")).unwrap(), new_raw);
+    assert_eq!(load_install_record(&dir).unwrap().unwrap().build_id, "200");
+
+    let log = snapshots.lock().unwrap().clone();
+    assert!(
+        log.iter()
+            .any(|(ph, crit, unp)| *ph == DownloadPhase::Downloading && !*crit && *unp),
+        "expected Downloading with cancel_leaves_unplayable=true, in_critical_phase=false: {log:?}"
+    );
+    assert!(
+        log.iter()
+            .any(|(ph, crit, _)| *ph == DownloadPhase::Finalizing && *crit),
+        "expected Finalizing with in_critical_phase=true: {log:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
