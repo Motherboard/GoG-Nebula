@@ -284,7 +284,7 @@ export component MainWindow inherits Window {
     property <bool> confirm-cancel-visible: root.confirm-cancel-update-open && root.has-active-job && root.job-can-cancel && !root.shutting-down;
     property <bool> confirm-close-visible: root.confirm-close-open && !root.shutting-down;
     property <bool> overlay-above-modals: root.confirm-cancel-visible || root.confirm-close-visible || root.shutting-down;
-    property <bool> any-modal-open:
+    out property <bool> any-modal-open:
         root.login-modal-open
         || root.account-modal-open
         || root.sign-out-modal-open
@@ -407,12 +407,14 @@ export component MainWindow inherits Window {
                         primary: !root.logged-in;
                         y: 12px;
                         clicked => {
-                            if (root.logged-in) {
-                                root.account-modal-open = true;
-                            } else {
-                                root.login-code-input = "";
-                                root.login-error-text = "";
-                                root.login-modal-open = true;
+                            if (!root.any-modal-open) {
+                                if (root.logged-in) {
+                                    root.account-modal-open = true;
+                                } else {
+                                    root.login-code-input = "";
+                                    root.login-error-text = "";
+                                    root.login-modal-open = true;
+                                }
                             }
                         }
                     }
@@ -611,9 +613,11 @@ export component MainWindow inherits Window {
                                         label: "Sign In to GOG";
                                         primary: true;
                                         clicked => {
-                                            root.login-code-input = "";
-                                            root.login-error-text = "";
-                                            root.login-modal-open = true;
+                                            if (!root.any-modal-open) {
+                                                root.login-code-input = "";
+                                                root.login-error-text = "";
+                                                root.login-modal-open = true;
+                                            }
                                         }
                                     }
                                     if root.logged-in: NebulaButton {

@@ -187,6 +187,13 @@ fn changed_rows<T: PartialEq, K: PartialEq>(
     )
 }
 
+/// Returns whether opening a base modal (`LaunchOptions`, `RunnerSettings`, `AddExisting`)
+/// is allowed. Refusing when another modal or shutdown overlay is already open prevents an
+/// in-flight async open reply from stacking a second base modal over (or under) another.
+fn should_open_base_modal(any_modal_open: bool) -> bool {
+    !any_modal_open
+}
+
 fn should_apply_add_draft(modal_open: bool, generation: u64, latest_generation: u64) -> bool {
     modal_open && generation == latest_generation
 }
@@ -512,6 +519,9 @@ impl UiSink for SlintUiSink {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
+            if !should_open_base_modal(ui.get_any_modal_open()) {
+                return;
+            }
             ui.set_launch_slug(SharedString::from(draft.slug));
             ui.set_launch_name(SharedString::from(draft.name));
             ui.set_launch_is_linux(draft.os == GameOs::Linux);
@@ -531,6 +541,9 @@ impl UiSink for SlintUiSink {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
+            if !should_open_base_modal(ui.get_any_modal_open()) {
+                return;
+            }
             ui.set_runner_umu_path(SharedString::from(draft.umu_path));
             ui.set_runner_proton_path(SharedString::from(draft.proton_path));
             ui.set_runner_install_root(SharedString::from(draft.install_root));
@@ -869,10 +882,13 @@ fn main() {
         let session = add_session.clone();
         let auto_filled = add_auto_filled.clone();
         ui.on_open_add_existing(move || {
-            detect_gen.fetch_add(1, Ordering::SeqCst);
-            session.fetch_add(1, Ordering::SeqCst);
-            *auto_filled.lock().unwrap() = AddAutoFill::default();
             if let Some(u) = weak.upgrade() {
+                if !should_open_base_modal(u.get_any_modal_open()) {
+                    return;
+                }
+                detect_gen.fetch_add(1, Ordering::SeqCst);
+                session.fetch_add(1, Ordering::SeqCst);
+                *auto_filled.lock().unwrap() = AddAutoFill::default();
                 u.set_add_dir(SharedString::new());
                 u.set_add_exe(SharedString::new());
                 u.set_add_slug(SharedString::new());
@@ -987,6 +1003,9 @@ fn main() {
         let weak = ui.as_weak();
         ui.on_open_launch_options(move || {
             if let Some(u) = weak.upgrade() {
+                if !should_open_base_modal(u.get_any_modal_open()) {
+                    return;
+                }
                 let slug = u.get_detail_slug().to_string();
                 if !slug.is_empty() {
                     let _ = tx.send(UiCommand::OpenLaunchOptions(slug));
@@ -1073,8 +1092,14 @@ fn main() {
     }
     {
         let tx = cmd_tx.clone();
+        let weak = ui.as_weak();
         ui.on_open_runner_settings(move || {
-            let _ = tx.send(UiCommand::OpenRunnerSettings);
+            if let Some(u) = weak.upgrade() {
+                if !should_open_base_modal(u.get_any_modal_open()) {
+                    return;
+                }
+                let _ = tx.send(UiCommand::OpenRunnerSettings);
+            }
         });
     }
     {
@@ -1168,7 +1193,7 @@ mod tests {
 
     use super::{
         changed_rows, reconcile_add_draft, reconcile_install_dir_override, should_apply_add_draft,
-        should_apply_picked_path, AddAutoFill, PickState,
+        should_apply_picked_path, should_open_base_modal, AddAutoFill, PickState,
     };
     use crate::state::{AddDetection, AddExistingDraft, DetectSource};
     use crate::worker::PickContext;
@@ -1554,5 +1579,11 @@ mod tests {
             ..open
         };
         assert!(!should_apply_picked_path(&prefix, &reopened));
+    }
+
+    #[test]
+    fn test_should_open_base_modal_blocks_when_any_modal_is_already_open() {
+        assert!(should_open_base_modal(false));
+        assert!(!should_open_base_modal(true));
     }
 }
