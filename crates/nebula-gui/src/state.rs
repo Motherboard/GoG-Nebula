@@ -444,16 +444,41 @@ pub(crate) fn job_matches_game(job: &JobRef, slug: Option<&str>, gog_id: Option<
     false
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningGameStatus {
+    pub online: bool,
+    pub launch_progress: LaunchProgress,
+}
+
+impl RunningGameStatus {
+    #[cfg(test)]
+    pub fn running(online: bool) -> Self {
+        Self {
+            online,
+            launch_progress: LaunchProgress::new(nebula_core::launcher::LaunchPhase::Running),
+        }
+    }
+}
+
+pub struct ProjectionContext<'a> {
+    pub config: &'a AppConfig,
+    pub cache: Option<&'a LibraryCache>,
+    pub updates: &'a HashMap<String, UpdateCheckRecord>,
+    pub running: &'a HashMap<String, RunningGameStatus>,
+    pub active_job: Option<&'a JobView>,
+    pub logged_in: bool,
+}
+
 pub fn compute_action_guards(
     slug: Option<&str>,
     gog_id: Option<&str>,
     is_installed: bool,
     logged_in: bool,
-    running_games: &HashMap<String, bool>,
+    running_games: &HashMap<String, RunningGameStatus>,
     active_job: Option<&JobRef>,
 ) -> ActionGuards {
     let is_this_running = slug.is_some_and(|s| running_games.contains_key(s));
-    let any_online_running = running_games.values().any(|&online| online);
+    let any_online_running = running_games.values().any(|s| s.online);
     let any_job_active = active_job.is_some();
     let is_this_job = active_job.is_some_and(|j| job_matches_game(j, slug, gog_id));
 
@@ -501,18 +526,8 @@ fn find_owned_by_gog_id<'a>(
     cache?.games.iter().find(|g| g.id == id)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn project_rows(
-    tab: TabKind,
-    search: &str,
-    config: &AppConfig,
-    cache: Option<&LibraryCache>,
-    updates: &HashMap<String, UpdateCheckRecord>,
-    running_games: &HashMap<String, bool>,
-    launching: &HashMap<String, LaunchProgress>,
-    active_job: Option<&JobView>,
-) -> Vec<GameRowView> {
-    let job_ref = active_job.map(|j| JobRef {
+pub fn project_rows(tab: TabKind, search: &str, ctx: &ProjectionContext<'_>) -> Vec<GameRowView> {
+    let job_ref = ctx.active_job.map(|j| JobRef {
         slug: j.slug.clone(),
         gog_id: j.gog_id.clone(),
         kind: j.kind,
@@ -521,19 +536,21 @@ pub fn project_rows(
 
     match tab {
         TabKind::Installed => {
-            for (slug, game) in &config.games {
+            for (slug, game) in &ctx.config.games {
                 if !matches_search(search, &game.name, slug) {
                     continue;
                 }
-                let is_running = running_games.contains_key(slug);
+                let run_state = ctx.running.get(slug);
+                let is_running = run_state.is_some();
                 let has_update = matches!(
-                    updates.get(slug),
+                    ctx.updates.get(slug),
                     Some(UpdateCheckRecord::Checked(
                         UpdateCheckStatus::UpdateAvailable { .. }
                     ))
                 );
-                let update_failed = matches!(updates.get(slug), Some(UpdateCheckRecord::Failed(_)));
-                let job_status = active_job.and_then(|j| {
+                let update_failed =
+                    matches!(ctx.updates.get(slug), Some(UpdateCheckRecord::Failed(_)));
+                let job_status = ctx.active_job.and_then(|j| {
                     job_ref
                         .as_ref()
                         .filter(|jr| job_matches_game(jr, Some(slug), game.gog_id.as_deref()))
@@ -541,10 +558,13 @@ pub fn project_rows(
                 });
                 let status_label = if let Some(js) = job_status {
                     js
-                } else if is_running {
-                    if let Some(lp) = launching.get(slug).filter(|p| !p.phase.is_running()) {
-                        format!("Starting {}%", lp.phase.progress_milli() / 10)
-                    } else if running_games.get(slug).copied().unwrap_or(false) {
+                } else if let Some(rs) = run_state {
+                    if !rs.launch_progress.phase.is_running() {
+                        format!(
+                            "Starting {}%",
+                            rs.launch_progress.phase.progress_milli() / 10
+                        )
+                    } else if rs.online {
                         "Running (Online)".to_string()
                     } else {
                         "Running (Offline)".to_string()
@@ -554,7 +574,7 @@ pub fn project_rows(
                 } else if update_failed {
                     "Update check failed".to_string()
                 } else if matches!(
-                    updates.get(slug),
+                    ctx.updates.get(slug),
                     Some(UpdateCheckRecord::Checked(
                         UpdateCheckStatus::UpToDate { .. }
                     ))
@@ -581,28 +601,29 @@ pub fn project_rows(
             }
         }
         TabKind::Library => {
-            if let Some(lib) = cache {
+            if let Some(lib) = ctx.cache {
                 for owned in &lib.games {
                     let id_str = owned.id.to_string();
                     if !matches_search(search, &owned.title, &owned.slug) {
                         continue;
                     }
-                    let configured = find_configured_by_gog_id(config, &id_str);
+                    let configured = find_configured_by_gog_id(ctx.config, &id_str);
                     let cfg_slug = configured.map(|(s, _)| s);
                     let is_installed = configured.is_some();
-                    let is_running = cfg_slug.is_some_and(|s| running_games.contains_key(s));
+                    let run_state = cfg_slug.and_then(|s| ctx.running.get(s));
+                    let is_running = run_state.is_some();
                     let has_update = cfg_slug.is_some_and(|s| {
                         matches!(
-                            updates.get(s),
+                            ctx.updates.get(s),
                             Some(UpdateCheckRecord::Checked(
                                 UpdateCheckStatus::UpdateAvailable { .. }
                             ))
                         )
                     });
                     let update_failed = cfg_slug.is_some_and(|s| {
-                        matches!(updates.get(s), Some(UpdateCheckRecord::Failed(_)))
+                        matches!(ctx.updates.get(s), Some(UpdateCheckRecord::Failed(_)))
                     });
-                    let job_status = active_job.and_then(|j| {
+                    let job_status = ctx.active_job.and_then(|j| {
                         job_ref
                             .as_ref()
                             .filter(|jr| {
@@ -618,12 +639,12 @@ pub fn project_rows(
                     });
                     let status_label = if let Some(js) = job_status {
                         js
-                    } else if is_running {
-                        if let Some(lp) = cfg_slug
-                            .and_then(|s| launching.get(s))
-                            .filter(|p| !p.phase.is_running())
-                        {
-                            format!("Starting {}%", lp.phase.progress_milli() / 10)
+                    } else if let Some(rs) = run_state {
+                        if !rs.launch_progress.phase.is_running() {
+                            format!(
+                                "Starting {}%",
+                                rs.launch_progress.phase.progress_milli() / 10
+                            )
                         } else {
                             "Running".to_string()
                         }
@@ -665,20 +686,13 @@ pub fn project_rows(
     rows
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn project_detail(
     selected: Option<&GameKey>,
-    config: &AppConfig,
-    cache: Option<&LibraryCache>,
     local_build: Option<&LocalBuildInfo>,
-    updates: &HashMap<String, UpdateCheckRecord>,
-    running_games: &HashMap<String, bool>,
-    launching: &HashMap<String, LaunchProgress>,
-    active_job: Option<&JobView>,
-    logged_in: bool,
+    ctx: &ProjectionContext<'_>,
 ) -> Option<GameDetailView> {
     let key = selected?;
-    let job_ref = active_job.map(|j| JobRef {
+    let job_ref = ctx.active_job.map(|j| JobRef {
         slug: j.slug.clone(),
         gog_id: j.gog_id.clone(),
         kind: j.kind,
@@ -686,31 +700,32 @@ pub fn project_detail(
 
     match key {
         GameKey::Installed(slug) => {
-            let game = config.games.get(slug)?;
+            let game = ctx.config.games.get(slug)?;
             let owned = game
                 .gog_id
                 .as_deref()
-                .and_then(|id| find_owned_by_gog_id(cache, id));
-            let is_running = running_games.contains_key(slug);
-            let running_online = running_games.get(slug).copied().unwrap_or(false);
-            let active_launch = if is_running {
-                launching.get(slug).filter(|p| !p.phase.is_running())
-            } else {
-                None
-            };
+                .and_then(|id| find_owned_by_gog_id(ctx.cache, id));
+            let run_state = ctx.running.get(slug);
+            let is_running = run_state.is_some();
+            let running_online = run_state.is_some_and(|rs| rs.online);
+            let active_launch = run_state.filter(|rs| !rs.launch_progress.phase.is_running());
             let (is_launching, launch_phase_label, launch_progress_milli) = match active_launch {
-                Some(lp) => (true, lp.detail.clone(), lp.phase.progress_milli()),
+                Some(rs) => (
+                    true,
+                    rs.launch_progress.detail.clone(),
+                    rs.launch_progress.phase.progress_milli(),
+                ),
                 None => (false, String::new(), 0),
             };
             let guards = compute_action_guards(
                 Some(slug),
                 game.gog_id.as_deref(),
                 true,
-                logged_in,
-                running_games,
+                ctx.logged_in,
+                ctx.running,
                 job_ref.as_ref(),
             );
-            let (update_label, has_update, update_failed) = match updates.get(slug) {
+            let (update_label, has_update, update_failed) = match ctx.updates.get(slug) {
                 Some(UpdateCheckRecord::Checked(UpdateCheckStatus::UpToDate {
                     version_name,
                     ..
@@ -747,7 +762,7 @@ pub fn project_detail(
                 None => String::new(),
             };
             let runner_label = match game.os {
-                GameOs::Windows => format!("Windows • {}", config.runner.proton_path),
+                GameOs::Windows => format!("Windows • {}", ctx.config.runner.proton_path),
                 GameOs::Linux => "Linux Native".to_string(),
             };
             let install_dir_display = game
@@ -779,7 +794,8 @@ pub fn project_detail(
                 has_update,
                 update_failed,
                 install_dir_display,
-                default_install_dir: config
+                default_install_dir: ctx
+                    .config
                     .resolve_install_container(slug, None)
                     .to_string_lossy()
                     .into_owned(),
@@ -787,18 +803,12 @@ pub fn project_detail(
             })
         }
         GameKey::Library(id_str) => {
-            let owned = find_owned_by_gog_id(cache, id_str)?;
-            if let Some((slug, _)) = find_configured_by_gog_id(config, id_str) {
+            let owned = find_owned_by_gog_id(ctx.cache, id_str)?;
+            if let Some((slug, _)) = find_configured_by_gog_id(ctx.config, id_str) {
                 return project_detail(
                     Some(&GameKey::Installed(slug.to_string())),
-                    config,
-                    cache,
                     local_build,
-                    updates,
-                    running_games,
-                    launching,
-                    active_job,
-                    logged_in,
+                    ctx,
                 );
             }
             let preferred_os = if owned.works_on.windows || !owned.works_on.linux {
@@ -810,8 +820,8 @@ pub fn project_detail(
                 Some(&owned.slug),
                 Some(id_str),
                 false,
-                logged_in,
-                running_games,
+                ctx.logged_in,
+                ctx.running,
                 job_ref.as_ref(),
             );
             Some(GameDetailView {
@@ -840,7 +850,8 @@ pub fn project_detail(
                 has_update: false,
                 update_failed: false,
                 install_dir_display: String::new(),
-                default_install_dir: config
+                default_install_dir: ctx
+                    .config
                     .resolve_install_container(&owned.slug, None)
                     .to_string_lossy()
                     .into_owned(),
@@ -1195,35 +1206,24 @@ mod tests {
             }),
         );
         let mut running = HashMap::new();
-        running.insert("local".to_string(), false);
+        running.insert("local".to_string(), RunningGameStatus::running(false));
+        let ctx = ProjectionContext {
+            config: &cfg,
+            cache: Some(&cache),
+            updates: &updates,
+            running: &running,
+            active_job: None,
+            logged_in: true,
+        };
 
-        let empty_launching = HashMap::new();
-        let inst_rows = project_rows(
-            TabKind::Installed,
-            "",
-            &cfg,
-            Some(&cache),
-            &updates,
-            &running,
-            &empty_launching,
-            None,
-        );
+        let inst_rows = project_rows(TabKind::Installed, "", &ctx);
         assert_eq!(inst_rows.len(), 2);
         assert_eq!(inst_rows[0].title, "AAA Non-GOG");
         assert!(inst_rows[0].is_running);
         assert_eq!(inst_rows[1].title, "Baldur's Gate 3");
         assert!(inst_rows[1].has_update);
 
-        let lib_rows = project_rows(
-            TabKind::Library,
-            "",
-            &cfg,
-            Some(&cache),
-            &updates,
-            &running,
-            &empty_launching,
-            None,
-        );
+        let lib_rows = project_rows(TabKind::Library, "", &ctx);
         assert_eq!(lib_rows.len(), 2);
         let bg3_lib = lib_rows
             .iter()
@@ -1238,18 +1238,7 @@ mod tests {
         assert!(!bg2_lib.is_installed);
         assert_eq!(bg2_lib.os_badge, "Win/Linux");
 
-        let search = |query: &str| {
-            project_rows(
-                TabKind::Library,
-                query,
-                &cfg,
-                Some(&cache),
-                &updates,
-                &running,
-                &empty_launching,
-                None,
-            )
-        };
+        let search = |query: &str| project_rows(TabKind::Library, query, &ctx);
         let search_rows = search("enhanced");
         assert_eq!(search_rows.len(), 1);
         assert_eq!(search_rows[0].title, "Baldur's Gate II: Enhanced Edition");
@@ -1259,8 +1248,6 @@ mod tests {
 
     #[test]
     fn test_launch_progress_projects_while_starting_and_clears_when_running() {
-        use nebula_core::launcher::LaunchPhase;
-
         let mut cfg = AppConfig::default_for_host();
         cfg.games.clear();
         cfg.add_game(
@@ -1272,70 +1259,50 @@ mod tests {
                 PathBuf::from("/games/bg3.exe"),
             ),
         );
+        let updates = HashMap::new();
         let mut running = HashMap::new();
-        running.insert("bg3".to_string(), true);
-
-        let mut launching = HashMap::new();
-        launching.insert(
+        running.insert(
             "bg3".to_string(),
-            LaunchProgress::new(LaunchPhase::StartingProton),
+            RunningGameStatus {
+                online: true,
+                launch_progress: LaunchProgress::new(
+                    nebula_core::launcher::LaunchPhase::StartingProton,
+                ),
+            },
         );
+        let ctx = ProjectionContext {
+            config: &cfg,
+            cache: None,
+            updates: &updates,
+            running: &running,
+            active_job: None,
+            logged_in: true,
+        };
 
-        let rows = project_rows(
-            TabKind::Installed,
-            "",
-            &cfg,
-            None,
-            &HashMap::new(),
-            &running,
-            &launching,
-            None,
-        );
+        let rows = project_rows(TabKind::Installed, "", &ctx);
         assert_eq!(rows[0].status_label, "Starting 60%");
 
-        let detail = project_detail(
-            Some(&GameKey::Installed("bg3".into())),
-            &cfg,
-            None,
-            None,
-            &HashMap::new(),
-            &running,
-            &launching,
-            None,
-            true,
-        )
-        .unwrap();
+        let detail = project_detail(Some(&GameKey::Installed("bg3".into())), None, &ctx).unwrap();
         assert!(detail.is_running);
         assert!(detail.is_launching);
         assert_eq!(detail.launch_progress_milli, 600);
         assert_eq!(detail.launch_phase_label, "Starting Proton environment...");
 
         // Once Running is reached, is_launching clears cleanly
-        launching.insert("bg3".to_string(), LaunchProgress::new(LaunchPhase::Running));
-        let rows_live = project_rows(
-            TabKind::Installed,
-            "",
-            &cfg,
-            None,
-            &HashMap::new(),
-            &running,
-            &launching,
-            None,
-        );
+        running.insert("bg3".to_string(), RunningGameStatus::running(true));
+        let ctx_live = ProjectionContext {
+            config: &cfg,
+            cache: None,
+            updates: &updates,
+            running: &running,
+            active_job: None,
+            logged_in: true,
+        };
+        let rows_live = project_rows(TabKind::Installed, "", &ctx_live);
         assert_eq!(rows_live[0].status_label, "Running (Online)");
 
-        let detail_live = project_detail(
-            Some(&GameKey::Installed("bg3".into())),
-            &cfg,
-            None,
-            None,
-            &HashMap::new(),
-            &running,
-            &launching,
-            None,
-            true,
-        )
-        .unwrap();
+        let detail_live =
+            project_detail(Some(&GameKey::Installed("bg3".into())), None, &ctx_live).unwrap();
         assert!(detail_live.is_running);
         assert!(!detail_live.is_launching);
         assert_eq!(detail_live.launch_progress_milli, 0);
@@ -1359,32 +1326,21 @@ mod tests {
             "bg3".to_string(),
             UpdateCheckRecord::Failed("network unreachable".into()),
         );
-        let rows = project_rows(
-            TabKind::Installed,
-            "",
-            &cfg,
-            None,
-            &updates,
-            &HashMap::new(),
-            &HashMap::new(),
-            None,
-        );
+        let running = HashMap::new();
+        let ctx = ProjectionContext {
+            config: &cfg,
+            cache: None,
+            updates: &updates,
+            running: &running,
+            active_job: None,
+            logged_in: true,
+        };
+        let rows = project_rows(TabKind::Installed, "", &ctx);
         assert!(rows[0].update_failed);
         assert!(!rows[0].has_update);
         assert_eq!(rows[0].status_label, "Update check failed");
 
-        let detail = project_detail(
-            Some(&GameKey::Installed("bg3".into())),
-            &cfg,
-            None,
-            None,
-            &updates,
-            &HashMap::new(),
-            &HashMap::new(),
-            None,
-            true,
-        )
-        .unwrap();
+        let detail = project_detail(Some(&GameKey::Installed("bg3".into())), None, &ctx).unwrap();
         assert!(detail.update_failed);
         assert!(!detail.has_update);
         assert!(detail.update_label.contains("network unreachable"));
@@ -1398,8 +1354,8 @@ mod tests {
 
     #[test]
     fn test_bidirectional_action_guards() {
-        let mut running: HashMap<String, bool> = HashMap::new();
-        running.insert("bg3".into(), true);
+        let mut running: HashMap<String, RunningGameStatus> = HashMap::new();
+        running.insert("bg3".into(), RunningGameStatus::running(true));
 
         let g_running =
             compute_action_guards(Some("bg3"), Some("1456460669"), true, true, &running, None);
