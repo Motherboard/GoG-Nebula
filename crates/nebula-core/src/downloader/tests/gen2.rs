@@ -1575,59 +1575,45 @@ async fn test_gen2_update_marks_cancel_leaves_unplayable_and_ignores_cancel_in_f
         r#"{{"version":2,"baseProductId":"7788","installDirectory":"CritGame","depots":[{{"productId":"7788","languages":["*"],"manifest":"{depot_hash}","size":{}}}]}}"#,
         new_raw.len()
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let srv_url = format!("http://{addr}");
-    let srv_url_clone = srv_url.clone();
-    let new_comp_clone = new_comp;
-    let new_comp_md5_clone = new_comp_md5;
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            let srv = srv_url_clone.clone();
-            let bm = bm_json.clone();
-            let dep = depot_json.clone();
-            let chunk = new_comp_clone.clone();
-            let chunk_md5 = new_comp_md5_clone.clone();
-            tokio::spawn(async move {
-                use tokio::io::AsyncReadExt;
-                let mut buf = vec![0u8; 4096];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("");
-                let (status, body) = if path.contains("/builds") {
-                    (
-                        "200 OK",
-                        format!(
-                            r#"{{"items":[{{"build_id":"200","product_id":"7788","version_name":"2.0","os":"windows","public":true,"generation":2,"link":"{srv}/meta/bm200"}}]}}"#
-                        )
-                        .into_bytes(),
-                    )
-                } else if path.contains("/meta/bm200") {
-                    ("200 OK", zlib_compress(bm.as_bytes()))
-                } else if path.contains(depot_hash) {
-                    ("200 OK", zlib_compress(dep.as_bytes()))
-                } else if path.contains("/secure_link") {
-                    (
-                        "200 OK",
-                        format!(r#"{{"urls":[{{"url_format":"{srv}/cdn/{{path}}","parameters":{{"path":"chunks"}}}}]}}"#)
-                            .into_bytes(),
-                    )
-                } else if path.contains(&chunk_md5) {
-                    ("200 OK", chunk)
-                } else {
-                    ("404 Not Found", b"not found".to_vec())
-                };
-                write_http(&mut stream, status, &body).await;
-            });
-        }
-    });
+    let srv_url = spawn_route_server(
+        move |srv| {
+            let mut routes = HashMap::new();
+            routes.insert(
+                "/products/7788/os/windows/builds".into(),
+                format!(
+                    r#"{{"items":[{{"build_id":"200","product_id":"7788","version_name":"2.0","os":"windows","public":true,"generation":2,"link":"{srv}/meta/bm200"}}]}}"#
+                )
+                .into_bytes(),
+            );
+            routes.insert("/meta/bm200".into(), zlib_compress(bm_json.as_bytes()));
+            routes.insert(
+                format!(
+                    "/content-system/v2/meta/{}/{}/{}",
+                    &depot_hash[0..2],
+                    &depot_hash[2..4],
+                    depot_hash
+                ),
+                zlib_compress(depot_json.as_bytes()),
+            );
+            routes.insert(
+                "/secure_link".into(),
+                format!(r#"{{"urls":[{{"url_format":"{srv}/cdn/{{path}}","parameters":{{"path":"chunks"}}}}]}}"#)
+                    .into_bytes(),
+            );
+            routes.insert(
+                format!(
+                    "/cdn/chunks/{}/{}/{}",
+                    &new_comp_md5[0..2],
+                    &new_comp_md5[2..4],
+                    new_comp_md5
+                ),
+                new_comp,
+            );
+            routes
+        },
+        |_| RouteAction::Serve,
+    )
+    .await;
 
     let dir = unique_test_dir("gen2_crit_finalizing");
     fs::write(dir.join("game.bin"), b"old-build-100").unwrap();
