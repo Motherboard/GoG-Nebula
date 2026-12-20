@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { NebulaButton, DarkInput, DarkMultilineInput, NebulaCheckBox, OsToggle } from "widgets.slint";
+import { NebulaButton, DarkInput, NebulaCheckBox, OsToggle, FormField, PathField, MultilineFormField } from "widgets.slint";
 
 component ModalBackdrop inherits Rectangle {
     background: Theme.overlay;
@@ -211,6 +211,8 @@ export component AddExistingModal inherits Rectangle {
                     padding-right: 10px;
                     spacing: 8px;
 
+                    alignment: start;
+
                     Text {
                         text: root.detected-summary != "" ? root.detected-summary : "Pick the game's folder or executable to detect it. Only GOG games in your library can be added; you can adjust the details before saving.";
                         color: Theme.text-muted;
@@ -220,35 +222,37 @@ export component AddExistingModal inherits Rectangle {
 
                     if root.error-text != "": ModalErrorBanner { message: root.error-text; }
 
-                    Text { text: "Game Folder"; color: Theme.text-muted; font-size: 11px; }
-                    HorizontalLayout {
-                        spacing: 6px;
-                        dir-field := DarkInput { text <=> root.dir; horizontal-stretch: 1; placeholder: "/path/to/Baldurs Gate 3"; }
-                        NebulaButton { label: "Detect"; compact: true; clicked => { root.detect-dir(root.dir); } }
-                        NebulaButton { label: "Browse..."; compact: true; clicked => { root.browse-dir(); } }
+                    dir-field := PathField {
+                        label: "Game Folder";
+                        text <=> root.dir;
+                        placeholder: "/path/to/Baldurs Gate 3";
+                        show-detect: true;
+                        detect(d) => { root.detect-dir(d); }
+                        browse => { root.browse-dir(); }
                     }
 
-                    Text { text: "Executable"; color: Theme.text-muted; font-size: 11px; }
-                    HorizontalLayout {
-                        spacing: 6px;
-                        DarkInput { text <=> root.exe; horizontal-stretch: 1; placeholder: "/path/to/game.exe or start.sh"; }
-                        NebulaButton { label: "Detect"; compact: true; clicked => { root.detect-exe(root.exe); } }
-                        NebulaButton { label: "Browse..."; compact: true; clicked => { root.browse-exe(); } }
+                    PathField {
+                        label: "Executable";
+                        text <=> root.exe;
+                        placeholder: "/path/to/game.exe or start.sh";
+                        show-detect: true;
+                        detect(e) => { root.detect-exe(e); }
+                        browse => { root.browse-exe(); }
                     }
 
                     HorizontalLayout {
                         spacing: 10px;
-                        VerticalLayout {
+                        FormField {
                             horizontal-stretch: 2;
-                            spacing: 4px;
-                            Text { text: "Display Name"; color: Theme.text-muted; font-size: 11px; }
-                            DarkInput { text <=> root.name; placeholder: "Baldur's Gate 3"; }
+                            label: "Display Name";
+                            text <=> root.name;
+                            placeholder: "Baldur's Gate 3";
                         }
-                        VerticalLayout {
+                        FormField {
                             horizontal-stretch: 1;
-                            spacing: 4px;
-                            Text { text: "Slug"; color: Theme.text-muted; font-size: 11px; }
-                            DarkInput { text <=> root.slug; placeholder: "bg3"; }
+                            label: "Slug";
+                            text <=> root.slug;
+                            placeholder: "bg3";
                         }
                     }
 
@@ -259,18 +263,25 @@ export component AddExistingModal inherits Rectangle {
                         OsToggle { is-linux <=> root.is-linux; }
                     }
 
-                    Text { text: "Wine/Proton Prefix (Windows games)"; color: Theme.text-muted; font-size: 11px; }
-                    HorizontalLayout {
-                        spacing: 6px;
-                        DarkInput { text <=> root.prefix; horizontal-stretch: 1; placeholder: "/home/user/Games/gog/game-prefix"; }
-                        NebulaButton { label: "Browse..."; compact: true; clicked => { root.browse-prefix(); } }
+                    PathField {
+                        label: "Wine/Proton Prefix (Windows games)";
+                        text <=> root.prefix;
+                        placeholder: "/home/user/Games/gog/game-prefix";
+                        browse => { root.browse-prefix(); }
                     }
 
-                    Text { text: "Working Directory (optional)"; color: Theme.text-muted; font-size: 11px; }
-                    DarkInput { text <=> root.working-dir; placeholder: "Defaults to executable parent"; }
+                    FormField {
+                        label: "Working Directory (optional)";
+                        text <=> root.working-dir;
+                        placeholder: "Defaults to executable parent";
+                    }
 
-                    Text { text: "Extra Args (one per line)"; color: Theme.text-muted; font-size: 11px; }
-                    DarkMultilineInput { text <=> root.args; height: 68px; placeholder: "--skip-launcher"; }
+                    MultilineFormField {
+                        label: "Extra Args (one per line)";
+                        text <=> root.args;
+                        input-height: 68px;
+                        placeholder: "--skip-launcher";
+                    }
                 }
             }
 
@@ -334,14 +345,9 @@ export component LaunchOptionsModal inherits Rectangle {
 
                     if root.error-text != "": ModalErrorBanner { message: root.error-text; }
 
-                    HorizontalLayout {
-                        spacing: 10px;
-                        VerticalLayout {
-                            horizontal-stretch: 2;
-                            spacing: 4px;
-                            Text { text: "Display Name"; color: Theme.text-muted; font-size: 11px; }
-                            name-field := DarkInput { text <=> root.name; }
-                        }
+                    name-field := FormField {
+                        label: "Display Name";
+                        text <=> root.name;
                     }
 
                     HorizontalLayout {
@@ -351,40 +357,39 @@ export component LaunchOptionsModal inherits Rectangle {
                         OsToggle { is-linux <=> root.is-linux; }
                     }
 
-                    Text { text: "Executable"; color: Theme.text-muted; font-size: 11px; }
-                    HorizontalLayout {
-                        spacing: 6px;
-                        DarkInput { text <=> root.exe; horizontal-stretch: 1; }
-                        NebulaButton { label: "Browse..."; compact: true; clicked => { root.browse-exe(); } }
+                    PathField {
+                        label: "Executable";
+                        text <=> root.exe;
+                        browse => { root.browse-exe(); }
                     }
 
-                    Text { text: "Wine/Proton Prefix (Windows)"; color: Theme.text-muted; font-size: 11px; }
-                    HorizontalLayout {
-                        spacing: 6px;
-                        DarkInput { text <=> root.prefix; horizontal-stretch: 1; }
-                        NebulaButton { label: "Browse..."; compact: true; clicked => { root.browse-prefix(); } }
+                    PathField {
+                        label: "Wine/Proton Prefix (Windows)";
+                        text <=> root.prefix;
+                        browse => { root.browse-prefix(); }
                     }
 
-                    Text { text: "Working Directory (optional)"; color: Theme.text-muted; font-size: 11px; }
-                    HorizontalLayout {
-                        spacing: 6px;
-                        DarkInput { text <=> root.working-dir; horizontal-stretch: 1; }
-                        NebulaButton { label: "Browse..."; compact: true; clicked => { root.browse-working-dir(); } }
+                    PathField {
+                        label: "Working Directory (optional)";
+                        text <=> root.working-dir;
+                        browse => { root.browse-working-dir(); }
                     }
 
                     HorizontalLayout {
                         spacing: 10px;
-                        VerticalLayout {
+                        MultilineFormField {
                             horizontal-stretch: 1;
-                            spacing: 4px;
-                            Text { text: "Arguments (one per line)"; color: Theme.text-muted; font-size: 11px; }
-                            DarkMultilineInput { text <=> root.args; height: 92px; placeholder: "--skip-launcher"; }
+                            label: "Arguments (one per line)";
+                            text <=> root.args;
+                            input-height: 92px;
+                            placeholder: "--skip-launcher";
                         }
-                        VerticalLayout {
+                        MultilineFormField {
                             horizontal-stretch: 1;
-                            spacing: 4px;
-                            Text { text: "Environment (KEY=VALUE per line)"; color: Theme.text-muted; font-size: 11px; }
-                            DarkMultilineInput { text <=> root.env; height: 92px; placeholder: "MANGOHUD=1"; }
+                            label: "Environment (KEY=VALUE per line)";
+                            text <=> root.env;
+                            input-height: 92px;
+                            placeholder: "MANGOHUD=1";
                         }
                     }
                 }
@@ -458,27 +463,33 @@ export component RunnerSettingsModal inherits Rectangle {
                     padding-right: 10px;
                     spacing: 8px;
 
+                    alignment: start;
+
                     if root.error-text != "": ModalErrorBanner { message: root.error-text; }
 
-                    Text { text: "umu-run Executable Path"; color: Theme.text-muted; font-size: 11px; }
-                    HorizontalLayout {
-                        spacing: 6px;
-                        umu-field := DarkInput { text <=> root.umu-path; horizontal-stretch: 1; }
-                        NebulaButton { label: "Browse..."; compact: true; clicked => { root.browse-umu(); } }
+                    umu-field := PathField {
+                        label: "umu-run Executable Path";
+                        text <=> root.umu-path;
+                        browse => { root.browse-umu(); }
                     }
 
-                    Text { text: "Proton Path (PROTONPATH, e.g. GE-Proton)"; color: Theme.text-muted; font-size: 11px; }
-                    DarkInput { text <=> root.proton-path; }
-
-                    Text { text: "Default Game Install Folder"; color: Theme.text-muted; font-size: 11px; }
-                    HorizontalLayout {
-                        spacing: 6px;
-                        DarkInput { text <=> root.install-root; horizontal-stretch: 1; }
-                        NebulaButton { label: "Browse..."; compact: true; clicked => { root.browse-install-root(); } }
+                    FormField {
+                        label: "Proton Path (PROTONPATH, e.g. GE-Proton)";
+                        text <=> root.proton-path;
                     }
 
-                    Text { text: "Global Runner Environment (KEY=VALUE per line)"; color: Theme.text-muted; font-size: 11px; }
-                    DarkMultilineInput { text <=> root.env; height: 84px; placeholder: "DXVK_HUD=fps"; }
+                    PathField {
+                        label: "Default Game Install Folder";
+                        text <=> root.install-root;
+                        browse => { root.browse-install-root(); }
+                    }
+
+                    MultilineFormField {
+                        label: "Global Runner Environment (KEY=VALUE per line)";
+                        text <=> root.env;
+                        input-height: 84px;
+                        placeholder: "DXVK_HUD=fps";
+                    }
 
                     Rectangle { height: 1px; background: Theme.border; }
                     Text { text: "Update Checks"; color: Theme.text; font-size: 13px; font-weight: 600; }

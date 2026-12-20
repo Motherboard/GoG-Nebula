@@ -1,6 +1,6 @@
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme, SlintGameRow } from "theme.slint";
-import { PillBadge, NebulaButton, DarkInput, NebulaCheckBox, OsToggle, ProgressCard, LaunchProgressCard } from "widgets.slint";
+import { PillBadge, NebulaButton, DarkInput, NebulaCheckBox, OsToggle, FormField, PathField, ProgressCard, LaunchProgressCard } from "widgets.slint";
 import { LoginModal, AccountModal, SignOutModal, AddExistingModal, LaunchOptionsModal, RunnerSettingsModal, ConfirmCancelUpdateModal, ConfirmCloseModal, ShuttingDownOverlay } from "dialogs.slint";
 
 export { SlintGameRow }
@@ -788,25 +788,17 @@ export component MainWindow inherits Window {
 
                                     HorizontalLayout {
                                         spacing: 14px;
-                                        VerticalLayout {
+                                        FormField {
                                             width: 140px;
-                                            spacing: 4px;
-                                            Text { text: "Language"; color: Theme.text-muted; font-size: 11px; }
-                                            DarkInput { text <=> root.install-lang; placeholder: "en-US"; }
+                                            label: "Language";
+                                            text <=> root.install-lang;
+                                            placeholder: "en-US";
                                         }
-                                        VerticalLayout {
+                                        PathField {
                                             horizontal-stretch: 1;
-                                            spacing: 4px;
-                                            Text { text: "Install Folder"; color: Theme.text-muted; font-size: 11px; }
-                                            HorizontalLayout {
-                                                spacing: 6px;
-                                                DarkInput { text <=> root.install-dir-override; horizontal-stretch: 1; }
-                                                NebulaButton {
-                                                    label: "Browse...";
-                                                    compact: true;
-                                                    clicked => { root.browse-install-dir(); }
-                                                }
-                                            }
+                                            label: "Install Folder";
+                                            text <=> root.install-dir-override;
+                                            browse => { root.browse-install-dir(); }
                                         }
                                     }
 
