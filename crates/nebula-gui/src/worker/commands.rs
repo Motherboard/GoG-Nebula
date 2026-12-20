@@ -5,7 +5,7 @@ use nebula_core::auth::{
     AuthTokens,
 };
 use nebula_core::config::AppConfig;
-use nebula_core::downloader::{install_game, ConcurrencyMode, DownloadOptions, DownloadProgress};
+use nebula_core::downloader::{install_game, ConcurrencyMode, DownloadOptions};
 use nebula_core::error::NebulaError;
 use nebula_core::launcher::{
     launch_game_with_progress, LaunchOptions, LaunchPhase, LaunchProgress,
@@ -17,12 +17,12 @@ use tracing::info;
 
 use crate::state::{
     add_refusal_text, default_tab, detect_add_existing, parse_env_lines,
-    parse_parallel_update_checks, DetectSource, GameKey, JobKind, JobView, LaunchOptionsDraft,
+    parse_parallel_update_checks, DetectSource, GameKey, JobKind, LaunchOptionsDraft,
     RunnerSettingsDraft, TabKind,
 };
 
 use super::events::InternalEvent;
-use super::jobs::{spawn_progress_forwarder, ActiveJobHandle};
+use super::jobs::{ExistingJobKind, JobSpec};
 use super::updates::{ManualUpdateBatch, UpdatePriority};
 use super::{ModalKind, PickContext, PickerTarget, RunningGameHandle, UiCommand, WorkerState};
 
@@ -423,43 +423,19 @@ impl WorkerState {
                     return true;
                 }
 
-                let job_id = self.alloc_job_id();
-                let (cancel_tx, cancel_rx) = oneshot::channel();
-                let (prog_tx, prog_rx) = watch::channel(DownloadProgress::default());
-                let state_progress_rx = prog_tx.subscribe();
-                let initial_view = JobView::from_progress(
-                    owned.slug.clone(),
-                    Some(id_str.clone()),
-                    owned.title.clone(),
-                    JobKind::Install,
-                    &DownloadProgress::default(),
-                    0,
-                );
-                let progress_task = spawn_progress_forwarder(
-                    job_id,
-                    owned.slug.clone(),
-                    Some(id_str.clone()),
-                    owned.title.clone(),
-                    JobKind::Install,
-                    prog_rx,
-                    self.ev_tx.clone(),
-                );
-
                 let mut cfg_clone = self.config.clone();
                 let cfg_path = self.cfg_path();
                 let lib_client = self.library_client.clone();
                 let auth_client = self.auth_client.clone();
                 let auth_path = self.auth_path();
-                let slug_for_ev = owned.slug.clone();
-                let ev_tx = self.ev_tx.clone();
-                let join = tokio::spawn(async move {
-                    let mut cancel_rx = cancel_rx;
-                    let res = async {
-                        let tokens = tokio::select! {
-                            biased;
-                            _ = &mut cancel_rx => return Err(NebulaError::Cancelled),
-                            res = auth_client.ensure_fresh_tokens(&auth_path) => res?,
-                        };
+                self.spawn_job(
+                    JobSpec {
+                        slug: owned.slug,
+                        gog_id: Some(id_str),
+                        title: owned.title,
+                        kind: JobKind::Install,
+                    },
+                    move |tokens, prog_tx, cancel_rx| async move {
                         install_game(
                             &mut cfg_clone,
                             &cfg_path,
@@ -481,36 +457,14 @@ impl WorkerState {
                             },
                         )
                         .await
-                    }
-                    .await;
-                    let _ = ev_tx.send(InternalEvent::JobFinished {
-                        job_id,
-                        kind: JobKind::Install,
-                        slug: slug_for_ev,
-                        outcome: res.into(),
-                    });
-                });
-
-                self.sink.push_job(Some(initial_view.clone()));
-                self.active_job = Some(ActiveJobHandle {
-                    id: job_id,
-                    slug: owned.slug,
-                    gog_id: Some(id_str),
-                    kind: JobKind::Install,
-                    cancel_tx: Some(cancel_tx),
-                    progress_rx: Some(state_progress_rx),
-                    progress_task,
-                    join,
-                    latest_view: initial_view,
-                });
-                self.cancel_update_checks_for_active_job();
-                self.push_snapshot_and_maybe_cover();
+                    },
+                );
             }
             UiCommand::UpdateGame { slug } => {
-                self.start_existing_game_job(slug, JobKind::Update);
+                self.start_existing_game_job(slug, ExistingJobKind::Update);
             }
             UiCommand::VerifyGame { slug } => {
-                self.start_existing_game_job(slug, JobKind::Verify);
+                self.start_existing_game_job(slug, ExistingJobKind::Verify);
             }
             UiCommand::CancelActiveJob => {
                 if let Some(ref mut job) = self.active_job {
