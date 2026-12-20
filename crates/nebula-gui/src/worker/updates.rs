@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use nebula_core::library::UpdateCheckStatus;
 use tokio::task::JoinHandle;
 
 use super::events::InternalEvent;
@@ -17,9 +18,17 @@ pub(super) struct QueuedUpdateCheck {
     pub(super) manual: bool,
 }
 
+#[derive(Debug)]
+pub(super) struct InFlightCheck {
+    pub(super) id: u64,
+    pub(super) priority: UpdatePriority,
+    pub(super) manual: bool,
+    pub(super) handle: JoinHandle<()>,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct ManualUpdateBatch {
-    pub(super) remaining: HashSet<String>,
+    remaining: HashSet<String>,
     pub(super) completed_count: usize,
     pub(super) avail: usize,
     pub(super) errs: Vec<String>,
@@ -30,8 +39,8 @@ pub(super) struct UpdateScheduler {
     next_check_id: u64,
     high_queue: VecDeque<QueuedUpdateCheck>,
     low_queue: VecDeque<QueuedUpdateCheck>,
-    pub(super) in_flight: HashMap<String, (u64, bool, JoinHandle<()>)>,
-    in_flight_high: HashSet<String>,
+    pub(super) in_flight: HashMap<String, InFlightCheck>,
+    manual_batch: Option<ManualUpdateBatch>,
 }
 
 impl UpdateScheduler {
@@ -41,9 +50,9 @@ impl UpdateScheduler {
     }
 
     pub(super) fn enqueue(&mut self, slug: String, priority: UpdatePriority, manual: bool) {
-        if let Some((_, in_flight_manual, _)) = self.in_flight.get_mut(&slug) {
+        if let Some(check) = self.in_flight.get_mut(&slug) {
             if manual {
-                *in_flight_manual = true;
+                check.manual = true;
             }
             return;
         }
@@ -79,16 +88,28 @@ impl UpdateScheduler {
         }
     }
 
+    pub(super) fn start_manual_batch(&mut self, slugs: Vec<String>) {
+        let mut batch = ManualUpdateBatch::default();
+        for slug in slugs {
+            batch.remaining.insert(slug.clone());
+            self.enqueue(slug, UpdatePriority::Low, true);
+        }
+        self.manual_batch = Some(batch);
+    }
+
     pub(super) fn pop_next_runnable(
         &mut self,
         max_parallel: usize,
     ) -> Option<(QueuedUpdateCheck, UpdatePriority)> {
         let limit = max_parallel.max(1);
         let active = self.in_flight.len();
+        let has_high_in_flight = self
+            .in_flight
+            .values()
+            .any(|c| c.priority == UpdatePriority::High);
         // High-priority manual requests go first and receive 1 express slot if all regular
         // slots are currently occupied by low-priority background checks.
-        if !self.high_queue.is_empty()
-            && (active < limit || (active == limit && self.in_flight_high.is_empty()))
+        if !self.high_queue.is_empty() && (active < limit || (active == limit && !has_high_in_flight))
         {
             return self
                 .high_queue
@@ -112,39 +133,79 @@ impl UpdateScheduler {
         manual: bool,
         handle: JoinHandle<()>,
     ) {
-        if priority == UpdatePriority::High {
-            self.in_flight_high.insert(slug.clone());
-        }
-        self.in_flight.insert(slug, (check_id, manual, handle));
+        self.in_flight.insert(
+            slug,
+            InFlightCheck {
+                id: check_id,
+                priority,
+                manual,
+                handle,
+            },
+        );
     }
 
     pub(super) fn complete(&mut self, slug: &str, check_id: u64) -> Option<bool> {
-        let matches = self
-            .in_flight
-            .get(slug)
-            .is_some_and(|(id, _, _)| *id == check_id);
+        let matches = self.in_flight.get(slug).is_some_and(|c| c.id == check_id);
         if !matches {
             return None;
         }
-        self.in_flight_high.remove(slug);
-        self.in_flight.remove(slug).map(|(_, manual, _)| manual)
+        self.in_flight.remove(slug).map(|c| c.manual)
     }
 
-    pub(super) fn cancel_slug(&mut self, slug: &str) {
+    pub(super) fn record_batch_result(
+        &mut self,
+        slug: &str,
+        result: &Result<UpdateCheckStatus, String>,
+    ) -> (bool, Option<ManualUpdateBatch>) {
+        let mut handled_by_batch = false;
+        if let Some(ref mut batch) = self.manual_batch {
+            if batch.remaining.remove(slug) {
+                handled_by_batch = true;
+                batch.completed_count += 1;
+                match result {
+                    Ok(UpdateCheckStatus::UpdateAvailable { .. }) => batch.avail += 1,
+                    Err(e) => batch.errs.push(format!("{slug}: {e}")),
+                    Ok(_) => {}
+                }
+            }
+        }
+        (handled_by_batch, self.take_finished_batch())
+    }
+
+    pub(super) fn remove_from_batch(&mut self, slug: &str) -> Option<ManualUpdateBatch> {
+        if let Some(ref mut batch) = self.manual_batch {
+            batch.remaining.remove(slug);
+        }
+        self.take_finished_batch()
+    }
+
+    fn take_finished_batch(&mut self) -> Option<ManualUpdateBatch> {
+        if self
+            .manual_batch
+            .as_ref()
+            .is_some_and(|b| b.remaining.is_empty())
+        {
+            self.manual_batch.take()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn cancel_slug(&mut self, slug: &str) -> Option<ManualUpdateBatch> {
         self.high_queue.retain(|q| q.slug != slug);
         self.low_queue.retain(|q| q.slug != slug);
-        self.in_flight_high.remove(slug);
-        if let Some((_, _, handle)) = self.in_flight.remove(slug) {
-            handle.abort();
+        if let Some(check) = self.in_flight.remove(slug) {
+            check.handle.abort();
         }
+        self.remove_from_batch(slug)
     }
 
     pub(super) fn abort_all(&mut self) {
         self.high_queue.clear();
         self.low_queue.clear();
-        self.in_flight_high.clear();
-        for (_, (_, _, handle)) in self.in_flight.drain() {
-            handle.abort();
+        self.manual_batch = None;
+        for (_, check) in self.in_flight.drain() {
+            check.handle.abort();
         }
     }
 
@@ -153,22 +214,14 @@ impl UpdateScheduler {
     }
 
     pub(super) fn has_manual_pending(&self) -> bool {
-        self.in_flight.values().any(|(_, m, _)| *m)
+        self.in_flight.values().any(|c| c.manual)
             || self.high_queue.iter().any(|q| q.manual)
             || self.low_queue.iter().any(|q| q.manual)
     }
 }
 
 impl WorkerState {
-    pub(super) fn finish_manual_batch_if_complete(&mut self) {
-        let done = self
-            .manual_update_batch
-            .as_ref()
-            .is_some_and(|b| b.remaining.is_empty());
-        if !done {
-            return;
-        }
-        let finished = self.manual_update_batch.take().unwrap();
+    pub(super) fn report_finished_batch(&mut self, finished: ManualUpdateBatch) {
         if finished.completed_count == 0 {
             return;
         }
@@ -207,10 +260,9 @@ impl WorkerState {
             let game = match self.config.games.get(&item.slug) {
                 Some(g) if !self.is_job_on_game(&item.slug, g.gog_id.as_deref()) => g.clone(),
                 _ => {
-                    if let Some(ref mut batch) = self.manual_update_batch {
-                        batch.remaining.remove(&item.slug);
+                    if let Some(finished) = self.update_scheduler.remove_from_batch(&item.slug) {
+                        self.report_finished_batch(finished);
                     }
-                    self.finish_manual_batch_if_complete();
                     continue;
                 }
             };
@@ -253,23 +305,23 @@ impl WorkerState {
         if matching_slugs.is_empty() {
             return;
         }
+        let mut finished_batch = None;
         for slug in matching_slugs {
-            self.update_scheduler.cancel_slug(&slug);
-            if let Some(ref mut batch) = self.manual_update_batch {
-                batch.remaining.remove(&slug);
+            if let Some(finished) = self.update_scheduler.cancel_slug(&slug) {
+                finished_batch = Some(finished);
             }
         }
-        self.finish_manual_batch_if_complete();
+        if let Some(finished) = finished_batch {
+            self.report_finished_batch(finished);
+        }
         self.drain_update_queue();
     }
 
     pub(super) fn invalidate_update_state_for_slug(&mut self, slug: &str) {
-        self.update_scheduler.cancel_slug(slug);
-        self.updates.remove(slug);
-        if let Some(ref mut batch) = self.manual_update_batch {
-            batch.remaining.remove(slug);
+        if let Some(finished) = self.update_scheduler.cancel_slug(slug) {
+            self.report_finished_batch(finished);
         }
-        self.finish_manual_batch_if_complete();
+        self.updates.remove(slug);
         self.drain_update_queue();
     }
 }

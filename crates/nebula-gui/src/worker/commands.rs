@@ -23,7 +23,7 @@ use crate::state::{
 
 use super::events::InternalEvent;
 use super::jobs::{ExistingJobKind, JobSpec};
-use super::updates::{ManualUpdateBatch, UpdatePriority};
+use super::updates::UpdatePriority;
 use super::{ModalKind, PickContext, PickerTarget, RunningGameHandle, UiCommand, WorkerState};
 
 /// Runs Add Existing detection off the worker loop and sends `AutoDetectReady`.
@@ -253,13 +253,7 @@ impl WorkerState {
                     }
                     return true;
                 }
-                let mut batch = ManualUpdateBatch::default();
-                for slug in slugs {
-                    batch.remaining.insert(slug.clone());
-                    self.update_scheduler
-                        .enqueue(slug, UpdatePriority::Low, true);
-                }
-                self.manual_update_batch = Some(batch);
+                self.update_scheduler.start_manual_batch(slugs);
                 self.drain_update_queue();
                 self.push_snapshot_and_maybe_cover();
             }

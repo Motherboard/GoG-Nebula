@@ -38,7 +38,7 @@ use self::jobs::ActiveJobHandle;
 use self::jobs::{spawn_progress_forwarder, JobOutcome};
 #[cfg(test)]
 use self::updates::UpdatePriority;
-use self::updates::{ManualUpdateBatch, UpdateScheduler};
+use self::updates::UpdateScheduler;
 
 const QUIT_SHUTDOWN_TIMEOUT_SECS: u64 = 5;
 const QUIT_AUTH_REFRESH_TIMEOUT_SECS: u64 = AUTH_HTTP_TIMEOUT_SECS + 2;
@@ -235,7 +235,6 @@ struct WorkerState {
     sync_gen: u64,
     sync_task: Option<JoinHandle<()>>,
     update_scheduler: UpdateScheduler,
-    manual_update_batch: Option<ManualUpdateBatch>,
     running_games: HashMap<String, RunningGameHandle>,
     active_job: Option<ActiveJobHandle>,
     next_job_id: u64,
@@ -276,7 +275,6 @@ impl WorkerState {
             sync_gen: 0,
             sync_task: None,
             update_scheduler: UpdateScheduler::default(),
-            manual_update_batch: None,
             running_games: HashMap::new(),
             active_job: None,
             next_job_id: 0,
