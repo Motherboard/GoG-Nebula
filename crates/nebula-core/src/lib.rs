@@ -35,8 +35,15 @@ pub fn encode_galaxy_user_id(raw_user_id: u64) -> u64 {
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    use std::net::SocketAddr;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+    use tokio::task::JoinHandle;
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -48,6 +55,82 @@ pub(crate) mod test_support {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    pub(crate) async fn free_local_addr() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap()
+    }
+
+    pub(crate) struct MockTokenServer {
+        pub(crate) base_url: String,
+        pub(crate) hits: Arc<AtomicUsize>,
+        handle: JoinHandle<()>,
+    }
+
+    impl Drop for MockTokenServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    async fn spawn_mock_token_server_inner(
+        status: u16,
+        body: String,
+        gate: Option<(Arc<Notify>, Arc<Notify>)>,
+    ) -> MockTokenServer {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_task = hits.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_task.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                if let Some((ref started, ref release)) = gate {
+                    started.notify_one();
+                    release.notified().await;
+                }
+                let reason = match status {
+                    200 => "OK",
+                    400 => "Bad Request",
+                    403 => "Forbidden",
+                    500 => "Internal Server Error",
+                    _ => "Error",
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        MockTokenServer {
+            base_url: format!("http://{addr}"),
+            hits,
+            handle,
+        }
+    }
+
+    pub(crate) async fn spawn_mock_token_server(
+        status: u16,
+        body: impl Into<String>,
+    ) -> MockTokenServer {
+        spawn_mock_token_server_inner(status, body.into(), None).await
+    }
+
+    pub(crate) async fn spawn_gated_token_server(
+        status: u16,
+        body: impl Into<String>,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    ) -> MockTokenServer {
+        spawn_mock_token_server_inner(status, body.into(), Some((started, release))).await
     }
 }
 

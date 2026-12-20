@@ -551,7 +551,9 @@ async fn terminate_child_gracefully(child: &mut tokio::process::Child) {
 mod tests {
     use super::*;
     use crate::auth::{current_unix_secs, save_tokens_atomic, AuthTokens};
-    use crate::test_support::unique_test_dir;
+    use crate::test_support::{
+        free_local_addr, spawn_gated_token_server, spawn_mock_token_server, unique_test_dir,
+    };
     use std::path::PathBuf;
     use tokio::net::TcpListener;
 
@@ -724,9 +726,7 @@ mod tests {
         save_tokens_atomic(&auth_path, &valid_tokens()).unwrap();
 
         // Pick a free ephemeral port
-        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let comm_addr = probe.local_addr().unwrap();
-        drop(probe);
+        let comm_addr = free_local_addr().await;
 
         let script = dir.join("check_port.sh");
         std::fs::write(
@@ -956,9 +956,7 @@ mod tests {
         let auth_path = dir.join("auth.json");
         save_tokens_atomic(&auth_path, &valid_tokens()).unwrap();
 
-        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let comm_addr = probe.local_addr().unwrap();
-        drop(probe);
+        let comm_addr = free_local_addr().await;
 
         let script = dir.join("mock_umu.sh");
         std::fs::write(
@@ -1139,41 +1137,20 @@ mod tests {
 
     #[tokio::test]
     async fn test_launch_game_reuses_fresh_token_without_any_refresh_http_call() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use std::sync::atomic::Ordering;
 
         let dir = unique_test_dir("reuse_fresh_token");
         let auth_path = dir.join("auth.json");
         save_tokens_atomic(&auth_path, &valid_tokens()).unwrap();
 
-        let http_hits = Arc::new(AtomicUsize::new(0));
-        let hits_clone = http_hits.clone();
-        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mock_addr = mock_listener.local_addr().unwrap();
-        let mock_task = tokio::spawn(async move {
-            if let Ok((mut stream, _)) = mock_listener.accept().await {
-                hits_clone.fetch_add(1, Ordering::SeqCst);
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf).await;
-                let _ = stream
-                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
-                    .await;
-            }
-        });
-
-        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let comm_addr = probe.local_addr().unwrap();
-        drop(probe);
+        let mock = spawn_mock_token_server(500, "").await;
+        let comm_addr = free_local_addr().await;
 
         let script = dir.join("quick.sh");
         std::fs::write(&script, "exit 0\n").unwrap();
         let cfg = make_stub_config(script, dir.clone());
-        let auth_client = AuthClient::with_base_urls(
-            format!("http://{mock_addr}"),
-            format!("http://{mock_addr}"),
-        )
-        .unwrap();
+        let auth_client =
+            AuthClient::with_base_urls(mock.base_url.clone(), mock.base_url.clone()).unwrap();
 
         let code = launch_game(
             &cfg,
@@ -1189,10 +1166,9 @@ mod tests {
         .await
         .unwrap();
 
-        mock_task.abort();
         assert_eq!(code, 0);
         assert_eq!(
-            http_hits.load(Ordering::SeqCst),
+            mock.hits.load(Ordering::SeqCst),
             0,
             "fresh token must be reused with zero HTTP calls"
         );
@@ -1201,8 +1177,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_launch_game_online_fails_fast_without_spawning_on_failed_token_refresh() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         let dir = unique_test_dir("failfast_revoked_token");
         let auth_path = dir.join("auth.json");
         let spawned_marker = dir.join("was_spawned");
@@ -1218,20 +1192,7 @@ mod tests {
         )
         .unwrap();
 
-        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mock_addr = mock_listener.local_addr().unwrap();
-        let mock_server = tokio::spawn(async move {
-            if let Ok((mut stream, _)) = mock_listener.accept().await {
-                let mut buf = [0u8; 2048];
-                let _ = stream.read(&mut buf).await;
-                let body = r#"{"error":"invalid_grant"}"#;
-                let resp = format!(
-                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-            }
-        });
+        let mock = spawn_mock_token_server(400, r#"{"error":"invalid_grant"}"#).await;
 
         let script = dir.join("stub.sh");
         std::fs::write(
@@ -1240,11 +1201,8 @@ mod tests {
         )
         .unwrap();
         let cfg = make_stub_config(script, dir.clone());
-        let auth_client = AuthClient::with_base_urls(
-            format!("http://{mock_addr}"),
-            format!("http://{mock_addr}"),
-        )
-        .unwrap();
+        let auth_client =
+            AuthClient::with_base_urls(mock.base_url.clone(), mock.base_url.clone()).unwrap();
 
         let err = launch_game(
             &cfg,
@@ -1259,7 +1217,6 @@ mod tests {
         )
         .await
         .unwrap_err();
-        mock_server.abort();
 
         assert!(
             matches!(err, NebulaError::AuthHttp { status: 400, .. }),
@@ -1274,7 +1231,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_launch_game_cancel_during_auth_aborts_without_spawning() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::sync::Notify;
 
         let dir = unique_test_dir("cancel_during_auth");
@@ -1292,26 +1248,15 @@ mod tests {
         )
         .unwrap();
 
-        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mock_addr = mock_listener.local_addr().unwrap();
         let auth_started = std::sync::Arc::new(Notify::new());
         let release_auth = std::sync::Arc::new(Notify::new());
-        let started_srv = auth_started.clone();
-        let release_srv = release_auth.clone();
-        let mock_server = tokio::spawn(async move {
-            if let Ok((mut stream, _)) = mock_listener.accept().await {
-                let mut buf = [0u8; 2048];
-                let _ = stream.read(&mut buf).await;
-                started_srv.notify_one();
-                release_srv.notified().await;
-                let body = r#"{"access_token":"acc_new","refresh_token":"ref_new","expires_in":3600,"user_id":"46988776515139971"}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-            }
-        });
+        let mock = spawn_gated_token_server(
+            200,
+            r#"{"access_token":"acc_new","refresh_token":"ref_new","expires_in":3600,"user_id":"46988776515139971"}"#,
+            auth_started.clone(),
+            release_auth.clone(),
+        )
+        .await;
 
         let script = dir.join("stub.sh");
         std::fs::write(
@@ -1320,11 +1265,8 @@ mod tests {
         )
         .unwrap();
         let cfg = make_stub_config(script, dir.clone());
-        let auth_client = AuthClient::with_base_urls(
-            format!("http://{mock_addr}"),
-            format!("http://{mock_addr}"),
-        )
-        .unwrap();
+        let auth_client =
+            AuthClient::with_base_urls(mock.base_url.clone(), mock.base_url.clone()).unwrap();
 
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let auth_started_wait = auth_started.clone();
@@ -1363,7 +1305,7 @@ mod tests {
         // Release mock GOG server and verify the shielded refresh still persisted the rotated token
         release_auth.notify_one();
         auth_client.wait_for_inflight_refresh().await;
-        mock_server.abort();
+        drop(mock);
         let saved = crate::auth::load_tokens(&auth_path).unwrap();
         assert_eq!(saved.refresh_token, "ref_new");
         let _ = std::fs::remove_dir_all(&dir);

@@ -241,8 +241,9 @@ mod tests {
     use crate::comm::framing::{read_frame, write_frame};
     use crate::encode_galaxy_user_id;
     use crate::proto::{comm_service, pb, webbroker};
+    use crate::test_support::spawn_mock_token_server;
     use prost::Message;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::oneshot;
 
@@ -254,28 +255,6 @@ mod tests {
             refresh_token: "galaxy_ref".into(),
             expires_at: current_unix_secs() + 3600,
         }
-    }
-
-    async fn spawn_mock_token_server(status: u16, body: String) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let mut buf = vec![0u8; 4096];
-                let _ = stream.read(&mut buf).await;
-                let reason = if status == 200 { "OK" } else { "Error" };
-                let resp = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-                let _ = stream.shutdown().await;
-            }
-        });
-        format!("http://{addr}")
     }
 
     fn req_header(sort: u32, msg_type: u32, oseq: u32, payload_len: usize) -> pb::Header {
@@ -293,13 +272,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_comm_server_bg3_handshake_webbroker_and_unhandled_fallback() {
-        let mock_base = spawn_mock_token_server(
+        let mock = spawn_mock_token_server(
             200,
-            r#"{"access_token":"game_acc","refresh_token":"game_refresh_tok","expires_in":3600}"#
-                .into(),
+            r#"{"access_token":"game_acc","refresh_token":"game_refresh_tok","expires_in":3600}"#,
         )
         .await;
-        let auth_client = AuthClient::with_base_urls(mock_base.clone(), mock_base).unwrap();
+        let auth_client =
+            AuthClient::with_base_urls(mock.base_url.clone(), mock.base_url.clone()).unwrap();
         let server = CommServer::bind(
             "127.0.0.1:0".parse().unwrap(),
             auth_client,
@@ -446,8 +425,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_auth_info_request_maps_http_error_to_protocol_status() {
-        let mock_base = spawn_mock_token_server(403, r#"{"error":"forbidden"}"#.into()).await;
-        let auth_client = AuthClient::with_base_urls(mock_base.clone(), mock_base).unwrap();
+        let mock = spawn_mock_token_server(403, r#"{"error":"forbidden"}"#).await;
+        let auth_client =
+            AuthClient::with_base_urls(mock.base_url.clone(), mock.base_url.clone()).unwrap();
         let server = CommServer::bind(
             "127.0.0.1:0".parse().unwrap(),
             auth_client,
@@ -495,14 +475,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_auth_info_request_maps_oauth_400_invalid_grant_to_unauthorized() {
-        let mock_base = spawn_mock_token_server(
+        let mock = spawn_mock_token_server(
             400,
-            r#"{"error":"invalid_grant","error_description":"Invalid refresh token"}"#.into(),
+            r#"{"error":"invalid_grant","error_description":"Invalid refresh token"}"#,
         )
         .await;
 
         // Case 1: HTTP 400 invalid_grant during game token exchange
-        let auth_client = AuthClient::with_base_urls(mock_base.clone(), mock_base.clone()).unwrap();
+        let auth_client =
+            AuthClient::with_base_urls(mock.base_url.clone(), mock.base_url.clone()).unwrap();
         let server = CommServer::bind(
             "127.0.0.1:0".parse().unwrap(),
             auth_client,
@@ -551,7 +532,8 @@ mod tests {
         // Case 2: HTTP 400 invalid_grant during lazy Galaxy token refresh
         let mut expired = sample_tokens();
         expired.expires_at = current_unix_secs().saturating_sub(10);
-        let auth_client = AuthClient::with_base_urls(mock_base.clone(), mock_base).unwrap();
+        let auth_client =
+            AuthClient::with_base_urls(mock.base_url.clone(), mock.base_url.clone()).unwrap();
         let server = CommServer::bind("127.0.0.1:0".parse().unwrap(), auth_client, expired, None)
             .await
             .unwrap();
