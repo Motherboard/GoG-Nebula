@@ -204,6 +204,7 @@ async fn install_mojosetup_set<F: Future<Output = ()> + Unpin>(
 ) -> Result<(u64, u64, MojoSetupExtractResult), NebulaError> {
     // Download & MD5-verify every installer `.part` file first while honoring
     // cancellation so cancelling leaves the existing game directory untouched.
+    let mut retained_extract_headroom = 0u64;
     let (mut bytes_downloaded, mut bytes_reused, mut part_paths) = download_mojosetup_parts(
         library_client,
         base_installer,
@@ -213,6 +214,7 @@ async fn install_mojosetup_set<F: Future<Output = ()> + Unpin>(
         auth_refresher,
         progress,
         0,
+        &mut retained_extract_headroom,
         cancel,
     )
     .await?;
@@ -227,6 +229,7 @@ async fn install_mojosetup_set<F: Future<Output = ()> + Unpin>(
             auth_refresher,
             progress,
             bytes_reused,
+            &mut retained_extract_headroom,
             cancel,
         )
         .await?;

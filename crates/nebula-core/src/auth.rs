@@ -284,6 +284,7 @@ fn save_tokens_atomic_unlocked(path: &Path, tokens: &AuthTokens) -> Result<(), N
 pub fn save_tokens_atomic(path: &Path, tokens: &AuthTokens) -> Result<(), NebulaError> {
     let parent = path
         .parent()
+        .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| NebulaError::Auth("auth file path has no parent directory".into()))?;
     if !parent.exists() {
         let mut builder = fs::DirBuilder::new();
@@ -2053,5 +2054,22 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_save_tokens_atomic_rejects_empty_parent_path() {
+        let tokens = AuthTokens {
+            access_token: "acc".into(),
+            refresh_token: "ref".into(),
+            expires_at: 9_999_999_999,
+            user_id: "1".into(),
+            username: "u".into(),
+        };
+        let err = save_tokens_atomic(Path::new("auth.json"), &tokens)
+            .expect_err("bare filename with empty parent must return Auth error");
+        assert!(
+            matches!(err, NebulaError::Auth(ref msg) if msg.contains("no parent directory")),
+            "expected Auth no-parent error, got: {err:?}"
+        );
     }
 }

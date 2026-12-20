@@ -139,11 +139,28 @@ async fn resolve_installer_file(
     })
 }
 
+/// Computes the free-space headroom required before downloading a MojoSetup `.part` file.
+/// Because all `.part` files are retained until `extract_mojosetup_parts` runs, we reserve:
+/// - the remaining bytes needed to finish downloading this `.part` file,
+/// - ~1x this `.part`'s size for its extracted payload, plus
+/// - `prior_extract_headroom` for earlier `.part` files already downloaded and awaiting extraction.
+fn required_part_space_bytes(
+    expected_size: u64,
+    existing_len: u64,
+    prior_extract_headroom: u64,
+) -> u64 {
+    let remaining_installer = expected_size.saturating_sub(existing_len);
+    remaining_installer
+        .saturating_add(expected_size)
+        .saturating_add(prior_extract_headroom)
+}
+
 async fn prepare_part_file(
     install_dir: &Path,
     installer: &ProductInstaller,
     file_id: &str,
     expected_size: u64,
+    prior_extract_headroom: u64,
 ) -> Result<PathBuf, NebulaError> {
     // Key the partial download on installer file id *and* version: GOG reuses file ids
     // (e.g. `en3installer0`) across versions, so a leftover from an older version must
@@ -162,11 +179,9 @@ async fn prepare_part_file(
         let _ = fs::remove_file(&part_path).await;
         existing_len = 0;
     }
-    // Reserve ~2x installer size (remaining installer bytes + extracted payload headroom)
-    let remaining_installer = expected_size.saturating_sub(existing_len);
     check_available_space(
         install_dir,
-        remaining_installer.saturating_add(expected_size),
+        required_part_space_bytes(expected_size, existing_len, prior_extract_headroom),
     )?;
     fs::create_dir_all(install_dir).await?;
     Ok(part_path)
@@ -435,6 +450,7 @@ pub(super) async fn download_mojosetup_parts<F: Future<Output = ()> + Unpin>(
     auth_refresher: Option<(&AuthClient, Option<&Path>)>,
     progress: &ProgressReporter,
     total_reused_before: u64,
+    retained_extract_headroom: &mut u64,
     cancel: &mut F,
 ) -> Result<(u64, u64, Vec<PathBuf>), NebulaError> {
     let mut total_downloaded = 0u64;
@@ -451,8 +467,14 @@ pub(super) async fn download_mojosetup_parts<F: Future<Output = ()> + Unpin>(
             Some(prefix) => format!("{prefix}-{}", file_item.id),
             None => file_item.id.clone(),
         };
-        let part_path =
-            prepare_part_file(install_dir, installer, &part_id, resolved.expected_size).await?;
+        let part_path = prepare_part_file(
+            install_dir,
+            installer,
+            &part_id,
+            resolved.expected_size,
+            *retained_extract_headroom,
+        )
+        .await?;
         let target = DownloadTarget {
             part_path: &part_path,
             file: &resolved,
@@ -461,6 +483,12 @@ pub(super) async fn download_mojosetup_parts<F: Future<Output = ()> + Unpin>(
         };
         let dl =
             download_with_resume(library_client.http_client(), &target, progress, cancel).await?;
+        let retained_size = if resolved.expected_size > 0 {
+            resolved.expected_size
+        } else {
+            dl.bytes_downloaded.saturating_add(dl.bytes_reused)
+        };
+        *retained_extract_headroom = retained_extract_headroom.saturating_add(retained_size);
         total_downloaded = total_downloaded.saturating_add(dl.bytes_downloaded);
         total_reused = total_reused.saturating_add(dl.bytes_reused);
         part_paths.push(part_path);
@@ -512,6 +540,7 @@ pub(in crate::downloader) async fn download_and_extract_mojosetup_installer<
     progress: &ProgressReporter,
     cancel: &mut F,
 ) -> Result<(u64, u64, MojoSetupExtractResult), NebulaError> {
+    let mut retained_extract_headroom = 0u64;
     let (total_downloaded, total_reused, part_paths) = download_mojosetup_parts(
         library_client,
         installer,
@@ -521,6 +550,7 @@ pub(in crate::downloader) async fn download_and_extract_mojosetup_installer<
         auth_refresher,
         progress,
         0,
+        &mut retained_extract_headroom,
         cancel,
     )
     .await?;
@@ -824,5 +854,17 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_required_part_space_bytes_includes_prior_retained_parts() {
+        // Single-part download from scratch: 2x expected_size.
+        assert_eq!(required_part_space_bytes(1000, 0, 0), 2000);
+        // Resuming a 400-byte partial file: 600 remaining + 1000 extract headroom.
+        assert_eq!(required_part_space_bytes(1000, 400, 0), 1600);
+        // Second part / DLC after a 10_000-byte base `.part` is already retained on disk:
+        // must reserve remaining bytes + this part's extract headroom + base extract headroom.
+        assert_eq!(required_part_space_bytes(2000, 0, 10_000), 14_000);
+        assert_eq!(required_part_space_bytes(2000, 500, 10_000), 13_500);
     }
 }

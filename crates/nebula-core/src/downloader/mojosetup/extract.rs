@@ -4,7 +4,6 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use md5::{Digest, Md5};
 
@@ -45,10 +44,9 @@ fn entry_name<'a, R: Read>(
         .map_err(|e| NebulaError::Download(format!("failed reading ZIP entry {index} name: {e}")))
 }
 
-fn extract_mojosetup_archive_cancellable(
+fn extract_mojosetup_archive(
     archive_path: &Path,
     install_dir: &Path,
-    cancel_flag: &AtomicBool,
 ) -> Result<MojoSetupExtractResult, NebulaError> {
     let file = File::open(archive_path)?;
     let mut archive = zip::ZipArchive::new(file)
@@ -71,9 +69,6 @@ fn extract_mojosetup_archive_cancellable(
 
     let mut total_extracted_bytes = 0u64;
     for i in 0..archive.len() {
-        if cancel_flag.load(Ordering::Relaxed) {
-            return Err(NebulaError::Cancelled);
-        }
         let entry = archive
             .by_index(i)
             .map_err(|e| NebulaError::Download(format!("failed reading ZIP entry {i}: {e}")))?;
@@ -91,9 +86,6 @@ fn extract_mojosetup_archive_cancellable(
     let mut buf = [0u8; 64 * 1024];
 
     for i in 0..archive.len() {
-        if cancel_flag.load(Ordering::Relaxed) {
-            return Err(NebulaError::Cancelled);
-        }
         let mut entry = archive
             .by_index(i)
             .map_err(|e| NebulaError::Download(format!("failed reading ZIP entry {i}: {e}")))?;
@@ -148,9 +140,6 @@ fn extract_mojosetup_archive_cancellable(
         let mut out = File::create(&dest)?;
         let mut hasher = Md5::new();
         loop {
-            if cancel_flag.load(Ordering::Relaxed) {
-                return Err(NebulaError::Cancelled);
-            }
             let n = entry.read(&mut buf)?;
             if n == 0 {
                 break;
@@ -187,12 +176,9 @@ pub(super) async fn extract_mojosetup_archive_async(
 ) -> Result<MojoSetupExtractResult, NebulaError> {
     let arch = archive_path.to_path_buf();
     let dir = install_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        let never_cancel = AtomicBool::new(false);
-        extract_mojosetup_archive_cancellable(&arch, &dir, &never_cancel)
-    })
-    .await
-    .map_err(|e| NebulaError::Download(format!("MojoSetup extraction task failed: {e}")))?
+    tokio::task::spawn_blocking(move || extract_mojosetup_archive(&arch, &dir))
+        .await
+        .map_err(|e| NebulaError::Download(format!("MojoSetup extraction task failed: {e}")))?
 }
 
 #[cfg(test)]
@@ -221,7 +207,6 @@ mod tests {
     #[test]
     fn test_mojosetup_extractor_decodes_unflagged_names_as_utf8_then_cp437() {
         let dir = unique_test_dir("mojosetup_names");
-        let cancel = AtomicBool::new(false);
 
         let mut cursor = std::io::Cursor::new(Vec::new());
         {
@@ -252,7 +237,7 @@ mod tests {
         fs::write(&archive, &bytes).unwrap();
         let out_dir = dir.join("out");
         fs::create_dir_all(&out_dir).unwrap();
-        let result = extract_mojosetup_archive_cancellable(&archive, &out_dir, &cancel).unwrap();
+        let result = extract_mojosetup_archive(&archive, &out_dir).unwrap();
 
         // zip 2 decoded every unflagged name as CP437, which turned "café" into "caf├⌐".
         // zip 9 tries UTF-8 first and falls back to CP437.
@@ -275,7 +260,6 @@ mod tests {
     #[test]
     fn test_mojosetup_extractor_rejects_zip_slip_and_escaping_symlinks() {
         let dir = unique_test_dir("mojosetup_sec");
-        let cancel = AtomicBool::new(false);
 
         // 1. Path traversal entry
         let bad_path_zip = dir.join("bad_path.sh");
@@ -286,7 +270,7 @@ mod tests {
         .unwrap();
         let out_dir = dir.join("out1");
         fs::create_dir_all(&out_dir).unwrap();
-        let err = extract_mojosetup_archive_cancellable(&bad_path_zip, &out_dir, &cancel)
+        let err = extract_mojosetup_archive(&bad_path_zip, &out_dir)
             .err()
             .expect("must reject path traversal");
         assert!(matches!(err, NebulaError::Protocol(_)));
@@ -304,7 +288,7 @@ mod tests {
         .unwrap();
         let out_dir2 = dir.join("out2");
         fs::create_dir_all(&out_dir2).unwrap();
-        let err = extract_mojosetup_archive_cancellable(&bad_link_zip, &out_dir2, &cancel)
+        let err = extract_mojosetup_archive(&bad_link_zip, &out_dir2)
             .err()
             .expect("must reject escaping symlink");
         assert!(matches!(err, NebulaError::Protocol(_)));
@@ -318,7 +302,7 @@ mod tests {
         .unwrap();
         let out_dir3 = dir.join("out3");
         fs::create_dir_all(&out_dir3).unwrap();
-        let err = extract_mojosetup_archive_cancellable(&abs_link_zip, &out_dir3, &cancel)
+        let err = extract_mojosetup_archive(&abs_link_zip, &out_dir3)
             .err()
             .expect("must reject absolute symlink");
         assert!(matches!(err, NebulaError::Protocol(_)));
@@ -329,7 +313,6 @@ mod tests {
     #[test]
     fn test_mojosetup_extractor_rejects_chained_symlink_escapes() {
         let dir = unique_test_dir("mojosetup_chain");
-        let cancel = AtomicBool::new(false);
 
         // Each case: a symlink that is lexically "inside", then one built on it that really
         // escapes, then a file written through the escaping link.
@@ -368,7 +351,7 @@ mod tests {
             let archive = case_dir.join("chain.sh");
             fs::write(&archive, build_fake_mojosetup_sh(&entries)).unwrap();
 
-            let res = extract_mojosetup_archive_cancellable(&archive, &install, &cancel);
+            let res = extract_mojosetup_archive(&archive, &install);
             assert!(
                 matches!(res, Err(NebulaError::Protocol(_))),
                 "case {name}: chained symlink escape must be rejected"
