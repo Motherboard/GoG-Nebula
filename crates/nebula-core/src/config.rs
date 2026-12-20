@@ -1,90 +1,42 @@
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(unix)]
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::NebulaError;
+use crate::fs_util::write_file_atomic;
+#[cfg(unix)]
+use crate::fs_util::{acquire_sibling_file_lock, LockWaitError, SiblingFileLock};
 
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[cfg(unix)]
 const CONFIG_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(unix)]
 const CONFIG_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 #[cfg(unix)]
-struct ConfigFileLock {
-    _file: fs::File,
-}
-
-#[cfg(unix)]
-impl Drop for ConfigFileLock {
-    fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
-        // SAFETY: `_file` holds a valid open descriptor until after `drop` returns.
-        unsafe {
-            libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
+fn acquire_config_file_lock(config_path: &Path) -> Result<SiblingFileLock, NebulaError> {
+    acquire_sibling_file_lock(
+        config_path,
+        "config.toml",
+        "lock",
+        CONFIG_LOCK_TIMEOUT,
+        CONFIG_LOCK_POLL_INTERVAL,
+        None,
+        true,
+    )
+    .map_err(|err| match err {
+        LockWaitError::MissingParent => {
+            NebulaError::Config("config path has no parent directory".into())
         }
-    }
-}
-
-/// Acquires an exclusive advisory `flock` on a sibling `.config.toml.lock` file
-/// using non-blocking retries up to `CONFIG_LOCK_TIMEOUT`. The lock file is
-/// never unlinked so concurrent threads and processes synchronize on the same
-/// inode while `config.toml` is atomically replaced via rename.
-#[cfg(unix)]
-fn acquire_config_file_lock(config_path: &Path) -> Result<ConfigFileLock, NebulaError> {
-    use std::os::fd::AsRawFd;
-
-    let parent = config_path
-        .parent()
-        .ok_or_else(|| NebulaError::Config("config path has no parent directory".into()))?;
-    fs::create_dir_all(parent)?;
-    let file_name = config_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("config.toml");
-    let lock_path = parent.join(format!(".{file_name}.lock"));
-
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&lock_path)?;
-
-    let deadline = Instant::now() + CONFIG_LOCK_TIMEOUT;
-    loop {
-        // SAFETY: `file` is a valid open descriptor for the duration of the call.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc == 0 {
-            return Ok(ConfigFileLock { _file: file });
-        }
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::Interrupted {
-            continue;
-        }
-        if err.kind() == std::io::ErrorKind::WouldBlock {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(NebulaError::Config(format!(
-                    "timed out waiting for another gog-nebula writer holding .{file_name}.lock"
-                )));
-            }
-            std::thread::sleep(
-                CONFIG_LOCK_POLL_INTERVAL.min(deadline.saturating_duration_since(now)),
-            );
-            continue;
-        }
-        return Err(NebulaError::Io(err));
-    }
+        LockWaitError::Timeout { lock_file } => NebulaError::Config(format!(
+            "timed out waiting for another gog-nebula writer holding {lock_file}"
+        )),
+        LockWaitError::Aborted => NebulaError::Config("aborted waiting for config lock".into()),
+        LockWaitError::Io(e) => NebulaError::Io(e),
+    })
 }
 
 /// How many directory levels above a game's executable to search for GOG install markers
@@ -328,32 +280,18 @@ impl AppConfig {
     }
 
     fn save_atomic_unlocked(&self, path: &Path) -> Result<(), NebulaError> {
-        let parent = path
+        if path
             .parent()
-            .ok_or_else(|| NebulaError::Config("config path has no parent directory".into()))?;
-        fs::create_dir_all(parent)?;
-
-        let serialized = toml::to_string_pretty(self)?;
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("config.toml");
-        let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-
-        let write_res = (|| -> Result<(), NebulaError> {
-            {
-                let mut file = fs::File::create(&tmp_path)?;
-                file.write_all(serialized.as_bytes())?;
-                file.sync_all()?;
-            }
-            fs::rename(&tmp_path, path)?;
-            Ok(())
-        })();
-        if write_res.is_err() {
-            let _ = fs::remove_file(&tmp_path);
+            .filter(|p| !p.as_os_str().is_empty())
+            .is_none()
+        {
+            return Err(NebulaError::Config(
+                "config path has no parent directory".into(),
+            ));
         }
-        write_res
+        let serialized = toml::to_string_pretty(self)?;
+        write_file_atomic(path, serialized.as_bytes())?;
+        Ok(())
     }
 
     pub fn save_atomic(&self, path: &Path) -> Result<(), NebulaError> {

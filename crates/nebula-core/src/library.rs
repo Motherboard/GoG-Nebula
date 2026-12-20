@@ -1,7 +1,5 @@
 use std::collections::HashSet;
-use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -9,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::auth::current_unix_secs;
 use crate::config::{GameConfig, GameOs};
 use crate::error::NebulaError;
+use crate::fs_util::write_file_atomic;
 use crate::manifest::{
     decompress_zlib_json, meta_url, read_local_build_info, BuildItem, BuildManifest,
     BuildsResponse, DepotManifestEnvelope, LocalBuildInfo,
@@ -20,8 +19,6 @@ const DEFAULT_CDN_BASE_URL: &str = "https://gog-cdn-fastly.gog.com";
 const DEFAULT_API_BASE_URL: &str = "https://api.gog.com";
 const HTTP_CONNECT_TIMEOUT_SECS: u64 = 15;
 const HTTP_READ_TIMEOUT_SECS: u64 = 30;
-
-static CACHE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorksOn {
@@ -127,24 +124,17 @@ pub fn load_library_cache(path: &Path) -> Result<Option<LibraryCache>, NebulaErr
 }
 
 pub fn save_library_cache_atomic(path: &Path, cache: &LibraryCache) -> Result<(), NebulaError> {
-    let parent = path
+    if path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| NebulaError::Config("library cache path has no parent directory".into()))?;
-    std::fs::create_dir_all(parent)?;
-    let serialized = serde_json::to_string_pretty(cache)?;
-    let seq = CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("library_cache.json");
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+        .is_none()
     {
-        let mut f = std::fs::File::create(&tmp_path)?;
-        f.write_all(serialized.as_bytes())?;
-        f.sync_all()?;
+        return Err(NebulaError::Config(
+            "library cache path has no parent directory".into(),
+        ));
     }
-    std::fs::rename(&tmp_path, path)?;
+    let serialized = serde_json::to_string_pretty(cache)?;
+    write_file_atomic(path, serialized.as_bytes())?;
     Ok(())
 }
 

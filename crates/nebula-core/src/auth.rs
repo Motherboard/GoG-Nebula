@@ -1,11 +1,11 @@
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Mutex};
@@ -13,6 +13,9 @@ use tracing::warn;
 use url::Url;
 
 use crate::error::NebulaError;
+use crate::fs_util::write_file_atomic_private;
+#[cfg(unix)]
+use crate::fs_util::{acquire_sibling_file_lock as acquire_flock, LockWaitError, SiblingFileLock};
 
 pub const GALAXY_CLIENT_ID: &str = "46899977096215655";
 pub const GALAXY_CLIENT_SECRET: &str =
@@ -29,8 +32,6 @@ const AUTH_SAVE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTH_REFRESH_LOCK_TIMEOUT: Duration = Duration::from_secs(AUTH_HTTP_TIMEOUT_SECS + 2);
 #[cfg(unix)]
 const AUTH_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
-
-static AUTH_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AuthTokens {
@@ -182,87 +183,37 @@ pub(crate) async fn refresh_and_persist(
 }
 
 #[cfg(unix)]
-struct AuthFileLock {
-    _file: fs::File,
-}
-
-#[cfg(unix)]
-impl Drop for AuthFileLock {
-    fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
-        // SAFETY: `_file` holds a valid open descriptor until after `drop` returns.
-        unsafe {
-            libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-}
-
-/// Acquires an exclusive advisory `flock` on a sibling lock file next to
-/// `auth_path` (e.g. `.auth.json.lock` or `.auth.json.refresh.lock`) using
-/// non-blocking retries up to `timeout`. The lock file is never unlinked so
-/// concurrent processes always synchronize on the same inode even while
-/// `auth.json` is atomically renamed or deleted.
-#[cfg(unix)]
 fn acquire_sibling_file_lock(
     auth_path: &Path,
     suffix: &str,
     timeout: Duration,
     abort_flag: Option<&AtomicBool>,
-) -> Result<AuthFileLock, NebulaError> {
-    use std::os::fd::AsRawFd;
-
-    let parent = auth_path
-        .parent()
-        .ok_or_else(|| NebulaError::Auth("auth file path has no parent directory".into()))?;
-    let file_name = auth_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("auth.json");
-    let lock_path = parent.join(format!(".{file_name}.{suffix}"));
-
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&lock_path)?;
-    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-
-    let deadline = Instant::now() + timeout;
-    loop {
-        // SAFETY: `file` is a valid open descriptor for the duration of the call.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc == 0 {
-            return Ok(AuthFileLock { _file: file });
+) -> Result<SiblingFileLock, NebulaError> {
+    acquire_flock(
+        auth_path,
+        "auth.json",
+        suffix,
+        timeout,
+        AUTH_LOCK_POLL_INTERVAL,
+        abort_flag,
+        false,
+    )
+    .map_err(|err| match err {
+        LockWaitError::MissingParent => {
+            NebulaError::Auth("auth file path has no parent directory".into())
         }
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::Interrupted {
-            continue;
+        LockWaitError::Aborted => {
+            NebulaError::Auth("auth client is shutting down while waiting for auth lock".into())
         }
-        if err.kind() == std::io::ErrorKind::WouldBlock {
-            if abort_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
-                return Err(NebulaError::Auth(
-                    "auth client is shutting down while waiting for auth lock".into(),
-                ));
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(NebulaError::Auth(format!(
-                    "timed out waiting for another gog-nebula process holding .{file_name}.{suffix}"
-                )));
-            }
-            std::thread::sleep(
-                AUTH_LOCK_POLL_INTERVAL.min(deadline.saturating_duration_since(now)),
-            );
-            continue;
-        }
-        return Err(NebulaError::Io(err));
-    }
+        LockWaitError::Timeout { lock_file } => NebulaError::Auth(format!(
+            "timed out waiting for another gog-nebula process holding {lock_file}"
+        )),
+        LockWaitError::Io(e) => NebulaError::Io(e),
+    })
 }
 
 #[cfg(unix)]
-fn acquire_auth_file_lock(auth_path: &Path) -> Result<AuthFileLock, NebulaError> {
+fn acquire_auth_file_lock(auth_path: &Path) -> Result<SiblingFileLock, NebulaError> {
     acquire_sibling_file_lock(auth_path, "lock", AUTH_SAVE_LOCK_TIMEOUT, None)
 }
 
@@ -274,7 +225,7 @@ fn acquire_auth_file_lock(auth_path: &Path) -> Result<AuthFileLock, NebulaError>
 async fn acquire_refresh_file_lock_off_runtime(
     auth_path: &Path,
     shutting_down: Arc<AtomicBool>,
-) -> Result<Option<AuthFileLock>, NebulaError> {
+) -> Result<Option<SiblingFileLock>, NebulaError> {
     let path = auth_path.to_path_buf();
     tokio::task::spawn_blocking(move || {
         if !path.exists() {
@@ -296,42 +247,18 @@ fn save_tokens_atomic_unlocked(path: &Path, tokens: &AuthTokens) -> Result<(), N
     #[cfg(test)]
     save_delay_hook::apply(path);
 
-    let parent = path
+    if path
         .parent()
-        .ok_or_else(|| NebulaError::Auth("auth file path has no parent directory".into()))?;
-    if !parent.exists() {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)?;
+        .filter(|p| !p.as_os_str().is_empty())
+        .is_none()
+    {
+        return Err(NebulaError::Auth(
+            "auth file path has no parent directory".into(),
+        ));
     }
-
     let serialized = serde_json::to_string_pretty(tokens)?;
-    let seq = AUTH_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("auth.json");
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-
-    let write_res = (|| -> Result<(), NebulaError> {
-        {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp_path)?;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-            file.write_all(serialized.as_bytes())?;
-            file.sync_all()?;
-        }
-        fs::rename(&tmp_path, path)?;
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_res
+    write_file_atomic_private(path, serialized.as_bytes())?;
+    Ok(())
 }
 
 pub fn save_tokens_atomic(path: &Path, tokens: &AuthTokens) -> Result<(), NebulaError> {
