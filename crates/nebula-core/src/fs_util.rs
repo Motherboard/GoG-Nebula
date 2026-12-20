@@ -35,10 +35,11 @@ fn temp_file_path(parent: &Path, file_name: &str, seq: u64) -> PathBuf {
 fn create_unique_temp_file(
     parent: &Path,
     file_name: &str,
-    private: bool,
+    #[cfg_attr(not(unix), allow(unused_variables))] private: bool,
+    counter: &AtomicU64,
 ) -> io::Result<(fs::File, PathBuf)> {
     for _ in 0..MAX_TMP_CREATE_ATTEMPTS {
-        let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let seq = counter.fetch_add(1, Ordering::Relaxed);
         let tmp_path = temp_file_path(parent, file_name, seq);
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
@@ -100,24 +101,33 @@ fn sync_parent_dir(parent: &Path) -> io::Result<()> {
     let dir = fs::File::open(parent)?;
     match dir.sync_all() {
         Ok(()) => Ok(()),
-        // Some filesystems (e.g. certain network/virtual mounts) reject fsync on directories.
-        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        // Some filesystems (e.g. certain FUSE or network mounts) do not support fsync on directories.
+        Err(e)
+            if e.kind() == io::ErrorKind::Unsupported
+                || matches!(
+                    e.raw_os_error(),
+                    Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)
+                ) =>
+        {
+            Ok(())
+        }
         Err(e) => Err(e),
     }
 }
 
-fn write_file_atomic_inner(
+fn write_file_atomic_with_counter(
     path: &Path,
     bytes: &[u8],
     default_name: &str,
     private: bool,
+    counter: &AtomicU64,
 ) -> io::Result<()> {
     let parent = ensure_parent_dir(path, private)?;
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(default_name);
-    let (mut file, tmp_path) = create_unique_temp_file(parent, file_name, private)?;
+    let (mut file, tmp_path) = create_unique_temp_file(parent, file_name, private, counter)?;
 
     let write_res = (|| -> io::Result<()> {
         file.write_all(bytes)?;
@@ -135,16 +145,18 @@ fn write_file_atomic_inner(
     Ok(())
 }
 
-/// Atomically writes `bytes` to `path` via a sibling temporary file, fsyncing
-/// the temporary file before renaming it into place.
+/// Atomically writes `bytes` to `path` via a unique sibling temporary file,
+/// fsyncing both the temporary file before rename and the parent directory
+/// after rename.
 pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_file_atomic_inner(path, bytes, "file", false)
+    write_file_atomic_with_counter(path, bytes, "file", false, &ATOMIC_TMP_COUNTER)
 }
 
 /// Atomically writes sensitive `bytes` (such as auth tokens) to `path` with
-/// `0o700` parent creation and `0o600` file permissions via `create_new`.
+/// `0o700` parent creation and `0o600` file permissions via `create_new`,
+/// fsyncing the file before rename and the parent directory after rename.
 pub fn write_file_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_file_atomic_inner(path, bytes, "file", true)
+    write_file_atomic_with_counter(path, bytes, "file", true, &ATOMIC_TMP_COUNTER)
 }
 
 #[cfg(unix)]
@@ -247,14 +259,19 @@ mod tests {
     fn test_write_file_atomic_private_recovers_from_stale_temp_file_collision() {
         let dir = unique_test_dir("fs_util_eexist");
         let target = dir.join("auth.json");
-        let next_seq = ATOMIC_TMP_COUNTER.load(Ordering::Relaxed);
-        // Pre-create the exact next candidate temp file path to force an EEXIST
-        // collision and verify create_unique_temp_file retries cleanly.
-        let stale_tmp = temp_file_path(&dir, "auth.json", next_seq);
+        let counter = AtomicU64::new(0);
+        // Pre-create seq 0 deterministically with a test-local counter so
+        // parallel tests cannot advance past the collision.
+        let stale_tmp = temp_file_path(&dir, "auth.json", 0);
         fs::write(&stale_tmp, b"stale").unwrap();
 
-        write_file_atomic_private(&target, br#"{"ok":true}"#)
+        write_file_atomic_with_counter(&target, br#"{"ok":true}"#, "auth.json", true, &counter)
             .expect("atomic private write must recover from a pre-existing temp file");
+        assert_eq!(
+            counter.load(Ordering::Relaxed),
+            2,
+            "write must have collided on seq 0 and succeeded on seq 1"
+        );
         assert_eq!(fs::read(&target).unwrap(), br#"{"ok":true}"#);
         assert!(
             stale_tmp.exists(),
@@ -265,6 +282,32 @@ mod tests {
             let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+
+        // Exhausting all MAX_TMP_CREATE_ATTEMPTS collisions returns AlreadyExists
+        // without removing any pre-existing files.
+        let exhaust_counter = AtomicU64::new(100);
+        for seq in 100..(100 + MAX_TMP_CREATE_ATTEMPTS as u64) {
+            fs::write(temp_file_path(&dir, "auth.json", seq), b"busy").unwrap();
+        }
+        let err = write_file_atomic_with_counter(
+            &target,
+            br#"{"ok":false}"#,
+            "auth.json",
+            true,
+            &exhaust_counter,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            exhaust_counter.load(Ordering::Relaxed),
+            100 + MAX_TMP_CREATE_ATTEMPTS as u64
+        );
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            br#"{"ok":true}"#,
+            "exhausted temp allocation must leave the existing target untouched"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
