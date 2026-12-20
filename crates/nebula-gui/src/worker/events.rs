@@ -89,12 +89,10 @@ impl WorkerState {
                 self.push_snapshot_and_maybe_cover();
             }
             InternalEvent::SyncFinished { generation, result } => {
-                if generation != self.sync_gen {
+                if !self.sync_slot.finish_if_current(generation) {
                     // Late result from a sync invalidated by SignOut; ignore.
                     return;
                 }
-                self.sync_task = None;
-                self.syncing_library = false;
                 match result {
                     Ok(cache) => {
                         if let Err(e) = save_library_cache_atomic(&self.cache_path(), &cache) {
