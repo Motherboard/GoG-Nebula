@@ -307,6 +307,12 @@ mod tests {
             br#"{"ok":true}"#,
             "exhausted temp allocation must leave the existing target untouched"
         );
+        for seq in 100..(100 + MAX_TMP_CREATE_ATTEMPTS as u64) {
+            assert!(
+                temp_file_path(&dir, "auth.json", seq).exists(),
+                "exhausted temp allocation must not remove pre-existing files"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
