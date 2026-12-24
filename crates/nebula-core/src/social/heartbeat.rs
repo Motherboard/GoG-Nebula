@@ -107,9 +107,7 @@ impl Heartbeat {
                 () = changed(&mut setting), if self.config_path.is_none() => continue,
                 result = self.beat() => match result {
                     Ok(()) => {}
-                    // Clearing never refreshes the token, so its 401 only means
-                    // the token is old, not that the session is over.
-                    Err(e) if !self.is_clearing() && is_terminal_auth_error(&e) => {
+                    Err(e) if is_terminal_auth_error(&e) => {
                         let _ = auth_lost.send(e);
                         break 'session stop.await;
                     }
@@ -130,11 +128,6 @@ impl Heartbeat {
         }
     }
 
-    /// Whether a beat takes back the "online" now, instead of sending one.
-    fn is_clearing(&self) -> bool {
-        !self.online && self.config_path.is_none()
-    }
-
     async fn beat(&mut self) -> Result<(), NebulaError> {
         if let Some(path) = self.config_path.clone() {
             // An unreadable file keeps the last known setting.
@@ -144,8 +137,11 @@ impl Heartbeat {
                 self.online = config.appear_online;
             }
         }
-        if self.is_clearing() {
-            return self.clear().await;
+        if !self.online && self.config_path.is_none() {
+            // Its token may be too old by now, which says nothing about the session.
+            if let Err(e) = self.clear().await {
+                warn!("failed to clear GOG online status: {e}");
+            }
         }
         let fresh = self
             .auth_client
@@ -342,12 +338,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_hidden_cli_user_still_notices_a_lost_sign_in() {
-        for sign_out in [true, false] {
+    async fn test_hidden_user_still_notices_a_lost_sign_in() {
+        for (sign_out, cli) in [(true, true), (false, true), (true, false), (false, false)] {
             let h = harness().await;
             let config = h.auth_path.with_file_name("config.toml");
             write_file_atomic(&config, b"[social]\nappear_online = false\n").unwrap();
-            let mut s = start(&h, false, Some(&config), FAST);
+            let mut s = start(&h, false, cli.then_some(&*config), FAST);
             tokio::time::sleep(FAST * 5).await;
             assert!(s.auth_lost.try_recv().is_err());
 

@@ -134,7 +134,7 @@ proton_path = "GE-Proton"
 install_root = "/home/user/Games/gog"
 
 [social]
-appear_online = true          # show you as online to GOG friends while Nebula runs
+appear_online = true          # show you as online to GOG friends while `play` or `daemon` runs
 desktop_notifications = true
 
 [games.bg3]
