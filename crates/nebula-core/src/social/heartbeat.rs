@@ -107,7 +107,9 @@ impl Heartbeat {
                 () = changed(&mut setting), if self.config_path.is_none() => continue,
                 result = self.beat() => match result {
                     Ok(()) => {}
-                    Err(e) if is_terminal_auth_error(&e) => {
+                    // Clearing never refreshes the token, so its 401 only means
+                    // the token is old, not that the session is over.
+                    Err(e) if self.online && is_terminal_auth_error(&e) => {
                         let _ = auth_lost.send(e);
                         break 'session stop.await;
                     }
@@ -358,6 +360,21 @@ mod tests {
             .stop_and_clear_status(Duration::from_secs(5))
             .await;
         assert_eq!(h.server.lines().last().unwrap(), DELETE);
+    }
+
+    #[tokio::test]
+    async fn test_toggle_off_with_a_stale_token_is_not_a_lost_session() {
+        // The clear never refreshes, so a 401 only says the cached token is old,
+        // for example after the laptop slept past its expiry.
+        let h = Harness::new(vec![("POST", STATUS, 204, ""), ("DELETE", STATUS, 401, "")]).await;
+        let mut s = start(&h, true, None, NEVER);
+        wait_for("first post", || h.server.lines() == [POST]).await;
+        s.online.send(false).unwrap();
+        wait_for("delete", || h.server.lines() == [POST, DELETE]).await;
+        // Still running: it goes back online when asked to.
+        s.online.send(true).unwrap();
+        wait_for("post again", || h.server.lines() == [POST, DELETE, POST]).await;
+        assert!(s.auth_lost.try_recv().is_err());
     }
 
     #[tokio::test]
