@@ -2892,6 +2892,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "libc",
+ "log",
  "md-5",
  "prost",
  "prost-build",

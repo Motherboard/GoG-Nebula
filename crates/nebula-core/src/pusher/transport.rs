@@ -499,11 +499,12 @@ mod tests {
     use tokio_tungstenite::{accept_async, WebSocketStream};
 
     use super::*;
-    use crate::auth::load_tokens;
+    use crate::auth::{load_tokens, save_tokens_atomic};
     use crate::gogpb::{decode_frame_exact, Frame};
     use crate::proto::webbroker;
     use crate::pusher::protocol::server_frame;
     use crate::social::test_util::Harness;
+    use crate::test_support::{spawn_mock_token_server, MockTokenServer};
 
     const LONG: Duration = Duration::from_secs(5);
     const FAST: Duration = Duration::from_millis(20);
@@ -691,6 +692,43 @@ mod tests {
         client.expect_connected().await;
     }
 
+    /// Collects what libraries write to the `log` crate, which both binaries
+    /// forward to their own log.
+    struct LibraryLog(std::sync::Mutex<Vec<String>>);
+
+    impl log::Log for LibraryLog {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record) {
+            self.0.lock().unwrap().push(record.args().to_string());
+        }
+
+        fn flush(&self) {}
+    }
+
+    #[tokio::test]
+    async fn test_libraries_never_log_the_token() {
+        static LOG: LibraryLog = LibraryLog(std::sync::Mutex::new(Vec::new()));
+        log::set_logger(&LOG).unwrap();
+        log::set_max_level(log::LevelFilter::Trace); // as with RUST_LOG=trace
+
+        let server = Server::bind().await;
+        let mut client = Client::start(&server, timings()).await;
+        let mut peer = server.accept().await;
+        peer.accept_session().await;
+        client.expect_connected().await;
+
+        // Taken out of the lock, so that a failure here fails only this test.
+        let lines = std::mem::take(&mut *LOG.0.lock().unwrap());
+        assert!(!lines.is_empty(), "nothing captured");
+        let leak = lines
+            .iter()
+            .find(|line| line.contains("Bearer") || line.contains("426561726572"));
+        assert!(leak.is_none(), "{leak:?}");
+    }
+
     #[tokio::test]
     async fn test_topic_message_during_handshake_is_not_lost() {
         let server = Server::bind().await;
@@ -875,6 +913,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_another_account_is_auth_lost_without_connecting() {
+        let server = Server::bind().await;
+        let mut harness = Harness::new(vec![]).await;
+        harness.tokens.user_id = "222".into();
+        save_tokens_atomic(&harness.auth_path, &harness.tokens).unwrap();
+        let mut client = Client::with_harness(harness, &server, timings());
+        assert!(matches!(client.event().await, PusherEvent::AuthLost));
+        server.assert_no_connection().await;
+    }
+
+    async fn reject_token_with_refresh_answering(
+        server: &Server,
+        status: u16,
+        body: &str,
+    ) -> (Client, MockTokenServer) {
+        let token_server = spawn_mock_token_server(status, body).await;
+        let url = token_server.base_url.clone();
+        let mut harness = Harness::new(vec![]).await;
+        harness.auth_client = AuthClient::with_base_urls(url.clone(), url).unwrap();
+        let client = Client::with_harness(harness, server, timings());
+        let mut peer = server.accept().await;
+        peer.read_auth().await;
+        peer.send(2, Some(401), vec![]).await;
+        (client, token_server)
+    }
+
+    #[tokio::test]
+    async fn test_failed_refresh_is_retried_unless_gog_refuses_it() {
+        let server = Server::bind().await;
+        let (mut client, _tokens) = reject_token_with_refresh_answering(&server, 500, "{}").await;
+        let mut second = server.accept().await;
+        second.accept_session().await;
+        client.expect_connected().await;
+
+        let server = Server::bind().await;
+        let refused = r#"{"error":"invalid_grant"}"#;
+        let (mut client, _tokens) =
+            reject_token_with_refresh_answering(&server, 400, refused).await;
+        assert!(matches!(client.event().await, PusherEvent::AuthLost));
+        server.assert_no_connection().await;
+    }
+
+    #[tokio::test]
     async fn test_unknown_status_code_is_not_connected() {
         let server = Server::bind().await;
         let mut client = Client::start(&server, timings()).await;
@@ -931,8 +1012,11 @@ mod tests {
         let mut peer = server.accept().await;
         peer.accept_session().await;
         client.expect_connected().await;
-        commands.subscribe_topic("gameplay");
-        assert_eq!(peer.topic_request().await, "gameplay");
+        // Were "gameplay" sent again by itself, it would come first.
+        for topic in ["new", "gameplay"] {
+            commands.subscribe_topic(topic);
+            assert_eq!(peer.topic_request().await, topic);
+        }
     }
 
     #[tokio::test]
@@ -1031,6 +1115,48 @@ mod tests {
             client.expect_disconnected().await;
         }
         server.assert_no_connection().await;
+    }
+
+    #[tokio::test]
+    async fn test_answered_ping_resets_the_backoff() {
+        let server = Server::bind().await;
+        let mut client = Client::start(
+            &server,
+            PusherTimings {
+                keepalive: FAST * 5,
+                backoff: vec![FAST, NEVER],
+                ..timings()
+            },
+        )
+        .await;
+        for _ in 0..2 {
+            let mut peer = server.accept().await;
+            peer.accept_session().await;
+            client.expect_connected().await;
+            // The second ping shows that the first was answered.
+            for _ in 0..2 {
+                assert!(matches!(peer.next().await, Message::Ping(_)));
+            }
+            drop(peer);
+            client.expect_disconnected().await;
+        }
+        server.accept().await;
+    }
+
+    #[tokio::test]
+    async fn test_server_that_never_answers_the_upgrade_is_given_up() {
+        let server = Server::bind().await;
+        let connect = FAST * 2;
+        let _client = Client::start(
+            &server,
+            PusherTimings {
+                connect,
+                ..timings()
+            },
+        )
+        .await;
+        let _silent = soon("a connection", server.0.accept()).await.unwrap();
+        soon("a retry", server.0.accept()).await.unwrap();
     }
 
     #[test]

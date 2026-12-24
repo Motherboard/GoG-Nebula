@@ -8,6 +8,9 @@ license.workspace = true
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc", "sink"] }
 libc = "0.2"
+# Without this cap, `RUST_LOG=trace` makes tungstenite log every WebSocket
+# message, with the access token and invite join strings in them.
+log = { version = "0.4", features = ["max_level_debug"] }
 md-5 = "0.11"
 prost = "0.14"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
