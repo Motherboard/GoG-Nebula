@@ -24,6 +24,23 @@ pub enum UpdateCheckRecord {
 pub enum TabKind {
     Installed,
     Library,
+    Friends,
+}
+
+/// The tabs that list games.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameTab {
+    Installed,
+    Library,
+}
+
+impl From<GameTab> for TabKind {
+    fn from(tab: GameTab) -> Self {
+        match tab {
+            GameTab::Installed => Self::Installed,
+            GameTab::Library => Self::Library,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -399,15 +416,15 @@ pub struct BannerMessage {
     pub text: String,
 }
 
-pub fn default_tab(config: &AppConfig) -> TabKind {
+pub fn default_tab(config: &AppConfig) -> GameTab {
     let any_existing = config
         .games
         .values()
         .any(|g| g.exe.is_file() || g.resolve_install_dir().is_some_and(|d| d.is_dir()));
     if any_existing {
-        TabKind::Installed
+        GameTab::Installed
     } else {
-        TabKind::Library
+        GameTab::Library
     }
 }
 
@@ -568,7 +585,7 @@ fn find_owned_by_gog_id<'a>(
     cache?.games.iter().find(|g| g.id == id)
 }
 
-pub fn project_rows(tab: TabKind, search: &str, ctx: &ProjectionContext<'_>) -> Vec<GameRowView> {
+pub fn project_rows(tab: GameTab, search: &str, ctx: &ProjectionContext<'_>) -> Vec<GameRowView> {
     let job_ref = ctx.active_job.map(|j| JobRef {
         slug: j.slug.clone(),
         gog_id: j.gog_id.clone(),
@@ -577,7 +594,7 @@ pub fn project_rows(tab: TabKind, search: &str, ctx: &ProjectionContext<'_>) -> 
     let mut rows = Vec::new();
 
     match tab {
-        TabKind::Installed => {
+        GameTab::Installed => {
             for (slug, game) in &ctx.config.games {
                 if !matches_search(search, &game.name, slug) {
                     continue;
@@ -642,7 +659,7 @@ pub fn project_rows(tab: TabKind, search: &str, ctx: &ProjectionContext<'_>) -> 
                 });
             }
         }
-        TabKind::Library => {
+        GameTab::Library => {
             if let Some(lib) = ctx.cache {
                 for owned in &lib.games {
                     let id_str = owned.id.to_string();
@@ -1190,7 +1207,7 @@ mod tests {
     fn test_default_tab_selects_installed_only_when_configured_game_exists_on_disk() {
         let mut cfg = AppConfig::default_for_host();
         cfg.games.clear();
-        assert_eq!(default_tab(&cfg), TabKind::Library);
+        assert_eq!(default_tab(&cfg), GameTab::Library);
 
         cfg.add_game(
             "missing".into(),
@@ -1201,7 +1218,7 @@ mod tests {
                 PathBuf::from("/nonexistent/path/game.exe"),
             ),
         );
-        assert_eq!(default_tab(&cfg), TabKind::Library);
+        assert_eq!(default_tab(&cfg), GameTab::Library);
 
         let tmp = std::env::temp_dir().join(format!("nebula_gui_tab_{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
@@ -1211,7 +1228,7 @@ mod tests {
             "real".into(),
             sample_game("Real Game", None, GameOs::Linux, exe),
         );
-        assert_eq!(default_tab(&cfg), TabKind::Installed);
+        assert_eq!(default_tab(&cfg), GameTab::Installed);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -1258,14 +1275,14 @@ mod tests {
             logged_in: true,
         };
 
-        let inst_rows = project_rows(TabKind::Installed, "", &ctx);
+        let inst_rows = project_rows(GameTab::Installed, "", &ctx);
         assert_eq!(inst_rows.len(), 2);
         assert_eq!(inst_rows[0].title, "AAA Non-GOG");
         assert!(inst_rows[0].is_running);
         assert_eq!(inst_rows[1].title, "Baldur's Gate 3");
         assert!(inst_rows[1].has_update);
 
-        let lib_rows = project_rows(TabKind::Library, "", &ctx);
+        let lib_rows = project_rows(GameTab::Library, "", &ctx);
         assert_eq!(lib_rows.len(), 2);
         let bg3_lib = lib_rows
             .iter()
@@ -1280,7 +1297,7 @@ mod tests {
         assert!(!bg2_lib.is_installed);
         assert_eq!(bg2_lib.os_badge, "Win/Linux");
 
-        let search = |query: &str| project_rows(TabKind::Library, query, &ctx);
+        let search = |query: &str| project_rows(GameTab::Library, query, &ctx);
         let search_rows = search("enhanced");
         assert_eq!(search_rows.len(), 1);
         assert_eq!(search_rows[0].title, "Baldur's Gate II: Enhanced Edition");
@@ -1319,7 +1336,7 @@ mod tests {
             logged_in: true,
         };
 
-        let rows = project_rows(TabKind::Installed, "", &ctx);
+        let rows = project_rows(GameTab::Installed, "", &ctx);
         assert_eq!(rows[0].status_label, "Starting 60%");
 
         let detail = project_detail(Some(&GameKey::Installed("bg3".into())), None, &ctx).unwrap();
@@ -1338,7 +1355,7 @@ mod tests {
             active_job: None,
             logged_in: true,
         };
-        let rows_live = project_rows(TabKind::Installed, "", &ctx_live);
+        let rows_live = project_rows(GameTab::Installed, "", &ctx_live);
         assert_eq!(rows_live[0].status_label, "Running (Online)");
 
         let detail_live =
@@ -1375,7 +1392,7 @@ mod tests {
             active_job: None,
             logged_in: true,
         };
-        let rows = project_rows(TabKind::Installed, "", &ctx);
+        let rows = project_rows(GameTab::Installed, "", &ctx);
         assert!(rows[0].update_failed);
         assert!(!rows[0].has_update);
         assert_eq!(rows[0].status_label, "Update check failed");

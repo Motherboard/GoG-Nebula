@@ -1,0 +1,89 @@
+//! GOG friends: what the window can ask for, and what comes back.
+
+mod handlers;
+mod runtime;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+
+use nebula_core::comm::CommHandle;
+use nebula_core::error::NebulaError;
+use nebula_core::pusher::transport::PusherEvent;
+use nebula_core::social::models::{Friend, FriendPresence, FriendRequest, UserSearchResult};
+
+pub(super) use runtime::SocialRuntime;
+
+/// People are named by their GOG user ID.
+#[allow(dead_code)] // The window sends them from the next commit on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SocialCommand {
+    Refresh,
+    SetFilter(String),
+    /// An empty ID selects nobody.
+    SelectFriend(String),
+    Accept(String),
+    Decline(String),
+    Remove(String),
+    Search(String),
+    SendRequest(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Change {
+    Accept,
+    Decline,
+    Remove,
+    SendRequest,
+}
+
+/// Answers from GOG carry the `number` of their request; see
+/// [`SocialRuntime::is_newest`].
+pub(super) enum SocialEvent {
+    Live(PusherEvent),
+    /// Live events were lost.
+    LiveLagged,
+    /// The online status found that the GOG session is over.
+    SignInLost,
+    Friends {
+        number: u64,
+        friends: Vec<Friend>,
+    },
+    Incoming {
+        number: u64,
+        requests: Vec<FriendRequest>,
+    },
+    Outgoing {
+        number: u64,
+        requests: Vec<FriendRequest>,
+    },
+    Presence {
+        number: u64,
+        presence: HashMap<String, FriendPresence>,
+    },
+    /// A refresh of all lists ended.
+    Loaded(Result<(), NebulaError>),
+    /// Fetching presence alone failed.
+    PresenceFailed(NebulaError),
+    /// Time to fetch what live events said has changed.
+    FetchChanges,
+    /// Once a minute.
+    Tick,
+    Searched {
+        number: u64,
+        result: Result<Option<UserSearchResult>, NebulaError>,
+    },
+    Changed {
+        user_id: String,
+        username: String,
+        change: Change,
+        /// `true` if we are friends now.
+        result: Result<bool, NebulaError>,
+    },
+    /// The comm server of an online game is up.
+    GameReady {
+        slug: String,
+        comm: CommHandle,
+    },
+}

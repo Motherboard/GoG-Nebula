@@ -8,7 +8,9 @@ use nebula_core::comm::DEFAULT_COMM_ADDR;
 use nebula_core::config::AppConfig;
 use nebula_core::downloader::{install_game, ConcurrencyMode, DownloadOptions};
 use nebula_core::error::NebulaError;
-use nebula_core::launcher::{launch_game_with_hooks, LaunchHooks, LaunchOptions, LaunchPhase};
+use nebula_core::launcher::{
+    launch_game_with_hooks, CommReadyHook, LaunchHooks, LaunchOptions, LaunchPhase,
+};
 use nebula_core::library::load_library_cache;
 use nebula_core::manifest::require_addable_gog_game;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -16,12 +18,13 @@ use tracing::info;
 
 use crate::state::{
     add_refusal_text, default_tab, detect_add_existing, parse_env_lines,
-    parse_parallel_update_checks, DetectSource, GameKey, JobKind, LaunchOptionsDraft,
+    parse_parallel_update_checks, DetectSource, GameKey, GameTab, JobKind, LaunchOptionsDraft,
     RunnerSettingsDraft, TabKind,
 };
 
 use super::events::InternalEvent;
 use super::jobs::{ExistingJobKind, JobSpec};
+use super::social::SocialEvent;
 use super::updates::UpdatePriority;
 use super::{ModalKind, PickContext, PickerTarget, RunningGameHandle, UiCommand, WorkerState};
 
@@ -164,6 +167,17 @@ impl WorkerState {
         let auth_path = self.auth_path();
         let slug_clone = slug.to_string();
         let ev_tx = self.ev_tx.clone();
+        let on_comm_ready: CommReadyHook = {
+            let (ev_tx, slug) = (self.ev_tx.clone(), slug.to_string());
+            let social_generation = self.social_generation;
+            Box::new(move |comm| {
+                let event = SocialEvent::GameReady { slug, comm };
+                let _ = ev_tx.send(InternalEvent::Social {
+                    social_generation,
+                    event,
+                });
+            })
+        };
         let join = tokio::spawn(async move {
             let opts = LaunchOptions {
                 offline,
@@ -175,7 +189,7 @@ impl WorkerState {
             };
             let hooks = LaunchHooks {
                 progress_tx: Some(prog_tx),
-                ..LaunchHooks::default()
+                on_comm_ready: Some(on_comm_ready),
             };
             let res = launch_game_with_hooks(
                 &cfg_clone,
@@ -248,6 +262,7 @@ impl WorkerState {
                 }
                 self.refresh_local_builds().await;
                 self.tab = default_tab(&self.config);
+                self.start_social();
                 self.push_snapshot_and_maybe_cover();
                 if cache_owner_mismatch {
                     let _ = self.start_library_sync();
@@ -275,7 +290,12 @@ impl WorkerState {
                 }
             }
             UiCommand::SetTab(tab) => {
-                self.tab = tab;
+                self.friends_open = tab == TabKind::Friends;
+                match tab {
+                    TabKind::Installed => self.tab = GameTab::Installed,
+                    TabKind::Library => self.tab = GameTab::Library,
+                    TabKind::Friends => {}
+                }
                 self.push_snapshot_and_maybe_cover();
             }
             UiCommand::SetSearch(q) => {
@@ -368,6 +388,7 @@ impl WorkerState {
                     Err(e) => self.banner_err(format!("Could not sign out: {e}")),
                 }
             }
+            UiCommand::Social(command) => self.handle_social_command(command),
             UiCommand::SyncLibrary => {
                 let _ = self.start_library_sync();
             }
@@ -603,7 +624,8 @@ impl WorkerState {
                     return true;
                 }
                 self.invalidate_update_state_for_slug(&slug);
-                self.tab = TabKind::Installed;
+                self.tab = GameTab::Installed;
+                self.friends_open = false;
                 self.selected_key = Some(GameKey::Installed(slug.clone()));
                 self.banner_ok(format!("Added {name} ({slug}) to GoG-Nebula."));
                 self.push_snapshot_and_maybe_cover();
@@ -762,6 +784,9 @@ impl WorkerState {
                     .is_none()
                 {
                     return true;
+                }
+                if let Some(social) = &self.social_runtime {
+                    social.set_appear_online(self.config.social.appear_online);
                 }
                 self.banner_ok("Saved settings.");
                 if !was_auto && self.config.updates.auto_check_updates {

@@ -2,6 +2,7 @@ mod auth;
 mod commands;
 mod events;
 mod jobs;
+mod social;
 mod updates;
 
 #[cfg(test)]
@@ -19,18 +20,23 @@ use nebula_core::config::{
     auth_file_path, config_file_path, covers_cache_dir, library_cache_path, AppConfig, GameOs,
 };
 use nebula_core::downloader::DownloadPhase;
+use nebula_core::error::NebulaError;
 use nebula_core::launcher::LaunchPhase;
 use nebula_core::library::{LibraryCache, LibraryClient};
 use nebula_core::manifest::{read_local_build_info, LocalBuildInfo};
+use nebula_core::notify::{DesktopNotifier, NotifySendNotifier};
+use nebula_core::pusher::transport::PUSHER_URL;
+use nebula_core::social::SocialClient;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::covers::{load_or_fetch_cover, DecodedCover};
+use crate::social_state::{SocialSnapshot, SocialState};
 use crate::state::{
     compute_action_guards, launch_phase_label, launch_phase_progress_milli, project_detail,
     project_rows, ActionGuards, AddDetection, AddExistingDraft, AuthView, BannerMessage,
-    DetectSource, GameDetailView, GameKey, GameRowView, JobView, LaunchOptionsDraft,
+    DetectSource, GameDetailView, GameKey, GameRowView, GameTab, JobView, LaunchOptionsDraft,
     ProjectionContext, RunnerSettingsDraft, RunningGameStatus, TabKind, UpdateCheckRecord,
 };
 
@@ -38,6 +44,8 @@ use self::events::InternalEvent;
 use self::jobs::ActiveJobHandle;
 #[cfg(test)]
 use self::jobs::{spawn_progress_forwarder, JobOutcome};
+pub use self::social::SocialCommand;
+use self::social::SocialRuntime;
 #[cfg(test)]
 use self::updates::UpdatePriority;
 use self::updates::UpdateScheduler;
@@ -118,6 +126,8 @@ pub struct UiSnapshot {
 
 pub trait UiSink: Send + Sync + 'static {
     fn push_snapshot(&self, snapshot: UiSnapshot);
+    /// Friends. Sent only when something about them changed.
+    fn push_social(&self, snapshot: SocialSnapshot);
     fn push_cover(&self, generation: u64, cover: Option<DecodedCover>);
     fn push_job(&self, job: Option<JobView>);
     fn push_banner(&self, banner: BannerMessage);
@@ -193,6 +203,8 @@ pub enum UiCommand {
     RequestQuit {
         force_stop: bool,
     },
+    #[allow(dead_code)] // The window sends it from the next commit on.
+    Social(SocialCommand),
 }
 
 #[derive(Default)]
@@ -269,6 +281,33 @@ pub fn spawn_worker(
     cmd_tx
 }
 
+/// Everything outside this program that the worker talks to.
+struct WorkerServices {
+    auth_client: AuthClient,
+    library_client: LibraryClient,
+    cover_http: reqwest::Client,
+    social_client: SocialClient,
+    pusher_url: String,
+    notifier: Arc<dyn DesktopNotifier>,
+}
+
+impl WorkerServices {
+    fn new() -> Result<Self, NebulaError> {
+        Ok(Self {
+            auth_client: AuthClient::new()?,
+            library_client: LibraryClient::new()?,
+            cover_http: nebula_core::http::client_builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(15))
+                .user_agent(concat!("gog-nebula-gui/", env!("CARGO_PKG_VERSION")))
+                .build()?,
+            social_client: SocialClient::new()?,
+            pusher_url: PUSHER_URL.into(),
+            notifier: Arc::new(NotifySendNotifier::new()),
+        })
+    }
+}
+
 struct WorkerState {
     config_dir: PathBuf,
     covers_dir: PathBuf,
@@ -276,7 +315,9 @@ struct WorkerState {
     library_cache: Option<LibraryCache>,
     updates: HashMap<String, UpdateCheckRecord>,
     local_builds: HashMap<String, LocalBuildInfo>,
-    tab: TabKind,
+    /// The games on screen, or behind the Friends tab.
+    tab: GameTab,
+    friends_open: bool,
     search: String,
     selected_key: Option<GameKey>,
     auth_view: AuthView,
@@ -298,6 +339,13 @@ struct WorkerState {
     auth_client: AuthClient,
     library_client: LibraryClient,
     cover_http: reqwest::Client,
+    social_client: SocialClient,
+    pusher_url: String,
+    notifier: Arc<dyn DesktopNotifier>,
+    social: SocialState,
+    /// Runs while an account is signed in that GOG accepts.
+    social_runtime: Option<SocialRuntime>,
+    last_social: Option<SocialSnapshot>,
     sink: Arc<dyn UiSink>,
     ev_tx: mpsc::UnboundedSender<InternalEvent>,
 }
@@ -306,9 +354,7 @@ impl WorkerState {
     fn new(
         config_dir: PathBuf,
         covers_dir: PathBuf,
-        auth_client: AuthClient,
-        library_client: LibraryClient,
-        cover_http: reqwest::Client,
+        services: WorkerServices,
         sink: Arc<dyn UiSink>,
         ev_tx: mpsc::UnboundedSender<InternalEvent>,
     ) -> Self {
@@ -319,7 +365,8 @@ impl WorkerState {
             library_cache: None,
             updates: HashMap::new(),
             local_builds: HashMap::new(),
-            tab: TabKind::Installed,
+            tab: GameTab::Installed,
+            friends_open: false,
             search: String::new(),
             selected_key: None,
             auth_view: AuthView::default(),
@@ -335,9 +382,15 @@ impl WorkerState {
             cover_gen: 0,
             cover_task: None,
             last_cover_key: None,
-            auth_client,
-            library_client,
-            cover_http,
+            auth_client: services.auth_client,
+            library_client: services.library_client,
+            cover_http: services.cover_http,
+            social_client: services.social_client,
+            pusher_url: services.pusher_url,
+            notifier: services.notifier,
+            social: SocialState::default(),
+            social_runtime: None,
+            last_social: None,
             sink,
             ev_tx,
         }
@@ -528,7 +581,11 @@ impl WorkerState {
             .map(|d| (d.gog_id.clone(), d.image_prefix.clone()));
 
         let snapshot = UiSnapshot {
-            tab: self.tab,
+            tab: if self.friends_open {
+                TabKind::Friends
+            } else {
+                self.tab.into()
+            },
             installed_count: self.config.games.len(),
             library_count: self
                 .library_cache
@@ -545,6 +602,8 @@ impl WorkerState {
             footer_status: self.footer_status(),
         };
         self.sink.push_snapshot(snapshot);
+        // Friends show the titles of games we know.
+        self.push_social();
 
         // Trigger lazy cover load only when selected game's gog_id changed
         let new_cover_id = cover_target.as_ref().map(|(id, _)| id.clone());
@@ -638,7 +697,13 @@ impl WorkerState {
                 (None, None, false, None)
             };
 
-        let _ = tokio::time::timeout(shutdown_timeout, async {
+        let social = self.social_runtime.take();
+        let social_fut = async {
+            if let Some(social) = social {
+                social.shutdown().await;
+            }
+        };
+        let work_fut = tokio::time::timeout(shutdown_timeout, async {
             let games_fut = async {
                 for j in game_joins {
                     let _ = j.await;
@@ -653,8 +718,8 @@ impl WorkerState {
                 }
             };
             tokio::join!(games_fut, job_fut);
-        })
-        .await;
+        });
+        let _ = tokio::join!(work_fut, social_fut);
 
         // If the active job was already in a critical phase, or raced into one
         // while we were cancelling/waiting, wait for it to finish cleanly
@@ -727,17 +792,10 @@ async fn run_worker_loop(
     sink: Arc<dyn UiSink>,
     cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
 ) {
-    let auth_client = match AuthClient::new() {
-        Ok(c) => c,
+    let services = match WorkerServices::new() {
+        Ok(services) => services,
         Err(e) => {
-            warn!("failed to create AuthClient: {e}");
-            return;
-        }
-    };
-    let library_client = match LibraryClient::new() {
-        Ok(c) => c,
-        Err(e) => {
-            warn!("failed to create LibraryClient: {e}");
+            warn!("failed to set up the connections to GOG: {e}");
             return;
         }
     };
@@ -746,63 +804,28 @@ async fn run_worker_loop(
         cache_dir,
         sink,
         cmd_rx,
-        auth_client,
-        library_client,
+        services,
         Duration::from_secs(AUTO_UPDATE_INTERVAL_SECS),
         os_shutdown_signal(),
     )
     .await;
 }
 
-#[cfg(test)]
-async fn run_worker_loop_with_clients(
-    config_dir: PathBuf,
-    cache_dir: PathBuf,
-    sink: Arc<dyn UiSink>,
-    cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
-    auth_client: AuthClient,
-    library_client: LibraryClient,
-    auto_update_interval: Duration,
-) {
-    run_worker_loop_with_shutdown(
-        config_dir,
-        cache_dir,
-        sink,
-        cmd_rx,
-        auth_client,
-        library_client,
-        auto_update_interval,
-        std::future::pending(),
-    )
-    .await;
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn run_worker_loop_with_shutdown<F: Future<Output = ()>>(
     config_dir: PathBuf,
     cache_dir: PathBuf,
     sink: Arc<dyn UiSink>,
     mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
-    auth_client: AuthClient,
-    library_client: LibraryClient,
+    services: WorkerServices,
     auto_update_interval: Duration,
     shutdown_signal: F,
 ) {
     tokio::pin!(shutdown_signal);
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-    let cover_http = nebula_core::http::client_builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(15))
-        .user_agent(concat!("gog-nebula-gui/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .expect("cover HTTP client builder with bundled root certs should not fail");
-
     let mut state = WorkerState::new(
         config_dir,
         covers_cache_dir(&cache_dir),
-        auth_client,
-        library_client,
-        cover_http,
+        services,
         sink,
         ev_tx,
     );

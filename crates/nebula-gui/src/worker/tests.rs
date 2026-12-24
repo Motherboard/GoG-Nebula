@@ -21,7 +21,7 @@ use super::*;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn temp_dir(tag: &str) -> PathBuf {
+pub(super) fn temp_dir(tag: &str) -> PathBuf {
     let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
         "nebula_gui_worker_{tag}_{}_{id}",
@@ -32,8 +32,9 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 #[derive(Default)]
-struct MockSink {
-    snapshots: Mutex<Vec<UiSnapshot>>,
+pub(super) struct MockSink {
+    pub(super) snapshots: Mutex<Vec<UiSnapshot>>,
+    pub(super) social: Mutex<Vec<SocialSnapshot>>,
     jobs: Mutex<Vec<Option<JobView>>>,
     banners: Mutex<Vec<BannerMessage>>,
     drafts: Mutex<Vec<AddExistingDraft>>,
@@ -44,11 +45,15 @@ struct MockSink {
     modals_closed: Mutex<Vec<ModalKind>>,
     confirm_close_count: Mutex<usize>,
     shutting_down: Mutex<bool>,
-    quit_ready: Mutex<bool>,
+    pub(super) quit_ready: Mutex<bool>,
     notify: Notify,
 }
 
 impl UiSink for MockSink {
+    fn push_social(&self, snapshot: SocialSnapshot) {
+        self.social.lock().unwrap().push(snapshot);
+        self.notify.notify_waiters();
+    }
     fn push_snapshot(&self, snapshot: UiSnapshot) {
         self.snapshots.lock().unwrap().push(snapshot);
         self.notify.notify_waiters();
@@ -123,6 +128,71 @@ async fn wait_until<F: Fn() -> bool>(sink: &MockSink, pred: F) {
     }
 }
 
+/// Services at an address where nothing listens, so that no test reaches GOG.
+fn services_nowhere() -> WorkerServices {
+    let nowhere = "http://127.0.0.1:1";
+    let url = || nowhere.to_string();
+    WorkerServices {
+        auth_client: AuthClient::with_base_urls(url(), url()).unwrap(),
+        library_client: LibraryClient::with_base_urls(url(), url(), url()).unwrap(),
+        cover_http: nebula_core::http::client_builder().build().unwrap(),
+        social_client: SocialClient::with_base_urls(nowhere, nowhere, nowhere, nowhere).unwrap(),
+        pusher_url: "ws://127.0.0.1:1/".into(),
+        notifier: Arc::new(NoNotifier),
+    }
+}
+
+struct NoNotifier;
+
+impl DesktopNotifier for NoNotifier {
+    fn notify(&self, _title: String, _body: String) {}
+}
+
+/// Like the real one, but never talks to GOG.
+fn spawn_worker(
+    config_dir: PathBuf,
+    cache_dir: PathBuf,
+    sink: Arc<dyn UiSink>,
+) -> mpsc::UnboundedSender<UiCommand> {
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    tokio::spawn(run_worker_loop_with_shutdown(
+        config_dir,
+        cache_dir,
+        sink,
+        cmd_rx,
+        services_nowhere(),
+        Duration::from_secs(AUTO_UPDATE_INTERVAL_SECS),
+        std::future::pending(),
+    ));
+    cmd_tx
+}
+
+async fn run_worker_loop_with_clients(
+    config_dir: PathBuf,
+    cache_dir: PathBuf,
+    sink: Arc<dyn UiSink>,
+    cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
+    auth_client: AuthClient,
+    library_client: LibraryClient,
+    auto_update_interval: Duration,
+) {
+    let services = WorkerServices {
+        auth_client,
+        library_client,
+        ..services_nowhere()
+    };
+    run_worker_loop_with_shutdown(
+        config_dir,
+        cache_dir,
+        sink,
+        cmd_rx,
+        services,
+        auto_update_interval,
+        std::future::pending(),
+    )
+    .await;
+}
+
 /// A `WorkerState` with default config and no tasks, for driving
 /// `handle_command` / `handle_internal` directly.
 fn test_state(cfg_dir: &Path, sink: Arc<MockSink>) -> WorkerState {
@@ -130,15 +200,13 @@ fn test_state(cfg_dir: &Path, sink: Arc<MockSink>) -> WorkerState {
     WorkerState::new(
         cfg_dir.to_path_buf(),
         covers_cache_dir(cfg_dir),
-        AuthClient::new().unwrap(),
-        LibraryClient::new().unwrap(),
-        nebula_core::http::client_builder().build().unwrap(),
+        services_nowhere(),
         sink,
         ev_tx,
     )
 }
 
-async fn write_http(stream: &mut tokio::net::TcpStream, status: &str, body: &str) {
+pub(super) async fn write_http(stream: &mut tokio::net::TcpStream, status: &str, body: &str) {
     let resp = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -2569,7 +2637,7 @@ async fn test_worker_login_account_switch_clears_library_while_same_or_unknown_k
     let mut state = WorkerState {
         config: cfg,
         library_cache: Some(make_cache(Some("111"))),
-        tab: TabKind::Library,
+        tab: GameTab::Library,
         selected_key: Some(GameKey::Library("9001".into())),
         login_in_flight: true,
         auth_client: AuthClient::with_base_urls(
@@ -2677,7 +2745,7 @@ async fn test_worker_sign_out_resets_cover_and_discards_late_cover_for_local_gam
             }],
             owned_ids: vec![9001],
         }),
-        tab: TabKind::Library,
+        tab: GameTab::Library,
         selected_key: Some(GameKey::Library("9001".into())),
         cover_gen: 5,
         cover_task: Some(tokio::spawn(std::future::pending())),
@@ -3038,7 +3106,7 @@ async fn test_worker_sync_finished_stale_generation_does_not_recreate_library_ca
     let mut state = WorkerState {
         config: cfg,
         library_cache: Some(cache.clone()),
-        tab: TabKind::Library,
+        tab: GameTab::Library,
         auth_view: AuthView::of(&tokens_of("42", "acct_a")),
         ..test_state(&cfg_dir, sink)
     };
@@ -3280,8 +3348,11 @@ async fn test_worker_shutdown_signal_stops_running_game_and_exits() {
         cache_dir,
         sink.clone(),
         cmd_rx,
-        auth_client,
-        lib_client,
+        WorkerServices {
+            auth_client,
+            library_client: lib_client,
+            ..services_nowhere()
+        },
         Duration::from_secs(3600),
         async move {
             let _ = sig_rx.await;
@@ -4040,7 +4111,7 @@ async fn test_update_scheduler_grants_express_slot_when_limit_lowered_below_acti
     assert!(sched.pop_next_runnable(1).is_none());
 }
 
-fn tokens_of(user_id: &str, username: &str) -> AuthTokens {
+pub(super) fn tokens_of(user_id: &str, username: &str) -> AuthTokens {
     AuthTokens {
         user_id: user_id.into(),
         username: username.into(),
@@ -4050,7 +4121,7 @@ fn tokens_of(user_id: &str, username: &str) -> AuthTokens {
     }
 }
 
-fn cache_of(user_id: &str) -> LibraryCache {
+pub(super) fn cache_of(user_id: &str) -> LibraryCache {
     LibraryCache {
         synced_at: 1,
         user_id: Some(user_id.into()),
@@ -4061,7 +4132,7 @@ fn cache_of(user_id: &str) -> LibraryCache {
 
 /// A worker that shows account `111` ("alice") as signed in, with their library
 /// cached and `on_disk` in `auth.json`. No request it makes gets an answer.
-fn state_of_alice(
+pub(super) fn state_of_alice(
     dir: &Path,
     on_disk: Option<&AuthTokens>,
 ) -> (
@@ -4091,11 +4162,15 @@ fn state_of_alice(
     (state, sink, ev_rx)
 }
 
+pub(super) fn save_user(dir: &Path, tokens: &AuthTokens) {
+    save_tokens_atomic(&auth_file_path(dir), tokens).unwrap();
+}
+
 fn saved_user(dir: &Path) -> Option<String> {
     load_tokens(&auth_file_path(dir)).ok().map(|t| t.user_id)
 }
 
-fn banners(sink: &MockSink) -> Vec<(bool, String)> {
+pub(super) fn banners(sink: &MockSink) -> Vec<(bool, String)> {
     let banners = sink.banners.lock().unwrap();
     banners
         .iter()
@@ -4108,7 +4183,7 @@ fn closed_account_modals(sink: &MockSink) -> bool {
     closed.contains(&ModalKind::Account) && closed.contains(&ModalKind::SignOut)
 }
 
-fn sign_out(user_id: &str) -> UiCommand {
+pub(super) fn sign_out(user_id: &str) -> UiCommand {
     UiCommand::SignOut {
         expected_user_id: user_id.into(),
         remove_library: false,
@@ -4327,8 +4402,10 @@ async fn test_background_token_checks_notice_an_account_change() {
     assert_eq!(state.social_generation, 0);
     assert!(!state.social_auth_expired);
     let shown = banners(&sink);
-    assert_eq!(shown.len(), 1);
-    assert!(shown[0].1.starts_with("Library sync failed:"));
+    let failed = shown
+        .iter()
+        .filter(|b| b.1.starts_with("Library sync failed:"));
+    assert_eq!(failed.count(), 1);
 
     // The token refresh at startup.
     let warmed = |social_generation, result| InternalEvent::TokensChecked {
@@ -4432,7 +4509,7 @@ async fn test_startup_notices_a_refused_sign_in() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn running_game(user_id: Option<&str>, social_generation: u64) -> RunningGameHandle {
+pub(super) fn running_game(user_id: Option<&str>, social_generation: u64) -> RunningGameHandle {
     RunningGameHandle {
         user_id: user_id.map(str::to_string),
         social_generation,

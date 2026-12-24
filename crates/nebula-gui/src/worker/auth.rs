@@ -31,6 +31,7 @@ impl WorkerState {
     fn end_session(&mut self) {
         self.social_generation += 1;
         self.social_auth_expired = false;
+        self.stop_social();
         self.sync_slot.cancel();
         if let Some(task) = self.token_warm_task.take() {
             task.abort();
@@ -71,6 +72,22 @@ impl WorkerState {
         self.reconcile_external_auth_change(&user_id).await;
     }
 
+    /// GOG accepts `tokens` of the account on screen. After an expiry, someone
+    /// signed in again outside this window.
+    pub(super) fn confirm_sign_in(&mut self, tokens: &AuthTokens) {
+        self.social_auth_expired = false;
+        self.auth_view = AuthView::of(tokens);
+        self.start_social();
+        self.push_snapshot_and_maybe_cover();
+    }
+
+    pub(super) async fn recover_shown_account(&mut self) {
+        let saved = self.load_saved_tokens().await;
+        if let Some(tokens) = saved.filter(|t| t.user_id == self.auth_view.user_id) {
+            self.confirm_sign_in(&tokens);
+        }
+    }
+
     /// Shows the account of `tokens`, which signed in outside this window.
     pub(super) fn switch_active_account(&mut self, tokens: AuthTokens) {
         self.end_session();
@@ -78,6 +95,7 @@ impl WorkerState {
         self.reset_cover();
         self.auth_view = AuthView::of(&tokens);
         self.banner_ok(format!("Switched GOG account to {}.", tokens.username));
+        self.start_social();
         self.start_library_sync();
     }
 
@@ -97,6 +115,7 @@ impl WorkerState {
         self.auth_view = AuthView::of(&tokens);
         self.sink.push_modal_closed(ModalKind::Login);
         self.banner_ok(format!("Signed in as {}.", tokens.username));
+        self.start_social();
         self.start_library_sync();
     }
 

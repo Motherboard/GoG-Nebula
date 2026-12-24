@@ -1,4 +1,5 @@
 mod covers;
+mod social_state;
 mod state;
 mod worker;
 
@@ -17,6 +18,7 @@ use slint::{
 use tracing_subscriber::EnvFilter;
 
 use crate::covers::DecodedCover;
+use crate::social_state::SocialSnapshot;
 use crate::state::{
     AddDetection, AddExistingDraft, BannerMessage, GameKey, JobView, LaunchOptionsDraft,
     RunnerSettingsDraft, TabKind,
@@ -257,6 +259,8 @@ impl SlintUiSink {
 }
 
 impl UiSink for SlintUiSink {
+    fn push_social(&self, _snapshot: SocialSnapshot) {}
+
     fn push_snapshot(&self, snap: UiSnapshot) {
         let weak = self.weak.clone();
         let last_sel = self.last_selected_key.clone();
@@ -268,6 +272,7 @@ impl UiSink for SlintUiSink {
             ui.set_active_tab(match snap.tab {
                 TabKind::Installed => 0,
                 TabKind::Library => 1,
+                TabKind::Friends => 2,
             });
             ui.set_installed_count(snap.installed_count as i32);
             ui.set_library_count(snap.library_count as i32);

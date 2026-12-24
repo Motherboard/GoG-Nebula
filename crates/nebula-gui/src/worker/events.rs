@@ -7,13 +7,18 @@ use tracing::{debug, info, warn};
 
 use crate::covers::DecodedCover;
 use crate::state::{
-    format_bytes, AddDetection, AuthView, GameKey, JobKind, JobView, TabKind, UpdateCheckRecord,
+    format_bytes, AddDetection, GameKey, GameTab, JobKind, JobView, UpdateCheckRecord,
 };
 
 use super::jobs::JobOutcome;
+use super::social::SocialEvent;
 use super::{ModalKind, WorkerState};
 
 pub(super) enum InternalEvent {
+    Social {
+        social_generation: u64,
+        event: SocialEvent,
+    },
     LoginFinished(Result<AuthTokens, String>),
     /// The saved tokens of the account on screen were read, and refreshed if needed.
     TokensChecked {
@@ -63,6 +68,14 @@ pub(super) enum InternalEvent {
 impl WorkerState {
     pub(super) async fn handle_internal(&mut self, ev: InternalEvent) {
         match ev {
+            InternalEvent::Social {
+                social_generation,
+                event,
+            } => {
+                if social_generation == self.social_generation {
+                    self.handle_social_event(event).await;
+                }
+            }
             InternalEvent::LoginFinished(Ok(tokens)) => {
                 self.login_in_flight = false;
                 self.sink.push_login_busy(false);
@@ -83,12 +96,7 @@ impl WorkerState {
                 }
                 self.token_warm_task = None;
                 match result {
-                    Ok(tokens) => {
-                        // After an expiry: signed in again outside this window.
-                        self.social_auth_expired = false;
-                        self.auth_view = AuthView::of(&tokens);
-                        self.push_snapshot_and_maybe_cover();
-                    }
+                    Ok(tokens) => self.confirm_sign_in(&tokens),
                     Err(e) if is_terminal_auth_error(&e) => {
                         self.reconcile_shown_account().await;
                     }
@@ -207,6 +215,9 @@ impl WorkerState {
                 auth_lost,
             } => {
                 let handle = self.running_games.remove(&slug);
+                if let Some(social) = &mut self.social_runtime {
+                    social.disconnect_game(&slug);
+                }
                 let lost = handle
                     .as_ref()
                     .filter(|h| auth_lost && h.social_generation == self.social_generation)
@@ -282,7 +293,7 @@ impl WorkerState {
                         }
                         self.refresh_local_builds().await;
                         if kind == JobKind::Install {
-                            self.tab = TabKind::Installed;
+                            self.tab = GameTab::Installed;
                             self.selected_key = Some(GameKey::Installed(summary.slug.clone()));
                             self.reset_cover();
                         }

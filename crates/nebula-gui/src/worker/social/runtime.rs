@@ -1,0 +1,376 @@
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use nebula_core::auth::{AuthClient, AuthTokens};
+use nebula_core::comm::CommHandle;
+use nebula_core::error::NebulaError;
+use nebula_core::pusher::bridge::spawn_bridge;
+use nebula_core::pusher::transport::{
+    spawn_pusher, PusherCommands, PusherEvent, PusherHandle, PusherOptions, PusherTimings,
+};
+use nebula_core::social::heartbeat::{HeartbeatOptions, PresenceHeartbeat, HEARTBEAT_INTERVAL};
+use nebula_core::social::models::AddFriendOutcome;
+use nebula_core::social::{SocialAuth, SocialClient};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, mpsc, watch};
+use tokio::task::{JoinHandle, JoinSet};
+
+use super::{Change, SocialEvent};
+use crate::worker::events::InternalEvent;
+
+/// Live events come in bursts; one request answers them all.
+const FETCH_DELAY: Duration = Duration::from_millis(500);
+const TICK: Duration = Duration::from_secs(60);
+
+/// What a request to GOG needs, and where its answer goes.
+#[derive(Clone)]
+pub(in crate::worker) struct Requests {
+    pub social: SocialClient,
+    pub auth_client: AuthClient,
+    pub auth_path: PathBuf,
+    pub user_id: String,
+    pub social_generation: u64,
+    pub events: mpsc::UnboundedSender<InternalEvent>,
+    pub numbers: Arc<AtomicU64>,
+}
+
+impl Requests {
+    fn send(&self, event: SocialEvent) {
+        let _ = self.events.send(InternalEvent::Social {
+            social_generation: self.social_generation,
+            event,
+        });
+    }
+
+    fn next_number(&self) -> u64 {
+        self.numbers.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    async fn tokens(&self) -> Result<AuthTokens, NebulaError> {
+        self.auth_client
+            .ensure_fresh_tokens_for_user(&self.auth_path, &self.user_id)
+            .await
+    }
+
+    fn auth<'a>(&'a self, tokens: &'a mut AuthTokens) -> SocialAuth<'a> {
+        SocialAuth {
+            auth_client: &self.auth_client,
+            auth_path: Some(&self.auth_path),
+            tokens,
+        }
+    }
+
+    /// Fetches everything, and sends each part as soon as it is there.
+    async fn load(&self) -> Result<(), NebulaError> {
+        let mut tokens = self.tokens().await?;
+        let auth = &mut self.auth(&mut tokens);
+        let number = self.next_number();
+        let friends = self.social.fetch_friends(auth).await?;
+        let user_ids: Vec<String> = friends.iter().map(|f| f.user_id.clone()).collect();
+        self.send(SocialEvent::Friends { number, friends });
+
+        let number = self.next_number();
+        let presence = self.social.fetch_presence(auth, &user_ids).await?;
+        self.send(SocialEvent::Presence { number, presence });
+
+        let number = self.next_number();
+        let requests = self.social.fetch_incoming_requests(auth).await?;
+        self.send(SocialEvent::Incoming { number, requests });
+
+        let number = self.next_number();
+        let requests = self.social.fetch_outgoing_requests(auth).await?;
+        self.send(SocialEvent::Outgoing { number, requests });
+        Ok(())
+    }
+
+    async fn load_presence(&self, user_ids: &[String]) -> Result<(), NebulaError> {
+        let mut tokens = self.tokens().await?;
+        let number = self.next_number();
+        let auth = &mut self.auth(&mut tokens);
+        let presence = self.social.fetch_presence(auth, user_ids).await?;
+        self.send(SocialEvent::Presence { number, presence });
+        Ok(())
+    }
+
+    async fn change(&self, user_id: &str, change: Change) -> Result<bool, NebulaError> {
+        let mut tokens = self.tokens().await?;
+        let auth = &mut self.auth(&mut tokens);
+        match change {
+            Change::Accept => self.social.accept_friend_request(auth, user_id).await?,
+            Change::Decline => self.social.decline_friend_request(auth, user_id).await?,
+            Change::Remove => self.social.remove_friend(auth, user_id).await?,
+            Change::SendRequest => {
+                let outcome = self.social.add_friend(auth, user_id).await?;
+                return Ok(outcome == AddFriendOutcome::Accepted);
+            }
+        }
+        Ok(change == Change::Accept)
+    }
+}
+
+/// Passes live events on to a game until it is dropped.
+struct Bridge(JoinHandle<()>);
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Everything that runs for one GOG session. Dropping it stops all of it at once.
+pub(in crate::worker) struct SocialRuntime {
+    requests: Requests,
+    pusher: PusherHandle,
+    heartbeat: PresenceHeartbeat,
+    appear_online: watch::Sender<bool>,
+    /// All requests and timers.
+    tasks: JoinSet<()>,
+    /// Running games by slug.
+    games: HashMap<String, Bridge>,
+    /// The highest request number whose answer was used, for each list or user.
+    used: HashMap<String, u64>,
+    refreshing: bool,
+    /// Something changed while a refresh was under way.
+    refresh_again: bool,
+    /// The last refresh failed, so what is on screen may be old.
+    pub(super) out_of_date: bool,
+    fetch_scheduled: bool,
+    all_changed: bool,
+    changed_users: HashSet<String>,
+    /// Users whose change succeeded but is not in the lists yet.
+    pub(super) settling: Vec<String>,
+    pub(super) minutes_waited: u32,
+    last_search: u64,
+}
+
+impl SocialRuntime {
+    pub(in crate::worker) fn start(
+        requests: Requests,
+        pusher_url: String,
+        appear_online: bool,
+    ) -> Self {
+        let pusher = spawn_pusher(PusherOptions {
+            url: pusher_url,
+            auth_client: requests.auth_client.clone(),
+            auth_path: requests.auth_path.clone(),
+            user_id: requests.user_id.clone(),
+            timings: PusherTimings::default(),
+        });
+        let live = pusher.commands().subscribe_events();
+        let (appear_online, setting) = watch::channel(appear_online);
+        let (sign_in_lost_tx, sign_in_lost) = mpsc::unbounded_channel();
+        let heartbeat = PresenceHeartbeat::spawn(
+            requests.social.clone(),
+            HeartbeatOptions {
+                auth_client: requests.auth_client.clone(),
+                auth_path: requests.auth_path.clone(),
+                user_id: requests.user_id.clone(),
+                appear_online: setting,
+                config_path: None,
+                interval: HEARTBEAT_INTERVAL,
+            },
+            sign_in_lost_tx,
+        );
+        let mut tasks = JoinSet::new();
+        tasks.spawn(pass_on(requests.clone(), live, sign_in_lost));
+        Self {
+            requests,
+            pusher,
+            heartbeat,
+            appear_online,
+            tasks,
+            games: HashMap::new(),
+            used: HashMap::new(),
+            refreshing: false,
+            refresh_again: false,
+            out_of_date: false,
+            fetch_scheduled: false,
+            all_changed: false,
+            changed_users: HashSet::new(),
+            settling: Vec::new(),
+            minutes_waited: 0,
+            last_search: 0,
+        }
+    }
+
+    /// Stops at once, and shows the user as offline in the background.
+    pub(in crate::worker) fn stop(self) {
+        self.heartbeat
+            .stop_and_detach_clear(Duration::from_millis(1500));
+    }
+
+    /// Stops and shows the user as offline, in at most 1.5 seconds.
+    pub(in crate::worker) async fn shutdown(self) {
+        drop((self.tasks, self.games));
+        self.pusher.shutdown().await;
+        self.heartbeat
+            .stop_and_clear_status(Duration::from_secs(1))
+            .await;
+    }
+
+    pub(in crate::worker) fn set_appear_online(&self, appear_online: bool) {
+        self.appear_online.send_if_modified(|current| {
+            let changed = *current != appear_online;
+            *current = appear_online;
+            changed
+        });
+    }
+
+    fn spawn<F, Fut>(&mut self, run: F)
+    where
+        F: FnOnce(Requests) -> Fut,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        while self.tasks.try_join_next().is_some() {}
+        self.tasks.spawn(run(self.requests.clone()));
+    }
+
+    /// Whether the answer to request `number` is newer than the last one used for
+    /// `what` (a list or a user), and marks it as used. A slow old answer must
+    /// not replace a newer one.
+    pub(super) fn is_newest(&mut self, what: &str, number: u64) -> bool {
+        let used = self.used.entry(what.to_string()).or_default();
+        let newest = number > *used;
+        *used = number.max(*used);
+        newest
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_refreshing(&self) -> bool {
+        self.refreshing
+    }
+
+    /// Fetches all lists, now or right after the refresh under way.
+    pub(in crate::worker) fn refresh(&mut self) {
+        if self.refreshing {
+            self.refresh_again = true;
+            return;
+        }
+        self.refreshing = true;
+        self.minutes_waited = 0;
+        self.spawn(|requests| async move {
+            let result = requests.load().await;
+            requests.send(SocialEvent::Loaded(result));
+        });
+    }
+
+    /// Call when a refresh has ended. Returns whether another one follows.
+    pub(in crate::worker) fn end_refresh(&mut self) -> bool {
+        self.refreshing = false;
+        let again = std::mem::take(&mut self.refresh_again);
+        if again {
+            self.refresh();
+        }
+        again
+    }
+
+    /// Notes that the presence of `user_id` changed, or without one that anything
+    /// may have, and fetches it soon.
+    pub(super) fn note_change(&mut self, user_id: Option<String>) {
+        match user_id {
+            Some(user_id) => drop(self.changed_users.insert(user_id)),
+            None => self.all_changed = true,
+        }
+        if !self.fetch_scheduled {
+            self.fetch_scheduled = true;
+            self.spawn(|requests| async move {
+                tokio::time::sleep(FETCH_DELAY).await;
+                requests.send(SocialEvent::FetchChanges);
+            });
+        }
+    }
+
+    /// Fetches what changed. Only friends' presence is shown.
+    pub(super) fn fetch_changes(&mut self, is_friend: impl Fn(&str) -> bool) {
+        self.fetch_scheduled = false;
+        let mut user_ids: Vec<String> = self.changed_users.drain().collect();
+        if std::mem::take(&mut self.all_changed) {
+            return self.refresh();
+        }
+        user_ids.retain(|id| is_friend(id));
+        if user_ids.is_empty() {
+            return;
+        }
+        self.spawn(|requests| async move {
+            if let Err(e) = requests.load_presence(&user_ids).await {
+                requests.send(SocialEvent::PresenceFailed(e));
+            }
+        });
+    }
+
+    pub(super) fn change(&mut self, user_id: String, username: String, change: Change) {
+        self.spawn(|requests| async move {
+            let result = requests.change(&user_id, change).await;
+            requests.send(SocialEvent::Changed {
+                user_id,
+                username,
+                change,
+                result,
+            });
+        });
+    }
+
+    pub(super) fn search(&mut self, username: String) {
+        let number = self.requests.next_number();
+        self.last_search = number;
+        self.spawn(|requests| async move {
+            let result = async {
+                let mut tokens = requests.tokens().await?;
+                let auth = &mut requests.auth(&mut tokens);
+                requests.social.find_user(auth, &username).await
+            }
+            .await;
+            requests.send(SocialEvent::Searched { number, result });
+        });
+    }
+
+    pub(super) fn is_last_search(&self, number: u64) -> bool {
+        number == self.last_search
+    }
+
+    pub(super) fn forget_search(&mut self) {
+        self.last_search = 0;
+    }
+
+    pub(super) fn connect_game(&mut self, slug: String, comm: CommHandle) {
+        let commands: PusherCommands = self.pusher.commands();
+        self.games
+            .insert(slug, Bridge(spawn_bridge(comm, commands)));
+    }
+
+    pub(in crate::worker) fn disconnect_game(&mut self, slug: &str) {
+        self.games.remove(slug);
+    }
+
+    #[cfg(test)]
+    pub(super) fn games(&self) -> usize {
+        self.games.len()
+    }
+}
+
+/// Turns everything that happens by itself into events for the worker.
+async fn pass_on(
+    requests: Requests,
+    mut live: broadcast::Receiver<PusherEvent>,
+    mut sign_in_lost: mpsc::UnboundedReceiver<NebulaError>,
+) {
+    let start = tokio::time::Instant::now() + TICK;
+    let mut ticks = tokio::time::interval_at(start, TICK);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        requests.send(tokio::select! {
+            event = live.recv() => match event {
+                // Messages only games understand.
+                Ok(PusherEvent::TopicMessage { parsed: None, .. }) => continue,
+                Ok(event) => SocialEvent::Live(event),
+                Err(RecvError::Lagged(_)) => SocialEvent::LiveLagged,
+                Err(RecvError::Closed) => return,
+            },
+            Some(_) = sign_in_lost.recv() => SocialEvent::SignInLost,
+            _ = ticks.tick() => SocialEvent::Tick,
+        });
+    }
+}
