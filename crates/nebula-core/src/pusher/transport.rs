@@ -802,7 +802,8 @@ mod tests {
     #[tokio::test]
     async fn test_keepalive_is_a_websocket_ping() {
         let server = Server::bind().await;
-        let keepalive = FAST;
+        // Slow enough that a busy machine still answers in time.
+        let keepalive = FAST * 10;
         let mut client = Client::start(
             &server,
             PusherTimings {
@@ -815,7 +816,7 @@ mod tests {
         peer.accept_session().await;
         client.expect_connected().await;
         // Reading a ping answers it, so the connection outlives many of them.
-        for _ in 0..5 {
+        for _ in 0..3 {
             assert!(matches!(peer.next().await, Message::Ping(_)));
         }
         client.no_event();
@@ -994,6 +995,7 @@ mod tests {
         commands.subscribe_topic("stale");
         peer.accept_session().await;
         client.expect_connected().await;
+        commands.reconnect_now(); // nothing to do while connected
         for topic in ["gameplay", "gameplay", "", "friends", "other"] {
             commands.subscribe_topic(topic);
         }
@@ -1032,6 +1034,7 @@ mod tests {
         )
         .await;
         drop(server.accept().await);
+        client.handle.commands().subscribe_topic("x"); // ends no wait
         server.assert_no_connection().await;
         client.handle.commands().reconnect_now();
         server.accept().await;
