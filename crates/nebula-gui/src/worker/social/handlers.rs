@@ -1,5 +1,6 @@
 use nebula_core::auth::is_terminal_auth_error;
 use nebula_core::error::NebulaError;
+use nebula_core::launcher::CommReadyHook;
 use nebula_core::notify::notify_friend_request;
 use nebula_core::pusher::protocol::ParsedTopicEvent;
 use nebula_core::pusher::transport::PusherEvent;
@@ -11,6 +12,7 @@ use super::{Change, SocialCommand, SocialEvent, SocialRuntime};
 use crate::social_state::{
     project_social, LiveStatus, SearchState, SocialProjectionContext, SocialState,
 };
+use crate::worker::events::InternalEvent;
 use crate::worker::WorkerState;
 
 impl WorkerState {
@@ -42,8 +44,12 @@ impl WorkerState {
         self.social = SocialState::default();
     }
 
-    /// Shows friends, if anything about them looks different now.
+    /// Shows friends, if anything about them looks different now, and applies the
+    /// settings, which may have changed in the file.
     pub(in crate::worker) fn push_social(&mut self) {
+        if let Some(runtime) = &self.social_runtime {
+            runtime.set_appear_online(self.config.social.appear_online);
+        }
         let configured = self.config.games.values();
         let owned = self.library_cache.iter().flat_map(|c| &c.games);
         let titles: Vec<(String, &str)> = configured
@@ -80,7 +86,7 @@ impl WorkerState {
         match command {
             SocialCommand::Refresh => {
                 // The user wants to know if it fails again.
-                runtime.out_of_date = false;
+                runtime.error_shown = false;
                 runtime.refresh();
             }
             SocialCommand::SetFilter(filter) => self.social.filter = filter,
@@ -95,16 +101,27 @@ impl WorkerState {
             }
             SocialCommand::Search(username) => {
                 let username = username.trim();
-                if username.is_empty() {
-                    runtime.forget_search();
-                    self.social.search = SearchState::Idle;
+                self.social.search = if username.is_empty() {
+                    SearchState::Idle
                 } else {
-                    runtime.search(username.to_string());
-                    self.social.search = SearchState::Searching;
-                }
+                    SearchState::Searching(runtime.search(username.to_string()))
+                };
             }
         }
         self.push_social();
+    }
+
+    /// Reports the comm server of an online game, so that the game gets live events.
+    pub(in crate::worker) fn game_ready_hook(&self, slug: &str) -> CommReadyHook {
+        let (events, slug) = (self.ev_tx.clone(), slug.to_string());
+        let social_generation = self.social_generation;
+        Box::new(move |comm| {
+            let event = SocialEvent::GameReady { slug, comm };
+            let _ = events.send(InternalEvent::Social {
+                social_generation,
+                event,
+            });
+        })
     }
 
     fn change_friend(&mut self, user_id: String, change: Change) {
@@ -213,10 +230,14 @@ impl WorkerState {
                 debug!("could not fetch who is online: {e}");
                 if let Some(runtime) = &mut self.social_runtime {
                     runtime.out_of_date = true;
+                    if runtime.refreshing {
+                        // It may have asked before the change that this was about.
+                        runtime.refresh();
+                    }
                 }
             }
             SocialEvent::Searched { number, result } => {
-                if !runtime.is_last_search(number) {
+                if self.social.search != SearchState::Searching(number) {
                     return;
                 }
                 if self.sign_in_was_lost(result.as_ref().err()).await {
@@ -255,15 +276,17 @@ impl WorkerState {
         let Some(runtime) = self.social_runtime.as_mut() else {
             return;
         };
+        let failed = result.is_err();
+        runtime.out_of_date = failed;
         // Offline for hours is one error, not one every minute.
-        let first_error = result.is_err() && !runtime.out_of_date;
-        runtime.out_of_date = result.is_err();
-        if !runtime.end_refresh() {
+        let already_shown = std::mem::replace(&mut runtime.error_shown, failed);
+        let another_follows = runtime.end_refresh();
+        if !failed && !another_follows {
             for user_id in runtime.settling.drain(..) {
                 self.social.busy.remove(&user_id);
             }
         }
-        if let (true, Err(e)) = (first_error, result) {
+        if let (false, Err(e)) = (already_shown, result) {
             self.banner_err(format!("Could not update your friends: {e}"));
         }
     }
@@ -281,7 +304,11 @@ impl WorkerState {
         match &result {
             // The row stays disabled until the lists show the change.
             Ok(_) => runtime.settling.push(user_id),
-            Err(_) => drop(self.social.busy.remove(&user_id)),
+            Err(_) => {
+                self.social.busy.remove(&user_id);
+                // This error says more than that the refresh fails, too.
+                runtime.error_shown = true;
+            }
         }
         // After an error, too: GOG may refuse because our lists are old.
         runtime.refresh();

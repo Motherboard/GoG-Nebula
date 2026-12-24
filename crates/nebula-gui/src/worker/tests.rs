@@ -4479,32 +4479,38 @@ async fn test_a_sign_in_that_works_again_ends_the_expiry() {
 
 #[tokio::test]
 async fn test_startup_notices_a_refused_sign_in() {
-    let dir = temp_dir("startup_refused");
     let expired = AuthTokens {
         expires_at: 1,
         ..tokens_of("111", "alice")
     };
-    let (mut state, sink, mut ev_rx) = state_of_alice(&dir, Some(&expired));
-    let mut cfg = AppConfig::default_for_host();
-    cfg.games.clear();
-    cfg.save_atomic(&config_file_path(&dir)).unwrap();
-    let base = answer_all("400 Bad Request", r#"{"error":"invalid_grant"}"#).await;
-    state.auth_client = AuthClient::with_base_urls(base.clone(), base).unwrap();
+    let start = async |tag| {
+        let dir = temp_dir(tag);
+        let (mut state, sink, ev_rx) = state_of_alice(&dir, Some(&expired));
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.save_atomic(&config_file_path(&dir)).unwrap();
+        let base = answer_all("400 Bad Request", r#"{"error":"invalid_grant"}"#).await;
+        state.auth_client = AuthClient::with_base_urls(base.clone(), base).unwrap();
+        state.handle_command(UiCommand::Init).await;
+        (dir, state, sink, ev_rx)
+    };
 
-    state.handle_command(UiCommand::Init).await;
-    let ev = ev_rx.recv().await.unwrap();
-    state.handle_internal(ev).await;
-
+    let (dir, mut state, _sink, mut ev_rx) = start("startup_refused").await;
+    // Not one of the friends services, which would notice it, too.
+    let checked = async |ev_rx: &mut mpsc::UnboundedReceiver<InternalEvent>| loop {
+        let ev = ev_rx.recv().await.unwrap();
+        if matches!(ev, InternalEvent::TokensChecked { .. }) {
+            return ev;
+        }
+    };
+    state.handle_internal(checked(&mut ev_rx).await).await;
     assert!(state.social_auth_expired);
+    let _ = std::fs::remove_dir_all(&dir);
 
     // Bob signs in just after the window opened.
-    state.social_generation = 0;
-    state.handle_command(UiCommand::Init).await;
-    sink.banners.lock().unwrap().clear();
-    state.library_cache = Some(cache_of("111"));
-    save_tokens_atomic(&auth_file_path(&dir), &tokens_of("222", "bob")).unwrap();
-    let ev = ev_rx.recv().await.unwrap();
-    state.handle_internal(ev).await;
+    let (dir, mut state, sink, mut ev_rx) = start("startup_switched").await;
+    save_user(&dir, &tokens_of("222", "bob"));
+    state.handle_internal(checked(&mut ev_rx).await).await;
     assert_switched_to_bob(&state, &sink, &dir);
     let _ = std::fs::remove_dir_all(&dir);
 }

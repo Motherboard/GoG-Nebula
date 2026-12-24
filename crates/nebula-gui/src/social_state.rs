@@ -21,7 +21,8 @@ pub enum LiveStatus {
 pub enum SearchState {
     #[default]
     Idle,
-    Searching,
+    /// Waits for the answer with this number.
+    Searching(u64),
     NotFound,
     Failed(String),
     Found(UserSearchResult),
@@ -131,18 +132,13 @@ impl SocialState {
         if let Some(friend) = friend {
             return (Relationship::Friends, Some(&friend.username));
         }
-        let find = |list: &'_ [FriendRequest]| {
-            let index = list.iter().position(|r| r.user_id == user_id)?;
-            Some(index)
-        };
-        if let Some(i) = find(&self.incoming) {
-            return (
-                Relationship::RequestReceived,
-                Some(&self.incoming[i].username),
-            );
-        }
-        if let Some(i) = find(&self.outgoing) {
-            return (Relationship::RequestSent, Some(&self.outgoing[i].username));
+        for (relationship, list) in [
+            (Relationship::RequestReceived, &self.incoming),
+            (Relationship::RequestSent, &self.outgoing),
+        ] {
+            if let Some(request) = list.iter().find(|r| r.user_id == user_id) {
+                return (relationship, Some(&request.username));
+            }
         }
         (Relationship::None, None)
     }
@@ -300,7 +296,7 @@ fn search(state: &SocialState, auth: &AuthView) -> SearchView {
     };
     match &state.search {
         SearchState::Idle => SearchView::default(),
-        SearchState::Searching => SearchView {
+        SearchState::Searching(_) => SearchView {
             searching: true,
             ..message("Searching...", false)
         },

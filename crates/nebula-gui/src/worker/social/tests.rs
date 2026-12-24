@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use nebula_core::auth::{AuthClient, AuthTokens};
 use nebula_core::comm::CommServer;
+use nebula_core::config::{config_file_path, AppConfig};
 use nebula_core::error::NebulaError;
 use nebula_core::library::LibraryCache;
 use nebula_core::notify::DesktopNotifier;
@@ -12,7 +13,8 @@ use nebula_core::pusher::protocol::ParsedTopicEvent;
 use nebula_core::pusher::transport::PusherEvent;
 use nebula_core::social::models::{Friend, FriendPresence, PresenceState};
 use nebula_core::social::SocialClient;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
+use tokio::task::AbortHandle;
 
 use super::{SocialCommand, SocialEvent};
 use crate::social_state::SocialSnapshot;
@@ -29,6 +31,8 @@ use crate::worker::{UiCommand, WorkerState};
 struct Site {
     answers: Mutex<HashMap<String, (&'static str, String)>>,
     requests: Mutex<Vec<String>>,
+    /// While `true`, the list of friends gets no answer.
+    held: watch::Sender<bool>,
 }
 
 const FRIENDS: &str = "GET /users/111/friends";
@@ -53,15 +57,21 @@ impl Site {
         let shared = site.clone();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
-                let mut buf = vec![0u8; 4096];
-                let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
-                    .await
-                    .unwrap_or(0);
-                let request = String::from_utf8_lossy(&buf[..n]);
-                let line = request.split(" HTTP").next().unwrap_or("").to_string();
-                let (status, body) = shared.answer_to(&line);
-                shared.requests.lock().unwrap().push(line);
-                write_http(&mut stream, status, &body).await;
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+                        .await
+                        .unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    let line = request.split(" HTTP").next().unwrap_or("").to_string();
+                    shared.requests.lock().unwrap().push(line.clone());
+                    if line == FRIENDS {
+                        let _ = shared.held.subscribe().wait_for(|held| !held).await;
+                    }
+                    let (status, body) = shared.answer_to(&line);
+                    write_http(&mut stream, status, &body).await;
+                });
             }
         });
         (site, base)
@@ -181,6 +191,24 @@ impl Rig {
             .social_runtime
             .as_ref()
             .is_some_and(|r| r.is_refreshing())
+    }
+
+    /// Until our online status was set (`POST`) or removed (`DELETE`) `count` times.
+    async fn status_requests(&self, method: &str, count: usize) {
+        let request = format!("{method} /users/111/status");
+        let limit = tokio::time::Instant::now() + Duration::from_secs(10);
+        while self.site.count(&request) < count {
+            assert!(tokio::time::Instant::now() < limit, "timed out: {request}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(self.site.count(&request), count);
+    }
+
+    fn save_config(&self, appear_online: bool) {
+        let mut config = AppConfig::default_for_host();
+        config.games.clear();
+        config.social.appear_online = appear_online;
+        config.save_atomic(&config_file_path(&self.dir)).unwrap();
     }
 
     async fn event(&mut self, event: SocialEvent) {
@@ -336,6 +364,65 @@ async fn test_failed_refresh_keeps_the_list_and_shows_one_error() {
 }
 
 #[tokio::test]
+async fn test_failed_presence_does_not_hide_an_outage() {
+    let mut rig = Rig::new("social_presence_502").await;
+    let failed = || SocialEvent::PresenceFailed(NebulaError::SocialHttp { status: 502 });
+    rig.event(SocialEvent::Live(PusherEvent::Connected)).await;
+    rig.loaded().await;
+    rig.site.answer(FRIENDS, "502 Bad Gateway", "");
+
+    rig.event(failed()).await;
+    assert_eq!(rig.errors(), [""; 0], "the next refresh may work");
+    rig.event(SocialEvent::Tick).await;
+    rig.event(SocialEvent::Tick).await;
+    assert!(rig.refreshing(), "no event would make up for it");
+    rig.loaded().await;
+    assert_eq!(rig.errors().len(), 1);
+
+    rig.command(SocialCommand::Refresh).await;
+    rig.event(failed()).await;
+    rig.loaded().await;
+    assert!(rig.errors().len() >= 2, "the user asked");
+
+    // One that fails during a refresh may be newer than what the refresh got.
+    rig.site.friends(&[("2", "Bob")]);
+    rig.command(SocialCommand::Refresh).await;
+    let before = rig.site.count(OUTGOING);
+    rig.event(failed()).await;
+    rig.loaded().await;
+    assert_eq!(rig.site.count(OUTGOING), before + 2);
+}
+
+#[tokio::test]
+async fn test_changed_row_stays_disabled_until_the_lists_are_fetched() {
+    let mut rig = Rig::new("social_settling").await;
+    rig.site.answer("POST /users/111/friends/7", "200 OK", "{}");
+    rig.site.answer(FRIENDS, "502 Bad Gateway", "");
+    rig.command(SocialCommand::Accept("7".into())).await;
+    rig.until("the reply", |r| r.refreshing()).await;
+    rig.loaded().await;
+    assert!(rig.view().incoming[0].busy, "still an old list");
+    rig.site.friends(&[("7", "Dan")]);
+    rig.command(SocialCommand::Refresh).await;
+    rig.loaded().await;
+    assert!(!rig.view().incoming[0].busy);
+}
+
+#[tokio::test]
+async fn test_failed_change_is_not_covered_by_the_failed_refresh() {
+    let mut rig = Rig::new("social_change_offline").await;
+    rig.site.answer(FRIENDS, "502 Bad Gateway", "");
+    let accept = "POST /users/111/friends/7";
+    rig.site.answer(accept, "502 Bad Gateway", "");
+    rig.command(SocialCommand::Accept("7".into())).await;
+    rig.until("the reply", |r| r.refreshing()).await;
+    rig.loaded().await;
+    let errors = rig.errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].starts_with("Could not accept Dan's friend request: "));
+}
+
+#[tokio::test]
 async fn test_double_click_sends_one_request() {
     let mut rig = Rig::new("social_double_click").await;
     let accept = "POST /users/111/friends/7";
@@ -453,7 +540,8 @@ async fn test_presence_push_refetches_only_marked_users() {
         rig.friends(),
         [row("Cleo", "In Game"), row("Bob", "Offline")]
     );
-    let requests = rig.site.requests.lock().unwrap()[before..].to_vec();
+    let mut requests = rig.site.requests.lock().unwrap()[before..].to_vec();
+    requests.retain(|r| !r.ends_with("/status"));
     assert_eq!(requests.len(), 1, "{requests:?}");
     assert!(["2,3", "3,2"].iter().any(|ids| requests[0].ends_with(ids)));
 }
@@ -589,16 +677,18 @@ fn library_games(id: &str, title: &str) -> Vec<nebula_core::library::OwnedGame> 
 #[tokio::test]
 async fn test_sign_out_stops_everything() {
     let mut rig = Rig::new("social_sign_out").await;
-    // Once shown as online, that is taken back.
-    let online = "POST /users/111/status";
-    while rig.site.count(online) == 0 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    rig.status_requests("POST", 1).await;
     rig.command(SocialCommand::SetFilter("bo".into())).await;
     rig.live(ParsedTopicEvent::FriendListChanged).await;
+    rig.site.held.send_replace(true);
+    let (friends, presence) = (rig.site.count(FRIENDS), rig.site.count(STATUSES));
     rig.command(SocialCommand::Refresh).await;
+    while rig.site.count(FRIENDS) == friends {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
     rig.state.handle_command(sign_out("111")).await;
+    rig.site.held.send_replace(false);
     let view = rig.view();
     assert!(!view.signed_in && view.friends.is_empty() && !view.has_attention);
     assert_eq!(view.pill, "Friends (Sign in)");
@@ -607,7 +697,8 @@ async fn test_sign_out_stops_everything() {
 
     // Longer than the wait before a pushed change is fetched.
     tokio::time::sleep(Duration::from_millis(700)).await;
-    assert_eq!(rig.site.count("DELETE /users/111/status"), 1);
+    rig.status_requests("DELETE", 1).await;
+    assert_eq!(rig.site.count(STATUSES), presence, "the refresh stopped");
     let requests = rig.site.requests.lock().unwrap().len();
     while let Ok(event) = rig.ev_rx.try_recv() {
         rig.state.handle_internal(event).await;
@@ -623,12 +714,10 @@ async fn test_sign_out_stops_everything() {
 #[tokio::test]
 async fn test_quit_shows_us_as_offline() {
     let mut rig = Rig::new("social_quit").await;
-    while rig.site.count("POST /users/111/status") == 0 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    rig.status_requests("POST", 1).await;
     rig.state.perform_quit().await;
     assert!(*rig.sink.quit_ready.lock().unwrap());
-    assert_eq!(rig.site.count("DELETE /users/111/status"), 1);
+    rig.status_requests("DELETE", 1).await;
 }
 
 #[tokio::test]
@@ -639,6 +728,37 @@ async fn test_appear_online_is_respected_from_the_start() {
     rig.loaded().await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(rig.site.count("POST /users/111/status"), 0);
+}
+
+#[tokio::test]
+async fn test_unreadable_config_does_not_show_us_as_online() {
+    let mut rig = Rig::not_started("social_bad_config").await;
+    std::fs::write(config_file_path(&rig.dir), "[social\n").unwrap();
+    rig.state.handle_command(UiCommand::Init).await;
+    rig.loaded().await;
+    assert_eq!(rig.friends().len(), 2, "everything else works");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // They may have chosen not to be shown.
+    rig.status_requests("POST", 0).await;
+
+    rig.save_config(true);
+    rig.state
+        .handle_command(UiCommand::OpenRunnerSettings)
+        .await;
+    rig.status_requests("POST", 1).await;
+}
+
+#[tokio::test]
+async fn test_setting_changed_in_the_file_reaches_the_online_status() {
+    let mut rig = Rig::not_started("social_edited_config").await;
+    rig.save_config(true);
+    rig.state.handle_command(UiCommand::Init).await;
+    rig.status_requests("POST", 1).await;
+    rig.save_config(false);
+    rig.state
+        .handle_command(UiCommand::OpenRunnerSettings)
+        .await;
+    rig.status_requests("DELETE", 1).await;
 }
 
 #[tokio::test]
@@ -679,7 +799,7 @@ async fn test_expired_session_stops_until_the_sign_in_works_again() {
     let view = rig.view();
     assert!(view.signed_in && view.auth_expired && view.friends.is_empty());
 
-    // An online game that starts proves that the sign-in works.
+    // As after a library sync.
     let (social_generation, result) = (1, Ok(tokens_of("111", "alice")));
     rig.state
         .handle_internal(InternalEvent::TokensChecked {
@@ -701,7 +821,7 @@ async fn comm_server(tokens: AuthTokens) -> CommServer {
 }
 
 #[tokio::test]
-async fn test_live_events_reach_a_game_until_it_or_the_session_ends() {
+async fn test_a_game_gets_live_events_until_it_or_the_session_ends() {
     let mut rig = Rig::new("social_bridge").await;
     let alice = comm_server(tokens_of("111", "alice")).await;
     let bob = comm_server(tokens_of("222", "bob")).await;
@@ -709,12 +829,20 @@ async fn test_live_events_reach_a_game_until_it_or_the_session_ends() {
         slug: "g1".into(),
         comm: server.handle(),
     };
-    let connected = |rig: &Rig| rig.state.social_runtime.as_ref().unwrap().games();
+    let bridge = |rig: &Rig| rig.state.social_runtime.as_ref().unwrap().bridge("g1");
+    async fn ended(bridge: AbortHandle) {
+        while !bridge.is_finished() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
 
     rig.event(ready(&bob)).await;
-    assert_eq!(connected(&rig), 0, "not this account's game");
-    rig.event(ready(&alice)).await;
-    assert_eq!(connected(&rig), 1);
+    assert!(bridge(&rig).is_none(), "not this account's game");
+    // As the launcher does it.
+    rig.state.game_ready_hook("g1")(alice.handle());
+    rig.until("the bridge", |r| bridge(r).is_some()).await;
+    let first = bridge(&rig).unwrap();
+    assert!(!first.is_finished());
     rig.state
         .running_games
         .insert("g1".into(), running_game(Some("111"), 0));
@@ -725,14 +853,19 @@ async fn test_live_events_reach_a_game_until_it_or_the_session_ends() {
             auth_lost: false,
         })
         .await;
-    assert_eq!(connected(&rig), 0);
+    assert!(bridge(&rig).is_none());
+    ended(first).await;
 
-    // A game that starts after an expiry ends the expiry.
+    rig.event(ready(&alice)).await;
+    let second = bridge(&rig).unwrap();
     rig.event(SocialEvent::SignInLost).await;
     assert!(rig.state.social_auth_expired);
+    ended(second).await;
+
+    // A game that starts after an expiry ends the expiry.
     rig.event(ready(&alice)).await;
     assert!(!rig.state.social_auth_expired);
-    assert_eq!(connected(&rig), 1);
+    assert!(bridge(&rig).is_some());
 }
 
 #[tokio::test]

@@ -132,18 +132,19 @@ pub(in crate::worker) struct SocialRuntime {
     games: HashMap<String, Bridge>,
     /// The highest request number whose answer was used, for each list or user.
     used: HashMap<String, u64>,
-    refreshing: bool,
+    pub(super) refreshing: bool,
     /// Something changed while a refresh was under way.
     refresh_again: bool,
-    /// The last refresh failed, so what is on screen may be old.
+    /// A request failed, so what is on screen may be old.
     pub(super) out_of_date: bool,
+    /// The user was told about the present trouble.
+    pub(super) error_shown: bool,
     fetch_scheduled: bool,
     all_changed: bool,
     changed_users: HashSet<String>,
     /// Users whose change succeeded but is not in the lists yet.
     pub(super) settling: Vec<String>,
     pub(super) minutes_waited: u32,
-    last_search: u64,
 }
 
 impl SocialRuntime {
@@ -187,12 +188,12 @@ impl SocialRuntime {
             refreshing: false,
             refresh_again: false,
             out_of_date: false,
+            error_shown: false,
             fetch_scheduled: false,
             all_changed: false,
             changed_users: HashSet::new(),
             settling: Vec::new(),
             minutes_waited: 0,
-            last_search: 0,
         }
     }
 
@@ -211,7 +212,7 @@ impl SocialRuntime {
             .await;
     }
 
-    pub(in crate::worker) fn set_appear_online(&self, appear_online: bool) {
+    pub(super) fn set_appear_online(&self, appear_online: bool) {
         self.appear_online.send_if_modified(|current| {
             let changed = *current != appear_online;
             *current = appear_online;
@@ -313,9 +314,9 @@ impl SocialRuntime {
         });
     }
 
-    pub(super) fn search(&mut self, username: String) {
+    /// Returns the number that the answer will carry.
+    pub(super) fn search(&mut self, username: String) -> u64 {
         let number = self.requests.next_number();
-        self.last_search = number;
         self.spawn(|requests| async move {
             let result = async {
                 let mut tokens = requests.tokens().await?;
@@ -325,14 +326,7 @@ impl SocialRuntime {
             .await;
             requests.send(SocialEvent::Searched { number, result });
         });
-    }
-
-    pub(super) fn is_last_search(&self, number: u64) -> bool {
-        number == self.last_search
-    }
-
-    pub(super) fn forget_search(&mut self) {
-        self.last_search = 0;
+        number
     }
 
     pub(super) fn connect_game(&mut self, slug: String, comm: CommHandle) {
@@ -346,8 +340,8 @@ impl SocialRuntime {
     }
 
     #[cfg(test)]
-    pub(super) fn games(&self) -> usize {
-        self.games.len()
+    pub(super) fn bridge(&self, slug: &str) -> Option<tokio::task::AbortHandle> {
+        self.games.get(slug).map(|b| b.0.abort_handle())
     }
 }
 

@@ -8,9 +8,7 @@ use nebula_core::comm::DEFAULT_COMM_ADDR;
 use nebula_core::config::AppConfig;
 use nebula_core::downloader::{install_game, ConcurrencyMode, DownloadOptions};
 use nebula_core::error::NebulaError;
-use nebula_core::launcher::{
-    launch_game_with_hooks, CommReadyHook, LaunchHooks, LaunchOptions, LaunchPhase,
-};
+use nebula_core::launcher::{launch_game_with_hooks, LaunchHooks, LaunchOptions, LaunchPhase};
 use nebula_core::library::load_library_cache;
 use nebula_core::manifest::require_addable_gog_game;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -24,7 +22,6 @@ use crate::state::{
 
 use super::events::InternalEvent;
 use super::jobs::{ExistingJobKind, JobSpec};
-use super::social::SocialEvent;
 use super::updates::UpdatePriority;
 use super::{ModalKind, PickContext, PickerTarget, RunningGameHandle, UiCommand, WorkerState};
 
@@ -167,17 +164,7 @@ impl WorkerState {
         let auth_path = self.auth_path();
         let slug_clone = slug.to_string();
         let ev_tx = self.ev_tx.clone();
-        let on_comm_ready: CommReadyHook = {
-            let (ev_tx, slug) = (self.ev_tx.clone(), slug.to_string());
-            let social_generation = self.social_generation;
-            Box::new(move |comm| {
-                let event = SocialEvent::GameReady { slug, comm };
-                let _ = ev_tx.send(InternalEvent::Social {
-                    social_generation,
-                    event,
-                });
-            })
-        };
+        let on_comm_ready = self.game_ready_hook(slug);
         let join = tokio::spawn(async move {
             let opts = LaunchOptions {
                 offline,
@@ -247,6 +234,8 @@ impl WorkerState {
                     Ok(cfg) => self.config = cfg,
                     Err(e) => {
                         self.config.games.clear();
+                        // The user may have chosen not to be shown.
+                        self.config.social.appear_online = false;
                         self.banner_err(format!("Failed to load config.toml: {e}"));
                     }
                 }
@@ -784,9 +773,6 @@ impl WorkerState {
                     .is_none()
                 {
                     return true;
-                }
-                if let Some(social) = &self.social_runtime {
-                    social.set_appear_online(self.config.social.appear_online);
                 }
                 self.banner_ok("Saved settings.");
                 if !was_auto && self.config.updates.auto_check_updates {
