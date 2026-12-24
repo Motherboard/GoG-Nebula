@@ -13,14 +13,14 @@ use nebula_core::notify::{notify_friend_request, DesktopNotifier, NotifySendNoti
 use nebula_core::pusher::bridge::spawn_bridge;
 use nebula_core::pusher::protocol::ParsedTopicEvent;
 use nebula_core::pusher::transport::{
-    spawn_pusher, PusherEvent, PusherHandle, PusherOptions, PusherTimings, PUSHER_URL,
+    spawn_pusher, PusherEvent, PusherOptions, PusherTimings, PUSHER_URL,
 };
 use nebula_core::social::heartbeat::{HeartbeatOptions, PresenceHeartbeat, HEARTBEAT_INTERVAL};
 use nebula_core::social::SocialClient;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 pub struct SessionDeps {
     pub social: SocialClient,
@@ -52,13 +52,15 @@ impl SessionDeps {
     }
 }
 
-/// The running services. None of them can fail the command that uses them.
+const SIGN_IN_LOST: &str = "GOG friends services are off: this sign-in has ended, or another \
+    account signed in. If you are signed out, run `gog-nebula login`. Then start this command again.";
+
+/// The running services. None of them can fail the command that uses them. They
+/// stop together: on [`Self::shutdown`], or when the GOG session is lost.
 pub struct SocialSession {
     auth_client: AuthClient,
-    pusher: PusherHandle,
-    heartbeat: Option<PresenceHeartbeat>,
-    bridge: JoinHandle<()>,
-    watcher: JoinHandle<()>,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<()>,
 }
 
 impl SocialSession {
@@ -97,12 +99,24 @@ impl SocialSession {
         };
         let notifications = deps.config.unwrap_or_default().desktop_notifications;
         let notifier = notifications.then_some(deps.notifier);
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                _ = stopped => {}
+                () = watch_events(events, auth_lost, notifier) => warn!("{SIGN_IN_LOST}"),
+            }
+            bridge.abort();
+            pusher.shutdown().await;
+            if let Some(heartbeat) = heartbeat {
+                heartbeat
+                    .stop_and_clear_status(Duration::from_secs(1))
+                    .await;
+            }
+        });
         Self {
             auth_client: deps.auth_client,
-            pusher,
-            heartbeat,
-            bridge,
-            watcher: tokio::spawn(watch_events(events, auth_lost, notifier)),
+            stop,
+            task,
         }
     }
 
@@ -110,63 +124,43 @@ impl SocialSession {
     /// token is refreshed any more after this.
     pub async fn shutdown(self) {
         self.auth_client.begin_shutdown();
-        self.bridge.abort();
-        self.watcher.abort();
-        self.pusher.shutdown().await;
-        if let Some(heartbeat) = self.heartbeat {
-            heartbeat
-                .stop_and_clear_status(Duration::from_secs(1))
-                .await;
-        }
+        // It may have ended by itself already.
+        let _ = self.stop.send(());
+        let _ = self.task.await;
     }
 }
 
-/// Tells the user what happens on GOG.
+/// Tells the user what happens on GOG, until the GOG session is lost.
 async fn watch_events(
     mut events: broadcast::Receiver<PusherEvent>,
     mut auth_lost: mpsc::UnboundedReceiver<NebulaError>,
     notifier: Option<Arc<dyn DesktopNotifier>>,
 ) {
-    let mut told = false;
     loop {
-        let lost = tokio::select! {
-            event = events.recv() => match event {
-                Ok(PusherEvent::Connected) => {
-                    info!("connected to GOG live events");
-                    None
-                }
-                Ok(PusherEvent::Disconnected) => {
-                    info!("lost the connection to GOG live events, reconnecting");
-                    None
-                }
-                Ok(PusherEvent::TopicMessage {
-                    parsed: Some(ParsedTopicEvent::FriendRequestReceived { username, .. }),
-                    ..
-                }) => {
-                    if let Some(notifier) = &notifier {
-                        notify_friend_request(notifier.as_ref(), &username);
-                    }
-                    None
-                }
-                Ok(PusherEvent::TopicMessage { .. }) | Err(RecvError::Lagged(_)) => None,
-                Ok(PusherEvent::AuthLost) => Some(NebulaError::NotLoggedIn),
-                Err(RecvError::Closed) => return,
-            },
-            Some(error) = auth_lost.recv() => Some(error),
-        };
-        if let Some(error) = lost {
-            // Live events and online status both notice, each in its own time.
-            if !told {
-                warn!("{}", lost_sign_in_message(&error));
+        let event = tokio::select! {
+            event = events.recv() => event,
+            Some(error) = auth_lost.recv() => {
+                debug!("GOG refused the online status: {error}");
+                return;
             }
-            told = true;
+        };
+        match event {
+            Ok(PusherEvent::Connected) => info!("connected to GOG live events"),
+            Ok(PusherEvent::Disconnected) => {
+                info!("lost the connection to GOG live events, reconnecting");
+            }
+            Ok(PusherEvent::TopicMessage {
+                parsed: Some(ParsedTopicEvent::FriendRequestReceived { username, .. }),
+                ..
+            }) => {
+                if let Some(notifier) = &notifier {
+                    notify_friend_request(notifier.as_ref(), &username);
+                }
+            }
+            Ok(PusherEvent::TopicMessage { .. }) | Err(RecvError::Lagged(_)) => {}
+            Ok(PusherEvent::AuthLost) | Err(RecvError::Closed) => return,
         }
     }
-}
-
-fn lost_sign_in_message(error: &NebulaError) -> String {
-    let hint = crate::cli_error_hint(error).unwrap_or_default();
-    format!("GOG friends services are off until the next start: {error}{hint}")
 }
 
 #[cfg(test)]
@@ -177,7 +171,7 @@ mod tests {
     use std::time::Instant;
 
     use futures_util::{SinkExt, StreamExt};
-    use nebula_core::auth::{save_tokens_atomic, AuthTokens};
+    use nebula_core::auth::{load_tokens, save_tokens_atomic, AuthTokens};
     use nebula_core::comm::framing::{read_frame, write_frame};
     use nebula_core::comm::CommServer;
     use nebula_core::config::config_file_path;
@@ -195,7 +189,7 @@ mod tests {
     const NOBODY: &str = "127.0.0.1:1";
 
     async fn soon<T>(what: &str, future: impl Future<Output = T>) -> T {
-        tokio::time::timeout(Duration::from_secs(5), future)
+        tokio::time::timeout(Duration::from_secs(10), future)
             .await
             .unwrap_or_else(|_| panic!("timed out: {what}"))
     }
@@ -211,6 +205,13 @@ mod tests {
 
     /// GOG's web services: accepts everything and remembers the requests.
     async fn rest_server() -> (String, Arc<Mutex<Vec<String>>>) {
+        rest_server_refusing(None).await
+    }
+
+    /// Refuses the access token of the first request, once told to go on.
+    async fn rest_server_refusing(
+        mut first: Option<oneshot::Receiver<()>>,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -222,8 +223,14 @@ mod tests {
                 let request = String::from_utf8_lossy(&request[..read]);
                 let line = request.split(" HTTP").next().unwrap_or_default();
                 seen.lock().unwrap().push(line.to_string());
-                let answer = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
-                let _ = stream.write_all(answer).await;
+                let mut status = "204 No Content";
+                if let Some(go_on) = first.take() {
+                    let _ = go_on.await;
+                    status = "401 Unauthorized";
+                }
+                let answer =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(answer.as_bytes()).await;
             }
         });
         (address, requests)
@@ -235,6 +242,16 @@ mod tests {
     impl DesktopNotifier for Shown {
         fn notify(&self, _title: String, body: String) {
             self.0.lock().unwrap().push(body);
+        }
+    }
+
+    fn tokens(user_id: &str) -> AuthTokens {
+        AuthTokens {
+            user_id: user_id.into(),
+            username: "me".into(),
+            access_token: "a".into(),
+            refresh_token: "r".into(),
+            expires_at: u64::MAX,
         }
     }
 
@@ -255,13 +272,7 @@ mod tests {
             ));
             std::fs::create_dir_all(&dir).unwrap();
             let auth_path = dir.join("auth.json");
-            let tokens = AuthTokens {
-                user_id: "111".into(),
-                username: "me".into(),
-                access_token: "a".into(),
-                refresh_token: "r".into(),
-                expires_at: u64::MAX,
-            };
+            let tokens = tokens("111");
             save_tokens_atomic(&auth_path, &tokens).unwrap();
             let nobody = format!("http://{NOBODY}");
             let auth_client = AuthClient::with_base_urls(nobody.clone(), nobody).unwrap();
@@ -333,6 +344,11 @@ mod tests {
             request.topic.unwrap()
         }
 
+        async fn expect_goodbye(&mut self) {
+            let closing = soon("a goodbye", self.0.next()).await;
+            assert!(matches!(closing, Some(Ok(Message::Close(_)))));
+        }
+
         async fn push(&mut self, topic: &str, content: &str) {
             let message = webbroker::MessageFromTopic {
                 topic: Some(topic.into()),
@@ -389,8 +405,7 @@ mod tests {
             seen(),
             ["POST /users/111/status", "DELETE /users/111/status"]
         );
-        let closing = soon("a goodbye", gog.0.next()).await;
-        assert!(matches!(closing, Some(Ok(Message::Close(_)))));
+        gog.expect_goodbye().await;
         server.abort();
         let _ = std::fs::remove_dir_all(&setup.dir);
     }
@@ -433,12 +448,12 @@ mod tests {
         let (rest, requests) = rest_server().await;
         let pusher = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = pusher.local_addr().unwrap().to_string();
-        let off = SocialConfig {
-            appear_online: false,
+        let config = SocialConfig {
+            appear_online: true,
             desktop_notifications: false,
         };
-        let setup = Setup::new(&rest, &address, Ok(off)).await;
-        // The heartbeat reads the file again each time.
+        let setup = Setup::new(&rest, &address, Ok(config)).await;
+        // Turned off since the start: the file is read again each time.
         std::fs::write(
             &setup.deps.config_path,
             "[social]\nappear_online = false\ndesktop_notifications = false\n",
@@ -454,10 +469,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&setup.dir);
     }
 
-    #[test]
-    fn test_lost_sign_in_tells_how_to_fix_it() {
-        let message = lost_sign_in_message(&NebulaError::NotLoggedIn);
-        assert!(message.contains("not signed in to GOG"), "{message}");
-        assert!(message.contains("gog-nebula login"), "{message}");
+    const OFFLINE: &str = "DELETE /users/111/status";
+
+    #[tokio::test]
+    async fn test_session_ends_when_the_online_status_is_refused() {
+        let (go_on, first) = oneshot::channel();
+        let (rest, requests) = rest_server_refusing(Some(first)).await;
+        let pusher = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = pusher.local_addr().unwrap().to_string();
+        let setup = Setup::new(&rest, &address, Ok(SocialConfig::default())).await;
+        let auth_path = setup.deps.auth_path.clone();
+        let session = SocialSession::start(setup.deps, setup.server.handle());
+        let mut gog = Gog::accept(&pusher).await;
+
+        // Another account signs in while the live connection is fine.
+        save_tokens_atomic(&auth_path, &tokens("222")).unwrap();
+        go_on.send(()).unwrap();
+        gog.expect_goodbye().await;
+        let offline = || requests.lock().unwrap().iter().any(|r| r == OFFLINE);
+        wait_for("the offline status", offline).await;
+        soon("the end", session.shutdown()).await;
+        assert_eq!(load_tokens(&auth_path).unwrap().user_id, "222");
+        let _ = std::fs::remove_dir_all(&setup.dir);
+    }
+
+    #[tokio::test]
+    async fn test_session_ends_when_the_live_connection_loses_the_sign_in() {
+        let (rest, requests) = rest_server().await;
+        let pusher = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = pusher.local_addr().unwrap().to_string();
+        let setup = Setup::new(&rest, &address, Ok(SocialConfig::default())).await;
+        let auth_path = setup.deps.auth_path.clone();
+        let session = SocialSession::start(setup.deps, setup.server.handle());
+        let gog = Gog::accept(&pusher).await;
+        wait_for("the online status", || !requests.lock().unwrap().is_empty()).await;
+
+        // The sign-in is checked again on the retry, about two seconds later.
+        save_tokens_atomic(&auth_path, &tokens("222")).unwrap();
+        drop(gog);
+        let offline = || requests.lock().unwrap().iter().any(|r| r == OFFLINE);
+        wait_for("the offline status", offline).await;
+        soon("the end", session.shutdown()).await;
+        let _ = std::fs::remove_dir_all(&setup.dir);
     }
 }

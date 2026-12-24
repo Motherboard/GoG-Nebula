@@ -23,6 +23,7 @@ GoG-Nebula replaces the heavy Wine/QtWebEngine GOG Galaxy client with a lightwei
   - A C compiler (`gcc` or `clang`), for the bundled TLS library
   - `pkg-config` and the fontconfig development files, for the GUI's fonts: `pkg-config` and `libfontconfig1-dev` on Debian/Ubuntu; `pkgconf` and `fontconfig` on Arch/Manjaro
 - `umu-run` and `GE-Proton` (e.g. via Lutris / Steam compatibility tools) to launch Windows games
+- `notify-send` (optional), for desktop notifications: `libnotify-bin` on Debian/Ubuntu; `libnotify` on Arch/Manjaro
 
 ## Build & Install
 

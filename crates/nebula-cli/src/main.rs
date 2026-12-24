@@ -113,7 +113,7 @@ enum Commands {
         /// Skip GOG auth and local 127.0.0.1:9977 server for offline single-player
         #[arg(long)]
         offline: bool,
-        /// Stay hidden from GOG friends: no online status, live events or notifications
+        /// Do not use GOG friends services: no online status, live events or notifications from Nebula
         #[arg(long)]
         no_social: bool,
     },
@@ -122,7 +122,7 @@ enum Commands {
         /// Local TCP port to listen on
         #[arg(long, default_value_t = 9977)]
         port: u16,
-        /// Stay hidden from GOG friends: no online status, live events or notifications
+        /// Do not use GOG friends services: no online status, live events or notifications from Nebula
         #[arg(long)]
         no_social: bool,
     },

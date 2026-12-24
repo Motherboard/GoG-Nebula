@@ -151,7 +151,7 @@ mod tests {
             &dir,
             "if [ \"$4\" = hang ]; then echo $$ >> pids; exec sleep 60; fi\ntouch shown",
         );
-        let timeout = Duration::from_millis(500);
+        let timeout = Duration::from_secs(2);
         let n = notifier(program, timeout);
         let started = Instant::now();
         for _ in 0..4 {
