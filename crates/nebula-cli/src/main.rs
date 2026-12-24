@@ -1,3 +1,5 @@
+mod friends;
+
 use std::collections::HashSet;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -125,6 +127,11 @@ enum Commands {
         /// Show only games that are configured/installed locally
         #[arg(long)]
         installed: bool,
+    },
+    /// Manage GOG friends and friend requests
+    Friends {
+        #[command(subcommand)]
+        command: friends::FriendsCommand,
     },
     /// Check for available updates for one or all configured GOG games
     Updates {
@@ -399,6 +406,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             }
             Ok(0)
         }
+        Commands::Friends { command } => friends::run(command, &config_dir).await,
         Commands::Updates { game } => {
             let cfg = AppConfig::load_or_init(&cfg_path)?;
             let lib_client = LibraryClient::new()?;
@@ -668,7 +676,9 @@ fn concurrency_mode(concurrency: Option<usize>) -> ConcurrencyMode {
 /// the GUI shows it too.
 fn cli_error_hint(e: &NebulaError) -> Option<String> {
     Some(match e {
-        NebulaError::NotLoggedIn | NebulaError::CorruptAuthFile { .. } => {
+        NebulaError::NotLoggedIn
+        | NebulaError::CorruptAuthFile { .. }
+        | NebulaError::SocialHttp { status: 401 } => {
             " — run `gog-nebula login`".into()
         }
         NebulaError::InstallDirNotFound { slug, .. } => format!(
@@ -978,6 +988,7 @@ mod tests {
     fn test_cli_error_hint_names_the_command_core_errors_leave_out() {
         let cases = [
             (NebulaError::NotLoggedIn, "gog-nebula login"),
+            (NebulaError::SocialHttp { status: 401 }, "gog-nebula login"),
             (
                 NebulaError::CorruptAuthFile {
                     path: "/cfg/auth.json".into(),

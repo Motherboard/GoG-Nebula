@@ -27,7 +27,7 @@ pub enum NebulaError {
     SocialHttp { status: u16 },
 
     /// Like [`Self::SocialHttp`], with the reason GOG named.
-    #[error("GOG refused the request (HTTP {status})")]
+    #[error("{}", .code.user_message())]
     SocialApi { status: u16, code: SocialErrorCode },
 
     // Messages here reach the GUI too: no CLI commands. The CLI adds its own
@@ -142,6 +142,20 @@ impl SocialErrorCode {
             "sender_blocked_receiver" => Self::SenderBlockedReceiver,
             "receiver_blocked_sender" => Self::ReceiverBlockedSender,
             _ => Self::Unknown,
+        }
+    }
+
+    pub fn user_message(self) -> &'static str {
+        match self {
+            Self::InviteExists => "You already sent this person a friend request.",
+            Self::FriendExists => "You are already friends.",
+            Self::OppositeInviteExists => "This person already sent you a friend request.",
+            Self::InviteNotExist => "This friend request no longer exists.",
+            Self::ReceiverDisallowedInviting => "This person does not accept invites.",
+            Self::SenderDisallowedInviting => "Your GOG privacy settings do not allow invites.",
+            Self::SenderBlockedReceiver => "You have blocked this person.",
+            Self::ReceiverBlockedSender => "This person does not accept invites from you.",
+            Self::Unknown => "GOG refused the request.",
         }
     }
 }

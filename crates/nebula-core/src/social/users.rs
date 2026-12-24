@@ -2,12 +2,16 @@
 
 use std::collections::HashMap;
 
+use reqwest::Response;
 use serde::Deserialize;
+use serde_json::json;
 use url::Url;
 
-use super::models::{gog_id, Friend, FriendRequest, Relationship, UserSearchResult};
+use super::models::{
+    gog_id, AddFriendOutcome, Friend, FriendRequest, Relationship, UserSearchResult,
+};
 use super::{checked_id, Items, SocialAuth, SocialClient, MAX_IDS_PER_REQUEST};
-use crate::error::NebulaError;
+use crate::error::{NebulaError, SocialErrorCode};
 
 #[derive(Deserialize)]
 struct FriendItem {
@@ -148,9 +152,7 @@ impl SocialClient {
         auth: &mut SocialAuth<'_>,
         user_id: &str,
     ) -> Result<Relationship, NebulaError> {
-        let me = checked_id(&auth.tokens.user_id)?;
-        let them = checked_id(user_id)?;
-        let url = format!("{}/users/{me}/friends/{them}", self.users_base_url);
+        let url = self.relation_url(auth, "friends", user_id)?;
         let item: RelationshipItem = self.get_json(auth, &url).await?;
         Ok(match item.status {
             1 => Relationship::RequestSent,
@@ -159,11 +161,100 @@ impl SocialClient {
             _ => Relationship::None,
         })
     }
+
+    /// Asks `user_id` to be friends. Having asked before is success. If they
+    /// asked us first, this is `OppositeInviteExists`; see [`Self::add_friend`].
+    pub async fn send_friend_request(
+        &self,
+        auth: &mut SocialAuth<'_>,
+        user_id: &str,
+    ) -> Result<(), NebulaError> {
+        let url = self.relation_url(auth, "friends", user_id)?;
+        let request = self.client.put(url).json(&json!({}));
+        let sent = self.send_with_retry(auth, request).await;
+        already_done(sent, SocialErrorCode::InviteExists)
+    }
+
+    /// Accepts the request `user_id` sent. Being friends already is success.
+    pub async fn accept_friend_request(
+        &self,
+        auth: &mut SocialAuth<'_>,
+        user_id: &str,
+    ) -> Result<(), NebulaError> {
+        let url = self.relation_url(auth, "friends", user_id)?;
+        let request = self.client.post(url).json(&json!({}));
+        let sent = self.send_with_retry(auth, request).await;
+        already_done(sent, SocialErrorCode::FriendExists)
+    }
+
+    pub async fn decline_friend_request(
+        &self,
+        auth: &mut SocialAuth<'_>,
+        user_id: &str,
+    ) -> Result<(), NebulaError> {
+        let url = self.relation_url(auth, "invites", user_id)?;
+        self.send_with_retry(auth, self.client.delete(url)).await?;
+        Ok(())
+    }
+
+    pub async fn remove_friend(
+        &self,
+        auth: &mut SocialAuth<'_>,
+        user_id: &str,
+    ) -> Result<(), NebulaError> {
+        let url = self.relation_url(auth, "friends", user_id)?;
+        self.send_with_retry(auth, self.client.delete(url)).await?;
+        Ok(())
+    }
+
+    /// Sends a friend request, or accepts the one `user_id` already sent us.
+    pub async fn add_friend(
+        &self,
+        auth: &mut SocialAuth<'_>,
+        user_id: &str,
+    ) -> Result<AddFriendOutcome, NebulaError> {
+        match self.send_friend_request(auth, user_id).await {
+            Err(NebulaError::SocialApi {
+                code: SocialErrorCode::OppositeInviteExists,
+                ..
+            }) => {
+                self.accept_friend_request(auth, user_id).await?;
+                Ok(AddFriendOutcome::Accepted)
+            }
+            result => result.map(|()| AddFriendOutcome::RequestSent),
+        }
+    }
+
+    /// `/users/{me}/{list}/{user_id}`
+    fn relation_url(
+        &self,
+        auth: &SocialAuth<'_>,
+        list: &str,
+        user_id: &str,
+    ) -> Result<String, NebulaError> {
+        let me = checked_id(&auth.tokens.user_id)?;
+        let them = checked_id(user_id)?;
+        Ok(format!("{}/users/{me}/{list}/{them}", self.users_base_url))
+    }
+}
+
+/// Success if GOG refused only because `code`: what was asked for is already so.
+fn already_done(
+    result: Result<Response, NebulaError>,
+    code: SocialErrorCode,
+) -> Result<(), NebulaError> {
+    match result {
+        Err(NebulaError::SocialApi { code: c, .. }) if c == code => Ok(()),
+        result => result.map(|_| ()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::social::models::{Friend, FriendRequest, Relationship, UserSearchResult};
+    use crate::error::{NebulaError, SocialErrorCode};
+    use crate::social::models::{
+        AddFriendOutcome, Friend, FriendRequest, Relationship, UserSearchResult,
+    };
     use crate::social::test_util::Harness;
 
     #[tokio::test]
@@ -294,5 +385,85 @@ mod tests {
             assert!(social.fetch_relationship(&mut h.auth(), bad).await.is_err());
         }
         assert!(h.server.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_friend_writes_use_exact_verbs_paths_and_bodies() {
+        let mut h = Harness::new(vec![
+            ("PUT", "/users/111/friends/7", 201, ""),
+            ("POST", "/users/111/friends/7", 200, ""),
+            ("DELETE", "/users/111/invites/7", 204, ""),
+            ("DELETE", "/users/111/friends/7", 204, ""),
+        ])
+        .await;
+        let social = h.social.clone();
+        let auth = &mut h.auth();
+        social.send_friend_request(auth, "7").await.unwrap();
+        social.accept_friend_request(auth, "7").await.unwrap();
+        social.decline_friend_request(auth, "7").await.unwrap();
+        social.remove_friend(auth, "7").await.unwrap();
+
+        let recorded = h.server.recorded();
+        let got: Vec<_> = recorded
+            .iter()
+            .map(|r| (r.method.as_str(), r.path.as_str(), r.body.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("PUT", "/users/111/friends/7", "{}"),
+                ("POST", "/users/111/friends/7", "{}"),
+                ("DELETE", "/users/111/invites/7", ""),
+                ("DELETE", "/users/111/friends/7", ""),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_already_done_conflicts_are_success() {
+        let conflict = |error: &str| format!(r#"{{"error":"{error}"}}"#);
+        let (sent, friends) = (conflict("invite_exists"), conflict("friend_exists"));
+        let mut h = Harness::new(vec![
+            ("PUT", "/users/111/friends/7", 409, &sent),
+            ("PUT", "/users/111/friends/7", 409, &friends),
+            ("POST", "/users/111/friends/7", 409, &friends),
+        ])
+        .await;
+        let social = h.social.clone();
+        let auth = &mut h.auth();
+        social.send_friend_request(auth, "7").await.unwrap();
+        let err = social.send_friend_request(auth, "7").await.unwrap_err();
+        assert_eq!(err.to_string(), "You are already friends.");
+        social.accept_friend_request(auth, "7").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_add_friend_accepts_a_request_waiting_the_other_way() {
+        let mut h = Harness::new(vec![
+            (
+                "PUT",
+                "/users/111/friends/7",
+                409,
+                r#"{"error":"opposite_invite_exists"}"#,
+            ),
+            ("POST", "/users/111/friends/7", 200, ""),
+            ("PUT", "/users/111/friends/8", 201, ""),
+        ])
+        .await;
+        let social = h.social.clone();
+        let auth = &mut h.auth();
+        let err = social.send_friend_request(auth, "7").await.unwrap_err();
+        assert!(matches!(
+            err,
+            NebulaError::SocialApi {
+                code: SocialErrorCode::OppositeInviteExists,
+                ..
+            }
+        ));
+
+        let accepted = social.add_friend(auth, "7").await.unwrap();
+        assert_eq!(accepted, AddFriendOutcome::Accepted);
+        let sent = social.add_friend(auth, "8").await.unwrap();
+        assert_eq!(sent, AddFriendOutcome::RequestSent);
     }
 }

@@ -36,6 +36,14 @@ pub enum Relationship {
     Friends,
 }
 
+/// What adding a friend did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddFriendOutcome {
+    RequestSent,
+    /// They had already asked us, so we are friends now.
+    Accepted,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresenceState {
     Offline,
