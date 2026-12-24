@@ -489,6 +489,55 @@ impl Connection {
 }
 
 #[cfg(test)]
+pub(super) mod test_util {
+    use super::*;
+
+    /// The commands and events of a connection, without the connection.
+    pub(crate) struct FakePusher {
+        pub(crate) commands: PusherCommands,
+        requests: mpsc::UnboundedReceiver<Command>,
+    }
+
+    impl FakePusher {
+        pub(crate) fn new() -> Self {
+            let (commands, requests) = mpsc::unbounded_channel();
+            let (events, _) = broadcast::channel(EVENT_CAPACITY);
+            Self {
+                commands: PusherCommands { commands, events },
+                requests,
+            }
+        }
+
+        pub(crate) fn emit(&self, event: PusherEvent) {
+            let _ = self.commands.events.send(event);
+        }
+
+        /// Emits so many messages that a listener loses everything before them.
+        pub(crate) fn flood(&self) {
+            for id in 0..EVENT_CAPACITY as u64 {
+                self.emit(PusherEvent::TopicMessage {
+                    topic: "flood".into(),
+                    content: String::new(),
+                    id,
+                    parsed: None,
+                });
+            }
+        }
+
+        pub(crate) async fn requested_topic(&mut self) -> String {
+            match self.requests.recv().await {
+                Some(Command::Subscribe(topic)) => topic,
+                _ => panic!("not a subscription"),
+            }
+        }
+
+        pub(crate) fn nothing_requested(&mut self) -> bool {
+            self.requests.is_empty()
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;

@@ -1,10 +1,12 @@
 mod friends;
+mod social_session;
 
 use std::collections::HashSet;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use nebula_core::auth::{
@@ -13,20 +15,22 @@ use nebula_core::auth::{
 };
 use nebula_core::comm::CommServer;
 use nebula_core::config::{
-    auth_file_path, config_file_path, default_config_dir, library_cache_path, AppConfig,
-    GameConfig, GameOs,
+    auth_file_path, config_file_path, default_config_dir, library_cache_path, load_social_config,
+    AppConfig, GameConfig, GameOs,
 };
 use nebula_core::downloader::{
     install_game, update_game, verify_game, ConcurrencyMode, DownloadOptions, DownloadPhase,
     DownloadProgress, UpdateOptions,
 };
 use nebula_core::error::NebulaError;
-use nebula_core::launcher::{launch_game, LaunchOptions};
+use nebula_core::launcher::{launch_game_with_hooks, LaunchHooks, LaunchOptions};
 use nebula_core::library::{
     load_library_cache, save_library_cache_atomic, LibraryClient, UpdateCheckStatus,
 };
 use nebula_core::manifest::{detect_wine_prefix, require_addable_gog_game, slugify_game_name};
-use tokio::sync::watch;
+use social_session::{SessionDeps, SocialSession};
+use tokio::runtime::Runtime;
+use tokio::sync::{oneshot, watch};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -109,12 +113,18 @@ enum Commands {
         /// Skip GOG auth and local 127.0.0.1:9977 server for offline single-player
         #[arg(long)]
         offline: bool,
+        /// Stay hidden from GOG friends: no online status, live events or notifications
+        #[arg(long)]
+        no_social: bool,
     },
     /// Run the standalone local Galaxy communication service
     Daemon {
         /// Local TCP port to listen on
         #[arg(long, default_value_t = 9977)]
         port: u16,
+        /// Stay hidden from GOG friends: no online status, live events or notifications
+        #[arg(long)]
+        no_social: bool,
     },
     /// List owned GOG games (cached locally; pass --refresh to sync from GOG)
     Library {
@@ -204,12 +214,23 @@ fn main() -> ExitCode {
         }
     };
 
-    match runtime.block_on(run(cli)) {
+    let long_lived = uses_current_thread_runtime(&cli.command);
+    let code = match runtime.block_on(run(cli)) {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(e) => {
             eprintln!("error: {e}{}", cli_error_hint(&e).unwrap_or_default());
             ExitCode::FAILURE
         }
+    };
+    shut_down(runtime, long_lived);
+    code
+}
+
+/// Long-lived commands have saved everything by now, and may be stuck looking up
+/// a host name, so they do not wait long. The others finish their file writes.
+fn shut_down(runtime: Runtime, long_lived: bool) {
+    if long_lived {
+        runtime.shutdown_timeout(Duration::from_secs(1));
     }
 }
 
@@ -335,28 +356,64 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             );
             Ok(0)
         }
-        Commands::Play { game, offline } => {
+        Commands::Play {
+            game,
+            offline,
+            no_social,
+        } => {
             let cfg = AppConfig::load_or_init(&cfg_path)?;
             let client = AuthClient::new()?;
             let options = LaunchOptions {
                 offline,
                 ..LaunchOptions::default()
             };
-            let res =
-                launch_game(&cfg, &game, &client, &auth_path, options, shutdown_signal()).await;
+            let mut hooks = LaunchHooks::default();
+            let (session_tx, mut session) = oneshot::channel();
+            if !no_social && !offline {
+                let deps = SessionDeps::new(&client, &auth_path, &cfg_path, Ok(cfg.social))?;
+                hooks.on_comm_ready = Some(Box::new(move |comm| {
+                    let _ = session_tx.send(SocialSession::start(deps, comm));
+                }));
+            }
+            let res = launch_game_with_hooks(
+                &cfg,
+                &game,
+                &client,
+                &auth_path,
+                options,
+                hooks,
+                shutdown_signal(),
+            )
+            .await;
+            if let Ok(session) = session.try_recv() {
+                session.shutdown().await;
+            }
             finish_auth_shutdown(&client).await;
             res
         }
-        Commands::Daemon { port } => {
+        Commands::Daemon { port, no_social } => {
             let client = AuthClient::new()?;
             let tokens = client.ensure_fresh_tokens(&auth_path).await?;
             let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-            let server = CommServer::bind(addr, client.clone(), tokens, Some(auth_path)).await?;
+            let server =
+                CommServer::bind(addr, client.clone(), tokens, Some(auth_path.clone())).await?;
             info!(
                 addr = %server.local_addr(),
                 "gog-nebula daemon ready (press Ctrl+C to stop)"
             );
+            let session = if no_social {
+                None
+            } else {
+                let path = cfg_path.clone();
+                let config = tokio::task::spawn_blocking(move || load_social_config(&path)).await;
+                let config = config.unwrap_or_else(|e| Err(io::Error::other(e).into()));
+                let deps = SessionDeps::new(&client, &auth_path, &cfg_path, config)?;
+                Some(SocialSession::start(deps, server.handle()))
+            };
             let res = server.run_until(shutdown_signal()).await;
+            if let Some(session) = session {
+                session.shutdown().await;
+            }
             finish_auth_shutdown(&client).await;
             res?;
             Ok(0)
@@ -1067,6 +1124,41 @@ mod tests {
         let daemon = Cli::parse_from(["gog-nebula", "daemon"]);
         assert!(uses_current_thread_runtime(&play.command));
         assert!(uses_current_thread_runtime(&daemon.command));
+    }
+
+    #[test]
+    fn test_no_social_flag_parses() {
+        let no_social = |args: &[&str]| {
+            let args = ["gog-nebula"].iter().chain(args);
+            match Cli::try_parse_from(args).unwrap().command {
+                Commands::Play { no_social, .. } | Commands::Daemon { no_social, .. } => no_social,
+                _ => panic!("another command"),
+            }
+        };
+        assert!(no_social(&["play", "some-game", "--no-social"]));
+        assert!(no_social(&[
+            "play",
+            "some-game",
+            "--no-social",
+            "--offline"
+        ]));
+        assert!(no_social(&["daemon", "--no-social"]));
+        assert!(!no_social(&["play", "some-game"]));
+        assert!(!no_social(&["daemon"]));
+    }
+
+    /// A lookup of a host name can block for much longer than anyone wants to
+    /// wait after Ctrl+C.
+    #[test]
+    fn test_long_lived_commands_do_not_wait_for_blocked_threads() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build();
+        let runtime = runtime.unwrap();
+        runtime.block_on(async {
+            tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(20)));
+        });
+        let started = std::time::Instant::now();
+        shut_down(runtime, true);
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

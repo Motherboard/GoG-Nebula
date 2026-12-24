@@ -1,5 +1,5 @@
 pub mod framing;
-mod handle;
+pub(crate) mod handle;
 mod handlers;
 
 use std::fmt;

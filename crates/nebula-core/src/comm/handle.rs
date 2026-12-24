@@ -149,6 +149,45 @@ impl Drop for Registration {
 }
 
 #[cfg(test)]
+pub(crate) mod test_util {
+    use super::*;
+
+    /// A game connected to a comm server, without the network.
+    pub(crate) struct FakeGame {
+        pub(crate) comm: CommHandle,
+        registration: Registration,
+        outbound: mpsc::Receiver<Arc<Frame>>,
+    }
+
+    impl FakeGame {
+        pub(crate) fn connect() -> Self {
+            let comm = CommHandle::new("111", broadcast::channel(64).0);
+            let (registration, outbound) = comm.register();
+            Self {
+                comm,
+                registration,
+                outbound,
+            }
+        }
+
+        pub(crate) fn subscribe(&self, topic: &str) {
+            self.registration.add_topic(topic);
+            let topic = topic.to_string();
+            self.emit(CommEvent::TopicSubscribed { topic });
+        }
+
+        pub(crate) fn emit(&self, event: CommEvent) {
+            let _ = self.comm.events.send(event);
+        }
+
+        pub(crate) async fn next_message(&mut self) -> webbroker::MessageFromTopic {
+            let frame = self.outbound.recv().await.unwrap();
+            webbroker::MessageFromTopic::decode(frame.payload.as_slice()).unwrap()
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 

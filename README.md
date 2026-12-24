@@ -109,6 +109,11 @@ gog-nebula play bg3 --offline
 
 # Run only the local Galaxy communication service
 gog-nebula daemon --port 9977
+
+# Both show you as online to your GOG friends and notify you of friend requests
+# while they run, unless you turn that off here or under [social] in config.toml
+gog-nebula play bg3 --no-social
+gog-nebula daemon --no-social
 ```
 
 ### Auto-Detection & Ownership
@@ -126,6 +131,10 @@ Configuration is stored in `$XDG_CONFIG_HOME/gog-nebula/config.toml` (default `~
 umu_path = "/home/user/.local/share/lutris/runtime/umu/umu-run"
 proton_path = "GE-Proton"
 install_root = "/home/user/Games/gog"
+
+[social]
+appear_online = true          # show you as online to GOG friends while Nebula runs
+desktop_notifications = true
 
 [games.bg3]
 name = "Baldur's Gate 3"
