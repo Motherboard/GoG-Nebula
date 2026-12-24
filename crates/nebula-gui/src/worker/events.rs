@@ -8,6 +8,7 @@ use tracing::{debug, info, warn};
 use crate::covers::DecodedCover;
 use crate::state::{
     format_bytes, AddDetection, AuthView, GameKey, JobKind, JobView, TabKind, UpdateCheckRecord,
+    TOKEN_VALID,
 };
 
 use super::jobs::JobOutcome;
@@ -21,7 +22,9 @@ pub(super) enum InternalEvent {
     },
     SyncFinished {
         generation: u64,
-        result: Result<LibraryCache, NebulaError>,
+        result: Result<LibraryCache, String>,
+        /// It failed because its account is no longer signed in.
+        auth_lost: bool,
     },
     UpdateCheckFinished {
         check_id: u64,
@@ -92,13 +95,22 @@ impl WorkerState {
                     Err(e) => info!("could not refresh the GOG sign-in yet: {e}"),
                 }
             }
-            InternalEvent::SyncFinished { generation, result } => {
+            InternalEvent::SyncFinished {
+                generation,
+                result,
+                auth_lost,
+            } => {
                 if !self.sync_slot.finish_if_current(generation) {
                     // Late result from a sync invalidated by SignOut; ignore.
                     return;
                 }
                 match result {
                     Ok(cache) => {
+                        if self.social_auth_expired {
+                            // Signed in again outside this window.
+                            self.end_session();
+                            self.auth_view.token_status = TOKEN_VALID.to_string();
+                        }
                         let cache_path = self.cache_path();
                         let cache_to_save = cache.clone();
                         match tokio::task::spawn_blocking(move || {
@@ -115,7 +127,7 @@ impl WorkerState {
                         self.reset_cover();
                         self.banner_ok(format!("Synced {count} owned GOG games."));
                     }
-                    Err(e) if is_terminal_auth_error(&e) => {
+                    Err(_) if auth_lost => {
                         self.reconcile_shown_account().await;
                         return;
                     }
@@ -208,12 +220,18 @@ impl WorkerState {
                 auth_lost,
             } => {
                 let handle = self.running_games.remove(&slug);
-                if let Some(user_id) = handle
+                let lost = handle
                     .as_ref()
                     .filter(|h| auth_lost && h.social_generation == self.social_generation)
-                    .and_then(|h| h.user_id.as_deref())
-                {
+                    .and_then(|h| h.user_id.as_deref().zip(Some(&h.name)));
+                if let Some((user_id, name)) = lost {
                     if self.reconcile_external_auth_change(user_id).await {
+                        if self.auth_view.logged_in && self.auth_view.user_id != user_id {
+                            self.banner_err(format!(
+                                "{name} was not started, because the GOG account changed to {}.",
+                                self.auth_view.username
+                            ));
+                        }
                         return;
                     }
                 }

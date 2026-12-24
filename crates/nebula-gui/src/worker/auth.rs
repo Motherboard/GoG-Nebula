@@ -1,6 +1,5 @@
-use nebula_core::auth::{load_tokens, AuthTokens};
-use nebula_core::error::NebulaError;
-use nebula_core::library::{remove_library_cache, LibraryCache};
+use nebula_core::auth::{current_unix_secs, is_terminal_auth_error, load_tokens, AuthTokens};
+use nebula_core::library::remove_library_cache;
 use tracing::warn;
 
 use crate::state::AuthView;
@@ -21,13 +20,15 @@ impl WorkerState {
         }
     }
 
-    pub(super) async fn reload_auth_view(&mut self) {
+    /// Shows the saved account. Returns whether its token needs a refresh.
+    pub(super) async fn load_auth_view(&mut self) -> bool {
         let tokens = self.load_saved_tokens().await;
         self.auth_view = tokens.as_ref().map(AuthView::of).unwrap_or_default();
+        tokens.is_some_and(|t| t.is_expired_or_near(current_unix_secs()))
     }
 
     /// Ends everything that belongs to the current GOG session.
-    fn end_session(&mut self) {
+    pub(super) fn end_session(&mut self) {
         self.social_generation += 1;
         self.social_auth_expired = false;
         self.sync_slot.cancel();
@@ -135,15 +136,23 @@ impl WorkerState {
         let ev_tx = self.ev_tx.clone();
         self.sync_slot.start(move |generation| {
             tokio::spawn(async move {
-                let result = async {
-                    let tokens = auth_client
-                        .ensure_fresh_tokens_for_user(&auth_path, &user_id)
-                        .await?;
-                    let cache = lib_client.sync_library_for(&tokens).await?;
-                    Ok::<LibraryCache, NebulaError>(cache)
-                }
-                .await;
-                let _ = ev_tx.send(InternalEvent::SyncFinished { generation, result });
+                let (result, auth_lost) = match auth_client
+                    .ensure_fresh_tokens_for_user(&auth_path, &user_id)
+                    .await
+                {
+                    // The library refusing the token (403, say) need not mean
+                    // that the sign-in is lost.
+                    Ok(tokens) => (lib_client.sync_library_for(&tokens).await, false),
+                    Err(e) => {
+                        let auth_lost = is_terminal_auth_error(&e);
+                        (Err(e), auth_lost)
+                    }
+                };
+                let _ = ev_tx.send(InternalEvent::SyncFinished {
+                    generation,
+                    result: result.map_err(|e| e.to_string()),
+                    auth_lost,
+                });
             })
         });
         self.push_snapshot_and_maybe_cover();

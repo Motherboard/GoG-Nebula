@@ -237,7 +237,7 @@ impl WorkerState {
                     }
                 }
                 self.library_cache = cache_opt;
-                self.reload_auth_view().await;
+                let token_needs_refresh = self.load_auth_view().await;
                 let cache_owner_mismatch = self.auth_view.logged_in
                     && self
                         .library_cache
@@ -254,7 +254,7 @@ impl WorkerState {
                 }
                 // Quietly refresh an expired/near-expiry token in the background on GUI startup
                 // so the token is already valid before the user clicks Play or Sync.
-                if self.auth_view.logged_in {
+                if token_needs_refresh {
                     let auth_client = self.auth_client.clone();
                     let auth_path = self.auth_path();
                     let user_id = self.auth_view.user_id.clone();

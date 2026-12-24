@@ -3060,6 +3060,7 @@ async fn test_worker_sync_finished_stale_generation_does_not_recreate_library_ca
         .handle_internal(InternalEvent::SyncFinished {
             generation: gen_before_signout,
             result: Ok(cache),
+            auth_lost: false,
         })
         .await;
     assert!(
@@ -4314,13 +4315,16 @@ async fn test_background_token_checks_notice_an_account_change() {
     assert_switched_to_bob(&state, &sink, &dir);
     let _ = std::fs::remove_dir_all(&dir);
 
-    // Any other failure leaves the account alone.
+    // GOG's library refusing us says nothing about the sign-in.
     let dir = temp_dir("sync_fails");
     let (mut state, sink, mut ev_rx) = state_of_alice(&dir, Some(&tokens_of("111", "alice")));
+    let base = answer_all("403 Forbidden", "{}").await;
+    state.library_client = LibraryClient::with_base_urls(base.clone(), base.clone(), base).unwrap();
     assert!(state.start_library_sync());
     let ev = ev_rx.recv().await.unwrap();
     state.handle_internal(ev).await;
     assert_eq!(state.social_generation, 0);
+    assert!(!state.social_auth_expired);
     let shown = banners(&sink);
     assert_eq!(shown.len(), 1);
     assert!(shown[0].1.starts_with("Library sync failed:"));
@@ -4352,6 +4356,64 @@ async fn test_background_token_checks_notice_an_account_change() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The base URL of a server that gives every request the same answer.
+async fn answer_all(status: &'static str, body: &'static str) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+            write_http(&mut stream, status, body).await;
+        }
+    });
+    base
+}
+
+#[tokio::test]
+async fn test_a_sync_that_works_again_ends_the_expiry() {
+    let dir = temp_dir("sync_recovers");
+    let (mut state, _sink, mut ev_rx) = state_of_alice(&dir, Some(&tokens_of("111", "alice")));
+    state.reconcile_external_auth_change("111").await;
+    assert!(state.social_auth_expired);
+
+    // Alice signed in again with the CLI.
+    let base = answer_all("200 OK", r#"{"owned":[],"totalPages":1,"products":[]}"#).await;
+    state.library_client = LibraryClient::with_base_urls(base.clone(), base.clone(), base).unwrap();
+    assert!(state.start_library_sync());
+    let ev = ev_rx.recv().await.unwrap();
+    state.handle_internal(ev).await;
+
+    assert!(!state.social_auth_expired);
+    assert_eq!(state.social_generation, 2);
+    assert_eq!(state.auth_view.user_id, "111");
+    assert_eq!(state.auth_view.token_status, "Valid");
+    assert!(state.library_cache.is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_startup_notices_a_refused_sign_in() {
+    let dir = temp_dir("startup_refused");
+    let expired = AuthTokens {
+        expires_at: 1,
+        ..tokens_of("111", "alice")
+    };
+    let (mut state, _sink, mut ev_rx) = state_of_alice(&dir, Some(&expired));
+    let mut cfg = AppConfig::default_for_host();
+    cfg.games.clear();
+    cfg.save_atomic(&config_file_path(&dir)).unwrap();
+    let base = answer_all("400 Bad Request", r#"{"error":"invalid_grant"}"#).await;
+    state.auth_client = AuthClient::with_base_urls(base.clone(), base).unwrap();
+
+    state.handle_command(UiCommand::Init).await;
+    let ev = ev_rx.recv().await.unwrap();
+    state.handle_internal(ev).await;
+
+    assert!(state.social_auth_expired);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn running_game(user_id: Option<&str>, social_generation: u64) -> RunningGameHandle {
     RunningGameHandle {
         user_id: user_id.map(str::to_string),
@@ -4363,6 +4425,11 @@ fn running_game(user_id: Option<&str>, social_generation: u64) -> RunningGameHan
         stop_tx: None,
         join: tokio::spawn(async {}),
     }
+}
+
+fn not_started() -> (bool, String) {
+    let text = "Game One was not started, because the GOG account changed to bob.";
+    (true, text.to_string())
 }
 
 #[tokio::test]
@@ -4396,6 +4463,8 @@ async fn test_game_exit_with_lost_auth_reconciles_and_other_failures_do_not() {
         .running_games
         .insert("g1".into(), running_game(Some("111"), 0));
     state.handle_internal(failed(true)).await;
+    assert_eq!(banners(&sink).last().unwrap(), &not_started());
+    sink.banners.lock().unwrap().pop();
     assert_switched_to_bob(&state, &sink, &dir);
     assert!(state.running_games.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
@@ -4422,10 +4491,31 @@ async fn test_online_launch_is_for_the_account_on_screen() {
         let ev = ev_rx.recv().await.unwrap();
         state.handle_internal(ev).await;
     }
+    assert_eq!(banners(&sink).last().unwrap(), &not_started());
+    sink.banners.lock().unwrap().pop();
     assert_switched_to_bob(&state, &sink, &dir);
 
     // An offline game is nobody's.
     assert!(state.start_game_launch("g1", true));
     assert_eq!(state.running_games["g1"].user_id, None);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // A launch that fails for another reason says nothing about the account.
+    let dir = temp_dir("launch_fails");
+    let exe = dir.join("game.sh");
+    std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+    let (mut state, sink, mut ev_rx) = state_of_alice(&dir, Some(&tokens_of("111", "alice")));
+    let game = sample_game("Game One", Some("1001"), GameOs::Linux, exe.clone());
+    state.config.add_game("g1".into(), game);
+    assert!(state.start_game_launch("g1", false));
+    // The launch itself runs only once we wait for it.
+    std::fs::remove_file(&exe).unwrap();
+    while !state.running_games.is_empty() {
+        let ev = ev_rx.recv().await.unwrap();
+        state.handle_internal(ev).await;
+    }
+    assert_eq!(state.social_generation, 0);
+    let shown = banners(&sink);
+    assert!(shown[0].1.starts_with("Game Game One failed:"), "{shown:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

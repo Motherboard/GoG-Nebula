@@ -366,12 +366,15 @@ pub struct AuthView {
     pub token_status: String,
 }
 
+/// [`AuthView::token_status`] of a session that works.
+pub const TOKEN_VALID: &str = "Valid";
+
 impl AuthView {
     pub fn of(tokens: &AuthTokens) -> Self {
         let token_status = if tokens.is_expired_or_near(current_unix_secs()) {
             "Expired/near-expiry (auto-refreshes)"
         } else {
-            "Valid"
+            TOKEN_VALID
         };
         Self {
             logged_in: true,
