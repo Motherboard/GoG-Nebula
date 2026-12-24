@@ -1,12 +1,16 @@
 //! Online status of other users.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use serde::Deserialize;
+use serde_json::json;
 
 use super::models::{gog_id, merge_presence, optional_gog_id, FriendPresence, PresenceEntry};
-use super::{Items, SocialAuth, SocialClient, MAX_IDS_PER_REQUEST};
+use super::{check_status, checked_id, send, Items, SocialAuth, SocialClient, MAX_IDS_PER_REQUEST};
 use crate::error::NebulaError;
+
+const CLEAR_STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
 
 #[derive(Deserialize)]
 struct StatusItem {
@@ -59,6 +63,38 @@ impl SocialClient {
                 (id.clone(), merge_presence(user_entries))
             })
             .collect())
+    }
+
+    /// Shows the user as online. GOG forgets it after a while, so
+    /// [`super::heartbeat::PresenceHeartbeat`] repeats it.
+    pub async fn post_online(&self, auth: &mut SocialAuth<'_>) -> Result<(), NebulaError> {
+        let url = self.status_url(&auth.tokens.user_id)?;
+        let request = self.client.post(url).json(&json!({
+            "application_type": "GoG-Nebula",
+            "force_update": false,
+            "presence": "online",
+            "version": env!("CARGO_PKG_VERSION"),
+        }));
+        self.send_with_retry(auth, request).await?;
+        Ok(())
+    }
+
+    /// Shows the user as offline. It takes a bare token so that signing out and
+    /// quitting can never start a token refresh.
+    pub async fn clear_status_with_token(
+        &self,
+        user_id: &str,
+        raw_access_token: &str,
+    ) -> Result<(), NebulaError> {
+        let url = self.status_url(user_id)?;
+        let request = self.client.delete(url).timeout(CLEAR_STATUS_TIMEOUT);
+        check_status(send(request, raw_access_token).await?).await?;
+        Ok(())
+    }
+
+    fn status_url(&self, user_id: &str) -> Result<String, NebulaError> {
+        let user_id = checked_id(user_id)?;
+        Ok(format!("{}/users/{user_id}/status", self.presence_base_url))
     }
 }
 

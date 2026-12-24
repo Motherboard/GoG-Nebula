@@ -1,5 +1,6 @@
 //! GOG friends, friend requests, user lookup and presence over REST.
 
+pub mod heartbeat;
 pub mod models;
 mod presence;
 mod users;
