@@ -2,8 +2,9 @@
 
 use std::sync::{Arc, OnceLock};
 
+use crate::config::NetworkConfig;
 use crate::error::NebulaError;
-use crate::ip_order::OrderedResolver;
+use crate::ip_order::{OrderedResolver, IP_ORDER};
 
 /// Mozilla's root certificates, bundled in the binary.
 ///
@@ -23,6 +24,12 @@ fn bundled_root_certs() -> &'static [reqwest::Certificate] {
             .filter_map(|der| reqwest::Certificate::from_der(der).ok())
             .collect()
     })
+}
+
+/// Sets how this program connects to servers. Call it before the first request:
+/// only the first call has an effect.
+pub fn configure_network(settings: NetworkConfig) {
+    IP_ORDER.configure(settings);
 }
 
 /// A client builder with the user agent and the bundled root certificates set,

@@ -8,6 +8,7 @@ use nebula_core::comm::DEFAULT_COMM_ADDR;
 use nebula_core::config::AppConfig;
 use nebula_core::downloader::{install_game, ConcurrencyMode, DownloadOptions};
 use nebula_core::error::NebulaError;
+use nebula_core::http::configure_network;
 use nebula_core::launcher::{launch_game_with_hooks, LaunchHooks, LaunchOptions, LaunchPhase};
 use nebula_core::library::load_library_cache;
 use nebula_core::manifest::require_addable_gog_game;
@@ -231,7 +232,10 @@ impl WorkerState {
                     )
                 });
                 match cfg_res {
-                    Ok(cfg) => self.config = cfg,
+                    Ok(cfg) => {
+                        configure_network(cfg.network);
+                        self.config = cfg;
+                    }
                     Err(e) => {
                         self.config.games.clear();
                         // The user may have turned either off.

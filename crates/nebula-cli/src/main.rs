@@ -15,14 +15,15 @@ use nebula_core::auth::{
 };
 use nebula_core::comm::CommServer;
 use nebula_core::config::{
-    auth_file_path, config_file_path, default_config_dir, library_cache_path, load_social_config,
-    AppConfig, GameConfig, GameOs,
+    auth_file_path, config_file_path, default_config_dir, library_cache_path, load_network_config,
+    load_social_config, AppConfig, GameConfig, GameOs,
 };
 use nebula_core::downloader::{
     install_game, update_game, verify_game, ConcurrencyMode, DownloadOptions, DownloadPhase,
     DownloadProgress, UpdateOptions,
 };
 use nebula_core::error::NebulaError;
+use nebula_core::http::configure_network;
 use nebula_core::launcher::LaunchOptions;
 use nebula_core::library::{
     load_library_cache, save_library_cache_atomic, LibraryClient, UpdateCheckStatus,
@@ -31,7 +32,7 @@ use nebula_core::manifest::{detect_wine_prefix, require_addable_gog_game, slugif
 use social_session::{play, serve, SessionDeps};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -198,6 +199,11 @@ enum Commands {
 fn main() -> ExitCode {
     init_tracing();
     let cli = Cli::parse();
+    let config_dir = cli.config_dir.clone().unwrap_or_else(default_config_dir);
+    match load_network_config(&config_file_path(&config_dir)) {
+        Ok(settings) => configure_network(settings),
+        Err(e) => warn!("cannot read the [network] settings, using the defaults: {e}"),
+    }
 
     let runtime = if uses_current_thread_runtime(&cli.command) {
         tokio::runtime::Builder::new_current_thread()

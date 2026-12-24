@@ -2,6 +2,7 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -9,35 +10,52 @@ use tokio::net::TcpStream;
 use tokio::sync::OnceCell;
 use tokio::time::timeout;
 
-/// How long IPv4 has to connect before this run prefers IPv6.
-const TRIAL_TIMEOUT: Duration = Duration::from_secs(1);
+use crate::config::NetworkConfig;
+
+/// How long IPv6 has to show that it works where IPv4 did not.
+const IPV6_TRIAL_TIMEOUT: Duration = Duration::from_secs(1);
 /// Limit for connecting over one of the two, so that the other gets a chance.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The order used by everything that connects to GOG in this process.
 pub(crate) static IP_ORDER: IpOrder = IpOrder::new();
 
-/// IPv4 first, unless it does not work. The first server that has both kinds of
-/// address decides that for the rest of the run, and the other kind stays as the
-/// fallback. Once connecting has taken 0.3 seconds, the HTTP clients try that one
-/// as well; the time is fixed in their library.
+/// IPv4 first, unless it does not work or [`NetworkConfig`] says otherwise. The
+/// first server that has both kinds of address decides that for the rest of the
+/// run, and the other kind stays as the fallback. Once connecting has taken 0.3
+/// seconds, the HTTP clients try that one as well; the time is fixed in their
+/// library.
 pub(crate) struct IpOrder {
+    settings: OnceLock<NetworkConfig>,
     ipv6_first: OnceCell<bool>,
 }
 
 impl IpOrder {
     const fn new() -> Self {
         Self {
+            settings: OnceLock::new(),
             ipv6_first: OnceCell::const_new(),
         }
     }
 
+    /// Only the first call has an effect.
+    pub(crate) fn configure(&self, settings: NetworkConfig) {
+        let _ = self.settings.set(settings);
+    }
+
     async fn sort(&self, addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        let settings = self.settings.get().unwrap_or(&NetworkConfig::DEFAULT);
+        if !settings.prefer_ipv4 {
+            return addrs;
+        }
         let (v4, v6): (Vec<_>, Vec<_>) = addrs.into_iter().partition(SocketAddr::is_ipv4);
         if v4.is_empty() || v6.is_empty() {
             return [v4, v6].concat();
         }
-        let trial = || async { !connects(&v4).await && connects(&v6).await };
+        let trial = || async {
+            !connects(&v4, settings.effective_ipv4_timeout()).await
+                && connects(&v6, IPV6_TRIAL_TIMEOUT).await
+        };
         if *self.ipv6_first.get_or_init(trial).await {
             [v6, v4].concat()
         } else {
@@ -65,11 +83,8 @@ impl IpOrder {
     }
 }
 
-async fn connects(addrs: &[SocketAddr]) -> bool {
-    matches!(
-        timeout(TRIAL_TIMEOUT, TcpStream::connect(addrs)).await,
-        Ok(Ok(_))
-    )
+async fn connects(addrs: &[SocketAddr], limit: Duration) -> bool {
+    matches!(timeout(limit, TcpStream::connect(addrs)).await, Ok(Ok(_)))
 }
 
 /// Looks up names for the HTTP clients, in the order of [`IP_ORDER`].
@@ -163,12 +178,51 @@ pub(crate) mod tests {
         let started = Instant::now();
         let sorted = order.sort(both.to_vec()).await;
         assert_eq!(sorted, [both[1], both[0]]);
-        assert!(started.elapsed() >= TRIAL_TIMEOUT, "IPv4 had less time");
-        assert!(started.elapsed() < TRIAL_TIMEOUT + SOON);
+        assert!(
+            started.elapsed() >= Duration::from_secs(1),
+            "IPv4 had less time"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1) + SOON);
 
         let started = Instant::now();
         assert_eq!(order.sort(both.to_vec()).await, [both[1], both[0]]);
         assert!(started.elapsed() < SOON, "waited again");
+    }
+
+    #[tokio::test]
+    async fn test_the_timeout_can_be_set_once() {
+        let Some((_, v6)) = both_listeners().await else {
+            return;
+        };
+        let (v4, _queue) = hanging().await;
+        let order = IpOrder::new();
+        for ipv4_timeout_ms in [300, 5000] {
+            order.configure(NetworkConfig {
+                ipv4_timeout_ms,
+                ..NetworkConfig::DEFAULT
+            });
+        }
+        let both = [v4.local_addr().unwrap(), v6.local_addr().unwrap()];
+        let started = Instant::now();
+        assert_eq!(order.sort(both.to_vec()).await, [both[1], both[0]]);
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert!(started.elapsed() < Duration::from_millis(300) + SOON);
+    }
+
+    #[tokio::test]
+    async fn test_without_the_preference_the_order_stays_and_nothing_is_tried() {
+        let order = IpOrder::new();
+        order.configure(NetworkConfig {
+            prefer_ipv4: false,
+            ..NetworkConfig::DEFAULT
+        });
+        for both in [
+            [refused("[::1]"), refused("127.0.0.1")],
+            [refused("127.0.0.1"), refused("[::1]")],
+        ] {
+            assert_eq!(order.sort(both.to_vec()).await, both);
+        }
+        assert!(order.ipv6_first.get().is_none());
     }
 
     #[tokio::test]

@@ -139,6 +139,10 @@ install_root = "/home/user/Games/gog"
 appear_online = true          # show you as online to GOG friends while `play` or `daemon` runs
 desktop_notifications = true
 
+[network]                     # read when Nebula starts
+prefer_ipv4 = true            # false: let the operating system choose between IPv4 and IPv6
+ipv4_timeout_ms = 1000        # how long IPv4 may take to connect before IPv6 goes first (100-5000)
+
 [games.bg3]
 name = "Baldur's Gate 3"
 gog_id = "1456460669"

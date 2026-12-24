@@ -1,10 +1,9 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::error::NebulaError;
 use crate::fs_util::write_file_atomic;
@@ -119,18 +118,54 @@ impl Default for SocialConfig {
     }
 }
 
+/// How to connect to GOG. Read once when a program starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkConfig {
+    /// Try IPv4 before IPv6. If off, the order is up to the operating system.
+    pub prefer_ipv4: bool,
+    /// How long IPv4 has to connect before IPv6 goes first, from 100 to 5000.
+    /// It is tried once per run.
+    pub ipv4_timeout_ms: u64,
+}
+
+impl NetworkConfig {
+    pub const DEFAULT: Self = Self {
+        prefer_ipv4: true,
+        ipv4_timeout_ms: 1000,
+    };
+
+    pub fn effective_ipv4_timeout(&self) -> Duration {
+        Duration::from_millis(self.ipv4_timeout_ms.clamp(100, 5000))
+    }
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Reads only the `[network]` section, like [`load_social_config`].
+pub fn load_network_config(path: &Path) -> Result<NetworkConfig, NebulaError> {
+    load_section(path, "network")
+}
+
 /// Reads only the `[social]` section of the config file at `path`. A missing
 /// file or section gives the defaults, and nothing is created.
 pub fn load_social_config(path: &Path) -> Result<SocialConfig, NebulaError> {
-    #[derive(Deserialize)]
-    struct SocialSection {
-        #[serde(default)]
-        social: SocialConfig,
-    }
-    match fs::read_to_string(path) {
-        Ok(raw) => Ok(toml::from_str::<SocialSection>(&raw)?.social),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SocialConfig::default()),
-        Err(e) => Err(NebulaError::Io(e)),
+    load_section(path, "social")
+}
+
+fn load_section<T: Default + DeserializeOwned>(path: &Path, name: &str) -> Result<T, NebulaError> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => return Err(NebulaError::Io(e)),
+    };
+    match raw.parse::<toml::Table>()?.remove(name) {
+        Some(section) => Ok(section.try_into()?),
+        None => Ok(T::default()),
     }
 }
 
@@ -220,6 +255,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub social: SocialConfig,
     #[serde(default)]
+    pub network: NetworkConfig,
+    #[serde(default)]
     pub games: BTreeMap<String, GameConfig>,
 }
 
@@ -295,6 +332,7 @@ impl AppConfig {
             },
             updates: UpdateConfig::default(),
             social: SocialConfig::default(),
+            network: NetworkConfig::default(),
             games,
         }
     }
@@ -462,6 +500,64 @@ mod tests {
 
         std::fs::write(&path, "[social\nappear_online = false\n").unwrap();
         assert!(load_social_config(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_network_config_defaults_limits_and_errors() {
+        let dir = unique_test_dir("cfg_network");
+        let path = config_file_path(&dir);
+        let default = NetworkConfig {
+            prefer_ipv4: true,
+            ipv4_timeout_ms: 1000,
+        };
+        assert_eq!(load_network_config(&path).unwrap(), default);
+        assert!(!path.exists());
+
+        std::fs::write(&path, "[network]\nprefer_ipv4 = false\n").unwrap();
+        let config = load_network_config(&path).unwrap();
+        assert!(!config.prefer_ipv4);
+        assert_eq!(config.ipv4_timeout_ms, 1000);
+
+        // Longer than a request may take to connect, the trial would never end.
+        for (set, used) in [(0, 100), (2500, 2500), (60_000, 5000)] {
+            std::fs::write(&path, format!("[network]\nipv4_timeout_ms = {set}\n")).unwrap();
+            let config = load_network_config(&path).unwrap();
+            assert!(config.prefer_ipv4);
+            assert_eq!(config.effective_ipv4_timeout(), Duration::from_millis(used));
+        }
+
+        std::fs::write(&path, "[network]\nipv4_timeout_ms = \"soon\"\n").unwrap();
+        assert!(load_network_config(&path).is_err());
+        // A mistake there does not change what friends see.
+        assert_eq!(load_social_config(&path).unwrap(), SocialConfig::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_saving_the_config_keeps_the_network_settings() {
+        let dir = unique_test_dir("cfg_network_kept");
+        let path = config_file_path(&dir);
+        AppConfig::load_or_init(&path).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let mut raw: toml::Table = raw.parse().unwrap();
+        raw.insert(
+            "network".into(),
+            toml::toml! { prefer_ipv4 = false
+            ipv4_timeout_ms = 300 }
+            .into(),
+        );
+        std::fs::write(&path, raw.to_string()).unwrap();
+        AppConfig::update_locked(&path, |cfg| {
+            cfg.social.appear_online = false;
+            Ok(())
+        })
+        .unwrap();
+        let expected = NetworkConfig {
+            prefer_ipv4: false,
+            ipv4_timeout_ms: 300,
+        };
+        assert_eq!(load_network_config(&path).unwrap(), expected);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
