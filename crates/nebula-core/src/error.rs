@@ -26,6 +26,10 @@ pub enum NebulaError {
     #[error("GOG request failed (HTTP {status})")]
     SocialHttp { status: u16 },
 
+    /// Like [`Self::SocialHttp`], with the reason GOG named.
+    #[error("GOG refused the request (HTTP {status})")]
+    SocialApi { status: u16, code: SocialErrorCode },
+
     // Messages here reach the GUI too: no CLI commands. The CLI adds its own
     // hints where it prints errors.
     #[error("not signed in to GOG")]
@@ -110,4 +114,34 @@ pub enum NebulaError {
 
     #[error("download error: {0}")]
     Download(String),
+}
+
+/// Reasons GOG's social services give for refusing a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SocialErrorCode {
+    InviteExists,
+    FriendExists,
+    OppositeInviteExists,
+    InviteNotExist,
+    ReceiverDisallowedInviting,
+    SenderDisallowedInviting,
+    SenderBlockedReceiver,
+    ReceiverBlockedSender,
+    Unknown,
+}
+
+impl SocialErrorCode {
+    pub fn from_gog(error: &str) -> Self {
+        match error {
+            "invite_exists" => Self::InviteExists,
+            "friend_exists" => Self::FriendExists,
+            "opposite_invite_exists" => Self::OppositeInviteExists,
+            "invite_not_exist" => Self::InviteNotExist,
+            "receiver_disallowed_inviting" => Self::ReceiverDisallowedInviting,
+            "sender_disallowed_inviting" => Self::SenderDisallowedInviting,
+            "sender_blocked_receiver" => Self::SenderBlockedReceiver,
+            "receiver_blocked_sender" => Self::ReceiverBlockedSender,
+            _ => Self::Unknown,
+        }
+    }
 }

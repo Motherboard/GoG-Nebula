@@ -9,6 +9,7 @@ pub mod http;
 pub mod launcher;
 pub mod library;
 pub mod manifest;
+pub mod social;
 
 pub mod proto {
     pub mod pb {
@@ -39,10 +40,10 @@ pub(crate) mod test_support {
     use std::net::SocketAddr;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::Notify;
     use tokio::task::JoinHandle;
 
@@ -136,6 +137,122 @@ pub(crate) mod test_support {
         release: Arc<Notify>,
     ) -> MockTokenServer {
         spawn_mock_token_server_inner(status, body.into(), Some((started, release))).await
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct RecordedRequest {
+        pub(crate) method: String,
+        /// Path with its query string.
+        pub(crate) path: String,
+        pub(crate) bearer: String,
+        pub(crate) body: String,
+    }
+
+    /// Mock HTTP server that answers by method and path. Dropping it stops it.
+    #[must_use = "keep the RouteServer handle alive for the duration of the test"]
+    pub(crate) struct RouteServer {
+        pub(crate) base_url: String,
+        pub(crate) requests: Arc<Mutex<Vec<RecordedRequest>>>,
+        handle: JoinHandle<()>,
+    }
+
+    impl RouteServer {
+        pub(crate) fn recorded(&self) -> Vec<RecordedRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        /// `METHOD path` of every request so far.
+        pub(crate) fn lines(&self) -> Vec<String> {
+            let line = |r: &RecordedRequest| format!("{} {}", r.method, r.path);
+            self.requests.lock().unwrap().iter().map(line).collect()
+        }
+    }
+
+    impl Drop for RouteServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    /// Routes are `(method, path, status, body)`. A path without `?` matches any
+    /// query. Several routes for one path answer in order and the last one
+    /// repeats; anything else is a 404 without a body.
+    pub(crate) async fn spawn_route_server(routes: Vec<(&str, &str, u16, &str)>) -> RouteServer {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut routes: Vec<(String, String, u16, String)> = routes
+            .into_iter()
+            .map(|(m, p, status, b)| (m.into(), p.into(), status, b.into()))
+            .collect();
+        let recorded = requests.clone();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let Some(req) = read_request(&mut stream).await else {
+                    continue;
+                };
+                let bare = req.path.split('?').next().unwrap_or_default();
+                let matching: Vec<usize> = (0..routes.len())
+                    .filter(|&i| {
+                        let (method, path, ..) = &routes[i];
+                        *method == req.method && (*path == req.path || path == bare)
+                    })
+                    .collect();
+                let (status, body) = match matching[..] {
+                    [] => (404, String::new()),
+                    [only] => (routes[only].2, routes[only].3.clone()),
+                    [first, ..] => {
+                        let (_, _, status, body) = routes.remove(first);
+                        (status, body)
+                    }
+                };
+                recorded.lock().unwrap().push(req);
+                let resp = format!(
+                    "HTTP/1.1 {status} Status\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        RouteServer {
+            base_url: format!("http://{addr}"),
+            requests,
+            handle,
+        }
+    }
+
+    async fn read_request(stream: &mut TcpStream) -> Option<RecordedRequest> {
+        let mut raw = Vec::new();
+        let (head, body_start) = loop {
+            if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break (String::from_utf8_lossy(&raw[..i]).into_owned(), i + 4);
+            }
+            if stream.read_buf(&mut raw).await.ok()? == 0 {
+                return None;
+            }
+        };
+        let header = |name: &str| {
+            head.lines().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+            })
+        };
+        let body_len: usize = header("content-length").map_or(0, |v| v.parse().unwrap());
+        while raw.len() < body_start + body_len {
+            if stream.read_buf(&mut raw).await.ok()? == 0 {
+                return None;
+            }
+        }
+        let mut request_line = head.lines().next()?.split(' ');
+        Some(RecordedRequest {
+            method: request_line.next()?.into(),
+            path: request_line.next()?.into(),
+            bearer: header("authorization")
+                .and_then(|v| v.strip_prefix("Bearer ").map(str::to_string))
+                .unwrap_or_default(),
+            body: String::from_utf8_lossy(&raw[body_start..]).into_owned(),
+        })
     }
 }
 
