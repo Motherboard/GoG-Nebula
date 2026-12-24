@@ -174,9 +174,66 @@ pub fn load_tokens(path: &Path) -> Result<AuthTokens, NebulaError> {
     Ok(tokens)
 }
 
+/// Off-runtime [`load_tokens`], so a slow disk cannot stall a Tokio worker.
+async fn load_tokens_off_runtime(path: &Path) -> Result<AuthTokens, NebulaError> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || load_tokens(&path))
+        .await
+        .map_err(|e| NebulaError::Auth(format!("token load task failed: {e}")))?
+}
+
+fn require_user(tokens: &AuthTokens, expected_user_id: Option<&str>) -> Result<(), NebulaError> {
+    match expected_user_id {
+        Some(expected) if tokens.user_id != expected => Err(NebulaError::NotLoggedIn),
+        _ => Ok(()),
+    }
+}
+
+/// Whether `err` is GOG's OAuth endpoint refusing the credentials, as opposed to
+/// a server or network problem.
+pub fn is_oauth_unauthorized(err: &NebulaError) -> bool {
+    match err {
+        NebulaError::AuthHttp {
+            status: 401 | 403, ..
+        } => true,
+        NebulaError::AuthHttp {
+            status: 400,
+            message,
+        } => matches!(
+            message.as_str(),
+            "invalid_grant" | "invalid_client" | "unauthorized_client" | "access_denied"
+        ),
+        _ => false,
+    }
+}
+
+/// Whether `err` means this GOG session is over and only a new sign-in helps.
+/// A social 403 is not terminal: it can be a privacy or block rule.
+pub fn is_terminal_auth_error(err: &NebulaError) -> bool {
+    matches!(
+        err,
+        NebulaError::NotLoggedIn
+            | NebulaError::CorruptAuthFile { .. }
+            | NebulaError::SocialHttp { status: 401 }
+    ) || is_oauth_unauthorized(err)
+}
+
+/// Result of [`AuthClient::sign_out_for_user`].
+#[derive(Debug)]
+pub enum SignOutOutcome {
+    SignedOut,
+    /// `auth.json` belongs to another account, whose tokens these are. It was
+    /// left untouched.
+    AccountSwitched(AuthTokens),
+}
+
 enum RefreshMode {
     /// Load current tokens from `path`, refresh if still expired, and propagate any save error.
-    FromDisk { path: PathBuf },
+    /// With `expected_user_id`, tokens of any other account are `NotLoggedIn`.
+    FromDisk {
+        path: PathBuf,
+        expected_user_id: Option<String>,
+    },
     /// Refresh an active session's tokens, optionally persisting to `path` (best-effort save).
     Session {
         tokens: AuthTokens,
@@ -552,30 +609,71 @@ impl AuthClient {
         self.sign_out_with_lock_timeout(path, timeout).await
     }
 
+    /// Like [`Self::sign_out`], but keeps `auth.json` if another account has
+    /// signed in since. An unreadable token file is deleted, so signing out
+    /// always recovers from it.
+    pub async fn sign_out_for_user(
+        &self,
+        path: &Path,
+        expected_user_id: &str,
+    ) -> Result<SignOutOutcome, NebulaError> {
+        #[cfg(unix)]
+        let timeout = AUTH_SAVE_LOCK_TIMEOUT;
+        #[cfg(not(unix))]
+        let timeout = Duration::from_secs(5);
+        self.remove_auth_file(path, timeout, Some(expected_user_id.to_string()))
+            .await
+    }
+
     async fn sign_out_with_lock_timeout(
         &self,
         path: &Path,
-        #[cfg_attr(not(unix), allow(unused_variables))] lock_timeout: Duration,
+        lock_timeout: Duration,
     ) -> Result<(), NebulaError> {
+        self.remove_auth_file(path, lock_timeout, None).await?;
+        Ok(())
+    }
+
+    /// Shared sign-out body, see [`Self::sign_out`] for the locking rules.
+    async fn remove_auth_file(
+        &self,
+        path: &Path,
+        #[cfg_attr(not(unix), allow(unused_variables))] lock_timeout: Duration,
+        expected_user_id: Option<String>,
+    ) -> Result<SignOutOutcome, NebulaError> {
         let _save_guard = self.save_lock.lock().await;
         let path = path.to_path_buf();
-        tokio::task::spawn_blocking(move || {
+        let outcome = tokio::task::spawn_blocking(move || {
             let parent_exists = path.parent().is_some_and(Path::exists);
             if !parent_exists {
-                return Ok(());
+                return Ok(SignOutOutcome::SignedOut);
             }
             #[cfg(unix)]
             let _file_lock = acquire_sibling_file_lock(&path, "lock", lock_timeout, None)?;
+            if let Some(expected) = expected_user_id {
+                match load_tokens(&path) {
+                    Ok(other) if other.user_id != expected => {
+                        return Ok(SignOutOutcome::AccountSwitched(other));
+                    }
+                    Err(NebulaError::Io(e)) if e.kind() != std::io::ErrorKind::InvalidData => {
+                        return Err(NebulaError::Io(e));
+                    }
+                    // Own, missing or corrupt file.
+                    _ => {}
+                }
+            }
             match fs::remove_file(&path) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Ok(()) => Ok(SignOutOutcome::SignedOut),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SignOutOutcome::SignedOut),
                 Err(e) => Err(NebulaError::Io(e)),
             }
         })
         .await
         .map_err(|e| NebulaError::Auth(format!("sign-out task failed: {e}")))??;
-        self.auth_generation.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        if matches!(outcome, SignOutOutcome::SignedOut) {
+            self.auth_generation.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(outcome)
     }
 
     pub async fn exchange_code(&self, code: &str) -> Result<AuthTokens, NebulaError> {
@@ -631,12 +729,33 @@ impl AuthClient {
     }
 
     pub async fn ensure_fresh_tokens(&self, path: &Path) -> Result<AuthTokens, NebulaError> {
-        let tokens = load_tokens(path)?;
+        self.ensure_fresh(path, None).await
+    }
+
+    /// Like [`Self::ensure_fresh_tokens`], but only for `expected_user_id`: if
+    /// `auth.json` belongs to another account, now or by the time the refresh
+    /// lock is ours, this is `NotLoggedIn` and nothing is sent to GOG.
+    pub async fn ensure_fresh_tokens_for_user(
+        &self,
+        path: &Path,
+        expected_user_id: &str,
+    ) -> Result<AuthTokens, NebulaError> {
+        self.ensure_fresh(path, Some(expected_user_id)).await
+    }
+
+    async fn ensure_fresh(
+        &self,
+        path: &Path,
+        expected_user_id: Option<&str>,
+    ) -> Result<AuthTokens, NebulaError> {
+        let tokens = load_tokens_off_runtime(path).await?;
+        require_user(&tokens, expected_user_id)?;
         if !tokens.is_expired_or_near(current_unix_secs()) {
             return Ok(tokens);
         }
         self.refresh_shielded(RefreshMode::FromDisk {
             path: path.to_path_buf(),
+            expected_user_id: expected_user_id.map(str::to_string),
         })
         .await
     }
@@ -665,9 +784,12 @@ impl AuthClient {
         let handle = tokio::spawn(async move {
             let _inflight_guard = inflight_guard;
             let _guard = guard;
-            let (path, propagate_save_error, caller_tokens) = match mode {
-                RefreshMode::FromDisk { path } => (Some(path), true, None),
-                RefreshMode::Session { tokens, path } => (path, false, Some(tokens)),
+            let (path, propagate_save_error, caller_tokens, expected_user_id) = match mode {
+                RefreshMode::FromDisk {
+                    path,
+                    expected_user_id,
+                } => (Some(path), true, None, expected_user_id),
+                RefreshMode::Session { tokens, path } => (path, false, Some(tokens), None),
             };
             #[cfg(unix)]
             let _refresh_file_lock = if let Some(p) = path.as_deref() {
@@ -682,7 +804,8 @@ impl AuthClient {
 
             let effective = match (path.as_deref(), caller_tokens) {
                 (Some(p), None) => {
-                    let current = load_tokens(p)?;
+                    let current = load_tokens_off_runtime(p).await?;
+                    require_user(&current, expected_user_id.as_deref())?;
                     if !current.is_expired_or_near(current_unix_secs()) {
                         return Ok(current);
                     }
@@ -692,7 +815,7 @@ impl AuthClient {
                     // Treat a missing auth.json as signed out regardless of which
                     // process/client removed it, and never switch a running session
                     // to a different GOG user's tokens.
-                    let saved = load_tokens(p)?;
+                    let saved = load_tokens_off_runtime(p).await?;
                     if saved.user_id != caller.user_id {
                         return Err(NebulaError::NotLoggedIn);
                     }
@@ -824,7 +947,7 @@ impl AuthClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::unique_test_dir;
+    use crate::test_support::{spawn_mock_token_server, unique_test_dir};
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -2071,5 +2194,140 @@ mod tests {
             matches!(err, NebulaError::Auth(ref msg) if msg.contains("no parent directory")),
             "expected Auth no-parent error, got: {err:?}"
         );
+    }
+
+    const OTHER_REFRESH_BODY: &str =
+        r#"{"access_token":"acc2","refresh_token":"ref2","expires_in":3600,"user_id":"111"}"#;
+
+    fn tokens_of(user_id: &str, expires_at: u64) -> AuthTokens {
+        AuthTokens {
+            user_id: user_id.into(),
+            username: format!("user{user_id}"),
+            ..sample_tokens(expires_at)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ensure_fresh_for_user_accepts_own_and_rejects_other_account() {
+        let mock = spawn_mock_token_server(200, OTHER_REFRESH_BODY).await;
+        let auth =
+            AuthClient::with_base_urls(mock.base_url.clone(), mock.base_url.clone()).unwrap();
+        let path = unique_test_dir("fresh_for_user").join("auth.json");
+
+        for expires_at in [u64::MAX, 0] {
+            save_tokens_atomic(&path, &tokens_of("222", expires_at)).unwrap();
+            let err = auth
+                .ensure_fresh_tokens_for_user(&path, "111")
+                .await
+                .unwrap_err();
+            assert!(matches!(err, NebulaError::NotLoggedIn), "{err}");
+        }
+        assert_eq!(mock.hits.load(Ordering::SeqCst), 0);
+
+        save_tokens_atomic(&path, &tokens_of("111", 0)).unwrap();
+        let fresh = auth
+            .ensure_fresh_tokens_for_user(&path, "111")
+            .await
+            .unwrap();
+        assert_eq!(fresh.access_token, "acc2");
+        assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_ensure_fresh_for_user_rejects_account_switched_while_waiting() {
+        let mock = spawn_mock_token_server(200, OTHER_REFRESH_BODY).await;
+        let auth =
+            AuthClient::with_base_urls(mock.base_url.clone(), mock.base_url.clone()).unwrap();
+        let path = unique_test_dir("fresh_switch").join("auth.json");
+
+        // Both an expired and a still valid new account must be refused.
+        for new_expiry in [0, u64::MAX] {
+            save_tokens_atomic(&path, &tokens_of("111", 0)).unwrap();
+            let guard = auth.refresh_lock.clone().lock_owned().await;
+            let call = tokio::spawn({
+                let (auth, path) = (auth.clone(), path.clone());
+                async move { auth.ensure_fresh_tokens_for_user(&path, "111").await }
+            });
+            // The call holds one more reference to the lock once it waits for it.
+            let waiting = Arc::strong_count(&auth.refresh_lock);
+            while Arc::strong_count(&auth.refresh_lock) == waiting && !call.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            save_tokens_atomic(&path, &tokens_of("222", new_expiry)).unwrap();
+            drop(guard);
+
+            let err = call.await.unwrap().unwrap_err();
+            assert!(matches!(err, NebulaError::NotLoggedIn), "{err}");
+            assert_eq!(load_tokens(&path).unwrap().user_id, "222");
+        }
+        assert_eq!(mock.hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_sign_out_for_user_outcomes() {
+        let auth =
+            AuthClient::with_base_urls("http://127.0.0.1:1".into(), "http://127.0.0.1:1".into())
+                .unwrap();
+        let path = unique_test_dir("sign_out_for_user").join("auth.json");
+
+        save_tokens_atomic(&path, &tokens_of("111", u64::MAX)).unwrap();
+        for what in ["own file", "missing file"] {
+            let outcome = auth.sign_out_for_user(&path, "111").await.unwrap();
+            assert!(matches!(outcome, SignOutOutcome::SignedOut), "{what}");
+            assert!(!path.exists(), "{what}");
+        }
+
+        fs::write(&path, "{not json").unwrap();
+        let outcome = auth.sign_out_for_user(&path, "111").await.unwrap();
+        assert!(matches!(outcome, SignOutOutcome::SignedOut));
+        assert!(!path.exists());
+
+        save_tokens_atomic(&path, &tokens_of("222", u64::MAX)).unwrap();
+        let before = fs::read(&path).unwrap();
+        let generation = auth.auth_generation.load(Ordering::SeqCst);
+        match auth.sign_out_for_user(&path, "111").await.unwrap() {
+            SignOutOutcome::AccountSwitched(t) => assert_eq!(t.user_id, "222"),
+            SignOutOutcome::SignedOut => panic!("must not sign out another account"),
+        }
+        assert_eq!(fs::read(&path).unwrap(), before);
+        // The other account's refreshes in this process stay valid.
+        assert_eq!(auth.auth_generation.load(Ordering::SeqCst), generation);
+    }
+
+    #[test]
+    fn test_only_real_oauth_errors_count_as_unauthorized() {
+        let http = |status: u16, message: &str| NebulaError::AuthHttp {
+            status,
+            message: message.into(),
+        };
+        assert!(is_oauth_unauthorized(&http(401, "Unauthorized")));
+        assert!(is_oauth_unauthorized(&http(400, "invalid_grant")));
+        // A 400 without a recognizable OAuth error body is a bad request, not bad credentials
+        assert!(!is_oauth_unauthorized(&http(400, "Bad Request")));
+        assert!(!is_oauth_unauthorized(&http(400, "invalid_request")));
+    }
+
+    #[test]
+    fn test_terminal_auth_error_classification() {
+        let http = |status, message: &str| NebulaError::AuthHttp {
+            status,
+            message: message.into(),
+        };
+        let corrupt = NebulaError::CorruptAuthFile {
+            path: "auth.json".into(),
+            reason: "x".into(),
+        };
+        for (err, terminal) in [
+            (NebulaError::NotLoggedIn, true),
+            (corrupt, true),
+            (http(400, "invalid_grant"), true),
+            (http(401, "x"), true),
+            (http(500, "x"), false),
+            (NebulaError::SocialHttp { status: 401 }, true),
+            (NebulaError::SocialHttp { status: 403 }, false),
+            (NebulaError::SocialHttp { status: 503 }, false),
+        ] {
+            assert_eq!(is_terminal_auth_error(&err), terminal, "{err:?}");
+        }
     }
 }

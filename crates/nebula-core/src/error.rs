@@ -22,6 +22,10 @@ pub enum NebulaError {
     #[error("authentication HTTP {status}: {message}")]
     AuthHttp { status: u16, message: String },
 
+    /// A GOG friends, presence or invite request failed with this HTTP status.
+    #[error("GOG request failed (HTTP {status})")]
+    SocialHttp { status: u16 },
+
     // Messages here reach the GUI too: no CLI commands. The CLI adds its own
     // hints where it prints errors.
     #[error("not signed in to GOG")]

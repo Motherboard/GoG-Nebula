@@ -6,7 +6,9 @@ use prost::Message;
 use tokio::sync::{broadcast, Mutex};
 use tracing::{debug, info, warn};
 
-use crate::auth::{current_unix_secs, refresh_and_persist, AuthClient, AuthTokens};
+use crate::auth::{
+    current_unix_secs, is_oauth_unauthorized, refresh_and_persist, AuthClient, AuthTokens,
+};
 use crate::comm::framing::{response_header, Frame};
 use crate::comm::CommEvent;
 use crate::encode_galaxy_user_id;
@@ -312,44 +314,10 @@ fn handle_webbroker(frame: Frame, state: &HandlerState, conn: &mut ConnectionSta
     }
 }
 
-fn is_oauth_unauthorized(err: &NebulaError) -> bool {
-    match err {
-        NebulaError::AuthHttp {
-            status: 401 | 403, ..
-        } => true,
-        NebulaError::AuthHttp {
-            status: 400,
-            message,
-        } => matches!(
-            message.as_str(),
-            "invalid_grant" | "invalid_client" | "unauthorized_client" | "access_denied"
-        ),
-        _ => false,
-    }
-}
-
 fn error_frame(req_hdr: &pb::Header, status: pb::ResponseStatus, description: String) -> Frame {
     let header = response_header(req_hdr, 0, 0, Some(status), Some(description));
     Frame {
         header,
         payload: Vec::new(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_only_real_oauth_errors_count_as_unauthorized() {
-        let http = |status: u16, message: &str| NebulaError::AuthHttp {
-            status,
-            message: message.into(),
-        };
-        assert!(is_oauth_unauthorized(&http(401, "Unauthorized")));
-        assert!(is_oauth_unauthorized(&http(400, "invalid_grant")));
-        // A 400 without a recognizable OAuth error body is a bad request, not bad credentials
-        assert!(!is_oauth_unauthorized(&http(400, "Bad Request")));
-        assert!(!is_oauth_unauthorized(&http(400, "invalid_request")));
     }
 }
