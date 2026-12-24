@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -10,6 +9,7 @@ use crate::auth::{
     current_unix_secs, is_oauth_unauthorized, refresh_and_persist, AuthClient, AuthTokens,
 };
 use crate::comm::framing::{response_header, Frame};
+use crate::comm::handle::Registration;
 use crate::comm::CommEvent;
 use crate::encode_galaxy_user_id;
 use crate::error::NebulaError;
@@ -22,10 +22,18 @@ pub struct HandlerState {
     pub events: broadcast::Sender<CommEvent>,
 }
 
-#[derive(Default)]
 pub struct ConnectionState {
-    pub game_pid: Option<u32>,
-    pub subscribed_topics: HashSet<String>,
+    game_pid: Option<u32>,
+    registration: Registration,
+}
+
+impl ConnectionState {
+    pub fn new(registration: Registration) -> Self {
+        Self {
+            game_pid: None,
+            registration,
+        }
+    }
 }
 
 pub async fn dispatch_frame(
@@ -271,7 +279,8 @@ fn handle_webbroker(frame: Frame, state: &HandlerState, conn: &mut ConnectionSta
             match webbroker::SubscribeTopicRequest::decode(frame.payload.as_slice()) {
                 Ok(req) => {
                     let topic = req.topic.unwrap_or_default();
-                    conn.subscribed_topics.insert(topic.clone());
+                    // Before the event: whoever gets it may look at the topics.
+                    conn.registration.add_topic(&topic);
                     debug!(topic = %topic, "subscribed webbroker topic");
                     let _ = state.events.send(CommEvent::TopicSubscribed {
                         topic: topic.clone(),

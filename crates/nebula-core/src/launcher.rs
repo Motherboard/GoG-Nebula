@@ -12,7 +12,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 
 use crate::auth::AuthClient;
-use crate::comm::{CommEvent, CommServer, DEFAULT_COMM_ADDR};
+use crate::comm::{CommEvent, CommHandle, CommServer, DEFAULT_COMM_ADDR};
 use crate::config::{AppConfig, GameConfig, GameOs, RunnerConfig};
 use crate::error::NebulaError;
 
@@ -121,6 +121,9 @@ fn advance_phase(tx: Option<&watch::Sender<LaunchPhase>>, phase: LaunchPhase) {
 pub struct LaunchOptions {
     pub offline: bool,
     pub comm_addr: SocketAddr,
+    /// Fail with `NotLoggedIn` unless this is the signed-in GOG account.
+    /// Offline launches ignore it.
+    pub expected_user_id: Option<String>,
 }
 
 impl Default for LaunchOptions {
@@ -128,8 +131,21 @@ impl Default for LaunchOptions {
         Self {
             offline: false,
             comm_addr: DEFAULT_COMM_ADDR.parse().expect("valid DEFAULT_COMM_ADDR"),
+            expected_user_id: None,
         }
     }
+}
+
+pub type CommReadyHook = Box<dyn FnOnce(CommHandle) + Send>;
+
+/// What a caller can follow or join in on during a launch.
+#[derive(Default)]
+pub struct LaunchHooks {
+    pub progress_tx: Option<watch::Sender<LaunchPhase>>,
+    /// Called once the comm server is up and before the game starts, so that
+    /// nothing the game does is missed. Not called for offline launches. It runs
+    /// on the async runtime and must not block.
+    pub on_comm_ready: Option<CommReadyHook>,
 }
 
 pub fn build_launch_env(runner: &RunnerConfig, game: &GameConfig) -> BTreeMap<String, String> {
@@ -199,25 +215,25 @@ pub async fn launch_game<F: Future<Output = ()>>(
     options: LaunchOptions,
     shutdown: F,
 ) -> Result<i32, NebulaError> {
-    launch_game_with_progress(
+    launch_game_with_hooks(
         config,
         slug,
         auth_client,
         auth_path,
         options,
-        None,
+        LaunchHooks::default(),
         shutdown,
     )
     .await
 }
 
-pub async fn launch_game_with_progress<F: Future<Output = ()>>(
+pub async fn launch_game_with_hooks<F: Future<Output = ()>>(
     config: &AppConfig,
     slug: &str,
     auth_client: &AuthClient,
     auth_path: &Path,
     options: LaunchOptions,
-    progress_tx: Option<watch::Sender<LaunchPhase>>,
+    hooks: LaunchHooks,
     shutdown: F,
 ) -> Result<i32, NebulaError> {
     launch_game_inner(
@@ -226,7 +242,7 @@ pub async fn launch_game_with_progress<F: Future<Output = ()>>(
         auth_client,
         auth_path,
         options,
-        progress_tx,
+        hooks,
         LaunchSettleTimings::default(),
         shutdown,
     )
@@ -240,10 +256,14 @@ async fn launch_game_inner<F: Future<Output = ()>>(
     auth_client: &AuthClient,
     auth_path: &Path,
     options: LaunchOptions,
-    progress_tx: Option<watch::Sender<LaunchPhase>>,
+    hooks: LaunchHooks,
     settle: LaunchSettleTimings,
     shutdown: F,
 ) -> Result<i32, NebulaError> {
+    let LaunchHooks {
+        progress_tx,
+        on_comm_ready,
+    } = hooks;
     if let Some(ref tx) = progress_tx {
         let _ = tx.send(LaunchPhase::Validating);
     }
@@ -276,7 +296,14 @@ async fn launch_game_inner<F: Future<Output = ()>>(
             }
             res = async {
                 advance_phase(progress_tx.as_ref(), LaunchPhase::Authenticating);
-                let tokens = auth_client.ensure_fresh_tokens(auth_path).await?;
+                let tokens = match &options.expected_user_id {
+                    Some(user_id) => {
+                        auth_client
+                            .ensure_fresh_tokens_for_user(auth_path, user_id)
+                            .await?
+                    }
+                    None => auth_client.ensure_fresh_tokens(auth_path).await?,
+                };
                 advance_phase(progress_tx.as_ref(), LaunchPhase::StartingGalaxyService);
                 CommServer::bind(
                     options.comm_addr,
@@ -288,7 +315,10 @@ async fn launch_game_inner<F: Future<Output = ()>>(
             } => res?,
         };
         if progress_tx.is_some() {
-            comm_events_rx = Some(server.event_sender().subscribe());
+            comm_events_rx = Some(server.handle().subscribe_events());
+        }
+        if let Some(on_comm_ready) = on_comm_ready {
+            on_comm_ready(server.handle());
         }
         let (tx, rx) = oneshot::channel::<()>();
         let handle = tokio::spawn(async move {
@@ -659,6 +689,7 @@ mod tests {
             LaunchOptions {
                 offline: true,
                 comm_addr: "127.0.0.1:0".parse().unwrap(),
+                ..LaunchOptions::default()
             },
             std::future::pending(),
         )
@@ -686,8 +717,8 @@ mod tests {
             &auth_client,
             &auth_path,
             LaunchOptions {
-                offline: false,
                 comm_addr: "127.0.0.1:0".parse().unwrap(),
+                ..LaunchOptions::default()
             },
             std::future::pending(),
         )
@@ -706,8 +737,8 @@ mod tests {
             &auth_client,
             &auth_path,
             LaunchOptions {
-                offline: false,
                 comm_addr: addr,
+                ..LaunchOptions::default()
             },
             std::future::pending(),
         )
@@ -747,8 +778,8 @@ mod tests {
             &auth_client,
             &auth_path,
             LaunchOptions {
-                offline: false,
                 comm_addr,
+                ..LaunchOptions::default()
             },
             std::future::pending(),
         )
@@ -760,6 +791,118 @@ mod tests {
         let rebound = TcpListener::bind(comm_addr).await;
         assert!(rebound.is_ok());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_on_comm_ready_runs_before_the_game_starts() {
+        let dir = unique_test_dir("comm_ready");
+        let auth_path = dir.join("auth.json");
+        save_tokens_atomic(&auth_path, &valid_tokens()).unwrap();
+        let comm_addr = free_local_addr().await;
+        let marker = dir.join("was_spawned");
+        let script = dir.join("game.sh");
+        let connect = format!(
+            "touch '{}'\npython3 -c \"import socket; socket.create_connection(('127.0.0.1', {}), 2)\"\n",
+            marker.display(),
+            comm_addr.port()
+        );
+        std::fs::write(&script, connect).unwrap();
+        let cfg = make_stub_config(script, dir.clone());
+
+        let (ready_tx, mut ready_rx) = oneshot::channel();
+        let not_started = marker.clone();
+        let on_comm_ready: CommReadyHook = Box::new(move |comm| {
+            // Long enough for a game started too early to leave its mark.
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!not_started.exists());
+            let _ = ready_tx.send((comm.user_id().to_string(), comm.subscribe_events()));
+        });
+        let code = launch_game_with_hooks(
+            &cfg,
+            "stub",
+            &AuthClient::new().unwrap(),
+            &auth_path,
+            LaunchOptions {
+                comm_addr,
+                ..LaunchOptions::default()
+            },
+            LaunchHooks {
+                on_comm_ready: Some(on_comm_ready),
+                ..LaunchHooks::default()
+            },
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        assert!(marker.exists());
+        let (user_id, mut events) = ready_rx.try_recv().unwrap();
+        assert_eq!(user_id, valid_tokens().user_id);
+        // Nothing the game did was missed.
+        assert_eq!(events.try_recv().unwrap(), CommEvent::ClientConnected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_offline_launch_never_calls_the_hook() {
+        let dir = unique_test_dir("offline_hook");
+        let script = dir.join("game.sh");
+        std::fs::write(&script, "exit 0\n").unwrap();
+        let cfg = make_stub_config(script, dir.clone());
+        let code = launch_game_with_hooks(
+            &cfg,
+            "stub",
+            &AuthClient::new().unwrap(),
+            &dir.join("auth.json"),
+            LaunchOptions {
+                offline: true,
+                ..LaunchOptions::default()
+            },
+            LaunchHooks {
+                on_comm_ready: Some(Box::new(|_| panic!("called for an offline launch"))),
+                ..LaunchHooks::default()
+            },
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_expected_user_mismatch_fails_before_binding() {
+        let dir = unique_test_dir("other_user");
+        let auth_path = dir.join("auth.json");
+        save_tokens_atomic(&auth_path, &valid_tokens()).unwrap();
+        let marker = dir.join("was_spawned");
+        let script = dir.join("game.sh");
+        std::fs::write(&script, format!("touch '{}'\n", marker.display())).unwrap();
+        let cfg = make_stub_config(script, dir.clone());
+        // Binding this port would fail, and with another error.
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let launch_as = async |user_id: &str| {
+            launch_game(
+                &cfg,
+                "stub",
+                &AuthClient::new().unwrap(),
+                &auth_path,
+                LaunchOptions {
+                    comm_addr: occupied.local_addr().unwrap(),
+                    expected_user_id: Some(user_id.into()),
+                    ..LaunchOptions::default()
+                },
+                std::future::pending(),
+            )
+            .await
+            .unwrap_err()
+        };
+        let err = launch_as("111").await;
+        assert!(matches!(err, NebulaError::NotLoggedIn), "{err}");
+        let err = launch_as(&valid_tokens().user_id).await;
+        assert!(matches!(err, NebulaError::PortInUse(_)), "{err}");
+        assert!(!marker.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -802,6 +945,7 @@ mod tests {
             LaunchOptions {
                 offline: true,
                 comm_addr: "127.0.0.1:0".parse().unwrap(),
+                ..LaunchOptions::default()
             },
             async {
                 let _ = rx.await;
@@ -862,6 +1006,7 @@ mod tests {
             LaunchOptions {
                 offline: true,
                 comm_addr: "127.0.0.1:0".parse().unwrap(),
+                ..LaunchOptions::default()
             },
             std::future::pending(),
         )
@@ -1013,10 +1158,13 @@ mod tests {
             &auth_client,
             &auth_path,
             LaunchOptions {
-                offline: false,
                 comm_addr,
+                ..LaunchOptions::default()
             },
-            Some(prog_tx),
+            LaunchHooks {
+                progress_tx: Some(prog_tx),
+                ..LaunchHooks::default()
+            },
             fast_settle,
             async {
                 let _ = stop_rx.await;
@@ -1091,8 +1239,12 @@ mod tests {
             LaunchOptions {
                 offline: true,
                 comm_addr: "127.0.0.1:0".parse().unwrap(),
+                ..LaunchOptions::default()
             },
-            Some(prog_tx),
+            LaunchHooks {
+                progress_tx: Some(prog_tx),
+                ..LaunchHooks::default()
+            },
             fast_settle,
             std::future::pending(),
         )
@@ -1160,8 +1312,8 @@ mod tests {
             &auth_client,
             &auth_path,
             LaunchOptions {
-                offline: false,
                 comm_addr,
+                ..LaunchOptions::default()
             },
             std::future::pending(),
         )
@@ -1212,8 +1364,8 @@ mod tests {
             &auth_client,
             &auth_path,
             LaunchOptions {
-                offline: false,
                 comm_addr: "127.0.0.1:0".parse().unwrap(),
+                ..LaunchOptions::default()
             },
             std::future::pending(),
         )
@@ -1285,8 +1437,8 @@ mod tests {
                 &auth_client,
                 &auth_path,
                 LaunchOptions {
-                    offline: false,
                     comm_addr: "127.0.0.1:0".parse().unwrap(),
+                    ..LaunchOptions::default()
                 },
                 async {
                     let _ = stop_rx.await;
