@@ -18,7 +18,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) static IP_ORDER: IpOrder = IpOrder::new();
 
 /// IPv4 first, unless it does not work. The first server that has both kinds of
-/// address decides that for the rest of the run.
+/// address decides that for the rest of the run, and the other kind stays as the
+/// fallback. Once connecting has taken 0.3 seconds, the HTTP clients try that one
+/// as well; the time is fixed in their library.
 pub(crate) struct IpOrder {
     ipv6_first: OnceCell<bool>,
 }
@@ -76,8 +78,8 @@ pub(crate) struct OrderedResolver;
 impl Resolve for OrderedResolver {
     fn resolve(&self, name: Name) -> Resolving {
         Box::pin(async move {
-            // The port is only for the trial: with port 0, the client fills in
-            // the one from the URL.
+            // The port is only for the trial, because the real one is not known
+            // here (it can be a proxy's). With port 0, the client fills it in.
             let addrs = tokio::net::lookup_host((name.as_str(), 443)).await?;
             let mut addrs = IP_ORDER.sort(addrs.collect()).await;
             addrs.iter_mut().for_each(|addr| addr.set_port(0));
@@ -112,6 +114,13 @@ pub(crate) mod tests {
     /// The addresses of both listeners, IPv6 first as the system returns them.
     fn addrs(v4: &TcpListener, v6: &TcpListener) -> Vec<SocketAddr> {
         vec![v6.local_addr().unwrap(), v4.local_addr().unwrap()]
+    }
+
+    /// Has the trial of [`IP_ORDER`] behind it, with IPv4 first, so that no test
+    /// server sees its connection.
+    pub(crate) async fn settle_ip_order() {
+        let nobody = vec![refused("127.0.0.1"), refused("[::1]")];
+        IP_ORDER.sort(nobody).await;
     }
 
     fn refused(addr: &str) -> SocketAddr {

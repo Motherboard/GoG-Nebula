@@ -567,7 +567,7 @@ mod tests {
     use super::*;
     use crate::auth::{load_tokens, save_tokens_atomic};
     use crate::gogpb::{decode_frame_exact, Frame};
-    use crate::ip_order::tests::both_listeners;
+    use crate::ip_order::tests::{both_listeners, settle_ip_order};
     use crate::proto::webbroker;
     use crate::pusher::protocol::server_frame;
     use crate::social::test_util::Harness;
@@ -950,6 +950,7 @@ mod tests {
         let Some((v4, _v6)) = both_listeners().await else {
             return;
         };
+        settle_ip_order().await;
         let harness = Harness::new(vec![]).await;
         let _handle = spawn_pusher(PusherOptions {
             url: format!("ws://localhost:{}/", v4.local_addr().unwrap().port()),

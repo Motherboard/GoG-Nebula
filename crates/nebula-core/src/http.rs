@@ -66,7 +66,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::ip_order::tests::both_listeners;
+    use crate::ip_order::tests::{both_listeners, settle_ip_order};
 
     #[test]
     fn test_bundled_root_certs_are_all_loaded() {
@@ -81,6 +81,7 @@ mod tests {
         let Some((v4, _v6)) = both_listeners().await else {
             return;
         };
+        settle_ip_order().await;
         let url = format!("http://localhost:{}/", v4.local_addr().unwrap().port());
         let client = client_builder().no_proxy().build().unwrap();
         let request = tokio::spawn(client.get(url).send());

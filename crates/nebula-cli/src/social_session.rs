@@ -599,8 +599,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_shutdown_waits_for_a_slow_offline_answer_but_not_forever() {
-        // GOG has taken 1.2 seconds on a slow route.
-        for (delay, longest) in [(1300, 2300), (60_000, 4000)] {
+        for (delay, longest) in [(2000, 2900), (60_000, 4000)] {
             let (rest, requests) = slow_rest_server(None, Duration::from_millis(delay)).await;
             let setup = Setup::new(&rest, NOBODY, Ok(SocialConfig::default())).await;
             let session = SocialSession::start(setup.deps, setup.server.handle());
@@ -609,7 +608,7 @@ mod tests {
             session.shutdown().await;
             let took = stopping.elapsed();
             assert!(
-                took >= Duration::from_millis(1300),
+                took >= Duration::from_millis(2000),
                 "gave up after {took:?}"
             );
             assert!(took < Duration::from_millis(longest), "{took:?}");
