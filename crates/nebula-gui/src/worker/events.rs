@@ -1,12 +1,13 @@
-use nebula_core::auth::AuthTokens;
+use nebula_core::auth::{is_terminal_auth_error, AuthTokens};
 use nebula_core::config::AppConfig;
+use nebula_core::error::NebulaError;
 use nebula_core::launcher::LaunchPhase;
 use nebula_core::library::{save_library_cache_atomic, LibraryCache, UpdateCheckStatus};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::covers::DecodedCover;
 use crate::state::{
-    format_bytes, AddDetection, GameKey, JobKind, JobView, TabKind, UpdateCheckRecord,
+    format_bytes, AddDetection, AuthView, GameKey, JobKind, JobView, TabKind, UpdateCheckRecord,
 };
 
 use super::jobs::JobOutcome;
@@ -14,10 +15,13 @@ use super::{ModalKind, WorkerState};
 
 pub(super) enum InternalEvent {
     LoginFinished(Result<AuthTokens, String>),
-    TokenWarmed,
+    TokenWarmed {
+        social_generation: u64,
+        result: Result<AuthTokens, NebulaError>,
+    },
     SyncFinished {
         generation: u64,
-        result: Result<LibraryCache, String>,
+        result: Result<LibraryCache, NebulaError>,
     },
     UpdateCheckFinished {
         check_id: u64,
@@ -31,6 +35,8 @@ pub(super) enum InternalEvent {
     GameExited {
         slug: String,
         result: Result<i32, String>,
+        /// It did not start because its account is no longer signed in.
+        auth_lost: bool,
     },
     JobProgress {
         job_id: u64,
@@ -59,22 +65,7 @@ impl WorkerState {
             InternalEvent::LoginFinished(Ok(tokens)) => {
                 self.login_in_flight = false;
                 self.sink.push_login_busy(false);
-                // If a kept library cache belongs to a different GOG user, clear it
-                // before starting the fresh sync so the new user never sees another
-                // account's library.
-                let different_owner = self
-                    .library_cache
-                    .as_ref()
-                    .is_some_and(|c| c.owned_by_other(&tokens.user_id));
-                if different_owner {
-                    self.drop_library_cache("previous account's");
-                    self.reset_cover();
-                }
-                self.reload_auth_view();
-                self.sink.push_modal_closed(ModalKind::Login);
-                self.banner_ok(format!("Signed in as {}.", tokens.username));
-                self.push_snapshot_and_maybe_cover();
-                let _ = self.start_library_sync();
+                self.complete_login(tokens);
             }
             InternalEvent::LoginFinished(Err(msg)) => {
                 self.login_in_flight = false;
@@ -82,10 +73,24 @@ impl WorkerState {
                 self.sink
                     .push_modal_error(ModalKind::Login, format!("Sign-in failed: {msg}"));
             }
-            InternalEvent::TokenWarmed => {
+            InternalEvent::TokenWarmed {
+                social_generation,
+                result,
+            } => {
+                if social_generation != self.social_generation {
+                    return;
+                }
                 self.token_warm_task = None;
-                self.reload_auth_view();
-                self.push_snapshot_and_maybe_cover();
+                match result {
+                    Ok(tokens) => {
+                        self.auth_view = AuthView::of(&tokens);
+                        self.push_snapshot_and_maybe_cover();
+                    }
+                    Err(e) if is_terminal_auth_error(&e) => {
+                        self.reconcile_shown_account().await;
+                    }
+                    Err(e) => info!("could not refresh the GOG sign-in yet: {e}"),
+                }
             }
             InternalEvent::SyncFinished { generation, result } => {
                 if !self.sync_slot.finish_if_current(generation) {
@@ -110,8 +115,12 @@ impl WorkerState {
                         self.reset_cover();
                         self.banner_ok(format!("Synced {count} owned GOG games."));
                     }
-                    Err(msg) => {
-                        self.banner_err(format!("Library sync failed: {msg}"));
+                    Err(e) if is_terminal_auth_error(&e) => {
+                        self.reconcile_shown_account().await;
+                        return;
+                    }
+                    Err(e) => {
+                        self.banner_err(format!("Library sync failed: {e}"));
                     }
                 }
                 self.push_snapshot_and_maybe_cover();
@@ -193,8 +202,21 @@ impl WorkerState {
                     }
                 }
             }
-            InternalEvent::GameExited { slug, result } => {
+            InternalEvent::GameExited {
+                slug,
+                result,
+                auth_lost,
+            } => {
                 let handle = self.running_games.remove(&slug);
+                if let Some(user_id) = handle
+                    .as_ref()
+                    .filter(|h| auth_lost && h.social_generation == self.social_generation)
+                    .and_then(|h| h.user_id.as_deref())
+                {
+                    if self.reconcile_external_auth_change(user_id).await {
+                        return;
+                    }
+                }
                 let was_stopped = handle.as_ref().is_some_and(|h| h.stop_requested);
                 let display = handle.as_ref().map(|h| h.name.as_str()).unwrap_or(&slug);
                 match result {

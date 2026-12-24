@@ -243,6 +243,9 @@ export component MainWindow inherits Window {
     in-out property <bool> account-modal-open: false;
     in-out property <bool> sign-out-modal-open: false;
     in-out property <bool> sign-out-remove-library: false;
+    // The account the sign-out dialog was opened for.
+    property <string> sign-out-user-id;
+    property <string> sign-out-username;
     in-out property <bool> shutting-down: false;
 
     in-out property <bool> add-modal-open: false;
@@ -302,7 +305,7 @@ export component MainWindow inherits Window {
     callback check-update-selected();
     callback open-browser-login();
     callback submit-login-code(string);
-    callback sign-out(bool);
+    callback sign-out(string, bool);
     callback play-game(bool);
     callback stop-game();
     callback update-game();
@@ -931,6 +934,8 @@ export component MainWindow inherits Window {
         sign-out => {
             root.account-modal-open = false;
             root.sign-out-remove-library = false;
+            root.sign-out-user-id = root.auth-user-id;
+            root.sign-out-username = root.auth-username;
             root.sign-out-modal-open = true;
         }
         close => { root.account-modal-open = false; }
@@ -939,13 +944,13 @@ export component MainWindow inherits Window {
     if root.sign-out-modal-open: SignOutModal {
         width: 100%;
         height: 100%;
-        username: root.auth-username;
+        username: root.sign-out-username;
         library-count: root.library-count;
         remove-library <=> root.sign-out-remove-library;
         focus-active: !root.overlay-above-modals;
         confirm(remove) => {
             root.sign-out-modal-open = false;
-            root.sign-out(remove);
+            root.sign-out(root.sign-out-user-id, remove);
         }
         close => { root.sign-out-modal-open = false; }
     }

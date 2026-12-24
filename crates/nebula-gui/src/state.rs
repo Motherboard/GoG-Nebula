@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+use nebula_core::auth::{current_unix_secs, AuthTokens};
 use nebula_core::config::{
     AppConfig, GameConfig, GameOs, MAX_PARALLEL_UPDATE_CHECKS, MIN_PARALLEL_UPDATE_CHECKS,
 };
@@ -363,6 +364,22 @@ pub struct AuthView {
     pub username: String,
     pub user_id: String,
     pub token_status: String,
+}
+
+impl AuthView {
+    pub fn of(tokens: &AuthTokens) -> Self {
+        let token_status = if tokens.is_expired_or_near(current_unix_secs()) {
+            "Expired/near-expiry (auto-refreshes)"
+        } else {
+            "Valid"
+        };
+        Self {
+            logged_in: true,
+            username: tokens.username.clone(),
+            user_id: tokens.user_id.clone(),
+            token_status: token_status.to_string(),
+        }
+    }
 }
 
 impl Default for AuthView {

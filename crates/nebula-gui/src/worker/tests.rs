@@ -1675,6 +1675,7 @@ async fn test_worker_sign_out_clears_library_cache_and_cancels_inflight_sync() {
         .expect("sync request did not start");
     cmd_tx
         .send(UiCommand::SignOut {
+            expected_user_id: "42".into(),
             remove_library: true,
         })
         .unwrap();
@@ -2482,6 +2483,7 @@ async fn test_worker_sign_out_kept_preserves_library_and_disables_install_update
 
     // Sign out keeping cached library (default)
     tx.send(UiCommand::SignOut {
+        expected_user_id: "42".into(),
         remove_library: false,
     })
     .unwrap();
@@ -2680,12 +2682,14 @@ async fn test_worker_sign_out_resets_cover_and_discards_late_cover_for_local_gam
         cover_gen: 5,
         cover_task: Some(tokio::spawn(std::future::pending())),
         last_cover_key: Some("9001".into()),
+        auth_view: AuthView::of(&tokens_of("42", "acct_a")),
         ..test_state(&cfg_dir, sink.clone())
     };
 
     let gen_before = state.cover_gen;
     state
         .handle_command(UiCommand::SignOut {
+            expected_user_id: "42".into(),
             remove_library: true,
         })
         .await;
@@ -3035,6 +3039,7 @@ async fn test_worker_sync_finished_stale_generation_does_not_recreate_library_ca
         config: cfg,
         library_cache: Some(cache.clone()),
         tab: TabKind::Library,
+        auth_view: AuthView::of(&tokens_of("42", "acct_a")),
         ..test_state(&cfg_dir, sink)
     };
     let gen_before_signout = state
@@ -3043,6 +3048,7 @@ async fn test_worker_sync_finished_stale_generation_does_not_recreate_library_ca
     assert_eq!(gen_before_signout, state.sync_slot.generation());
     state
         .handle_command(UiCommand::SignOut {
+            expected_user_id: "42".into(),
             remove_library: true,
         })
         .await;
@@ -4032,4 +4038,394 @@ async fn test_update_scheduler_grants_express_slot_when_limit_lowered_below_acti
     // Only one high-priority express slot at a time while over limit.
     sched.enqueue("g6".into(), UpdatePriority::High, true);
     assert!(sched.pop_next_runnable(1).is_none());
+}
+
+fn tokens_of(user_id: &str, username: &str) -> AuthTokens {
+    AuthTokens {
+        user_id: user_id.into(),
+        username: username.into(),
+        access_token: format!("acc_{user_id}"),
+        refresh_token: format!("ref_{user_id}"),
+        expires_at: current_unix_secs() + 3600,
+    }
+}
+
+fn cache_of(user_id: &str) -> LibraryCache {
+    LibraryCache {
+        synced_at: 1,
+        user_id: Some(user_id.into()),
+        games: vec![],
+        owned_ids: vec![],
+    }
+}
+
+/// A worker that shows account `111` ("alice") as signed in, with their library
+/// cached and `on_disk` in `auth.json`. No request it makes gets an answer.
+fn state_of_alice(
+    dir: &Path,
+    on_disk: Option<&AuthTokens>,
+) -> (
+    WorkerState,
+    Arc<MockSink>,
+    mpsc::UnboundedReceiver<InternalEvent>,
+) {
+    if let Some(tokens) = on_disk {
+        save_tokens_atomic(&auth_file_path(dir), tokens).unwrap();
+    }
+    save_library_cache_atomic(&library_cache_path(dir), &cache_of("111")).unwrap();
+    let nowhere = || "http://127.0.0.1:1".to_string();
+    let sink = Arc::new(MockSink::default());
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    // Without the default config's sample game, nothing loads a cover.
+    let mut config = AppConfig::default_for_host();
+    config.games.clear();
+    let state = WorkerState {
+        config,
+        auth_view: AuthView::of(&tokens_of("111", "alice")),
+        library_cache: Some(cache_of("111")),
+        auth_client: AuthClient::with_base_urls(nowhere(), nowhere()).unwrap(),
+        library_client: LibraryClient::with_base_urls(nowhere(), nowhere(), nowhere()).unwrap(),
+        ev_tx,
+        ..test_state(dir, sink.clone())
+    };
+    (state, sink, ev_rx)
+}
+
+fn saved_user(dir: &Path) -> Option<String> {
+    load_tokens(&auth_file_path(dir)).ok().map(|t| t.user_id)
+}
+
+fn banners(sink: &MockSink) -> Vec<(bool, String)> {
+    let banners = sink.banners.lock().unwrap();
+    banners
+        .iter()
+        .map(|b| (b.is_error, b.text.clone()))
+        .collect()
+}
+
+fn closed_account_modals(sink: &MockSink) -> bool {
+    let closed = sink.modals_closed.lock().unwrap();
+    closed.contains(&ModalKind::Account) && closed.contains(&ModalKind::SignOut)
+}
+
+fn sign_out(user_id: &str) -> UiCommand {
+    UiCommand::SignOut {
+        expected_user_id: user_id.into(),
+        remove_library: false,
+    }
+}
+
+fn assert_switched_to_bob(state: &WorkerState, sink: &MockSink, dir: &Path) {
+    assert_eq!(saved_user(dir).as_deref(), Some("222"));
+    assert_eq!(state.auth_view.user_id, "222");
+    assert_eq!(state.auth_view.username, "bob");
+    assert_eq!(state.social_generation, 1);
+    assert!(!state.social_auth_expired);
+    assert!(state.library_cache.is_none());
+    assert!(!library_cache_path(dir).exists());
+    assert!(state.sync_slot.is_running(), "bob's library is synced");
+    assert!(closed_account_modals(sink));
+    assert_eq!(
+        banners(sink),
+        [(false, "Switched GOG account to bob.".to_string())]
+    );
+    assert_eq!(
+        sink.snapshots.lock().unwrap().last().unwrap().auth.user_id,
+        "222"
+    );
+}
+
+#[tokio::test]
+async fn test_sign_out_for_stale_user_is_ignored() {
+    let dir = temp_dir("sign_out_stale");
+    let bob = tokens_of("222", "bob");
+    let (state, sink, _ev_rx) = state_of_alice(&dir, Some(&bob));
+    let mut state = WorkerState {
+        auth_view: AuthView::of(&bob),
+        ..state
+    };
+
+    state.handle_command(sign_out("111")).await;
+
+    assert_eq!(saved_user(&dir).as_deref(), Some("222"));
+    assert_eq!(state.auth_view.user_id, "222");
+    assert_eq!(state.social_generation, 0);
+    assert!(banners(&sink).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_sign_out_ends_the_session() {
+    let dir = temp_dir("sign_out_ends");
+    let (mut state, sink, _ev_rx) = state_of_alice(&dir, Some(&tokens_of("111", "alice")));
+    state
+        .sync_slot
+        .start(|_| tokio::spawn(std::future::pending()));
+    let warm = tokio::spawn(std::future::pending::<()>());
+    let warm_abort = warm.abort_handle();
+    state.token_warm_task = Some(warm);
+
+    state.handle_command(sign_out("111")).await;
+
+    assert_eq!(saved_user(&dir), None);
+    assert!(!state.auth_view.logged_in);
+    assert_eq!(state.social_generation, 1);
+    assert!(!state.sync_slot.is_running());
+    assert!(state.token_warm_task.is_none());
+    tokio::task::yield_now().await;
+    assert!(warm_abort.is_finished());
+    assert!(state.library_cache.is_some(), "the library was to be kept");
+    assert!(closed_account_modals(&sink));
+    assert_eq!(banners(&sink), [(false, "Signed out of GOG.".to_string())]);
+    assert!(!state.start_library_sync(), "nobody's library to sync");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_sign_out_when_another_account_took_over_switches() {
+    let dir = temp_dir("sign_out_switched");
+    let (mut state, sink, _ev_rx) = state_of_alice(&dir, Some(&tokens_of("222", "bob")));
+
+    state.handle_command(sign_out("111")).await;
+
+    assert_switched_to_bob(&state, &sink, &dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_failed_sign_out_changes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("sign_out_fails");
+    let (mut state, sink, _ev_rx) = state_of_alice(&dir, Some(&tokens_of("111", "alice")));
+    state
+        .sync_slot
+        .start(|_| tokio::spawn(std::future::pending()));
+    let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+
+    mode(0o555);
+    state.handle_command(sign_out("111")).await;
+    mode(0o755);
+
+    assert_eq!(saved_user(&dir).as_deref(), Some("111"));
+    assert_eq!(state.auth_view.user_id, "111");
+    assert_eq!(state.social_generation, 0);
+    assert!(state.sync_slot.is_running());
+    let shown = banners(&sink);
+    assert_eq!(shown.len(), 1);
+    assert!(shown[0].0 && shown[0].1.starts_with("Could not sign out:"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_reconcile_three_cases() {
+    // `auth.json` is gone.
+    let dir = temp_dir("reconcile_missing");
+    let (mut state, sink, _ev_rx) = state_of_alice(&dir, None);
+    assert!(state.reconcile_external_auth_change("111").await);
+    assert!(!state.auth_view.logged_in);
+    assert_eq!(state.social_generation, 1);
+    assert!(!state.social_auth_expired);
+    assert!(!state.sync_slot.is_running());
+    assert!(closed_account_modals(&sink));
+    assert!(
+        !sink
+            .snapshots
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .auth
+            .logged_in
+    );
+    assert_eq!(
+        banners(&sink),
+        [(true, "You are no longer signed in to GOG.".to_string())]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Someone else signed in, with the CLI for example.
+    let dir = temp_dir("reconcile_switched");
+    let (mut state, sink, _ev_rx) = state_of_alice(&dir, Some(&tokens_of("222", "bob")));
+    assert!(state.reconcile_external_auth_change("111").await);
+    assert_switched_to_bob(&state, &sink, &dir);
+    // A second failure of the old account changes nothing more.
+    assert!(!state.reconcile_external_auth_change("111").await);
+    assert_switched_to_bob(&state, &sink, &dir);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // GOG refuses the account that is still in `auth.json`.
+    let dir = temp_dir("reconcile_expired");
+    let (mut state, sink, _ev_rx) = state_of_alice(&dir, Some(&tokens_of("111", "alice")));
+    assert!(state.reconcile_external_auth_change("111").await);
+    assert_eq!(saved_user(&dir).as_deref(), Some("111"));
+    assert!(state.social_auth_expired);
+    assert!(state.auth_view.logged_in);
+    assert_eq!(state.auth_view.token_status, "Session expired");
+    assert_eq!(state.social_generation, 1);
+    assert!(state.library_cache.is_some());
+    assert!(closed_account_modals(&sink));
+    assert_eq!(
+        banners(&sink),
+        [(
+            true,
+            "Your GOG session has expired. Sign in again.".to_string()
+        )]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_login_after_expiry_starts_a_new_generation() {
+    let dir = temp_dir("login_after_expiry");
+    let alice = tokens_of("111", "alice");
+    let (mut state, sink, _ev_rx) = state_of_alice(&dir, Some(&alice));
+    state.reconcile_external_auth_change("111").await;
+    let old_sync = state
+        .sync_slot
+        .start(|_| tokio::spawn(std::future::pending()));
+
+    state
+        .handle_internal(InternalEvent::LoginFinished(Ok(alice)))
+        .await;
+
+    assert!(!state.social_auth_expired);
+    assert_eq!(state.social_generation, 2);
+    assert_eq!(state.auth_view.user_id, "111");
+    assert_eq!(state.auth_view.token_status, "Valid");
+    assert!(state.library_cache.is_some());
+    assert!(state.sync_slot.is_running());
+    assert_eq!(state.sync_slot.generation(), old_sync + 2, "one new sync");
+    assert_eq!(
+        banners(&sink).last().unwrap().1,
+        "Signed in as alice.".to_string()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_background_token_checks_notice_an_account_change() {
+    // The library sync asks for alice's tokens only, and finds bob's.
+    let dir = temp_dir("sync_switched");
+    let (mut state, sink, mut ev_rx) = state_of_alice(&dir, Some(&tokens_of("222", "bob")));
+    assert!(state.start_library_sync());
+    let ev = ev_rx.recv().await.unwrap();
+    state.handle_internal(ev).await;
+    assert_switched_to_bob(&state, &sink, &dir);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Any other failure leaves the account alone.
+    let dir = temp_dir("sync_fails");
+    let (mut state, sink, mut ev_rx) = state_of_alice(&dir, Some(&tokens_of("111", "alice")));
+    assert!(state.start_library_sync());
+    let ev = ev_rx.recv().await.unwrap();
+    state.handle_internal(ev).await;
+    assert_eq!(state.social_generation, 0);
+    let shown = banners(&sink);
+    assert_eq!(shown.len(), 1);
+    assert!(shown[0].1.starts_with("Library sync failed:"));
+
+    // The token refresh at startup.
+    let warmed = |social_generation, result| InternalEvent::TokenWarmed {
+        social_generation,
+        result,
+    };
+    state.auth_view.token_status = "old".into();
+    state
+        .handle_internal(warmed(0, Ok(tokens_of("111", "alice"))))
+        .await;
+    assert_eq!(state.auth_view.token_status, "Valid");
+    state
+        .handle_internal(warmed(0, Err(NebulaError::SocialHttp { status: 503 })))
+        .await;
+    assert!(!state.social_auth_expired);
+    state
+        .handle_internal(warmed(0, Err(NebulaError::NotLoggedIn)))
+        .await;
+    assert!(state.social_auth_expired);
+    assert_eq!(state.social_generation, 1);
+    // One that was already queued when the session ended.
+    state
+        .handle_internal(warmed(0, Ok(tokens_of("111", "alice"))))
+        .await;
+    assert_eq!(state.auth_view.token_status, "Session expired");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn running_game(user_id: Option<&str>, social_generation: u64) -> RunningGameHandle {
+    RunningGameHandle {
+        user_id: user_id.map(str::to_string),
+        social_generation,
+        online: true,
+        name: "Game One".into(),
+        launch_phase: LaunchPhase::Running,
+        stop_requested: false,
+        stop_tx: None,
+        join: tokio::spawn(async {}),
+    }
+}
+
+#[tokio::test]
+async fn test_game_exit_with_lost_auth_reconciles_and_other_failures_do_not() {
+    let failed = |auth_lost| InternalEvent::GameExited {
+        slug: "g1".into(),
+        result: Err("some reason".into()),
+        auth_lost,
+    };
+    let game_failed = [(true, "Game Game One failed: some reason".to_string())];
+
+    let dir = temp_dir("game_exit_auth");
+    let (mut state, sink, _ev_rx) = state_of_alice(&dir, Some(&tokens_of("222", "bob")));
+    state
+        .running_games
+        .insert("g1".into(), running_game(Some("111"), 0));
+    state.handle_internal(failed(false)).await;
+    assert_eq!(state.auth_view.user_id, "111");
+    assert_eq!(state.social_generation, 0);
+    assert_eq!(banners(&sink), game_failed);
+
+    // Started in an earlier session of the same account.
+    state
+        .running_games
+        .insert("g1".into(), running_game(Some("111"), 7));
+    state.handle_internal(failed(true)).await;
+    assert_eq!(state.social_generation, 0);
+
+    sink.banners.lock().unwrap().clear();
+    state
+        .running_games
+        .insert("g1".into(), running_game(Some("111"), 0));
+    state.handle_internal(failed(true)).await;
+    assert_switched_to_bob(&state, &sink, &dir);
+    assert!(state.running_games.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_online_launch_is_for_the_account_on_screen() {
+    let dir = temp_dir("launch_pinned");
+    let exe = dir.join("game.sh");
+    std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+    let (mut state, sink, mut ev_rx) = state_of_alice(&dir, Some(&tokens_of("222", "bob")));
+    let game = sample_game("Game One", Some("1001"), GameOs::Linux, exe);
+    state.config.add_game("g1".into(), game);
+
+    assert!(!state.start_game_launch("missing", false));
+    assert!(state.start_game_launch("g1", false));
+    let handle = &state.running_games["g1"];
+    assert_eq!(handle.user_id.as_deref(), Some("111"));
+    assert_eq!(handle.social_generation, 0);
+    assert!(!state.start_game_launch("g1", false), "already running");
+
+    sink.banners.lock().unwrap().clear();
+    while !state.running_games.is_empty() {
+        let ev = ev_rx.recv().await.unwrap();
+        state.handle_internal(ev).await;
+    }
+    assert_switched_to_bob(&state, &sink, &dir);
+
+    // An offline game is nobody's.
+    assert!(state.start_game_launch("g1", true));
+    assert_eq!(state.running_games["g1"].user_id, None);
+    let _ = std::fs::remove_dir_all(&dir);
 }

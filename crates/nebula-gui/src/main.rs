@@ -601,6 +601,8 @@ impl UiSink for SlintUiSink {
             let s = SharedString::from(message);
             match modal {
                 ModalKind::Login => ui.set_login_error_text(s),
+                // These show no errors of their own.
+                ModalKind::Account | ModalKind::SignOut => {}
                 ModalKind::AddExisting => ui.set_add_error_text(s),
                 ModalKind::LaunchOptions => ui.set_launch_error_text(s),
                 ModalKind::RunnerSettings => ui.set_runner_error_text(s),
@@ -620,6 +622,8 @@ impl UiSink for SlintUiSink {
                     ui.set_login_code_input(SharedString::new());
                     ui.set_login_error_text(SharedString::new());
                 }
+                ModalKind::Account => ui.set_account_modal_open(false),
+                ModalKind::SignOut => ui.set_sign_out_modal_open(false),
                 ModalKind::AddExisting => {
                     ui.set_add_modal_open(false);
                     ui.set_add_error_text(SharedString::new());
@@ -764,8 +768,11 @@ fn main() {
     }
     {
         let tx = cmd_tx.clone();
-        ui.on_sign_out(move |remove_library| {
-            let _ = tx.send(UiCommand::SignOut { remove_library });
+        ui.on_sign_out(move |user_id, remove_library| {
+            let _ = tx.send(UiCommand::SignOut {
+                expected_user_id: user_id.to_string(),
+                remove_library,
+            });
         });
     }
     {

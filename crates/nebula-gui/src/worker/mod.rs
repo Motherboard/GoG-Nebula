@@ -48,6 +48,8 @@ const AUTO_UPDATE_INTERVAL_SECS: u64 = 3600;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModalKind {
     Login,
+    Account,
+    SignOut,
     AddExisting,
     LaunchOptions,
     RunnerSettings,
@@ -140,6 +142,8 @@ pub enum UiCommand {
     OpenBrowserLogin,
     SubmitLoginCode(String),
     SignOut {
+        /// The account the dialog was opened for.
+        expected_user_id: String,
         remove_library: bool,
     },
     SyncLibrary,
@@ -234,6 +238,9 @@ impl TaskSlot {
 }
 
 struct RunningGameHandle {
+    /// The account it was launched for, if it is online and someone was signed in.
+    user_id: Option<String>,
+    social_generation: u64,
     online: bool,
     name: String,
     launch_phase: LaunchPhase,
@@ -273,6 +280,11 @@ struct WorkerState {
     search: String,
     selected_key: Option<GameKey>,
     auth_view: AuthView,
+    /// Goes up whenever a GOG session ends or starts, so that late results of an
+    /// earlier one can be told apart.
+    social_generation: u64,
+    /// GOG refuses the account in `auth.json`; only a new sign-in helps.
+    social_auth_expired: bool,
     login_in_flight: bool,
     sync_slot: TaskSlot,
     update_scheduler: UpdateScheduler,
@@ -311,6 +323,8 @@ impl WorkerState {
             search: String::new(),
             selected_key: None,
             auth_view: AuthView::default(),
+            social_generation: 0,
+            social_auth_expired: false,
             login_in_flight: false,
             sync_slot: TaskSlot::default(),
             update_scheduler: UpdateScheduler::default(),
