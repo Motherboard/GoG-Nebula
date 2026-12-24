@@ -226,6 +226,13 @@ mod tests {
             assert_eq!(merged.connect.as_deref(), Some("lobby"));
         }
 
+        let (lobby, other) = (entry("555", Some("lobby")), entry("666", None));
+        for entries in [[lobby.clone(), other.clone()], [other, lobby]] {
+            let merged = merge_presence(&entries);
+            assert_eq!(merged.client_id.as_deref(), Some("555"));
+            assert_eq!(merged.connect.as_deref(), Some("lobby"));
+        }
+
         // Client "0" is a hidden game: in game, but never joinable.
         let secret = merge_presence(&[entry("0", Some("lobby"))]);
         assert_eq!(secret.state, PresenceState::InGame);

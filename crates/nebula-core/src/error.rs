@@ -26,7 +26,7 @@ pub enum NebulaError {
     #[error("GOG request failed (HTTP {status})")]
     SocialHttp { status: u16 },
 
-    /// Like [`Self::SocialHttp`], with the reason GOG named.
+    /// Like [`Self::SocialHttp`], with a reason GOG named and we know.
     #[error("{}", .code.user_message())]
     SocialApi { status: u16, code: SocialErrorCode },
 
@@ -127,12 +127,12 @@ pub enum SocialErrorCode {
     SenderDisallowedInviting,
     SenderBlockedReceiver,
     ReceiverBlockedSender,
-    Unknown,
 }
 
 impl SocialErrorCode {
-    pub fn from_gog(error: &str) -> Self {
-        match error {
+    /// `None` for a reason we do not know.
+    pub fn from_gog(error: &str) -> Option<Self> {
+        Some(match error {
             "invite_exists" => Self::InviteExists,
             "friend_exists" => Self::FriendExists,
             "opposite_invite_exists" => Self::OppositeInviteExists,
@@ -141,8 +141,8 @@ impl SocialErrorCode {
             "sender_disallowed_inviting" => Self::SenderDisallowedInviting,
             "sender_blocked_receiver" => Self::SenderBlockedReceiver,
             "receiver_blocked_sender" => Self::ReceiverBlockedSender,
-            _ => Self::Unknown,
-        }
+            _ => return None,
+        })
     }
 
     pub fn user_message(self) -> &'static str {
@@ -155,7 +155,6 @@ impl SocialErrorCode {
             Self::SenderDisallowedInviting => "Your GOG privacy settings do not allow invites.",
             Self::SenderBlockedReceiver => "You have blocked this person.",
             Self::ReceiverBlockedSender => "This person does not accept invites from you.",
-            Self::Unknown => "GOG refused the request.",
         }
     }
 }

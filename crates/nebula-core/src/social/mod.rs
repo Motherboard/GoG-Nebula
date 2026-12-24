@@ -135,17 +135,16 @@ async fn check_status(response: Response) -> Result<Response, NebulaError> {
     let body = response.json::<ErrorBody>().await.ok();
     let status = status.as_u16();
     if let Some(ErrorBody { error }) = &body {
-        // `Unknown` codes keep only this trace of what GOG said.
         debug!("GOG social request failed: HTTP {status}, {error:?}");
     }
-    Err(match body {
-        // A 401 stays `SocialHttp` whatever its body says:
-        // `auth::is_terminal_auth_error` looks for exactly that.
-        Some(body) if status != 401 => NebulaError::SocialApi {
-            status,
-            code: SocialErrorCode::from_gog(&body.error),
-        },
-        _ => NebulaError::SocialHttp { status },
+    // A 401 stays `SocialHttp` whatever its body says:
+    // `auth::is_terminal_auth_error` looks for exactly that.
+    let code = body
+        .filter(|_| status != 401)
+        .and_then(|body| SocialErrorCode::from_gog(&body.error));
+    Err(match code {
+        Some(code) => NebulaError::SocialApi { status, code },
+        None => NebulaError::SocialHttp { status },
     })
 }
 
@@ -224,7 +223,7 @@ mod tests {
 
     use super::test_util::Harness;
     use crate::auth::load_tokens;
-    use crate::error::{NebulaError, SocialErrorCode};
+    use crate::error::NebulaError;
 
     const FRIENDS: &str = "/users/111/friends";
 
@@ -278,20 +277,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_conflict_body_maps_to_error_code() {
-        for (body, expected) in [
+    async fn test_only_a_known_reason_replaces_the_status() {
+        for (status, body, message) in [
             (
+                409,
                 r#"{"error":"friend_exists"}"#,
-                SocialErrorCode::FriendExists,
+                "You are already friends.",
             ),
-            (r#"{"error":"something_new"}"#, SocialErrorCode::Unknown),
+            (
+                409,
+                r#"{"error":"something_new"}"#,
+                "GOG request failed (HTTP 409)",
+            ),
+            (
+                503,
+                r#"{"error":"unavailable"}"#,
+                "GOG request failed (HTTP 503)",
+            ),
         ] {
-            let mut h = Harness::new(vec![("GET", FRIENDS, 409, body)]).await;
+            let mut h = Harness::new(vec![("GET", FRIENDS, status, body)]).await;
             let social = h.social.clone();
-            match social.fetch_friends(&mut h.auth()).await.unwrap_err() {
-                NebulaError::SocialApi { status: 409, code } => assert_eq!(code, expected),
-                other => panic!("{other}"),
-            }
+            let error = social.fetch_friends(&mut h.auth()).await.unwrap_err();
+            assert_eq!(error.to_string(), message);
         }
     }
 }

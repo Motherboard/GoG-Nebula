@@ -67,6 +67,15 @@ gog-nebula library --installed
 gog-nebula updates
 gog-nebula updates bg3
 
+# See your GOG friends and what they are playing, and handle friend requests
+gog-nebula friends list [--online]
+gog-nebula friends requests
+gog-nebula friends accept <username>
+gog-nebula friends decline <username>
+gog-nebula friends search <username>
+gog-nebula friends add <username>
+gog-nebula friends remove <username>
+
 # Install an owned GOG game natively (Windows via GE-Proton by default, or --os linux)
 gog-nebula install <id-or-slug> [--os windows|linux] [--lang en-US] [--dir /path/to/game] [--no-dlcs] [--concurrency <N>]
 

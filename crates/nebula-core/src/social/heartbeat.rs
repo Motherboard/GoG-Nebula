@@ -283,6 +283,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_going_offline_uses_the_token_gog_accepted() {
+        let h = Harness::new(vec![
+            ("POST", STATUS, 401, ""),
+            ("POST", STATUS, 204, ""),
+            ("DELETE", STATUS, 204, ""),
+        ])
+        .await;
+        let s = start(&h, true, None, NEVER);
+        wait_for("both posts", || h.server.lines() == [POST, POST]).await;
+        // Until the answer to the second one arrived, stopping would drop it.
+        tokio::time::sleep(FAST * 5).await;
+        s.heartbeat
+            .stop_and_clear_status(Duration::from_secs(5))
+            .await;
+        let bearers: Vec<_> = h.server.recorded().into_iter().map(|r| r.bearer).collect();
+        assert_eq!(bearers, ["a", "acc2", "acc2"]);
+    }
+
+    #[tokio::test]
     async fn test_detached_stop_clears_in_the_background() {
         let h = harness().await;
         let s = start(&h, true, None, NEVER);
@@ -335,6 +354,11 @@ mod tests {
         write("[social]\nappear_online = true\n");
         let before = h.server.recorded().len();
         wait_for("posts again", || h.server.recorded().len() > before).await;
+
+        write("not toml [");
+        tokio::time::sleep(FAST * 5).await; // let a running post finish
+        let before = h.server.recorded().len();
+        wait_for("posts go on", || h.server.recorded().len() > before + 1).await;
         drop(s);
     }
 
