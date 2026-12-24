@@ -147,3 +147,62 @@ impl Drop for Registration {
         self.registry.lock().by_id.remove(&self.id);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::auth::{AuthClient, AuthTokens};
+    use crate::comm::handlers::{dispatch_frame, ConnectionState, HandlerState};
+
+    #[test]
+    fn test_registry_is_updated_before_the_event() {
+        let (events, mut events_rx) = broadcast::channel(8);
+        let comm = CommHandle::new("111", events.clone());
+        let tokens = AuthTokens {
+            user_id: "111".into(),
+            username: "me".into(),
+            access_token: "a".into(),
+            refresh_token: "r".into(),
+            expires_at: u64::MAX,
+        };
+        let state = HandlerState {
+            auth_client: AuthClient::new().unwrap(),
+            tokens: Arc::new(tokio::sync::Mutex::new(tokens)),
+            auth_path: None,
+            events,
+        };
+        let (registration, _outbound) = comm.register();
+        let mut conn = ConnectionState::new(registration);
+        let payload = webbroker::SubscribeTopicRequest {
+            topic: Some("friends".into()),
+        }
+        .encode_to_vec();
+        let mut request = topic_message_frame("", "", 0);
+        request.header.r#type = webbroker::MessageType::SubscribeTopicRequest as u32;
+        request.header.size = Some(payload.len() as u32);
+        request.payload = payload;
+
+        // While the registry is locked the request cannot update it, so there
+        // must be no event yet either.
+        let locked = comm.registry.lock();
+        let early = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread().build();
+                runtime
+                    .unwrap()
+                    .block_on(dispatch_frame(request, &state, &mut conn))
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            let early = events_rx.try_recv();
+            drop(locked);
+            early
+        });
+        assert!(early.is_err(), "{early:?}");
+        assert_eq!(comm.subscribed_topics(), ["friends"]);
+        let topic = "friends".to_string();
+        let event = events_rx.try_recv().unwrap();
+        assert_eq!(event, CommEvent::TopicSubscribed { topic });
+    }
+}

@@ -787,9 +787,15 @@ mod tests {
         .unwrap();
         assert_eq!(code, 0);
 
-        // Port must be released cleanly once launch_game returns
-        let rebound = TcpListener::bind(comm_addr).await;
-        assert!(rebound.is_ok());
+        // The port must be released once launch_game returns. A program that
+        // another test is starting can hold a copy of it for a few milliseconds.
+        let released = async {
+            while TcpListener::bind(comm_addr).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let released = tokio::time::timeout(Duration::from_secs(5), released).await;
+        assert!(released.is_ok(), "the port is still in use");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -802,8 +808,10 @@ mod tests {
         let comm_addr = free_local_addr().await;
         let marker = dir.join("was_spawned");
         let script = dir.join("game.sh");
+        // The server hangs up on an empty header, so the game stays until it was
+        // accepted.
         let connect = format!(
-            "touch '{}'\npython3 -c \"import socket; socket.create_connection(('127.0.0.1', {}), 2)\"\n",
+            "touch '{}'\npython3 -c \"import socket; s=socket.create_connection(('127.0.0.1', {}), 9); s.sendall(bytes(2)); s.recv(1)\"\n",
             marker.display(),
             comm_addr.port()
         );

@@ -349,30 +349,6 @@ mod tests {
         server.stop().await;
     }
 
-    // Two threads, or nothing could run between the update and the event.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_registry_is_updated_before_the_event() {
-        let server = RunningServer::start().await;
-        let mut events = server.comm.subscribe_events();
-        for i in 0..50 {
-            let topic = format!("topic-{i}");
-            let mut client = server.connect().await;
-            let seen = async {
-                loop {
-                    if let CommEvent::TopicSubscribed { topic } = events.recv().await.unwrap() {
-                        break (
-                            topic.clone(),
-                            server.comm.subscribed_topics().contains(&topic),
-                        );
-                    }
-                }
-            };
-            let (seen, ()) = tokio::join!(soon("the event", seen), subscribe(&mut client, &topic));
-            assert_eq!(seen, (topic, true));
-        }
-        server.stop().await;
-    }
-
     #[tokio::test]
     async fn test_disconnect_removes_topics() {
         let server = RunningServer::start().await;
@@ -433,7 +409,14 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             };
-            let read = async { while read_topic_message(&mut reading).await.id != Some(5000) {} };
+            let read = async {
+                let mut from_burst = 0;
+                while read_topic_message(&mut reading).await.id != Some(5000) {
+                    from_burst += 1;
+                }
+                // The queue is bounded: a game that hangs cannot use up memory.
+                assert!(from_burst < 1000, "nothing was dropped");
+            };
             tokio::select! {
                 () = repeat => {}
                 () = read => {}
