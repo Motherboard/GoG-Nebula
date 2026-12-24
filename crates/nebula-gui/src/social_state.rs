@@ -31,8 +31,12 @@ pub enum SearchState {
 /// Lists and presence only ever hold what GOG last answered.
 #[derive(Default)]
 pub struct SocialState {
+    /// Why the last refresh failed, if it did.
+    pub problem: String,
+    /// Whether GOG has answered with the friends at least once.
+    pub loaded: bool,
     pub friends: Vec<Friend>,
-    /// Friends without an entry are offline.
+    /// Also has an entry for friends who are offline.
     pub presence: HashMap<String, FriendPresence>,
     pub incoming: Vec<FriendRequest>,
     pub outgoing: Vec<FriendRequest>,
@@ -63,6 +67,11 @@ pub struct SocialSnapshot {
     pub pill: String,
     /// Someone waits for an answer.
     pub has_attention: bool,
+    pub loaded: bool,
+    /// Why what is shown may be old.
+    pub problem: String,
+    /// Whether live events arrive.
+    pub live: bool,
     pub friend_count: usize,
     pub incoming: Vec<PersonRow>,
     pub friends: Vec<FriendRow>,
@@ -152,6 +161,9 @@ pub fn project_social(state: &SocialState, ctx: &SocialProjectionContext<'_>) ->
         auth_expired: signed_in && ctx.auth_expired,
         pill: pill(state, ctx),
         has_attention: false,
+        loaded: false,
+        problem: String::new(),
+        live: false,
         friend_count: 0,
         incoming: vec![],
         friends: vec![],
@@ -176,6 +188,9 @@ pub fn project_social(state: &SocialState, ctx: &SocialProjectionContext<'_>) ->
         rows
     };
     snapshot.has_attention = !state.incoming.is_empty();
+    snapshot.loaded = state.loaded;
+    snapshot.problem = one_line(&state.problem);
+    snapshot.live = state.live == LiveStatus::Connected;
     snapshot.friend_count = state.friends.len();
     snapshot.incoming = people(&state.incoming);
     snapshot.friends = friend_rows(state, ctx.known_games);
@@ -201,7 +216,12 @@ fn pill(state: &SocialState, ctx: &SocialProjectionContext<'_>) -> String {
                 .iter()
                 .filter(|f| state.presence_of(&f.user_id).0 != PresenceState::Offline)
                 .count();
-            let mut text = format!("● Friends: {online} online");
+            let known = state.loaded && (state.friends.is_empty() || !state.presence.is_empty());
+            let mut text = if known {
+                format!("● Friends: {online} online")
+            } else {
+                "● Friends: Connected".into()
+            };
             if !state.incoming.is_empty() {
                 text += &format!(" · {} req", state.incoming.len());
             }
@@ -260,6 +280,7 @@ fn subtitle(
     known: &[KnownGame<'_>],
 ) -> String {
     match state {
+        PresenceState::Offline if presence.is_none() => String::new(),
         PresenceState::Offline => "Offline".into(),
         PresenceState::Online => "Online".into(),
         PresenceState::InGame => match (title(presence, known), status_text(presence)) {
@@ -353,6 +374,7 @@ mod tests {
     fn state_with(people: &[(&str, &str, Option<FriendPresence>)]) -> SocialState {
         let mut state = SocialState {
             live: LiveStatus::Connected,
+            loaded: true,
             ..SocialState::default()
         };
         for (user_id, username, presence) in people {
@@ -429,7 +451,9 @@ mod tests {
         );
         let online = Some(presence(PresenceState::Online, Some("text")));
         assert_eq!(subtitle(online, &known), "Online");
-        assert_eq!(subtitle(None, &known), "Offline");
+        let offline = Some(presence(PresenceState::Offline, None));
+        assert_eq!(subtitle(offline, &known), "Offline");
+        assert_eq!(subtitle(None, &known), "", "not known yet");
     }
 
     #[test]
@@ -447,6 +471,12 @@ mod tests {
         state.incoming = vec![person("9", "x")];
         assert_eq!(project(&state, &[]).pill, "● Friends: 3 online · 1 req");
         assert!(project(&state, &[]).has_attention);
+        // Not "0 online" before anything is known.
+        let presence = std::mem::take(&mut state.presence);
+        assert_eq!(project(&state, &[]).pill, "● Friends: Connected · 1 req");
+        state.presence = presence;
+        state.loaded = false;
+        assert_eq!(project(&state, &[]).pill, "● Friends: Connected · 1 req");
         state.live = LiveStatus::Reconnecting;
         assert_eq!(project(&state, &[]).pill, "○ Friends: Reconnecting");
 

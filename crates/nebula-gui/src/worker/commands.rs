@@ -234,8 +234,9 @@ impl WorkerState {
                     Ok(cfg) => self.config = cfg,
                     Err(e) => {
                         self.config.games.clear();
-                        // The user may have chosen not to be shown.
+                        // The user may have turned either off.
                         self.config.social.appear_online = false;
+                        self.config.social.desktop_notifications = false;
                         self.banner_err(format!("Failed to load config.toml: {e}"));
                     }
                 }
@@ -766,6 +767,8 @@ impl WorkerState {
                             candidate.runner.env = env;
                             candidate.updates.auto_check_updates = draft.auto_check_updates;
                             candidate.updates.max_parallel_checks = max_parallel;
+                            candidate.social.appear_online = draft.appear_online;
+                            candidate.social.desktop_notifications = draft.desktop_notifications;
                             Ok(())
                         },
                     )

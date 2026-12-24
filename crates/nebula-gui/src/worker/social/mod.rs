@@ -16,7 +16,6 @@ use nebula_core::social::models::{Friend, FriendPresence, FriendRequest, UserSea
 pub(super) use runtime::SocialRuntime;
 
 /// People are named by their GOG user ID.
-#[allow(dead_code)] // The window sends them from the next commit on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SocialCommand {
     Refresh,
@@ -62,8 +61,12 @@ pub(super) enum SocialEvent {
         number: u64,
         presence: HashMap<String, FriendPresence>,
     },
-    /// A refresh of all lists ended.
-    Loaded(Result<(), NebulaError>),
+    /// A refresh ended.
+    Loaded {
+        /// Friends and both kinds of requests are up to date.
+        lists_fetched: bool,
+        result: Result<(), NebulaError>,
+    },
     /// Fetching presence alone failed.
     PresenceFailed(NebulaError),
     /// Time to fetch what live events said has changed.

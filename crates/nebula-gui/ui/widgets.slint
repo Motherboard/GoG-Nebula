@@ -33,6 +33,10 @@ export component NebulaButton inherits Rectangle {
     in property <bool> danger: false;
     in property <bool> warning: false;
     in property <bool> compact: false;
+    // Shortens a label that does not fit instead of widening the button.
+    in property <bool> elide: false;
+    // A dot after the label: something waits here.
+    in property <bool> dot: false;
     callback clicked();
 
     height: root.compact ? 28px : 34px;
@@ -58,6 +62,17 @@ export component NebulaButton inherits Rectangle {
             font-size: root.compact ? 12px : 13px;
             font-weight: 600;
             vertical-alignment: center;
+            overflow: root.elide ? TextOverflow.elide : TextOverflow.clip;
+        }
+        if root.dot: Rectangle {
+            width: 13px;
+            Rectangle {
+                x: 6px;
+                width: 7px;
+                height: 7px;
+                border-radius: 3.5px;
+                background: Theme.amber;
+            }
         }
     }
 

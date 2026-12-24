@@ -217,8 +217,10 @@ export component AccountModal inherits Rectangle {
     in property <string> username;
     in property <string> user-id;
     in property <string> token-status;
+    in property <bool> session-expired: false;
     in property <bool> focus-active: true;
     callback sign-out();
+    callback sign-in-again();
     callback close();
 
     init => { modal-focus.focus(); }
@@ -245,9 +247,17 @@ export component AccountModal inherits Rectangle {
                 danger: true;
                 clicked => { root.sign-out(); }
             }
-            NebulaButton {
-                label: "Close";
-                clicked => { root.close(); }
+            HorizontalLayout {
+                spacing: 8px;
+                if root.session-expired: NebulaButton {
+                    label: "Sign In Again";
+                    primary: true;
+                    clicked => { root.sign-in-again(); }
+                }
+                NebulaButton {
+                    label: "Close";
+                    clicked => { root.close(); }
+                }
             }
         }
     }
@@ -493,6 +503,8 @@ export component RunnerSettingsModal inherits Rectangle {
     in-out property <string> env;
     in-out property <bool> auto-check-updates: true;
     in-out property <string> max-parallel-update-checks: "4";
+    in-out property <bool> appear-online: true;
+    in-out property <bool> desktop-notifications: true;
     in property <string> error-text: "";
     in property <bool> inputs-enabled: true;
     callback browse-umu();
@@ -563,6 +575,17 @@ export component RunnerSettingsModal inherits Rectangle {
                     enabled: root.inputs-enabled;
                 }
             }
+
+            Rectangle { height: 1px; background: Theme.border; }
+            Text { text: "Social"; color: Theme.text; font-size: 13px; font-weight: 600; }
+            NebulaCheckBox {
+                label: "Appear online to GOG friends";
+                checked <=> root.appear-online;
+            }
+            NebulaCheckBox {
+                label: "Desktop notifications for friend requests";
+                checked <=> root.desktop-notifications;
+            }
         }
 
         Rectangle { height: 1px; background: Theme.border; }
@@ -617,6 +640,25 @@ export component ConfirmCancelUpdateModal inherits Rectangle {
         focus-active: root.focus-active;
         keep-clicked => { root.keep-updating(); }
         confirm-clicked => { root.confirm-cancel(); }
+    }
+}
+
+export component ConfirmRemoveFriendModal inherits Rectangle {
+    in property <string> username;
+    in property <bool> focus-active: true;
+    callback keep();
+    callback confirm();
+
+    ConfirmDialogShell {
+        width: 100%;
+        height: 100%;
+        title: "Remove Friend?";
+        body-text: root.username + " will no longer be on your GOG friends list. To be friends again, one of you has to send a new request.";
+        keep-label: "Keep Friend";
+        confirm-label: "Remove Friend";
+        focus-active: root.focus-active;
+        keep-clicked => { root.keep(); }
+        confirm-clicked => { root.confirm(); }
     }
 }
 

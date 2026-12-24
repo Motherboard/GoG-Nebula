@@ -425,6 +425,8 @@ async fn test_worker_modal_errors_stay_inline_and_only_close_on_valid_save() {
         env: "BAD_LINE_WITHOUT_EQUALS".into(),
         auto_check_updates: true,
         max_parallel_update_checks: "4".into(),
+        appear_online: true,
+        desktop_notifications: true,
     }))
     .unwrap();
     wait_until(&sink, || {
@@ -449,6 +451,8 @@ async fn test_worker_modal_errors_stay_inline_and_only_close_on_valid_save() {
         env: "DXVK_HUD=fps".into(),
         auto_check_updates: false,
         max_parallel_update_checks: "6".into(),
+        appear_online: true,
+        desktop_notifications: true,
     }))
     .unwrap();
     wait_until(&sink, || {
@@ -1040,6 +1044,8 @@ async fn test_worker_corrupt_config_refuses_save_without_wiping_and_preserves_cl
         env: String::new(),
         auto_check_updates: true,
         max_parallel_update_checks: "4".into(),
+        appear_online: true,
+        desktop_notifications: true,
     }))
     .unwrap();
     wait_until(&sink, || {
@@ -1094,6 +1100,8 @@ async fn test_worker_corrupt_config_refuses_save_without_wiping_and_preserves_cl
         env: String::new(),
         auto_check_updates: false,
         max_parallel_update_checks: "6".into(),
+        appear_online: true,
+        desktop_notifications: true,
     }))
     .unwrap();
     wait_until(&sink2, || {

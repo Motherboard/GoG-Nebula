@@ -345,6 +345,8 @@ pub struct RunnerSettingsDraft {
     pub env: String,
     pub auto_check_updates: bool,
     pub max_parallel_update_checks: String,
+    pub appear_online: bool,
+    pub desktop_notifications: bool,
 }
 
 impl RunnerSettingsDraft {
@@ -356,6 +358,8 @@ impl RunnerSettingsDraft {
             env: format_env_lines(&cfg.runner.env),
             auto_check_updates: cfg.updates.auto_check_updates,
             max_parallel_update_checks: cfg.updates.effective_max_parallel_checks().to_string(),
+            appear_online: cfg.social.appear_online,
+            desktop_notifications: cfg.social.desktop_notifications,
         }
     }
 }

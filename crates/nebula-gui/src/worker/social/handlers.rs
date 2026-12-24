@@ -84,11 +84,7 @@ impl WorkerState {
             return;
         };
         match command {
-            SocialCommand::Refresh => {
-                // The user wants to know if it fails again.
-                runtime.error_shown = false;
-                runtime.refresh();
-            }
+            SocialCommand::Refresh => runtime.refresh(),
             SocialCommand::SetFilter(filter) => self.social.filter = filter,
             SocialCommand::SelectFriend(user_id) => {
                 self.social.selected = Some(user_id).filter(|id| !id.is_empty());
@@ -198,6 +194,7 @@ impl WorkerState {
             SocialEvent::Friends { number, friends } => {
                 if runtime.is_newest("friends", number) {
                     self.social.friends = friends;
+                    self.social.loaded = true;
                 }
             }
             SocialEvent::Incoming { number, requests } => {
@@ -217,11 +214,14 @@ impl WorkerState {
                     }
                 }
             }
-            SocialEvent::Loaded(result) => {
+            SocialEvent::Loaded {
+                lists_fetched,
+                result,
+            } => {
                 if self.sign_in_was_lost(result.as_ref().err()).await {
                     return;
                 }
-                self.finish_refresh(result);
+                self.finish_refresh(lists_fetched, result);
             }
             SocialEvent::PresenceFailed(e) => {
                 if self.sign_in_was_lost(Some(&e)).await {
@@ -272,22 +272,27 @@ impl WorkerState {
         lost
     }
 
-    fn finish_refresh(&mut self, result: Result<(), NebulaError>) {
+    fn finish_refresh(&mut self, lists_fetched: bool, result: Result<(), NebulaError>) {
         let Some(runtime) = self.social_runtime.as_mut() else {
             return;
         };
-        let failed = result.is_err();
-        runtime.out_of_date = failed;
-        // Offline for hours is one error, not one every minute.
-        let already_shown = std::mem::replace(&mut runtime.error_shown, failed);
-        let another_follows = runtime.end_refresh();
-        if !failed && !another_follows {
-            for user_id in runtime.settling.drain(..) {
-                self.social.busy.remove(&user_id);
-            }
+        runtime.out_of_date = result.is_err();
+        // Not a banner: nobody asked for most refreshes, and it could cover
+        // something more important.
+        self.social.problem = match result {
+            Ok(()) => String::new(),
+            Err(e) => format!("Could not update your friends: {e}"),
+        };
+        if runtime.end_refresh() || !lists_fetched {
+            return;
         }
-        if let (false, Err(e)) = (already_shown, result) {
-            self.banner_err(format!("Could not update your friends: {e}"));
+        for user_id in runtime.settling.drain(..) {
+            self.social.busy.remove(&user_id);
+        }
+        // Else the page would turn by itself once they are on a list again.
+        let selected = self.social.selected.as_deref();
+        if selected.is_some_and(|id| self.social.relationship(id).1.is_none()) {
+            self.social.selected = None;
         }
     }
 
@@ -304,11 +309,7 @@ impl WorkerState {
         match &result {
             // The row stays disabled until the lists show the change.
             Ok(_) => runtime.settling.push(user_id),
-            Err(_) => {
-                self.social.busy.remove(&user_id);
-                // This error says more than that the refresh fails, too.
-                runtime.error_shown = true;
-            }
+            Err(_) => drop(self.social.busy.remove(&user_id)),
         }
         // After an error, too: GOG may refuse because our lists are old.
         runtime.refresh();

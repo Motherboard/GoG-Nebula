@@ -203,7 +203,6 @@ pub enum UiCommand {
     RequestQuit {
         force_stop: bool,
     },
-    #[allow(dead_code)] // The window sends it from the next commit on.
     Social(SocialCommand),
 }
 
@@ -293,16 +292,30 @@ struct WorkerServices {
 
 impl WorkerServices {
     fn new() -> Result<Self, NebulaError> {
+        #[allow(unused_mut)]
+        let (mut auth_client, mut social_client, mut pusher_url) = (
+            AuthClient::new()?,
+            SocialClient::new()?,
+            PUSHER_URL.to_string(),
+        );
+        // Made-up friends for looking at the window during development.
+        #[cfg(debug_assertions)]
+        if let Ok(port) = std::env::var("NEBULA_DEBUG_SOCIAL_PORT") {
+            let base = format!("http://127.0.0.1:{port}");
+            auth_client = AuthClient::with_base_urls(base.clone(), base.clone())?;
+            social_client = SocialClient::with_base_urls(&base, &base, &base, &base)?;
+            pusher_url = format!("ws://127.0.0.1:{port}/");
+        }
         Ok(Self {
-            auth_client: AuthClient::new()?,
+            auth_client,
             library_client: LibraryClient::new()?,
             cover_http: nebula_core::http::client_builder()
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(15))
                 .user_agent(concat!("gog-nebula-gui/", env!("CARGO_PKG_VERSION")))
                 .build()?,
-            social_client: SocialClient::new()?,
-            pusher_url: PUSHER_URL.into(),
+            social_client,
+            pusher_url,
             notifier: Arc::new(NotifySendNotifier::new()),
         })
     }

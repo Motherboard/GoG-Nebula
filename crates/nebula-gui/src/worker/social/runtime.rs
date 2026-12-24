@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use nebula_core::auth::{AuthClient, AuthTokens};
+use nebula_core::auth::{is_terminal_auth_error, AuthClient, AuthTokens};
 use nebula_core::comm::CommHandle;
 use nebula_core::error::NebulaError;
 use nebula_core::pusher::bridge::spawn_bridge;
@@ -63,27 +63,53 @@ impl Requests {
         }
     }
 
-    /// Fetches everything, and sends each part as soon as it is there.
-    async fn load(&self) -> Result<(), NebulaError> {
+    /// Fetches everything, and sends each part as soon as it is there. GOG keeps
+    /// the parts on different servers, so one that fails holds up no other.
+    /// Returns whether all lists were fetched, and the first error.
+    async fn load(&self) -> (bool, Result<(), NebulaError>) {
+        let mut first_error = None;
+        let lists_fetched = match self.load_parts(&mut first_error).await {
+            Ok(lists_fetched) => lists_fetched,
+            // The sign-in is lost, which matters more than any other error.
+            Err(e) => return (false, Err(e)),
+        };
+        (lists_fetched, first_error.map_or(Ok(()), Err))
+    }
+
+    async fn load_parts(&self, first_error: &mut Option<NebulaError>) -> Result<bool, NebulaError> {
+        let mut pass_on = |part: Result<SocialEvent, NebulaError>| {
+            match part {
+                Ok(event) => self.send(event),
+                Err(e) if is_terminal_auth_error(&e) => return Err(e),
+                Err(e) => drop(first_error.get_or_insert(e)),
+            }
+            Ok(first_error.is_none())
+        };
         let mut tokens = self.tokens().await?;
         let auth = &mut self.auth(&mut tokens);
-        let number = self.next_number();
-        let friends = self.social.fetch_friends(auth).await?;
-        let user_ids: Vec<String> = friends.iter().map(|f| f.user_id.clone()).collect();
-        self.send(SocialEvent::Friends { number, friends });
 
         let number = self.next_number();
-        let presence = self.social.fetch_presence(auth, &user_ids).await?;
-        self.send(SocialEvent::Presence { number, presence });
+        let friends = self.social.fetch_friends(auth).await;
+        let user_ids: Vec<String> = friends
+            .iter()
+            .flatten()
+            .map(|f| f.user_id.clone())
+            .collect();
+        pass_on(friends.map(|friends| SocialEvent::Friends { number, friends }))?;
 
         let number = self.next_number();
-        let requests = self.social.fetch_incoming_requests(auth).await?;
-        self.send(SocialEvent::Incoming { number, requests });
+        let requests = self.social.fetch_incoming_requests(auth).await;
+        pass_on(requests.map(|requests| SocialEvent::Incoming { number, requests }))?;
 
         let number = self.next_number();
-        let requests = self.social.fetch_outgoing_requests(auth).await?;
-        self.send(SocialEvent::Outgoing { number, requests });
-        Ok(())
+        let requests = self.social.fetch_outgoing_requests(auth).await;
+        let lists_fetched =
+            pass_on(requests.map(|requests| SocialEvent::Outgoing { number, requests }))?;
+
+        let number = self.next_number();
+        let presence = self.social.fetch_presence(auth, &user_ids).await;
+        pass_on(presence.map(|presence| SocialEvent::Presence { number, presence }))?;
+        Ok(lists_fetched)
     }
 
     async fn load_presence(&self, user_ids: &[String]) -> Result<(), NebulaError> {
@@ -137,8 +163,6 @@ pub(in crate::worker) struct SocialRuntime {
     refresh_again: bool,
     /// A request failed, so what is on screen may be old.
     pub(super) out_of_date: bool,
-    /// The user was told about the present trouble.
-    pub(super) error_shown: bool,
     fetch_scheduled: bool,
     all_changed: bool,
     changed_users: HashSet<String>,
@@ -188,7 +212,6 @@ impl SocialRuntime {
             refreshing: false,
             refresh_again: false,
             out_of_date: false,
-            error_shown: false,
             fetch_scheduled: false,
             all_changed: false,
             changed_users: HashSet::new(),
@@ -239,11 +262,6 @@ impl SocialRuntime {
         newest
     }
 
-    #[cfg(test)]
-    pub(super) fn is_refreshing(&self) -> bool {
-        self.refreshing
-    }
-
     /// Fetches all lists, now or right after the refresh under way.
     pub(in crate::worker) fn refresh(&mut self) {
         if self.refreshing {
@@ -253,8 +271,11 @@ impl SocialRuntime {
         self.refreshing = true;
         self.minutes_waited = 0;
         self.spawn(|requests| async move {
-            let result = requests.load().await;
-            requests.send(SocialEvent::Loaded(result));
+            let (lists_fetched, result) = requests.load().await;
+            requests.send(SocialEvent::Loaded {
+                lists_fetched,
+                result,
+            });
         });
     }
 
