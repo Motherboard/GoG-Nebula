@@ -536,6 +536,8 @@ impl UiSink for SlintUiSink {
             ));
             ui.set_runner_appear_online(draft.appear_online);
             ui.set_runner_desktop_notifications(draft.desktop_notifications);
+            ui.set_runner_prefer_ipv4(draft.prefer_ipv4);
+            ui.set_runner_ipv4_timeout_ms(SharedString::from(draft.ipv4_timeout_ms));
             ui.set_runner_error_text(SharedString::new());
             ui.set_runner_modal_open(true);
         });
@@ -1128,6 +1130,8 @@ fn main() {
                         .to_string(),
                     appear_online: u.get_runner_appear_online(),
                     desktop_notifications: u.get_runner_desktop_notifications(),
+                    prefer_ipv4: u.get_runner_prefer_ipv4(),
+                    ipv4_timeout_ms: u.get_runner_ipv4_timeout_ms().to_string(),
                 };
                 let _ = tx.send(UiCommand::SaveRunnerSettings(draft));
             }

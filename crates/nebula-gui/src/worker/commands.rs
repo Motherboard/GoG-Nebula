@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tracing::info;
 
 use crate::state::{
-    add_refusal_text, default_tab, detect_add_existing, parse_env_lines,
+    add_refusal_text, default_tab, detect_add_existing, parse_env_lines, parse_ipv4_timeout_ms,
     parse_parallel_update_checks, DetectSource, GameKey, GameTab, JobKind, LaunchOptionsDraft,
     RunnerSettingsDraft, TabKind,
 };
@@ -758,6 +758,13 @@ impl WorkerState {
                             return true;
                         }
                     };
+                let ipv4_timeout_ms = match parse_ipv4_timeout_ms(&draft.ipv4_timeout_ms) {
+                    Ok(ms) => ms,
+                    Err(msg) => {
+                        self.sink.push_modal_error(ModalKind::RunnerSettings, msg);
+                        return true;
+                    }
+                };
                 let was_auto = self.config.updates.auto_check_updates;
                 if self
                     .commit_config_edit(
@@ -773,6 +780,8 @@ impl WorkerState {
                             candidate.updates.max_parallel_checks = max_parallel;
                             candidate.social.appear_online = draft.appear_online;
                             candidate.social.desktop_notifications = draft.desktop_notifications;
+                            candidate.network.prefer_ipv4 = draft.prefer_ipv4;
+                            candidate.network.ipv4_timeout_ms = ipv4_timeout_ms;
                             Ok(())
                         },
                     )

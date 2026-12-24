@@ -505,6 +505,8 @@ export component RunnerSettingsModal inherits Rectangle {
     in-out property <string> max-parallel-update-checks: "4";
     in-out property <bool> appear-online: true;
     in-out property <bool> desktop-notifications: true;
+    in-out property <bool> prefer-ipv4: true;
+    in-out property <string> ipv4-timeout-ms: "1000";
     in property <string> error-text: "";
     in property <bool> inputs-enabled: true;
     callback browse-umu();
@@ -522,9 +524,10 @@ export component RunnerSettingsModal inherits Rectangle {
 
         Text { text: "Runner & Global Settings"; color: Theme.text; font-size: 18px; font-weight: 700; }
 
-        ModalScrollBody {
-            if root.error-text != "": ModalErrorBanner { message: root.error-text; }
+        // Not in the scroll body: it has to be seen from the last fields too.
+        if root.error-text != "": ModalErrorBanner { message: root.error-text; }
 
+        ModalScrollBody {
             umu-field := PathField {
                 label: "umu-run Executable Path";
                 text <=> root.umu-path;
@@ -585,6 +588,29 @@ export component RunnerSettingsModal inherits Rectangle {
             NebulaCheckBox {
                 label: "Desktop notifications for friend requests";
                 checked <=> root.desktop-notifications;
+            }
+
+            Rectangle { height: 1px; background: Theme.border; }
+            Text { text: "Network (used from the next start)"; color: Theme.text; font-size: 13px; font-weight: 600; }
+            NebulaCheckBox {
+                label: "Try IPv4 before IPv6";
+                checked <=> root.prefer-ipv4;
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+                Text {
+                    text: "Milliseconds to wait for IPv4 (100–5000):";
+                    color: Theme.text-muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+                DarkInput {
+                    width: 72px;
+                    text <=> root.ipv4-timeout-ms;
+                    placeholder: "1000";
+                    enabled: root.inputs-enabled;
+                }
             }
         }
 

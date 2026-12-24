@@ -427,6 +427,8 @@ async fn test_worker_modal_errors_stay_inline_and_only_close_on_valid_save() {
         max_parallel_update_checks: "4".into(),
         appear_online: true,
         desktop_notifications: true,
+        prefer_ipv4: true,
+        ipv4_timeout_ms: "1000".into(),
     }))
     .unwrap();
     wait_until(&sink, || {
@@ -453,6 +455,8 @@ async fn test_worker_modal_errors_stay_inline_and_only_close_on_valid_save() {
         max_parallel_update_checks: "6".into(),
         appear_online: true,
         desktop_notifications: true,
+        prefer_ipv4: true,
+        ipv4_timeout_ms: "1000".into(),
     }))
     .unwrap();
     wait_until(&sink, || {
@@ -1046,6 +1050,8 @@ async fn test_worker_corrupt_config_refuses_save_without_wiping_and_preserves_cl
         max_parallel_update_checks: "4".into(),
         appear_online: true,
         desktop_notifications: true,
+        prefer_ipv4: true,
+        ipv4_timeout_ms: "1000".into(),
     }))
     .unwrap();
     wait_until(&sink, || {
@@ -1102,6 +1108,8 @@ async fn test_worker_corrupt_config_refuses_save_without_wiping_and_preserves_cl
         max_parallel_update_checks: "6".into(),
         appear_online: true,
         desktop_notifications: true,
+        prefer_ipv4: true,
+        ipv4_timeout_ms: "1000".into(),
     }))
     .unwrap();
     wait_until(&sink2, || {
@@ -1125,6 +1133,45 @@ async fn test_worker_corrupt_config_refuses_save_without_wiping_and_preserves_cl
         .unwrap();
     wait_until(&sink2, || *sink2.quit_ready.lock().unwrap()).await;
     let _ = std::fs::remove_dir_all(&cli_dir);
+}
+
+#[tokio::test]
+async fn test_settings_show_and_save_the_network_section() {
+    let dir = temp_dir("network_settings");
+    let path = config_file_path(&dir);
+    let mut cfg = AppConfig::default_for_host();
+    cfg.games.clear();
+    cfg.updates.auto_check_updates = false;
+    cfg.network.prefer_ipv4 = false;
+    cfg.network.ipv4_timeout_ms = 60_000;
+    cfg.save_atomic(&path).unwrap();
+    let sink = Arc::new(MockSink::default());
+    let mut state = test_state(&dir, sink.clone());
+
+    state.handle_command(UiCommand::OpenRunnerSettings).await;
+    let shown = sink.runner_settings.lock().unwrap().last().unwrap().clone();
+    assert!(!shown.prefer_ipv4);
+    // What is used, as saving anything else would be refused.
+    assert_eq!(shown.ipv4_timeout_ms, "5000");
+
+    let save = |ipv4_timeout_ms: &str| {
+        UiCommand::SaveRunnerSettings(RunnerSettingsDraft {
+            prefer_ipv4: true,
+            ipv4_timeout_ms: ipv4_timeout_ms.into(),
+            ..shown.clone()
+        })
+    };
+    let before = std::fs::read(&path).unwrap();
+    state.handle_command(save("50")).await;
+    let errors = sink.modal_errors.lock().unwrap().clone();
+    assert!(matches!(&errors[..], [(ModalKind::RunnerSettings, _)]));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    state.handle_command(save("300")).await;
+    let saved = AppConfig::load_or_init(&path).unwrap().network;
+    assert!(saved.prefer_ipv4);
+    assert_eq!(saved.ipv4_timeout_ms, 300);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

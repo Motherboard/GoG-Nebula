@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 
 use nebula_core::auth::{current_unix_secs, AuthTokens};
 use nebula_core::config::{
-    AppConfig, GameConfig, GameOs, MAX_PARALLEL_UPDATE_CHECKS, MIN_PARALLEL_UPDATE_CHECKS,
+    AppConfig, GameConfig, GameOs, MAX_IPV4_TIMEOUT_MS, MAX_PARALLEL_UPDATE_CHECKS,
+    MIN_IPV4_TIMEOUT_MS, MIN_PARALLEL_UPDATE_CHECKS,
 };
 use nebula_core::downloader::{DownloadPhase, DownloadProgress};
 use nebula_core::error::NebulaError;
@@ -347,6 +348,8 @@ pub struct RunnerSettingsDraft {
     pub max_parallel_update_checks: String,
     pub appear_online: bool,
     pub desktop_notifications: bool,
+    pub prefer_ipv4: bool,
+    pub ipv4_timeout_ms: String,
 }
 
 impl RunnerSettingsDraft {
@@ -360,6 +363,8 @@ impl RunnerSettingsDraft {
             max_parallel_update_checks: cfg.updates.effective_max_parallel_checks().to_string(),
             appear_online: cfg.social.appear_online,
             desktop_notifications: cfg.social.desktop_notifications,
+            prefer_ipv4: cfg.network.prefer_ipv4,
+            ipv4_timeout_ms: cfg.network.effective_ipv4_timeout().as_millis().to_string(),
         }
     }
 }
@@ -377,6 +382,14 @@ pub fn parse_parallel_update_checks(raw: &str) -> Result<usize, String> {
         ));
     }
     Ok(parsed)
+}
+
+pub fn parse_ipv4_timeout_ms(raw: &str) -> Result<u64, String> {
+    let (min, max) = (MIN_IPV4_TIMEOUT_MS, MAX_IPV4_TIMEOUT_MS);
+    let parsed = raw.trim().parse().ok();
+    parsed
+        .filter(|ms| (min..=max).contains(ms))
+        .ok_or_else(|| format!("The wait for IPv4 must be a whole number from {min} to {max}."))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1411,6 +1424,17 @@ mod tests {
         assert!(parse_parallel_update_checks("0").is_err());
         assert!(parse_parallel_update_checks("17").is_err());
         assert!(parse_parallel_update_checks("abc").is_err());
+    }
+
+    #[test]
+    fn test_parse_ipv4_timeout() {
+        for (raw, ms) in [("100", 100), (" 1000 ", 1000), ("5000", 5000)] {
+            assert_eq!(parse_ipv4_timeout_ms(raw), Ok(ms));
+        }
+        for raw in ["99", "5001", "", "-1", "1.5", "1s"] {
+            let error = parse_ipv4_timeout_ms(raw).unwrap_err();
+            assert!(error.contains("100") && error.contains("5000"), "{error}");
+        }
     }
 
     #[test]

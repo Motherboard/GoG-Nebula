@@ -281,6 +281,8 @@ export component MainWindow inherits Window {
     in-out property <string> runner-max-parallel-update-checks: "4";
     in-out property <bool> runner-appear-online: true;
     in-out property <bool> runner-desktop-notifications: true;
+    in-out property <bool> runner-prefer-ipv4: true;
+    in-out property <string> runner-ipv4-timeout-ms: "1000";
     in-out property <string> runner-error-text: "";
 
     in-out property <bool> confirm-close-open: false;
@@ -1075,6 +1077,8 @@ export component MainWindow inherits Window {
         max-parallel-update-checks <=> root.runner-max-parallel-update-checks;
         appear-online <=> root.runner-appear-online;
         desktop-notifications <=> root.runner-desktop-notifications;
+        prefer-ipv4 <=> root.runner-prefer-ipv4;
+        ipv4-timeout-ms <=> root.runner-ipv4-timeout-ms;
         error-text: root.runner-error-text;
         inputs-enabled: !root.overlay-above-modals;
         browse-umu => { root.browse-runner-umu(); }

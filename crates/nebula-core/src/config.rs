@@ -118,14 +118,18 @@ impl Default for SocialConfig {
     }
 }
 
+pub const MIN_IPV4_TIMEOUT_MS: u64 = 100;
+/// Longer than a request may take to connect, the trial would never end.
+pub const MAX_IPV4_TIMEOUT_MS: u64 = 5000;
+
 /// How to connect to GOG. Read once when a program starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NetworkConfig {
     /// Try IPv4 before IPv6. If off, the order is up to the operating system.
     pub prefer_ipv4: bool,
-    /// How long IPv4 has to connect before IPv6 goes first, from 100 to 5000.
-    /// It is tried once per run.
+    /// How long IPv4 has to connect before IPv6 goes first. It is tried once per
+    /// run.
     pub ipv4_timeout_ms: u64,
 }
 
@@ -136,7 +140,10 @@ impl NetworkConfig {
     };
 
     pub fn effective_ipv4_timeout(&self) -> Duration {
-        Duration::from_millis(self.ipv4_timeout_ms.clamp(100, 5000))
+        Duration::from_millis(
+            self.ipv4_timeout_ms
+                .clamp(MIN_IPV4_TIMEOUT_MS, MAX_IPV4_TIMEOUT_MS),
+        )
     }
 }
 
@@ -519,7 +526,6 @@ mod tests {
         assert!(!config.prefer_ipv4);
         assert_eq!(config.ipv4_timeout_ms, 1000);
 
-        // Longer than a request may take to connect, the trial would never end.
         for (set, used) in [(0, 100), (2500, 2500), (60_000, 5000)] {
             std::fs::write(&path, format!("[network]\nipv4_timeout_ms = {set}\n")).unwrap();
             let config = load_network_config(&path).unwrap();
