@@ -387,9 +387,12 @@ async fn test_presence_outage_hides_no_requests() {
     // The same for each of the lists.
     rig.site.incoming(&[("7", "Dan")]);
     rig.site.answer(FRIENDS, "503 Service Unavailable", "");
+    rig.site.status("3", "999");
     rig.command(SocialCommand::Refresh).await;
     rig.loaded().await;
     assert_eq!(rig.view().incoming[0].username, "Dan");
+    // Still asks about the friends it knows.
+    assert_eq!(rig.friends()[0], ("Cleo".into(), "In Game".into()));
 }
 
 #[tokio::test]

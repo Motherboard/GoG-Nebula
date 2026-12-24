@@ -65,10 +65,11 @@ impl Requests {
 
     /// Fetches everything, and sends each part as soon as it is there. GOG keeps
     /// the parts on different servers, so one that fails holds up no other.
+    /// `known_friends` are asked about if the list of friends cannot be fetched.
     /// Returns whether all lists were fetched, and the first error.
-    async fn load(&self) -> (bool, Result<(), NebulaError>) {
+    async fn load(&self, known_friends: Vec<String>) -> (bool, Result<(), NebulaError>) {
         let mut first_error = None;
-        let lists_fetched = match self.load_parts(&mut first_error).await {
+        let lists_fetched = match self.load_parts(known_friends, &mut first_error).await {
             Ok(lists_fetched) => lists_fetched,
             // The sign-in is lost, which matters more than any other error.
             Err(e) => return (false, Err(e)),
@@ -76,7 +77,11 @@ impl Requests {
         (lists_fetched, first_error.map_or(Ok(()), Err))
     }
 
-    async fn load_parts(&self, first_error: &mut Option<NebulaError>) -> Result<bool, NebulaError> {
+    async fn load_parts(
+        &self,
+        known_friends: Vec<String>,
+        first_error: &mut Option<NebulaError>,
+    ) -> Result<bool, NebulaError> {
         let mut pass_on = |part: Result<SocialEvent, NebulaError>| {
             match part {
                 Ok(event) => self.send(event),
@@ -90,11 +95,9 @@ impl Requests {
 
         let number = self.next_number();
         let friends = self.social.fetch_friends(auth).await;
-        let user_ids: Vec<String> = friends
-            .iter()
-            .flatten()
-            .map(|f| f.user_id.clone())
-            .collect();
+        let user_ids = friends.as_ref().map_or(known_friends, |friends| {
+            friends.iter().map(|f| f.user_id.clone()).collect()
+        });
         pass_on(friends.map(|friends| SocialEvent::Friends { number, friends }))?;
 
         let number = self.next_number();
@@ -159,6 +162,8 @@ pub(in crate::worker) struct SocialRuntime {
     /// The highest request number whose answer was used, for each list or user.
     used: HashMap<String, u64>,
     pub(super) refreshing: bool,
+    /// User IDs of the friends on screen.
+    pub(super) friends: Vec<String>,
     /// Something changed while a refresh was under way.
     refresh_again: bool,
     /// A request failed, so what is on screen may be old.
@@ -210,6 +215,7 @@ impl SocialRuntime {
             games: HashMap::new(),
             used: HashMap::new(),
             refreshing: false,
+            friends: vec![],
             refresh_again: false,
             out_of_date: false,
             fetch_scheduled: false,
@@ -270,8 +276,9 @@ impl SocialRuntime {
         }
         self.refreshing = true;
         self.minutes_waited = 0;
+        let friends = self.friends.clone();
         self.spawn(|requests| async move {
-            let (lists_fetched, result) = requests.load().await;
+            let (lists_fetched, result) = requests.load(friends).await;
             requests.send(SocialEvent::Loaded {
                 lists_fetched,
                 result,

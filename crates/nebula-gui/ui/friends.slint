@@ -3,7 +3,7 @@ import { Theme } from "theme.slint";
 import { PillBadge, NebulaButton, DarkInput } from "widgets.slint";
 
 export enum SocialRowKind { heading, note, incoming, friend, outgoing }
-export enum PresenceKind { offline, online, in-game }
+export enum PresenceKind { unknown, offline, online, in-game }
 export enum RelationKind { stranger, friend, incoming, outgoing, myself }
 
 // One line of the sidebar.
@@ -91,7 +91,6 @@ component Monogram inherits Rectangle {
 
 component SocialRow inherits Rectangle {
     in property <SlintSocialRow> entry;
-    in property <bool> enabled;
 
     property <bool> is-person: root.entry.kind != SocialRowKind.heading && root.entry.kind != SocialRowKind.note;
 
@@ -181,7 +180,7 @@ component SocialRow inherits Rectangle {
                     label: "Accept";
                     compact: true;
                     primary: true;
-                    enabled: root.enabled && !root.entry.busy;
+                    enabled: !root.entry.busy;
                     clicked => { SocialBridge.accept(root.entry.user-id); }
                 }
             }
@@ -190,7 +189,7 @@ component SocialRow inherits Rectangle {
                 NebulaButton {
                     label: "Decline";
                     compact: true;
-                    enabled: root.enabled && !root.entry.busy;
+                    enabled: !root.entry.busy;
                     clicked => { SocialBridge.decline(root.entry.user-id); }
                 }
             }
@@ -268,7 +267,7 @@ component PersonView inherits VerticalLayout {
             }
             HorizontalLayout {
                 alignment: start;
-                if root.person.relation == RelationKind.friend: PresenceBadge { presence: root.person.presence; }
+                if root.person.presence != PresenceKind.unknown: PresenceBadge { presence: root.person.presence; }
                 if root.person.relation == RelationKind.incoming: PillBadge { label: "Wants to be friends"; fg-color: Theme.amber; }
                 if root.person.relation == RelationKind.outgoing: PillBadge { label: "Request Sent"; }
             }
@@ -464,7 +463,6 @@ export component FriendsTab inherits Rectangle {
                     for row in SocialBridge.rows: SocialRow {
                         width: parent.visible-width;
                         entry: row;
-                        enabled: true;
                     }
                 }
 

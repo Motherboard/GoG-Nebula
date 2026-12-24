@@ -103,7 +103,8 @@ pub struct FriendDetail {
     pub user_id: String,
     pub username: String,
     pub relationship: Relationship,
-    pub state: PresenceState,
+    /// Known for friends only.
+    pub state: Option<PresenceState>,
     /// The game's title, if it is known.
     pub game: String,
     /// What the game says about them.
@@ -216,7 +217,9 @@ fn pill(state: &SocialState, ctx: &SocialProjectionContext<'_>) -> String {
                 .iter()
                 .filter(|f| state.presence_of(&f.user_id).0 != PresenceState::Offline)
                 .count();
-            let known = state.loaded && (state.friends.is_empty() || !state.presence.is_empty());
+            let has_presence = |f: &Friend| state.presence.contains_key(&f.user_id);
+            let known = state.loaded
+                && (state.friends.is_empty() || state.friends.iter().any(has_presence));
             let mut text = if known {
                 format!("● Friends: {online} online")
             } else {
@@ -294,17 +297,17 @@ fn subtitle(
 fn detail(state: &SocialState, known: &[KnownGame<'_>]) -> Option<FriendDetail> {
     let user_id = state.selected.as_deref()?;
     let (relationship, username) = state.relationship(user_id);
-    let (presence_state, presence) = state.presence_of(user_id);
-    let in_game = presence_state == PresenceState::InGame;
+    // GOG tells us about friends only; what we know of anyone else is old.
+    let presence = state.presence.get(user_id);
+    let presence = presence.filter(|_| relationship == Relationship::Friends);
+    let playing = presence.filter(|p| p.state == PresenceState::InGame);
     Some(FriendDetail {
         user_id: user_id.to_string(),
         username: one_line(username?),
         relationship,
-        state: presence_state,
-        game: title(presence.filter(|_| in_game), known)
-            .unwrap_or_default()
-            .to_string(),
-        status_text: status_text(presence.filter(|_| in_game)),
+        state: presence.map(|p| p.state),
+        game: title(playing, known).unwrap_or_default().to_string(),
+        status_text: status_text(playing),
         busy: state.busy.contains(user_id),
     })
 }
@@ -472,9 +475,12 @@ mod tests {
         assert_eq!(project(&state, &[]).pill, "● Friends: 3 online · 1 req");
         assert!(project(&state, &[]).has_attention);
         // Not "0 online" before anything is known.
-        let presence = std::mem::take(&mut state.presence);
+        let known = std::mem::take(&mut state.presence);
+        // Left over from a former friend.
+        let old = presence(PresenceState::Online, None);
+        state.presence.insert("gone".into(), old);
         assert_eq!(project(&state, &[]).pill, "● Friends: Connected · 1 req");
-        state.presence = presence;
+        state.presence = known;
         state.loaded = false;
         assert_eq!(project(&state, &[]).pill, "● Friends: Connected · 1 req");
         state.live = LiveStatus::Reconnecting;
@@ -541,6 +547,9 @@ mod tests {
         state.incoming = vec![person("2", "Dan")];
         state.outgoing = vec![person("3", "Eve")];
         state.busy.insert("2".into());
+        // Someone who was a friend until just now.
+        let playing = presence(PresenceState::InGame, Some("Deepnest"));
+        state.presence.insert("2".into(), playing);
         for (user_id, relationship, username) in [
             ("1", Relationship::Friends, "Bea"),
             ("2", Relationship::RequestReceived, "Dan"),
@@ -563,6 +572,13 @@ mod tests {
             assert_eq!(found.relationship, relationship);
             assert!(!found.is_self);
         }
+        state.selected = Some("1".into());
+        state.presence.clear();
+        assert_eq!(
+            project(&state, &[]).detail.unwrap().state,
+            None,
+            "not known"
+        );
         // Someone who is on no list any more.
         state.selected = Some("4".into());
         assert_eq!(project(&state, &[]).detail, None);

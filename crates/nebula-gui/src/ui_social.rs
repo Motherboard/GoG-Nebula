@@ -84,7 +84,6 @@ fn relation_kind(relationship: Relationship) -> RelationKind {
     }
 }
 
-/// The sidebar from top to bottom.
 /// Has no number until GOG told us how many there are.
 fn friends_label(snapshot: &SocialSnapshot) -> String {
     if snapshot.loaded {
@@ -94,6 +93,7 @@ fn friends_label(snapshot: &SocialSnapshot) -> String {
     }
 }
 
+/// The sidebar from top to bottom.
 fn sidebar_rows(snapshot: &SocialSnapshot, filtered: bool) -> Vec<SlintSocialRow> {
     let text = |kind, title: String| SlintSocialRow {
         kind,
@@ -183,7 +183,7 @@ pub fn apply(ui: &MainWindow, snapshot: &SocialSnapshot) {
             username: d.username.as_str().into(),
             monogram: title_monogram(&d.username).into(),
             relation: relation_kind(d.relationship),
-            presence: presence_kind(d.state),
+            presence: d.state.map_or(PresenceKind::Unknown, presence_kind),
             game: d.game.as_str().into(),
             status_text: d.status_text.as_str().into(),
             busy: d.busy,
@@ -233,6 +233,10 @@ pub fn bind(ui: &MainWindow, commands: UnboundedSender<UiCommand>) {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
+    use slint::ModelExt;
+
     use super::*;
     use crate::social_state::{FriendDetail, FriendRow, SearchView};
 
@@ -261,7 +265,7 @@ mod tests {
                 user_id: "1".into(),
                 username: "Bea".into(),
                 relationship: Relationship::Friends,
-                state: PresenceState::Online,
+                state: Some(PresenceState::Online),
                 game: String::new(),
                 status_text: String::new(),
                 busy: false,
@@ -304,15 +308,27 @@ mod tests {
 
     #[test]
     fn test_sync_vec_model_updates_rows_in_place() {
-        let model = VecModel::from(vec![("a", 1), ("b", 2)]);
-        for new in [
-            vec![("a", 1), ("b", 9)],
-            vec![("b", 9), ("a", 1)],
-            vec![("b", 9)],
-            vec![],
+        let model = Rc::new(VecModel::from(vec![("a", 1), ("b", 2)]));
+        // Sees every row that is rebuilt.
+        let rebuilt = Rc::new(RefCell::new(vec![]));
+        let log = rebuilt.clone();
+        let window = model.clone().filter(move |row| {
+            log.borrow_mut().push(*row);
+            true
+        });
+        assert_eq!(window.row_count(), 2);
+        for (new, expected) in [
+            (vec![("a", 1), ("b", 9)], vec![("b", 9)]),
+            (vec![("a", 1), ("b", 9)], vec![]),
+            (vec![("b", 9), ("a", 1)], vec![("b", 9), ("a", 1)]),
+            (vec![("b", 9)], vec![("b", 9)]),
+            (vec![], vec![]),
         ] {
+            rebuilt.borrow_mut().clear();
             sync_vec_model(&model, new.clone(), |r| r.0);
             assert_eq!(model.iter().collect::<Vec<_>>(), new);
+            assert_eq!(window.row_count(), new.len());
+            assert_eq!(*rebuilt.borrow(), expected);
         }
     }
 

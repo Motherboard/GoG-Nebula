@@ -193,6 +193,7 @@ impl WorkerState {
             }
             SocialEvent::Friends { number, friends } => {
                 if runtime.is_newest("friends", number) {
+                    runtime.friends = friends.iter().map(|f| f.user_id.clone()).collect();
                     self.social.friends = friends;
                     self.social.loaded = true;
                 }
