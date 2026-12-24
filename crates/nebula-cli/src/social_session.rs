@@ -481,6 +481,7 @@ mod tests {
         let auth_path = setup.deps.auth_path.clone();
         let session = SocialSession::start(setup.deps, setup.server.handle());
         let mut gog = Gog::accept(&pusher).await;
+        wait_for("the online status", || !requests.lock().unwrap().is_empty()).await;
 
         // Another account signs in while the live connection is fine.
         save_tokens_atomic(&auth_path, &tokens("222")).unwrap();

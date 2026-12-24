@@ -242,6 +242,17 @@ fn uses_current_thread_runtime(command: &Commands) -> bool {
     matches!(command, Commands::Play { .. } | Commands::Daemon { .. })
 }
 
+/// Whether the command connects to GOG friends services.
+fn uses_social(command: &Commands) -> bool {
+    match command {
+        Commands::Play {
+            offline, no_social, ..
+        } => !offline && !no_social,
+        Commands::Daemon { no_social, .. } => !no_social,
+        _ => false,
+    }
+}
+
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt()
@@ -257,6 +268,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
     let auth_path = auth_file_path(&config_dir);
     let cache_path = library_cache_path(&config_dir);
 
+    let social = uses_social(&cli.command);
     match cli.command {
         Commands::Login { code } => {
             let raw_input = match code {
@@ -356,11 +368,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             );
             Ok(0)
         }
-        Commands::Play {
-            game,
-            offline,
-            no_social,
-        } => {
+        Commands::Play { game, offline, .. } => {
             let cfg = AppConfig::load_or_init(&cfg_path)?;
             let client = AuthClient::new()?;
             let options = LaunchOptions {
@@ -369,7 +377,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             };
             let mut hooks = LaunchHooks::default();
             let (session_tx, mut session) = oneshot::channel();
-            if !no_social && !offline {
+            if social {
                 let deps = SessionDeps::new(&client, &auth_path, &cfg_path, Ok(cfg.social))?;
                 hooks.on_comm_ready = Some(Box::new(move |comm| {
                     let _ = session_tx.send(SocialSession::start(deps, comm));
@@ -391,7 +399,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             finish_auth_shutdown(&client).await;
             res
         }
-        Commands::Daemon { port, no_social } => {
+        Commands::Daemon { port, .. } => {
             let client = AuthClient::new()?;
             let tokens = client.ensure_fresh_tokens(&auth_path).await?;
             let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
@@ -401,7 +409,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                 addr = %server.local_addr(),
                 "gog-nebula daemon ready (press Ctrl+C to stop)"
             );
-            let session = if no_social {
+            let session = if !social {
                 None
             } else {
                 let path = cfg_path.clone();
@@ -1127,24 +1135,20 @@ mod tests {
     }
 
     #[test]
-    fn test_no_social_flag_parses() {
-        let no_social = |args: &[&str]| {
-            let args = ["gog-nebula"].iter().chain(args);
-            match Cli::try_parse_from(args).unwrap().command {
-                Commands::Play { no_social, .. } | Commands::Daemon { no_social, .. } => no_social,
-                _ => panic!("another command"),
-            }
-        };
-        assert!(no_social(&["play", "some-game", "--no-social"]));
-        assert!(no_social(&[
-            "play",
-            "some-game",
-            "--no-social",
-            "--offline"
-        ]));
-        assert!(no_social(&["daemon", "--no-social"]));
-        assert!(!no_social(&["play", "some-game"]));
-        assert!(!no_social(&["daemon"]));
+    fn test_no_social_and_offline_turn_friends_services_off() {
+        for (line, social) in [
+            ("play some-game", true),
+            ("play some-game --no-social", false),
+            ("play some-game --offline", false),
+            ("play some-game --offline --no-social", false),
+            ("daemon", true),
+            ("daemon --no-social", false),
+            ("games", false),
+        ] {
+            let args = ["gog-nebula"].into_iter().chain(line.split(' '));
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert_eq!(uses_social(&cli.command), social, "{line}");
+        }
     }
 
     /// A lookup of a host name can block for much longer than anyone wants to
