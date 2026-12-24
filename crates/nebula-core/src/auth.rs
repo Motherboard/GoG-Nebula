@@ -26,7 +26,6 @@ pub const AUTH_HTTP_TIMEOUT_SECS: u64 = 10;
 
 const DEFAULT_AUTH_BASE_URL: &str = "https://auth.gog.com";
 const DEFAULT_USERS_BASE_URL: &str = "https://users.gog.com";
-#[cfg(unix)]
 const AUTH_SAVE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(unix)]
 const AUTH_REFRESH_LOCK_TIMEOUT: Duration = Duration::from_secs(AUTH_HTTP_TIMEOUT_SECS + 2);
@@ -602,11 +601,8 @@ impl AuthClient {
     /// process re-reads `auth.json` under the file lock, so neither can recreate
     /// `auth.json` after sign-out.
     pub async fn sign_out(&self, path: &Path) -> Result<(), NebulaError> {
-        #[cfg(unix)]
-        let timeout = AUTH_SAVE_LOCK_TIMEOUT;
-        #[cfg(not(unix))]
-        let timeout = Duration::from_secs(5);
-        self.sign_out_with_lock_timeout(path, timeout).await
+        self.sign_out_with_lock_timeout(path, AUTH_SAVE_LOCK_TIMEOUT)
+            .await
     }
 
     /// Like [`Self::sign_out`], but keeps `auth.json` if another account has
@@ -617,12 +613,12 @@ impl AuthClient {
         path: &Path,
         expected_user_id: &str,
     ) -> Result<SignOutOutcome, NebulaError> {
-        #[cfg(unix)]
-        let timeout = AUTH_SAVE_LOCK_TIMEOUT;
-        #[cfg(not(unix))]
-        let timeout = Duration::from_secs(5);
-        self.remove_auth_file(path, timeout, Some(expected_user_id.to_string()))
-            .await
+        self.remove_auth_file(
+            path,
+            AUTH_SAVE_LOCK_TIMEOUT,
+            Some(expected_user_id.to_string()),
+        )
+        .await
     }
 
     async fn sign_out_with_lock_timeout(
@@ -2196,7 +2192,7 @@ mod tests {
         );
     }
 
-    const OTHER_REFRESH_BODY: &str =
+    const REFRESH_BODY_111: &str =
         r#"{"access_token":"acc2","refresh_token":"ref2","expires_in":3600,"user_id":"111"}"#;
 
     fn tokens_of(user_id: &str, expires_at: u64) -> AuthTokens {
@@ -2209,7 +2205,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_ensure_fresh_for_user_accepts_own_and_rejects_other_account() {
-        let mock = spawn_mock_token_server(200, OTHER_REFRESH_BODY).await;
+        let mock = spawn_mock_token_server(200, REFRESH_BODY_111).await;
         let auth =
             AuthClient::with_base_urls(mock.base_url.clone(), mock.base_url.clone()).unwrap();
         let path = unique_test_dir("fresh_for_user").join("auth.json");
@@ -2235,7 +2231,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_ensure_fresh_for_user_rejects_account_switched_while_waiting() {
-        let mock = spawn_mock_token_server(200, OTHER_REFRESH_BODY).await;
+        let mock = spawn_mock_token_server(200, REFRESH_BODY_111).await;
         let auth =
             AuthClient::with_base_urls(mock.base_url.clone(), mock.base_url.clone()).unwrap();
         let path = unique_test_dir("fresh_switch").join("auth.json");

@@ -111,9 +111,8 @@ pub async fn run(command: FriendsCommand, config_dir: &Path) -> Result<i32, Nebu
         FriendsCommand::Accept { user } => {
             let requests = social.fetch_incoming_requests(auth).await?;
             let requests = requests.iter().map(|r| (&r.user_id[..], &r.username[..]));
-            let user_id = match resolve_target(&user, &requests.collect::<Vec<_>>()) {
-                Ok(id) => id,
-                Err(message) => return fail(&message),
+            let Some(user_id) = resolve_target(&user, requests) else {
+                return fail(&format!("{user} has not sent you a friend request"));
             };
             social.accept_friend_request(auth, &user_id).await?;
             println!("You and {user} are now friends.");
@@ -121,9 +120,8 @@ pub async fn run(command: FriendsCommand, config_dir: &Path) -> Result<i32, Nebu
         FriendsCommand::Decline { user } => {
             let requests = social.fetch_incoming_requests(auth).await?;
             let requests = requests.iter().map(|r| (&r.user_id[..], &r.username[..]));
-            let user_id = match resolve_target(&user, &requests.collect::<Vec<_>>()) {
-                Ok(id) => id,
-                Err(message) => return fail(&message),
+            let Some(user_id) = resolve_target(&user, requests) else {
+                return fail(&format!("{user} has not sent you a friend request"));
             };
             social.decline_friend_request(auth, &user_id).await?;
             println!("Declined the friend request from {user}.");
@@ -131,9 +129,8 @@ pub async fn run(command: FriendsCommand, config_dir: &Path) -> Result<i32, Nebu
         FriendsCommand::Remove { user } => {
             let friends = social.fetch_friends(auth).await?;
             let friends = friends.iter().map(|f| (&f.user_id[..], &f.username[..]));
-            let user_id = match resolve_target(&user, &friends.collect::<Vec<_>>()) {
-                Ok(id) => id,
-                Err(message) => return fail(&message),
+            let Some(user_id) = resolve_target(&user, friends) else {
+                return fail(&format!("{user} is not in your friends list"));
             };
             social.remove_friend(auth, &user_id).await?;
             println!("Removed {user} from your friends.");
@@ -181,16 +178,15 @@ fn is_user_id(arg: &str) -> bool {
 
 /// The user ID `arg` stands for, given `(user_id, username)` pairs. Usernames
 /// win over IDs, because a username can be all digits.
-fn resolve_target(arg: &str, users: &[(&str, &str)]) -> Result<String, String> {
-    if let Some((id, _)) = users.iter().find(|(_, n)| n.eq_ignore_ascii_case(arg)) {
-        return Ok(id.to_string());
-    }
-    if is_user_id(arg) {
-        return Ok(arg.to_string());
-    }
-    Err(format!(
-        "{arg} is not in the list; `gog-nebula friends list` and `gog-nebula friends requests` show who is"
-    ))
+fn resolve_target<'a>(
+    arg: &str,
+    users: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<String> {
+    users
+        .into_iter()
+        .find(|(_, username)| username.eq_ignore_ascii_case(arg))
+        .map(|(user_id, _)| user_id.to_string())
+        .or_else(|| is_user_id(arg).then(|| arg.to_string()))
 }
 
 struct Row {
@@ -274,11 +270,11 @@ mod tests {
     #[test]
     fn test_resolve_target_prefers_username_over_numeric_id() {
         let users = [("7", "12345"), ("12345", "bob")];
-        assert_eq!(resolve_target("12345", &users).unwrap(), "7");
-        assert_eq!(resolve_target("BOB", &users).unwrap(), "12345");
-        assert_eq!(resolve_target("999", &users).unwrap(), "999");
-        let err = resolve_target("nobody", &users).unwrap_err();
-        assert!(err.contains("nobody"), "{err}");
+        let resolve = |arg| resolve_target(arg, users);
+        assert_eq!(resolve("12345").as_deref(), Some("7"));
+        assert_eq!(resolve("BOB").as_deref(), Some("12345"));
+        assert_eq!(resolve("999").as_deref(), Some("999"));
+        assert_eq!(resolve("nobody"), None);
     }
 
     #[test]

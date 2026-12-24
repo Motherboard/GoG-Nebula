@@ -164,7 +164,7 @@ impl SocialClient {
 
     /// Asks `user_id` to be friends. Having asked before is success. If they
     /// asked us first, this is `OppositeInviteExists`; see [`Self::add_friend`].
-    pub async fn send_friend_request(
+    async fn send_friend_request(
         &self,
         auth: &mut SocialAuth<'_>,
         user_id: &str,

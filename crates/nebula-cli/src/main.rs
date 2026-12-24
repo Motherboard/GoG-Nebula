@@ -681,6 +681,11 @@ fn cli_error_hint(e: &NebulaError) -> Option<String> {
         | NebulaError::SocialHttp { status: 401 } => {
             " — run `gog-nebula login`".into()
         }
+        // GOG no longer accepts the saved sign-in.
+        NebulaError::AuthHttp {
+            status: 400,
+            message,
+        } if message == "invalid_grant" => " — run `gog-nebula login`".into(),
         NebulaError::InstallDirNotFound { slug, .. } => format!(
             " — run `gog-nebula add --slug {slug} --dir <game folder>` or set `install_dir` in config.toml"
         ),
@@ -989,6 +994,13 @@ mod tests {
         let cases = [
             (NebulaError::NotLoggedIn, "gog-nebula login"),
             (NebulaError::SocialHttp { status: 401 }, "gog-nebula login"),
+            (
+                NebulaError::AuthHttp {
+                    status: 400,
+                    message: "invalid_grant".into(),
+                },
+                "gog-nebula login",
+            ),
             (
                 NebulaError::CorruptAuthFile {
                     path: "/cfg/auth.json".into(),

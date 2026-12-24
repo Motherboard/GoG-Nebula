@@ -11,6 +11,7 @@ use std::time::Duration;
 use reqwest::{RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
+use tracing::debug;
 
 use crate::auth::{refresh_and_persist, AuthClient, AuthTokens};
 use crate::error::{NebulaError, SocialErrorCode};
@@ -131,9 +132,13 @@ async fn check_status(response: Response) -> Result<Response, NebulaError> {
     if status.is_success() {
         return Ok(response);
     }
-    let code = response.json::<ErrorBody>().await.ok();
+    let body = response.json::<ErrorBody>().await.ok();
     let status = status.as_u16();
-    Err(match code {
+    if let Some(ErrorBody { error }) = &body {
+        // `Unknown` codes keep only this trace of what GOG said.
+        debug!("GOG social request failed: HTTP {status}, {error:?}");
+    }
+    Err(match body {
         // A 401 stays `SocialHttp` whatever its body says:
         // `auth::is_terminal_auth_error` looks for exactly that.
         Some(body) if status != 401 => NebulaError::SocialApi {
