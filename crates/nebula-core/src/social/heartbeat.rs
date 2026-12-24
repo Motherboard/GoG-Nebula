@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tracing::{debug, warn};
+use tracing::warn;
 
 use super::{SocialAuth, SocialClient};
 use crate::auth::{is_terminal_auth_error, AuthClient, AuthTokens};
@@ -57,19 +57,17 @@ impl PresenceHeartbeat {
         Self { stop, task }
     }
 
-    /// Stops the heartbeat and shows the user as offline, in at most `timeout`.
-    /// Never refreshes the token.
-    pub async fn stop_and_clear_status(self, timeout: Duration) {
-        let Self { stop, mut task } = self;
+    /// Stops the heartbeat and shows the user as offline, in at most three
+    /// seconds. Never refreshes the token.
+    pub async fn stop_and_clear_status(self) {
+        let Self { stop, task } = self;
         let _ = stop.send(());
-        if tokio::time::timeout(timeout, &mut task).await.is_err() {
-            task.abort();
-        }
+        let _ = task.await;
     }
 
     /// [`Self::stop_and_clear_status`] in the background.
-    pub fn stop_and_detach_clear(self, timeout: Duration) {
-        tokio::spawn(self.stop_and_clear_status(timeout));
+    pub fn stop_and_detach_clear(self) {
+        tokio::spawn(self.stop_and_clear_status());
     }
 }
 
@@ -123,7 +121,7 @@ impl Heartbeat {
         // An error means our handle was dropped rather than stopped.
         if stopped.is_ok() {
             if let Err(e) = self.clear().await {
-                debug!("failed to clear GOG online status: {e}");
+                warn!("GOG did not confirm that you are offline, so friends may still see you online: {e}");
             }
         }
     }
@@ -277,9 +275,7 @@ mod tests {
         expired.expires_at = 0;
         save_tokens_atomic(&h.auth_path, &expired).unwrap();
 
-        s.heartbeat
-            .stop_and_clear_status(Duration::from_secs(5))
-            .await;
+        s.heartbeat.stop_and_clear_status().await;
         assert_eq!(h.server.lines(), [POST, DELETE]);
         assert_eq!(h.token_server.hits.load(Ordering::SeqCst), 0);
     }
@@ -308,7 +304,7 @@ mod tests {
         let h = harness().await;
         let s = start(&h, true, None, NEVER);
         wait_for("first post", || h.server.lines() == [POST]).await;
-        s.heartbeat.stop_and_detach_clear(Duration::from_secs(5));
+        s.heartbeat.stop_and_detach_clear();
         wait_for("delete", || h.server.lines() == [POST, DELETE]).await;
     }
 
@@ -318,9 +314,7 @@ mod tests {
         let h = harness().await;
         let s = start(&h, false, None, FAST);
         tokio::time::sleep(FAST * 4).await;
-        s.heartbeat
-            .stop_and_clear_status(Duration::from_secs(5))
-            .await;
+        s.heartbeat.stop_and_clear_status().await;
         assert!(h.server.recorded().is_empty());
     }
 
@@ -356,9 +350,7 @@ mod tests {
             }
             let lost = tokio::time::timeout(Duration::from_secs(5), s.auth_lost.recv()).await;
             assert!(matches!(lost, Ok(Some(NebulaError::NotLoggedIn))));
-            s.heartbeat
-                .stop_and_clear_status(Duration::from_secs(5))
-                .await;
+            s.heartbeat.stop_and_clear_status().await;
             // Another Nebula process may be showing this user online.
             assert!(h.server.recorded().is_empty());
         }
@@ -409,9 +401,7 @@ mod tests {
         assert!(s.auth_lost.try_recv().is_err());
 
         // The old user can still be shown offline with their last token.
-        s.heartbeat
-            .stop_and_clear_status(Duration::from_secs(5))
-            .await;
+        s.heartbeat.stop_and_clear_status().await;
         assert_eq!(h.server.lines().last().unwrap(), DELETE);
     }
 
@@ -458,9 +448,7 @@ mod tests {
         wait_for("the hanging post", || !methods.lock().unwrap().is_empty()).await;
 
         let started = tokio::time::Instant::now();
-        s.heartbeat
-            .stop_and_clear_status(Duration::from_secs(5))
-            .await;
+        s.heartbeat.stop_and_clear_status().await;
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(*methods.lock().unwrap(), ["POST", "DELETE"]);
         server.abort();

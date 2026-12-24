@@ -228,17 +228,14 @@ impl SocialRuntime {
 
     /// Stops at once, and shows the user as offline in the background.
     pub(in crate::worker) fn stop(self) {
-        self.heartbeat
-            .stop_and_detach_clear(Duration::from_millis(1500));
+        self.heartbeat.stop_and_detach_clear();
     }
 
-    /// Stops and shows the user as offline, in at most 1.5 seconds.
+    /// Stops and shows the user as offline, in at most 3.5 seconds.
     pub(in crate::worker) async fn shutdown(self) {
         drop((self.tasks, self.games));
         self.pusher.shutdown().await;
-        self.heartbeat
-            .stop_and_clear_status(Duration::from_secs(1))
-            .await;
+        self.heartbeat.stop_and_clear_status().await;
     }
 
     pub(super) fn set_appear_online(&self, appear_online: bool) {
