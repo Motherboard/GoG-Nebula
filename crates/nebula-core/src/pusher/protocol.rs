@@ -191,27 +191,29 @@ pub fn parse_topic_event(topic: &str, content: &str) -> Option<ParsedTopicEvent>
     }
 }
 
+/// A frame as GOG would send it.
+#[cfg(test)]
+pub(super) fn server_frame(msg_type: u32, code: Option<i32>, payload: Vec<u8>) -> Vec<u8> {
+    let header = pb::Header {
+        sort: 2,
+        r#type: msg_type,
+        size: Some(payload.len() as u32),
+        oseq: None,
+        rseq: Some(1),
+        code,
+        description: None,
+        retry_after: None,
+    };
+    encode_frame(&header, &payload).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use prost::Message;
 
     use super::*;
     use crate::gogpb::{decode_frame_exact, encode_frame};
-    use crate::proto::{pb, webbroker};
-
-    fn server_frame(msg_type: u32, code: Option<i32>, payload: Vec<u8>) -> Vec<u8> {
-        let header = pb::Header {
-            sort: 2,
-            r#type: msg_type,
-            size: Some(payload.len() as u32),
-            oseq: None,
-            rseq: Some(1),
-            code,
-            description: None,
-            retry_after: None,
-        };
-        encode_frame(&header, &payload).unwrap()
-    }
+    use crate::proto::webbroker;
 
     #[test]
     fn test_auth_and_subscribe_frames() {
