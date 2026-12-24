@@ -12,9 +12,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{interval_at, timeout, Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::{Bytes, Message};
-use tokio_tungstenite::{
-    connect_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream,
-};
+use tokio_tungstenite::{client_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream};
 use tracing::{debug, warn};
 
 use super::protocol::{
@@ -23,6 +21,7 @@ use super::protocol::{
 };
 use crate::auth::{is_terminal_auth_error, refresh_and_persist, AuthClient, AuthTokens};
 use crate::error::NebulaError;
+use crate::ip_order::IP_ORDER;
 
 pub const PUSHER_URL: &str = "wss://notifications-pusher.gog.com/";
 /// The topics every connection subscribes to.
@@ -284,16 +283,17 @@ impl Pusher {
         let tls = tokio::task::spawn_blocking(crate::http::wss_tls_config)
             .await
             .map_err(failed)??;
-        let opening = connect_async_tls_with_config(
-            self.opts.url.as_str(),
-            None,
-            false,
-            Some(Connector::Rustls(tls)),
-        );
+        let url = self.opts.url.as_str();
+        let host = address(url)?;
+        let opening = async {
+            let stream = IP_ORDER.connect(&host).await.map_err(failed)?;
+            client_async_tls_with_config(url, stream, None, Some(Connector::Rustls(tls)))
+                .await
+                .map_err(failed)
+        };
         let (socket, _) = timeout(self.opts.timings.connect, opening)
             .await
-            .map_err(|_| failed("connecting timed out"))?
-            .map_err(failed)?;
+            .map_err(|_| failed("connecting timed out"))??;
         let connection = slot.insert(Connection {
             socket,
             send_timeout: self.opts.timings.send,
@@ -427,6 +427,15 @@ fn retry_delay(backoff: &[Duration], failures: usize, nanos: u32) -> Duration {
     wait + wait.mul_f64(f64::from(nanos) / 4e9)
 }
 
+/// The `name:port` to connect to for a `ws` or `wss` URL.
+fn address(url: &str) -> Result<String, NebulaError> {
+    let url = url::Url::parse(url).map_err(failed)?;
+    let host = url.host_str().ok_or_else(|| failed("no host in the URL"))?;
+    let port = url.port_or_known_default();
+    let port = port.ok_or_else(|| failed("no port in the URL"))?;
+    Ok(format!("{host}:{port}"))
+}
+
 fn failed(reason: impl fmt::Display) -> NebulaError {
     NebulaError::Pusher(reason.to_string())
 }
@@ -558,6 +567,7 @@ mod tests {
     use super::*;
     use crate::auth::{load_tokens, save_tokens_atomic};
     use crate::gogpb::{decode_frame_exact, Frame};
+    use crate::ip_order::tests::both_listeners;
     use crate::proto::webbroker;
     use crate::pusher::protocol::server_frame;
     use crate::social::test_util::Harness;
@@ -933,6 +943,23 @@ mod tests {
         let ping = Message::Ping("hi".into());
         peer.0.send(ping).await.unwrap();
         assert_eq!(peer.next().await, Message::Pong("hi".into()));
+    }
+
+    #[tokio::test]
+    async fn test_connects_over_ipv4_first() {
+        let Some((v4, _v6)) = both_listeners().await else {
+            return;
+        };
+        let harness = Harness::new(vec![]).await;
+        let _handle = spawn_pusher(PusherOptions {
+            url: format!("ws://localhost:{}/", v4.local_addr().unwrap().port()),
+            auth_client: harness.auth_client.clone(),
+            auth_path: harness.auth_path.clone(),
+            user_id: "111".into(),
+            timings: timings(),
+        });
+        let mut peer = Server(v4).accept().await;
+        assert_eq!(peer.read_auth().await, "Bearer a");
     }
 
     #[tokio::test]

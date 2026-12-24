@@ -6,6 +6,7 @@ pub mod error;
 pub mod fs_util;
 pub mod gogpb;
 pub mod http;
+mod ip_order;
 pub mod launcher;
 pub mod library;
 pub mod manifest;
