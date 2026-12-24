@@ -8,7 +8,6 @@ use tracing::{debug, info, warn};
 use crate::covers::DecodedCover;
 use crate::state::{
     format_bytes, AddDetection, AuthView, GameKey, JobKind, JobView, TabKind, UpdateCheckRecord,
-    TOKEN_VALID,
 };
 
 use super::jobs::JobOutcome;
@@ -16,15 +15,14 @@ use super::{ModalKind, WorkerState};
 
 pub(super) enum InternalEvent {
     LoginFinished(Result<AuthTokens, String>),
-    TokenWarmed {
+    /// The saved tokens of the account on screen were read, and refreshed if needed.
+    TokensChecked {
         social_generation: u64,
         result: Result<AuthTokens, NebulaError>,
     },
     SyncFinished {
         generation: u64,
         result: Result<LibraryCache, String>,
-        /// It failed because its account is no longer signed in.
-        auth_lost: bool,
     },
     UpdateCheckFinished {
         check_id: u64,
@@ -76,7 +74,7 @@ impl WorkerState {
                 self.sink
                     .push_modal_error(ModalKind::Login, format!("Sign-in failed: {msg}"));
             }
-            InternalEvent::TokenWarmed {
+            InternalEvent::TokensChecked {
                 social_generation,
                 result,
             } => {
@@ -86,6 +84,8 @@ impl WorkerState {
                 self.token_warm_task = None;
                 match result {
                     Ok(tokens) => {
+                        // After an expiry: signed in again outside this window.
+                        self.social_auth_expired = false;
                         self.auth_view = AuthView::of(&tokens);
                         self.push_snapshot_and_maybe_cover();
                     }
@@ -95,22 +95,13 @@ impl WorkerState {
                     Err(e) => info!("could not refresh the GOG sign-in yet: {e}"),
                 }
             }
-            InternalEvent::SyncFinished {
-                generation,
-                result,
-                auth_lost,
-            } => {
+            InternalEvent::SyncFinished { generation, result } => {
                 if !self.sync_slot.finish_if_current(generation) {
                     // Late result from a sync invalidated by SignOut; ignore.
                     return;
                 }
                 match result {
                     Ok(cache) => {
-                        if self.social_auth_expired {
-                            // Signed in again outside this window.
-                            self.end_session();
-                            self.auth_view.token_status = TOKEN_VALID.to_string();
-                        }
                         let cache_path = self.cache_path();
                         let cache_to_save = cache.clone();
                         match tokio::task::spawn_blocking(move || {
@@ -126,10 +117,6 @@ impl WorkerState {
                         self.library_cache = Some(cache);
                         self.reset_cover();
                         self.banner_ok(format!("Synced {count} owned GOG games."));
-                    }
-                    Err(_) if auth_lost => {
-                        self.reconcile_shown_account().await;
-                        return;
                     }
                     Err(e) => {
                         self.banner_err(format!("Library sync failed: {e}"));

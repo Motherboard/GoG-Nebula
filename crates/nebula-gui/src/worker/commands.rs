@@ -264,7 +264,7 @@ impl WorkerState {
                         let result = auth_client
                             .ensure_fresh_tokens_for_user(&auth_path, &user_id)
                             .await;
-                        let _ = ev_tx.send(InternalEvent::TokenWarmed {
+                        let _ = ev_tx.send(InternalEvent::TokensChecked {
                             social_generation,
                             result,
                         });

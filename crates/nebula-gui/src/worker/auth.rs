@@ -28,7 +28,7 @@ impl WorkerState {
     }
 
     /// Ends everything that belongs to the current GOG session.
-    pub(super) fn end_session(&mut self) {
+    fn end_session(&mut self) {
         self.social_generation += 1;
         self.social_auth_expired = false;
         self.sync_slot.cancel();
@@ -133,26 +133,38 @@ impl WorkerState {
         let lib_client = self.library_client.clone();
         let auth_path = self.auth_path();
         let user_id = self.auth_view.user_id.clone();
+        let social_generation = self.social_generation;
         let ev_tx = self.ev_tx.clone();
         self.sync_slot.start(move |generation| {
             tokio::spawn(async move {
-                let (result, auth_lost) = match auth_client
+                let send = |event| drop(ev_tx.send(event));
+                let finished = |result| send(InternalEvent::SyncFinished { generation, result });
+                let checked = |result| {
+                    send(InternalEvent::TokensChecked {
+                        social_generation,
+                        result,
+                    })
+                };
+                let tokens = match auth_client
                     .ensure_fresh_tokens_for_user(&auth_path, &user_id)
                     .await
                 {
-                    // The library refusing the token (403, say) need not mean
-                    // that the sign-in is lost.
-                    Ok(tokens) => (lib_client.sync_library_for(&tokens).await, false),
+                    Ok(tokens) => tokens,
+                    Err(e) if is_terminal_auth_error(&e) => {
+                        // Ends the session, and this sync with it.
+                        checked(Err(e));
+                        return;
+                    }
                     Err(e) => {
-                        let auth_lost = is_terminal_auth_error(&e);
-                        (Err(e), auth_lost)
+                        finished(Err(e.to_string()));
+                        return;
                     }
                 };
-                let _ = ev_tx.send(InternalEvent::SyncFinished {
-                    generation,
-                    result: result.map_err(|e| e.to_string()),
-                    auth_lost,
-                });
+                checked(Ok(tokens.clone()));
+                // The library refusing the token (403, say) need not mean that
+                // the sign-in is lost.
+                let cache = lib_client.sync_library_for(&tokens).await;
+                finished(cache.map_err(|e| e.to_string()));
             })
         });
         self.push_snapshot_and_maybe_cover();

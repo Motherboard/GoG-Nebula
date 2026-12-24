@@ -3060,7 +3060,6 @@ async fn test_worker_sync_finished_stale_generation_does_not_recreate_library_ca
         .handle_internal(InternalEvent::SyncFinished {
             generation: gen_before_signout,
             result: Ok(cache),
-            auth_lost: false,
         })
         .await;
     assert!(
@@ -4321,8 +4320,10 @@ async fn test_background_token_checks_notice_an_account_change() {
     let base = answer_all("403 Forbidden", "{}").await;
     state.library_client = LibraryClient::with_base_urls(base.clone(), base.clone(), base).unwrap();
     assert!(state.start_library_sync());
-    let ev = ev_rx.recv().await.unwrap();
-    state.handle_internal(ev).await;
+    while state.sync_slot.is_running() {
+        let ev = ev_rx.recv().await.unwrap();
+        state.handle_internal(ev).await;
+    }
     assert_eq!(state.social_generation, 0);
     assert!(!state.social_auth_expired);
     let shown = banners(&sink);
@@ -4330,7 +4331,7 @@ async fn test_background_token_checks_notice_an_account_change() {
     assert!(shown[0].1.starts_with("Library sync failed:"));
 
     // The token refresh at startup.
-    let warmed = |social_generation, result| InternalEvent::TokenWarmed {
+    let warmed = |social_generation, result| InternalEvent::TokensChecked {
         social_generation,
         result,
     };
@@ -4371,24 +4372,31 @@ async fn answer_all(status: &'static str, body: &'static str) -> String {
 }
 
 #[tokio::test]
-async fn test_a_sync_that_works_again_ends_the_expiry() {
+async fn test_a_sign_in_that_works_again_ends_the_expiry() {
     let dir = temp_dir("sync_recovers");
-    let (mut state, _sink, mut ev_rx) = state_of_alice(&dir, Some(&tokens_of("111", "alice")));
+    let (mut state, sink, mut ev_rx) = state_of_alice(&dir, Some(&tokens_of("111", "alice")));
     state.reconcile_external_auth_change("111").await;
     assert!(state.social_auth_expired);
+    sink.modals_closed.lock().unwrap().clear();
 
-    // Alice signed in again with the CLI.
-    let base = answer_all("200 OK", r#"{"owned":[],"totalPages":1,"products":[]}"#).await;
-    state.library_client = LibraryClient::with_base_urls(base.clone(), base.clone(), base).unwrap();
-    assert!(state.start_library_sync());
-    let ev = ev_rx.recv().await.unwrap();
-    state.handle_internal(ev).await;
-
-    assert!(!state.social_auth_expired);
-    assert_eq!(state.social_generation, 2);
-    assert_eq!(state.auth_view.user_id, "111");
-    assert_eq!(state.auth_view.token_status, "Valid");
-    assert!(state.library_cache.is_some());
+    // Alice signed in again with the CLI. That the library fails is no matter.
+    for (status, body) in [
+        ("503 Service Unavailable", ""),
+        ("200 OK", r#"{"owned":[],"totalPages":1,"products":[]}"#),
+    ] {
+        let base = answer_all(status, body).await;
+        state.library_client =
+            LibraryClient::with_base_urls(base.clone(), base.clone(), base).unwrap();
+        assert!(state.start_library_sync());
+        while state.sync_slot.is_running() {
+            let ev = ev_rx.recv().await.unwrap();
+            state.handle_internal(ev).await;
+        }
+        assert!(!state.social_auth_expired);
+        assert_eq!(state.auth_view.token_status, "Valid");
+        assert_eq!(state.social_generation, 1, "a sync ends no session");
+        assert!(!closed_account_modals(&sink));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -4399,7 +4407,7 @@ async fn test_startup_notices_a_refused_sign_in() {
         expires_at: 1,
         ..tokens_of("111", "alice")
     };
-    let (mut state, _sink, mut ev_rx) = state_of_alice(&dir, Some(&expired));
+    let (mut state, sink, mut ev_rx) = state_of_alice(&dir, Some(&expired));
     let mut cfg = AppConfig::default_for_host();
     cfg.games.clear();
     cfg.save_atomic(&config_file_path(&dir)).unwrap();
@@ -4411,6 +4419,16 @@ async fn test_startup_notices_a_refused_sign_in() {
     state.handle_internal(ev).await;
 
     assert!(state.social_auth_expired);
+
+    // Bob signs in just after the window opened.
+    state.social_generation = 0;
+    state.handle_command(UiCommand::Init).await;
+    sink.banners.lock().unwrap().clear();
+    state.library_cache = Some(cache_of("111"));
+    save_tokens_atomic(&auth_file_path(&dir), &tokens_of("222", "bob")).unwrap();
+    let ev = ev_rx.recv().await.unwrap();
+    state.handle_internal(ev).await;
+    assert_switched_to_bob(&state, &sink, &dir);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -4498,6 +4516,7 @@ async fn test_online_launch_is_for_the_account_on_screen() {
     // An offline game is nobody's.
     assert!(state.start_game_launch("g1", true));
     assert_eq!(state.running_games["g1"].user_id, None);
+    assert_eq!(state.running_games["g1"].social_generation, 1);
     let _ = std::fs::remove_dir_all(&dir);
 
     // A launch that fails for another reason says nothing about the account.
