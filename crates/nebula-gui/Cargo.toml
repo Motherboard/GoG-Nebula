@@ -13,7 +13,7 @@ clap = { version = "4", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 nebula-core = { path = "../nebula-core" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
-rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+rfd = { version = "0.16", default-features = false, features = ["xdg-portal", "tokio"] }
 slint = { version = "1", default-features = false, features = ["std", "backend-winit", "renderer-software", "software-renderer-systemfonts", "compat-1-2"] }
 tokio = { version = "1", features = ["fs", "rt-multi-thread", "signal", "sync", "time", "macros"] }
 tracing = "0.1"
