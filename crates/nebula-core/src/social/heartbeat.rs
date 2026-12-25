@@ -292,9 +292,7 @@ mod tests {
         wait_for("both posts", || h.server.lines() == [POST, POST]).await;
         // Until the answer to the second one arrived, stopping would drop it.
         tokio::time::sleep(FAST * 5).await;
-        s.heartbeat
-            .stop_and_clear_status(Duration::from_secs(5))
-            .await;
+        s.heartbeat.stop_and_clear_status().await;
         let bearers: Vec<_> = h.server.recorded().into_iter().map(|r| r.bearer).collect();
         assert_eq!(bearers, ["a", "acc2", "acc2"]);
     }

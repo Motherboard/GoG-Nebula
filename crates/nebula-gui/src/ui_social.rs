@@ -130,7 +130,7 @@ fn sidebar_rows(snapshot: &SocialSnapshot, filtered: bool) -> Vec<SlintSocialRow
         user_id: f.user_id.as_str().into(),
         title: f.username.as_str().into(),
         subtitle: f.subtitle.as_str().into(),
-        presence: presence_kind(f.state),
+        presence: f.state.map_or(PresenceKind::Unknown, presence_kind),
         joinable: f.joinable,
         selected: f.selected,
         busy: false,
@@ -255,7 +255,7 @@ mod tests {
             friends: vec![FriendRow {
                 user_id: "1".into(),
                 username: "Bea".into(),
-                state: PresenceState::Online,
+                state: Some(PresenceState::Online),
                 subtitle: "Online".into(),
                 joinable: false,
                 selected: true,
@@ -271,6 +271,20 @@ mod tests {
                 busy: false,
             }),
             search: SearchView::default(),
+        }
+    }
+
+    #[test]
+    fn test_an_unknown_status_is_not_shown_as_offline() {
+        let mut snapshot = snapshot();
+        for (state, shown) in [
+            (None, PresenceKind::Unknown),
+            (Some(PresenceState::Offline), PresenceKind::Offline),
+        ] {
+            snapshot.friends[0].state = state;
+            let rows = sidebar_rows(&snapshot, false);
+            let friend = rows.iter().find(|r| r.kind == SocialRowKind::Friend);
+            assert_eq!(friend.unwrap().presence, shown);
         }
     }
 

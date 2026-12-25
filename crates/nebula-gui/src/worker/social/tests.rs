@@ -755,7 +755,8 @@ async fn test_quit_shows_us_as_offline() {
     rig.status_requests("POST", 1).await;
     rig.state.perform_quit().await;
     assert!(*rig.sink.quit_ready.lock().unwrap());
-    rig.status_requests("DELETE", 1).await;
+    // Not a moment later: by then the program has ended.
+    assert_eq!(rig.site.count("DELETE /users/111/status"), 1);
 }
 
 #[tokio::test]

@@ -92,7 +92,8 @@ pub struct PersonRow {
 pub struct FriendRow {
     pub user_id: String,
     pub username: String,
-    pub state: PresenceState,
+    /// `None` until GOG has told us.
+    pub state: Option<PresenceState>,
     pub subtitle: String,
     pub joinable: bool,
     pub selected: bool,
@@ -130,12 +131,6 @@ pub struct SearchRow {
 }
 
 impl SocialState {
-    fn presence_of(&self, user_id: &str) -> (PresenceState, Option<&FriendPresence>) {
-        let presence = self.presence.get(user_id);
-        let state = presence.map_or(PresenceState::Offline, |p| p.state);
-        (state, presence)
-    }
-
     /// What the lists say we are to `user_id`, and their name there.
     pub fn relationship(&self, user_id: &str) -> (Relationship, Option<&str>) {
         let friend = self.friends.iter().find(|f| f.user_id == user_id);
@@ -215,7 +210,8 @@ fn pill(state: &SocialState, ctx: &SocialProjectionContext<'_>) -> String {
             let online = state
                 .friends
                 .iter()
-                .filter(|f| state.presence_of(&f.user_id).0 != PresenceState::Offline)
+                .filter_map(|f| state.presence.get(&f.user_id))
+                .filter(|p| p.state != PresenceState::Offline)
                 .count();
             let has_presence = |f: &Friend| state.presence.contains_key(&f.user_id);
             let known = state.loaded
@@ -240,21 +236,21 @@ fn friend_rows(state: &SocialState, known: &[KnownGame<'_>]) -> Vec<FriendRow> {
         .iter()
         .filter(|f| f.username.to_lowercase().contains(&filter))
         .map(|f| {
-            let (presence_state, presence) = state.presence_of(&f.user_id);
+            let presence = state.presence.get(&f.user_id);
             FriendRow {
                 user_id: f.user_id.clone(),
                 username: one_line(&f.username),
-                state: presence_state,
-                subtitle: subtitle(presence_state, presence, known),
+                state: presence.map(|p| p.state),
+                subtitle: subtitle(presence, known),
                 joinable: presence.is_some_and(|p| p.connect.is_some()),
                 selected: state.selected.as_ref() == Some(&f.user_id),
             }
         })
         .collect();
     let rank = |state| match state {
-        PresenceState::InGame => 0,
-        PresenceState::Online => 1,
-        PresenceState::Offline => 2,
+        Some(PresenceState::InGame) => 0,
+        Some(PresenceState::Online) => 1,
+        Some(PresenceState::Offline) | None => 2,
     };
     rows.sort_by_cached_key(|r| (rank(r.state), r.username.to_lowercase()));
     rows
@@ -277,16 +273,12 @@ fn status_text(presence: Option<&FriendPresence>) -> String {
     )
 }
 
-fn subtitle(
-    state: PresenceState,
-    presence: Option<&FriendPresence>,
-    known: &[KnownGame<'_>],
-) -> String {
-    match state {
-        PresenceState::Offline if presence.is_none() => String::new(),
-        PresenceState::Offline => "Offline".into(),
-        PresenceState::Online => "Online".into(),
-        PresenceState::InGame => match (title(presence, known), status_text(presence)) {
+fn subtitle(presence: Option<&FriendPresence>, known: &[KnownGame<'_>]) -> String {
+    match presence.map(|p| p.state) {
+        None => String::new(),
+        Some(PresenceState::Offline) => "Offline".into(),
+        Some(PresenceState::Online) => "Online".into(),
+        Some(PresenceState::InGame) => match (title(presence, known), status_text(presence)) {
             (Some(title), _) => title.into(),
             (None, text) if text.is_empty() => "In Game".into(),
             (None, text) => format!("In Game · {text}"),
@@ -579,6 +571,7 @@ mod tests {
             None,
             "not known"
         );
+        assert_eq!(project(&state, &[]).friends[0].state, None);
         // Someone who is on no list any more.
         state.selected = Some("4".into());
         assert_eq!(project(&state, &[]).detail, None);
