@@ -344,7 +344,7 @@ fn one_line(text: &str) -> String {
 mod tests {
     use super::*;
 
-    const ME: &str = "48628349957132247";
+    const ME: &str = "12345678901234567";
     const GAME: &str = "1207658924";
     const CLIENT: &str = "50001000200030004";
 
