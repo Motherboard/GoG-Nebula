@@ -510,7 +510,7 @@ async fn test_remove_a_friend() {
     assert_eq!(rig.view().detail, None);
 
     // Asking them again must not turn the page.
-    let sent = r#"{"items":[{"id":"99","user":{"id":"3"},"status":1}]}"#;
+    let sent = r#"{"items":[{"id":"3","user_id":"3","date_created":"2026-12-25T16:38:35+00:00"}]}"#;
     rig.site.answer(OUTGOING, "200 OK", sent);
     let cleo = r#"{"items":[{"id":"3","username":"Cleo"}]}"#;
     rig.site.answer("GET /users?ids=3", "200 OK", cleo);

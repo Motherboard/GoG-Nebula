@@ -31,17 +31,17 @@ struct IncomingItem {
 
 /// A friendship or a request, seen from our side. `status` is only read for a
 /// single relationship.
+/// A request we sent. `user_id` is the other user.
 #[derive(Deserialize)]
-struct RelationshipItem {
-    user: UserRef,
-    #[serde(default)]
-    status: u8,
+struct SentItem {
+    #[serde(deserialize_with = "gog_id")]
+    user_id: String,
 }
 
 #[derive(Deserialize)]
-struct UserRef {
-    #[serde(deserialize_with = "gog_id")]
-    id: String,
+struct RelationshipItem {
+    #[serde(default)]
+    status: u8,
 }
 
 #[derive(Deserialize)]
@@ -93,8 +93,8 @@ impl SocialClient {
     ) -> Result<Vec<FriendRequest>, NebulaError> {
         let me = checked_id(&auth.tokens.user_id)?;
         let url = format!("{}/users/{me}/sent_invites", self.users_base_url);
-        let list: Items<RelationshipItem> = self.get_json(auth, &url).await?;
-        let ids: Vec<String> = list.items.into_iter().map(|i| i.user.id).collect();
+        let list: Items<SentItem> = self.get_json(auth, &url).await?;
+        let ids: Vec<String> = list.items.into_iter().map(|i| i.user_id).collect();
         let mut names = self.fetch_usernames(auth, &ids).await?;
         Ok(ids
             .into_iter()
@@ -305,7 +305,7 @@ mod tests {
                 "GET",
                 "/users/111/sent_invites",
                 200,
-                r#"{"total_count":1,"items":[{"id":"99","user":{"id":"7"},"status":1}]}"#,
+                r#"{"total_count":1,"items":[{"id":"7","user_id":"7","date_created":"2026-12-25T16:38:35+00:00"}]}"#,
             ),
             (
                 "GET",
