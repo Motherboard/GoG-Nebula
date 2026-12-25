@@ -1,0 +1,289 @@
+//! Game invites, and joining a friend's game session.
+//!
+//! A join waits until the game has signed in to our comm server, then a moment
+//! more, and is then handed to the game. Only one is under way at a time.
+
+use std::time::Duration;
+
+use nebula_core::auth::current_unix_secs;
+use nebula_core::notify::notify_game_invite;
+use nebula_core::redacted::RedactedString;
+use nebula_core::social::invites::{GameInvite, InviteKey, InviteSource};
+
+use super::runtime::OwnedTask;
+use super::{SocialEvent, SocialRuntime};
+use crate::join_state::{resolve_join, ActiveJoin, JoinAction, JoinContext, JoinTarget};
+use crate::social_state::{invite_title, GameTitles};
+use crate::state::{GameKey, GameTab};
+use crate::worker::jobs::ActiveJobHandle;
+use crate::worker::WorkerState;
+
+/// A first launch may download Proton before the game starts.
+const JOIN_DEADLINE: Duration = Duration::from_secs(600);
+/// Between a game's sign-in and the join, so that the game is ready for it.
+const SETTLE_DELAY: Duration = Duration::from_millis(500);
+
+/// A game session to join.
+struct Session {
+    /// The invite it is from; none if it is from a friend's status.
+    invite: Option<InviteKey>,
+    /// The friend.
+    user_id: String,
+    username: String,
+    client_id: String,
+    game_id: Option<String>,
+    connection_string: RedactedString,
+}
+
+/// Holds all it needs, because the invite may expire or be replaced meanwhile.
+pub(super) struct PendingJoin {
+    pub(super) id: u64,
+    invite: Option<InviteKey>,
+    pub(super) slug: String,
+    pub(super) user_id: String,
+    username: String,
+    pub(super) client_id: String,
+    pub(super) connection_string: RedactedString,
+    stage: JoinStage,
+}
+
+enum JoinStage {
+    /// Until the game signs in, or for ten minutes.
+    WaitingForGame(#[allow(dead_code)] OwnedTask),
+    Settling(#[allow(dead_code)] OwnedTask),
+    Delivering,
+}
+
+impl SocialRuntime {
+    fn join_with_id(&mut self, join_id: u64) -> Option<&mut PendingJoin> {
+        self.join.as_mut().filter(|join| join.id == join_id)
+    }
+}
+
+impl WorkerState {
+    pub(super) fn join_context(&self) -> JoinContext<'_> {
+        let runtime = self.social_runtime.as_ref();
+        JoinContext {
+            games: &self.config.games,
+            client_ids: &self.local_client_ids,
+            library: self.library_cache.as_ref(),
+            running: self
+                .running_games
+                .iter()
+                .map(|(slug, game)| {
+                    let this_session = game.social_generation == self.social_generation
+                        && game.user_id.as_ref() == Some(&self.auth_view.user_id);
+                    (slug.as_str(), game.online && this_session)
+                })
+                .collect(),
+            job: self.active_job.as_ref().map(ActiveJobHandle::as_job_ref),
+            active: runtime
+                .and_then(|r| r.join.as_ref())
+                .map(|join| ActiveJoin {
+                    slug: &join.slug,
+                    user_id: &join.user_id,
+                    waiting: matches!(join.stage, JoinStage::WaitingForGame(_)),
+                }),
+        }
+    }
+
+    pub(super) fn receive_invites(&mut self, invites: Vec<GameInvite>, source: InviteSource) {
+        let Some(runtime) = self.social_runtime.as_mut() else {
+            return;
+        };
+        let now = current_unix_secs();
+        for invite in invites {
+            let new = runtime.invites.observe(invite.clone(), source, now);
+            if new.is_some_and(|new| new.notify) && self.config.social.desktop_notifications {
+                let library = self.library_cache.as_ref();
+                let titles = GameTitles::new(&self.config, &self.local_client_ids, library);
+                let title = invite_title(&invite, &titles.known()).unwrap_or_default();
+                notify_game_invite(self.notifier.as_ref(), &invite.sender_username, title);
+            }
+        }
+    }
+
+    pub(super) fn join_invite(&mut self, key: InviteKey) {
+        let runtime = self.social_runtime.as_ref();
+        let listed = runtime.and_then(|r| r.invites.invites().iter().find(|l| l.key == key));
+        // Gone or replaced since the click.
+        let Some(invite) = listed.map(|l| l.invite.clone()) else {
+            return;
+        };
+        self.join_session(Session {
+            invite: Some(key),
+            user_id: invite.sender_id,
+            username: invite.sender_username,
+            client_id: invite.client_id,
+            game_id: invite.game_id,
+            connection_string: invite.connection_string,
+        });
+    }
+
+    /// Also cancels the join it started, unless the game may know of it already.
+    /// A game that was launched for it keeps running.
+    pub(super) fn dismiss_invite(&mut self, key: InviteKey) {
+        let Some(runtime) = self.social_runtime.as_mut() else {
+            return;
+        };
+        runtime.invites.remove(key);
+        let from_it = |join: &PendingJoin| {
+            join.invite == Some(key) && !matches!(join.stage, JoinStage::Delivering)
+        };
+        if runtime.join.as_ref().is_some_and(from_it) {
+            runtime.join = None;
+        }
+    }
+
+    pub(super) fn join_friend(&mut self, user_id: String) {
+        let friends = &self.social.friends;
+        let friend = friends.iter().find(|f| f.user_id == user_id);
+        let presence = self.social.presence.get(&user_id);
+        let session = friend.zip(presence).and_then(|(friend, presence)| {
+            Some(Session {
+                invite: None,
+                username: friend.username.clone(),
+                client_id: presence.client_id.clone()?,
+                game_id: presence.game_id.clone(),
+                connection_string: presence.connect.clone()?,
+                user_id,
+            })
+        });
+        if let Some(session) = session {
+            self.join_session(session);
+        }
+    }
+
+    fn join_session(&mut self, session: Session) {
+        let target = JoinTarget {
+            user_id: &session.user_id,
+            client_id: &session.client_id,
+            game_id: session.game_id.as_deref(),
+        };
+        match resolve_join(&target, &self.join_context()) {
+            JoinAction::Join { slug } => self.begin_join(slug, session),
+            JoinAction::LaunchAndJoin { slug } => {
+                if self.start_game_launch(&slug, false) {
+                    self.begin_join(slug, session);
+                }
+            }
+            JoinAction::ViewInLibrary { game_id } => self.show_in_library(game_id),
+            JoinAction::Waiting(_) | JoinAction::Disabled(_) | JoinAction::NotOwned => {}
+        }
+    }
+
+    /// `slug` runs or was just launched.
+    fn begin_join(&mut self, slug: String, session: Session) {
+        let Some(runtime) = self.social_runtime.as_mut() else {
+            return;
+        };
+        let game = self.running_games.get(&slug);
+        let comm = game.and_then(|game| game.comm.as_ref());
+        let signed_in = comm.is_some_and(|comm| comm.is_signed_in(&session.client_id));
+        let id = runtime.next_join_id();
+        let deadline = runtime.send_after(JOIN_DEADLINE, SocialEvent::JoinTimedOut { join_id: id });
+        runtime.join = Some(PendingJoin {
+            id,
+            invite: session.invite,
+            slug,
+            user_id: session.user_id,
+            username: session.username,
+            client_id: session.client_id,
+            connection_string: session.connection_string,
+            stage: JoinStage::WaitingForGame(deadline),
+        });
+        if signed_in {
+            self.deliver_join(id);
+        }
+    }
+
+    pub(super) fn game_signed_in(&mut self, slug: &str, client_id: &str) {
+        let Some(runtime) = self.social_runtime.as_mut() else {
+            return;
+        };
+        let waits_for_it = |join: &PendingJoin| {
+            join.slug == slug
+                && join.client_id == client_id
+                && matches!(join.stage, JoinStage::WaitingForGame(_))
+        };
+        let Some(join_id) = runtime
+            .join
+            .as_ref()
+            .filter(|j| waits_for_it(j))
+            .map(|j| j.id)
+        else {
+            return;
+        };
+        let settled = runtime.send_after(SETTLE_DELAY, SocialEvent::JoinSettled { join_id });
+        if let Some(join) = runtime.join_with_id(join_id) {
+            join.stage = JoinStage::Settling(settled);
+        }
+    }
+
+    pub(super) fn deliver_join(&mut self, join_id: u64) {
+        let Some(runtime) = self.social_runtime.as_mut() else {
+            return;
+        };
+        let Some(mut join) = runtime.join.take_if(|join| join.id == join_id) else {
+            return;
+        };
+        let game = self.running_games.get(&join.slug);
+        // It has signed in, so its comm server is known.
+        if let Some(comm) = game.and_then(|game| game.comm.clone()) {
+            join.stage = JoinStage::Delivering;
+            runtime.deliver_join(&join, comm);
+            runtime.join = Some(join);
+        }
+    }
+
+    pub(super) fn finish_join(&mut self, join_id: u64, delivered: bool) {
+        let Some(join) = self.take_join(join_id) else {
+            return;
+        };
+        if !delivered {
+            let game = self.game_name(&join.slug);
+            let friend = known_name(&join.username);
+            self.banner_err(format!(
+                "{game} could not be told to join {friend}. Try again."
+            ));
+        } else if let (Some(key), Some(runtime)) = (join.invite, self.social_runtime.as_mut()) {
+            runtime.invites.remove(key);
+        }
+    }
+
+    pub(super) fn give_up_join(&mut self, join_id: u64) {
+        if let Some(join) = self.take_join(join_id) {
+            let game = self.game_name(&join.slug);
+            let friend = known_name(&join.username);
+            self.banner_err(format!(
+                "{game} did not connect to GOG within 10 minutes, so it was not told to join {friend}."
+            ));
+        }
+    }
+
+    fn take_join(&mut self, join_id: u64) -> Option<PendingJoin> {
+        let runtime = self.social_runtime.as_mut()?;
+        runtime.join.take_if(|join| join.id == join_id)
+    }
+
+    fn game_name(&self, slug: &str) -> String {
+        let game = self.running_games.get(slug);
+        game.map_or_else(|| "The game".into(), |game| game.name.clone())
+    }
+
+    fn show_in_library(&mut self, game_id: String) {
+        self.friends_open = false;
+        self.tab = GameTab::Library;
+        self.selected_key = Some(GameKey::Library(game_id));
+        self.search.clear();
+        self.sink.clear_search();
+        self.push_snapshot_and_maybe_cover();
+    }
+}
+
+fn known_name(username: &str) -> &str {
+    match username.trim() {
+        "" => "your friend",
+        name => name,
+    }
+}

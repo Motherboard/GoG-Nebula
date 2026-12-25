@@ -2,11 +2,15 @@
 
 use std::collections::{HashMap, HashSet};
 
+use nebula_core::config::AppConfig;
+use nebula_core::library::LibraryCache;
+use nebula_core::social::invites::{GameInvite, InviteKey, ListedInvite};
 use nebula_core::social::models::{
     resolve_game_title, Friend, FriendPresence, FriendRequest, KnownGame, PresenceState,
     Relationship, UserSearchResult,
 };
 
+use crate::join_state::{resolve_join, JoinContext, JoinTarget, JoinView};
 use crate::state::AuthView;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -49,11 +53,51 @@ pub struct SocialState {
     pub live: LiveStatus,
 }
 
+/// The titles of all games known on this machine.
+pub struct GameTitles<'a> {
+    /// Client ID, product ID and title. What the user calls a game comes first.
+    games: Vec<(Option<&'a str>, String, &'a str)>,
+}
+
+impl<'a> GameTitles<'a> {
+    /// `client_ids` has what the installed games sign in with, by slug.
+    pub fn new(
+        config: &'a AppConfig,
+        client_ids: &'a HashMap<String, String>,
+        library: Option<&'a LibraryCache>,
+    ) -> Self {
+        let configured = config.games.iter().filter_map(|(slug, game)| {
+            let client_id = client_ids.get(slug).map(String::as_str);
+            Some((client_id, game.gog_id.clone()?, game.name.as_str()))
+        });
+        let owned = library.into_iter().flat_map(|l| &l.games);
+        let owned = owned.map(|g| (None, g.id.to_string(), g.title.as_str()));
+        Self {
+            games: configured.chain(owned).collect(),
+        }
+    }
+
+    pub fn known(&self) -> Vec<KnownGame<'_>> {
+        let known = self
+            .games
+            .iter()
+            .map(|(client_id, product_id, title)| KnownGame {
+                client_id: *client_id,
+                product_id: Some(product_id),
+                title,
+            });
+        known.collect()
+    }
+}
+
 pub struct SocialProjectionContext<'a> {
     pub auth: &'a AuthView,
     pub auth_expired: bool,
     pub social_generation: u64,
     pub known_games: &'a [KnownGame<'a>],
+    /// Newest first.
+    pub invites: &'a [ListedInvite],
+    pub joins: JoinContext<'a>,
 }
 
 /// Everything the window shows about friends. `user_id` fields are keys for
@@ -67,6 +111,8 @@ pub struct SocialSnapshot {
     pub pill: String,
     /// Someone waits for an answer.
     pub has_attention: bool,
+    /// The newest one.
+    pub invite: Option<InviteView>,
     pub loaded: bool,
     /// Why what is shown may be old.
     pub problem: String,
@@ -78,6 +124,19 @@ pub struct SocialSnapshot {
     pub outgoing: Vec<PersonRow>,
     pub detail: Option<FriendDetail>,
     pub search: SearchView,
+}
+
+/// A game invite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InviteView {
+    pub key: InviteKey,
+    /// Who sent it.
+    pub from: String,
+    /// The game's title.
+    pub game: String,
+    pub join: JoinView,
+    /// How many others wait.
+    pub more: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +169,8 @@ pub struct FriendDetail {
     pub game: String,
     /// What the game says about them.
     pub status_text: String,
+    /// For a friend whose game session is open.
+    pub join: Option<JoinView>,
     pub busy: bool,
 }
 
@@ -157,6 +218,7 @@ pub fn project_social(state: &SocialState, ctx: &SocialProjectionContext<'_>) ->
         auth_expired: signed_in && ctx.auth_expired,
         pill: pill(state, ctx),
         has_attention: false,
+        invite: None,
         loaded: false,
         problem: String::new(),
         live: false,
@@ -183,7 +245,8 @@ pub fn project_social(state: &SocialState, ctx: &SocialProjectionContext<'_>) ->
         rows.sort_by_cached_key(|r| r.username.to_lowercase());
         rows
     };
-    snapshot.has_attention = !state.incoming.is_empty();
+    snapshot.has_attention = !state.incoming.is_empty() || !ctx.invites.is_empty();
+    snapshot.invite = newest_invite(ctx);
     snapshot.loaded = state.loaded;
     snapshot.problem = one_line(&state.problem);
     snapshot.live = state.live == LiveStatus::Connected;
@@ -191,7 +254,7 @@ pub fn project_social(state: &SocialState, ctx: &SocialProjectionContext<'_>) ->
     snapshot.incoming = people(&state.incoming);
     snapshot.friends = friend_rows(state, ctx.known_games);
     snapshot.outgoing = people(&state.outgoing);
-    snapshot.detail = detail(state, ctx.known_games);
+    snapshot.detail = detail(state, ctx);
     snapshot.search = search(state, ctx.auth);
     snapshot
 }
@@ -223,6 +286,11 @@ fn pill(state: &SocialState, ctx: &SocialProjectionContext<'_>) -> String {
             };
             if !state.incoming.is_empty() {
                 text += &format!(" · {} req", state.incoming.len());
+            }
+            match ctx.invites.len() {
+                0 => {}
+                1 => text += " · 1 invite",
+                n => text += &format!(" · {n} invites"),
             }
             text
         }
@@ -256,6 +324,36 @@ fn friend_rows(state: &SocialState, known: &[KnownGame<'_>]) -> Vec<FriendRow> {
     rows
 }
 
+/// The title of the game that `invite` is for, if anyone knows it.
+pub fn invite_title<'a>(invite: &'a GameInvite, known: &[KnownGame<'a>]) -> Option<&'a str> {
+    let game_id = invite.game_id.as_deref();
+    resolve_game_title(Some(&invite.client_id), game_id, known).or(invite.game_title.as_deref())
+}
+
+fn newest_invite(ctx: &SocialProjectionContext<'_>) -> Option<InviteView> {
+    let ListedInvite { key, invite, .. } = ctx.invites.first()?;
+    let target = JoinTarget {
+        user_id: &invite.sender_id,
+        client_id: &invite.client_id,
+        game_id: invite.game_id.as_deref(),
+    };
+    let or = |text: String, fallback: &str| {
+        if text.is_empty() {
+            fallback.into()
+        } else {
+            text
+        }
+    };
+    let title = invite_title(invite, ctx.known_games).unwrap_or_default();
+    Some(InviteView {
+        key: *key,
+        from: or(one_line(&invite.sender_username), "a GOG friend"),
+        game: or(one_line(title), "Multiplayer Game"),
+        join: resolve_join(&target, &ctx.joins).view(),
+        more: ctx.invites.len() - 1,
+    })
+}
+
 fn title<'a>(presence: Option<&FriendPresence>, known: &[KnownGame<'a>]) -> Option<&'a str> {
     let presence = presence?;
     resolve_game_title(
@@ -286,20 +384,31 @@ fn subtitle(presence: Option<&FriendPresence>, known: &[KnownGame<'_>]) -> Strin
     }
 }
 
-fn detail(state: &SocialState, known: &[KnownGame<'_>]) -> Option<FriendDetail> {
+fn detail(state: &SocialState, ctx: &SocialProjectionContext<'_>) -> Option<FriendDetail> {
     let user_id = state.selected.as_deref()?;
     let (relationship, username) = state.relationship(user_id);
     // GOG tells us about friends only; what we know of anyone else is old.
     let presence = state.presence.get(user_id);
     let presence = presence.filter(|_| relationship == Relationship::Friends);
     let playing = presence.filter(|p| p.state == PresenceState::InGame);
+    let open = playing.filter(|p| p.connect.is_some());
+    let target = open.and_then(|p| {
+        Some(JoinTarget {
+            user_id,
+            client_id: p.client_id.as_deref()?,
+            game_id: p.game_id.as_deref(),
+        })
+    });
     Some(FriendDetail {
         user_id: user_id.to_string(),
         username: one_line(username?),
         relationship,
         state: presence.map(|p| p.state),
-        game: title(playing, known).unwrap_or_default().to_string(),
+        game: title(playing, ctx.known_games)
+            .unwrap_or_default()
+            .to_string(),
         status_text: status_text(playing),
+        join: target.map(|target| resolve_join(&target, &ctx.joins).view()),
         busy: state.busy.contains(user_id),
     })
 }
@@ -342,6 +451,11 @@ fn one_line(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use nebula_core::config::GameConfig;
+    use nebula_core::social::invites::{InviteSource, InviteTracker};
+
     use super::*;
 
     const ME: &str = "12345678901234567";
@@ -384,7 +498,23 @@ mod tests {
         state
     }
 
+    /// Nothing is installed.
+    fn no_joins<'a>(
+        games: &'a BTreeMap<String, GameConfig>,
+        client_ids: &'a HashMap<String, String>,
+    ) -> JoinContext<'a> {
+        JoinContext {
+            games,
+            client_ids,
+            library: None,
+            running: HashMap::new(),
+            job: None,
+            active: None,
+        }
+    }
+
     fn project(state: &SocialState, known: &[(&str, &str)]) -> SocialSnapshot {
+        let (games, client_ids) = (BTreeMap::new(), HashMap::new());
         let auth = AuthView {
             logged_in: true,
             username: "me".into(),
@@ -406,6 +536,8 @@ mod tests {
                 auth_expired: false,
                 social_generation: 3,
                 known_games: &known,
+                invites: &[],
+                joins: no_joins(&games, &client_ids),
             },
         )
     }
@@ -493,11 +625,68 @@ mod tests {
                     auth_expired,
                     social_generation: 0,
                     known_games: &[],
+                    invites: &[],
+                    joins: no_joins(&BTreeMap::new(), &HashMap::new()),
                 },
             );
             assert_eq!(snapshot.pill, pill);
             assert!(snapshot.friends.is_empty() && !snapshot.has_attention);
         }
+    }
+
+    #[test]
+    fn test_newest_invite_is_shown_and_all_are_counted() {
+        let invite = |sender: &str, username: &str, title: Option<&str>, sent| GameInvite {
+            sender_id: sender.into(),
+            sender_username: username.into(),
+            client_id: CLIENT.into(),
+            connection_string: "lobby".to_string().into(),
+            game_id: None,
+            game_title: title.map(Into::into),
+            published_at: Some(sent),
+        };
+        let mut tracker = InviteTracker::new(0);
+        let mut show = |invite: GameInvite, known: &[KnownGame<'_>]| {
+            tracker.observe(invite, InviteSource::Push, 1000);
+            let (games, client_ids) = (BTreeMap::new(), HashMap::new());
+            let snapshot = project_social(
+                &state_with(&[]),
+                &SocialProjectionContext {
+                    auth: &AuthView {
+                        logged_in: true,
+                        ..AuthView::default()
+                    },
+                    auth_expired: false,
+                    social_generation: 0,
+                    known_games: known,
+                    invites: tracker.invites(),
+                    joins: no_joins(&games, &client_ids),
+                },
+            );
+            let shown = snapshot.invite.unwrap();
+            assert!(snapshot.has_attention);
+            (snapshot.pill, shown.from, shown.game, shown.more)
+        };
+        let mine = KnownGame {
+            client_id: Some(CLIENT),
+            product_id: None,
+            title: "My Game",
+        };
+        let row = |pill: &str, from: &str, game: &str, more| {
+            let pill = format!("● Friends: 0 online · {pill}");
+            (pill, from.to_string(), game.to_string(), more)
+        };
+        let first = invite("1", "Al\nice", Some("Their Game"), 1);
+        assert_eq!(
+            show(first, &[mine]),
+            row("1 invite", "Al ice", "My Game", 0)
+        );
+        let second = invite("2", " ", Some("Their\nGame"), 2);
+        let expected = row("2 invites", "a GOG friend", "Their Game", 1);
+        assert_eq!(show(second, &[]), expected);
+        let third = invite("3", "Cleo", None, 3);
+        let expected = row("3 invites", "Cleo", "Multiplayer Game", 2);
+        assert_eq!(show(third, &[]), expected);
     }
 
     #[test]

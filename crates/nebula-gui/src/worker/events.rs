@@ -291,7 +291,7 @@ impl WorkerState {
                         {
                             self.config = reloaded;
                         }
-                        self.refresh_local_builds().await;
+                        self.refresh_local_info().await;
                         if kind == JobKind::Install {
                             self.tab = GameTab::Installed;
                             self.selected_key = Some(GameKey::Installed(summary.slug.clone()));

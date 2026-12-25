@@ -68,7 +68,7 @@ impl WorkerState {
         match res {
             Ok(Ok((candidate, out))) => {
                 self.config = candidate;
-                self.refresh_local_builds().await;
+                self.refresh_local_info().await;
                 self.sink.push_modal_closed(modal);
                 Some(out)
             }
@@ -205,6 +205,7 @@ impl WorkerState {
                 online: !offline,
                 name: game_name,
                 launch_phase: initial_phase,
+                comm: None,
                 stop_requested: false,
                 stop_tx: Some(stop_tx),
                 join,
@@ -255,7 +256,7 @@ impl WorkerState {
                 if cache_owner_mismatch {
                     self.drop_library_cache("another account's");
                 }
-                self.refresh_local_builds().await;
+                self.refresh_local_info().await;
                 self.tab = default_tab(&self.config);
                 self.start_social();
                 self.push_snapshot_and_maybe_cover();
@@ -634,7 +635,7 @@ impl WorkerState {
                     }
                 };
                 self.config = fresh;
-                self.refresh_local_builds().await;
+                self.refresh_local_info().await;
                 self.push_snapshot_and_maybe_cover();
                 if !self
                     .session_guards_for_configured_slug(&slug)
@@ -738,7 +739,7 @@ impl WorkerState {
                     }
                 };
                 self.config = fresh;
-                self.refresh_local_builds().await;
+                self.refresh_local_info().await;
                 self.push_snapshot_and_maybe_cover();
                 self.sink
                     .push_runner_settings(RunnerSettingsDraft::from_config(&self.config));

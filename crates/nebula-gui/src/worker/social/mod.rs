@@ -1,6 +1,7 @@
 //! GOG friends: what the window can ask for, and what comes back.
 
 mod handlers;
+mod joins;
 mod runtime;
 
 #[cfg(test)]
@@ -11,6 +12,7 @@ use std::collections::HashMap;
 use nebula_core::comm::CommHandle;
 use nebula_core::error::NebulaError;
 use nebula_core::pusher::transport::PusherEvent;
+use nebula_core::social::invites::{GameInvite, InviteKey};
 use nebula_core::social::models::{Friend, FriendPresence, FriendRequest, UserSearchResult};
 
 pub(super) use runtime::SocialRuntime;
@@ -27,6 +29,10 @@ pub enum SocialCommand {
     Remove(String),
     Search(String),
     SendRequest(String),
+    /// Whatever the button of the invite says.
+    JoinInvite(InviteKey),
+    DismissInvite(InviteKey),
+    JoinFriend(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +67,8 @@ pub(super) enum SocialEvent {
         number: u64,
         presence: HashMap<String, FriendPresence>,
     },
+    /// The invites GOG kept for us.
+    InviteInbox(Vec<GameInvite>),
     /// A refresh ended.
     Loaded {
         /// Friends and both kinds of requests are up to date.
@@ -88,5 +96,21 @@ pub(super) enum SocialEvent {
     GameReady {
         slug: String,
         comm: CommHandle,
+    },
+    /// An online game signed in to the comm server.
+    GameSignedIn {
+        slug: String,
+        client_id: String,
+    },
+    /// A game that signed in has had time to get ready for a join.
+    JoinSettled {
+        join_id: u64,
+    },
+    JoinDelivered {
+        join_id: u64,
+        delivered: bool,
+    },
+    JoinTimedOut {
+        join_id: u64,
     },
 }

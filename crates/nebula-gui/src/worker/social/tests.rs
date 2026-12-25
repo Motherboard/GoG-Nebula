@@ -26,6 +26,8 @@ use crate::worker::tests::{
 };
 use crate::worker::{UiCommand, WorkerState};
 
+mod joins;
+
 /// GOG's web services for account `111`. Unknown requests get a 404.
 #[derive(Default)]
 struct Site {
@@ -39,6 +41,7 @@ const FRIENDS: &str = "GET /users/111/friends";
 const INCOMING: &str = "GET /users/111/invitations";
 const OUTGOING: &str = "GET /users/111/sent_invites";
 const STATUSES: &str = "GET /statuses";
+const INBOX: &str = "GET /clients/46899977096215655/users/111/notifications";
 
 impl Site {
     /// Alice with the friends Bob (`2`, playing `900`) and Cleo (`3`, offline)
@@ -47,7 +50,9 @@ impl Site {
         let site = Arc::new(Self::default());
         site.friends(&[("2", "Bob"), ("3", "Cleo")]);
         site.incoming(&[("7", "Dan")]);
-        site.answer(OUTGOING, "200 OK", r#"{"items":[]}"#);
+        for empty in [OUTGOING, INBOX] {
+            site.answer(empty, "200 OK", r#"{"items":[]}"#);
+        }
         site.status("2", "900");
         for change in ["POST /users/111/status", "DELETE /users/111/status"] {
             site.answer(change, "204 No Content", "");
@@ -138,6 +143,8 @@ struct Rig {
     sink: Arc<MockSink>,
     ev_rx: mpsc::UnboundedReceiver<InternalEvent>,
     site: Arc<Site>,
+    /// Where the site is.
+    base: String,
     shown: Arc<Shown>,
 }
 
@@ -166,6 +173,7 @@ impl Rig {
             sink,
             ev_rx,
             site,
+            base,
             shown,
         }
     }

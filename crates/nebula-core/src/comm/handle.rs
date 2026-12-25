@@ -108,6 +108,13 @@ impl CommHandle {
         }
     }
 
+    /// Whether the game with `client_id` is connected and signed in.
+    pub fn is_signed_in(&self, client_id: &str) -> bool {
+        let connections = self.registry.lock();
+        let mut games = connections.by_id.values();
+        games.any(|c| c.client_id.as_deref() == Some(client_id))
+    }
+
     /// Tells the game with `client_id` to join a friend's session, if it is
     /// signed in. Returns how many connections it was written to, after at most
     /// 2.5 seconds. It is not written any more after that.

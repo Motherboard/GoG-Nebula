@@ -2923,6 +2923,7 @@ dependencies = [
  "clap",
  "image",
  "nebula-core",
+ "prost",
  "reqwest",
  "rfd",
  "slint",

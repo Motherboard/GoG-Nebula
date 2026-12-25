@@ -19,6 +19,25 @@ export struct SlintSocialRow {
     busy: bool,
 }
 
+// The button that joins a game session.
+export struct SlintJoin {
+    // Empty if there is nothing to click.
+    label: string,
+    // Why it cannot be clicked.
+    hint: string,
+    enabled: bool,
+}
+
+export struct SlintInvite {
+    // A key for commands, never shown.
+    key: int,
+    from: string,
+    game: string,
+    join: SlintJoin,
+    // How many others wait.
+    more: int,
+}
+
 // Someone shown on the right-hand side.
 export struct SlintPerson {
     // A key for commands, never shown.
@@ -29,6 +48,7 @@ export struct SlintPerson {
     presence: PresenceKind,
     game: string,
     status-text: string,
+    join: SlintJoin,
     busy: bool,
 }
 
@@ -42,6 +62,8 @@ export global SocialBridge {
     // Why what is shown may be old.
     in property <string> problem;
     in property <[SlintSocialRow]> rows;
+    // The newest game invite, if there is one.
+    in property <[SlintInvite]> invites;
     in property <bool> has-person;
     in property <SlintPerson> person;
     in property <bool> searching;
@@ -69,6 +91,9 @@ export global SocialBridge {
     callback remove(string);
     callback search(string);
     callback send-request(string);
+    callback join-friend(string);
+    callback join-invite(int);
+    callback dismiss-invite(int);
 }
 
 component Monogram inherits Rectangle {
@@ -233,6 +258,12 @@ component PersonActions inherits HorizontalLayout {
         enabled: !root.person.busy;
         clicked => { SocialBridge.decline(root.person.user-id); }
     }
+    if root.person.join.label != "": NebulaButton {
+        label: root.person.join.label;
+        primary: true;
+        enabled: root.person.join.enabled;
+        clicked => { SocialBridge.join-friend(root.person.user-id); }
+    }
     if root.person.relation == RelationKind.friend && root.allow-remove: NebulaButton {
         label: "Remove Friend";
         danger: true;
@@ -302,6 +333,13 @@ component PersonView inherits VerticalLayout {
         text: "Waiting for an answer.";
         color: Theme.text-muted;
         font-size: 13px;
+    }
+
+    if root.person.join.hint != "": Text {
+        text: root.person.join.hint;
+        color: Theme.text-muted;
+        font-size: 12px;
+        wrap: word-wrap;
     }
 
     PersonActions { person: root.person; allow-remove: true; }
@@ -409,6 +447,63 @@ component SignInFirst inherits Rectangle {
                 label: SocialBridge.auth-expired ? "Sign In Again" : "Sign In to GOG";
                 primary: true;
                 clicked => { root.sign-in(); }
+            }
+        }
+    }
+}
+
+// A game invite, shown on every tab.
+export component InviteBanner inherits Rectangle {
+    in property <SlintInvite> invite;
+
+    background: Theme.surface-selected;
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 10px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 8px;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            Text {
+                text: "Game invite from " + root.invite.from + " — " + root.invite.game;
+                color: Theme.text;
+                font-size: 13px;
+                font-weight: 600;
+                overflow: elide;
+            }
+            if root.invite.join.hint != "": Text {
+                text: root.invite.join.hint;
+                color: Theme.text-muted;
+                font-size: 11px;
+                overflow: elide;
+            }
+        }
+        if root.invite.more > 0: Text {
+            text: "+ " + root.invite.more + " more";
+            color: Theme.text-muted;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+        if root.invite.join.label != "": VerticalLayout {
+            alignment: center;
+            NebulaButton {
+                label: root.invite.join.label;
+                compact: true;
+                primary: true;
+                enabled: root.invite.join.enabled;
+                clicked => { SocialBridge.join-invite(root.invite.key); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            NebulaButton {
+                label: "Dismiss";
+                compact: true;
+                clicked => { SocialBridge.dismiss-invite(root.invite.key); }
             }
         }
     }

@@ -1,4 +1,5 @@
 mod covers;
+mod join_state;
 mod social_state;
 mod state;
 mod ui_social;
@@ -245,6 +246,15 @@ impl UiSink for SlintUiSink {
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = weak.upgrade() {
                 ui_social::apply(&ui, &snapshot);
+            }
+        });
+    }
+
+    fn clear_search(&self) {
+        let weak = self.weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_search_query(SharedString::new());
             }
         });
     }

@@ -46,6 +46,7 @@ pub(super) struct MockSink {
     confirm_close_count: Mutex<usize>,
     shutting_down: Mutex<bool>,
     pub(super) quit_ready: Mutex<bool>,
+    pub(super) search_cleared: Mutex<usize>,
     notify: Notify,
 }
 
@@ -57,6 +58,9 @@ impl UiSink for MockSink {
     fn push_snapshot(&self, snapshot: UiSnapshot) {
         self.snapshots.lock().unwrap().push(snapshot);
         self.notify.notify_waiters();
+    }
+    fn clear_search(&self) {
+        *self.search_cleared.lock().unwrap() += 1;
     }
     fn push_cover(&self, generation: u64, cover: Option<DecodedCover>) {
         self.covers
@@ -4574,6 +4578,7 @@ pub(super) fn running_game(user_id: Option<&str>, social_generation: u64) -> Run
         online: true,
         name: "Game One".into(),
         launch_phase: LaunchPhase::Running,
+        comm: None,
         stop_requested: false,
         stop_tx: None,
         join: tokio::spawn(async {}),

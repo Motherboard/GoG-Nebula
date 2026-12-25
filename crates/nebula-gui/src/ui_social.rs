@@ -2,16 +2,18 @@
 
 use std::rc::Rc;
 
+use nebula_core::social::invites::InviteKey;
 use nebula_core::social::models::{PresenceState, Relationship};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::join_state::JoinView;
 use crate::social_state::{PersonRow, SocialSnapshot};
 use crate::state::title_monogram;
 use crate::worker::{SocialCommand, UiCommand};
 use crate::{
-    MainWindow, PresenceKind, RelationKind, SlintPerson, SlintSocialRow, SocialBridge,
-    SocialRowKind,
+    MainWindow, PresenceKind, RelationKind, SlintInvite, SlintJoin, SlintPerson, SlintSocialRow,
+    SocialBridge, SocialRowKind,
 };
 
 /// Indices of rows that differ between `old` and `new`, or `None` if the row
@@ -144,6 +146,27 @@ fn sidebar_rows(snapshot: &SocialSnapshot, filtered: bool) -> Vec<SlintSocialRow
     rows
 }
 
+fn join_button(view: JoinView) -> SlintJoin {
+    SlintJoin {
+        label: view.label.into(),
+        hint: view.hint.into(),
+        enabled: view.enabled,
+    }
+}
+
+/// Shows `rows` in `current`, or in a new list for `set` the first time.
+fn show_rows<T: Clone + PartialEq + 'static, K: PartialEq>(
+    current: ModelRc<T>,
+    rows: Vec<T>,
+    key: impl Fn(&T) -> K,
+    set: impl FnOnce(ModelRc<T>),
+) {
+    match current.as_any().downcast_ref::<VecModel<T>>() {
+        Some(model) => sync_vec_model(model, rows, key),
+        None => set(ModelRc::from(Rc::new(VecModel::from(rows)))),
+    }
+}
+
 pub fn apply(ui: &MainWindow, snapshot: &SocialSnapshot) {
     let bridge = ui.global::<SocialBridge>();
     // Another account must not see what was typed for the last one.
@@ -170,11 +193,28 @@ pub fn apply(ui: &MainWindow, snapshot: &SocialSnapshot) {
 
     let filtered = !bridge.get_filter_text().trim().is_empty();
     let rows = sidebar_rows(snapshot, filtered);
-    let model = bridge.get_rows();
-    match model.as_any().downcast_ref::<VecModel<SlintSocialRow>>() {
-        Some(model) => sync_vec_model(model, rows, |r| (r.kind, r.user_id.clone())),
-        None => bridge.set_rows(ModelRc::from(Rc::new(VecModel::from(rows)))),
-    }
+    show_rows(
+        bridge.get_rows(),
+        rows,
+        |r| (r.kind, r.user_id.clone()),
+        |rows| bridge.set_rows(rows),
+    );
+
+    // As a list of one, so that a press on an invite cannot be released onto the
+    // next one.
+    let invites = snapshot.invite.iter().map(|invite| SlintInvite {
+        key: invite.key.0 as i32,
+        from: invite.from.as_str().into(),
+        game: invite.game.as_str().into(),
+        join: join_button(invite.join),
+        more: invite.more as i32,
+    });
+    show_rows(
+        bridge.get_invites(),
+        invites.collect(),
+        |i| i.key,
+        |invites| bridge.set_invites(invites),
+    );
 
     bridge.set_has_person(snapshot.detail.is_some());
     if let Some(d) = &snapshot.detail {
@@ -186,6 +226,7 @@ pub fn apply(ui: &MainWindow, snapshot: &SocialSnapshot) {
             presence: d.state.map_or(PresenceKind::Unknown, presence_kind),
             game: d.game.as_str().into(),
             status_text: d.status_text.as_str().into(),
+            join: d.join.map(join_button).unwrap_or_default(),
             busy: d.busy,
         });
     }
@@ -226,6 +267,15 @@ pub fn bind(ui: &MainWindow, commands: UnboundedSender<UiCommand>) {
     bridge.on_remove(send(SocialCommand::Remove));
     bridge.on_search(send(SocialCommand::Search));
     bridge.on_send_request(send(SocialCommand::SendRequest));
+    bridge.on_join_friend(send(SocialCommand::JoinFriend));
+    let send_key = |command: fn(InviteKey) -> SocialCommand| {
+        let commands = commands.clone();
+        move |key: i32| {
+            let _ = commands.send(UiCommand::Social(command(InviteKey(key as u64))));
+        }
+    };
+    bridge.on_join_invite(send_key(SocialCommand::JoinInvite));
+    bridge.on_dismiss_invite(send_key(SocialCommand::DismissInvite));
     bridge.on_refresh(move || {
         let _ = commands.send(UiCommand::Social(SocialCommand::Refresh));
     });
@@ -247,6 +297,7 @@ mod tests {
             auth_expired: false,
             pill: String::new(),
             has_attention: true,
+            invite: None,
             loaded: true,
             problem: String::new(),
             live: true,
@@ -268,6 +319,7 @@ mod tests {
                 state: Some(PresenceState::Online),
                 game: String::new(),
                 status_text: String::new(),
+                join: None,
                 busy: false,
             }),
             search: SearchView::default(),

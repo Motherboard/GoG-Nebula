@@ -1,16 +1,18 @@
-use nebula_core::auth::is_terminal_auth_error;
+use nebula_core::auth::{current_unix_secs, is_terminal_auth_error};
+use nebula_core::comm::{CommEvent, CommHandle};
 use nebula_core::error::NebulaError;
 use nebula_core::launcher::CommReadyHook;
 use nebula_core::notify::notify_friend_request;
 use nebula_core::pusher::protocol::ParsedTopicEvent;
 use nebula_core::pusher::transport::PusherEvent;
-use nebula_core::social::models::KnownGame;
+use nebula_core::social::invites::InviteSource;
+use tokio::sync::broadcast::error::RecvError;
 use tracing::debug;
 
 use super::runtime::Requests;
 use super::{Change, SocialCommand, SocialEvent, SocialRuntime};
 use crate::social_state::{
-    project_social, LiveStatus, SearchState, SocialProjectionContext, SocialState,
+    project_social, GameTitles, LiveStatus, SearchState, SocialProjectionContext, SocialState,
 };
 use crate::worker::events::InternalEvent;
 use crate::worker::WorkerState;
@@ -50,27 +52,18 @@ impl WorkerState {
         if let Some(runtime) = &self.social_runtime {
             runtime.set_appear_online(self.config.social.appear_online);
         }
-        let configured = self.config.games.values();
-        let owned = self.library_cache.iter().flat_map(|c| &c.games);
-        let titles: Vec<(String, &str)> = configured
-            .filter_map(|g| Some((g.gog_id.clone()?, g.name.as_str())))
-            .chain(owned.map(|g| (g.id.to_string(), g.title.as_str())))
-            .collect();
-        let known_games: Vec<KnownGame<'_>> = titles
-            .iter()
-            .map(|(product_id, title)| KnownGame {
-                client_id: None,
-                product_id: Some(product_id),
-                title,
-            })
-            .collect();
+        let library = self.library_cache.as_ref();
+        let titles = GameTitles::new(&self.config, &self.local_client_ids, library);
+        let runtime = self.social_runtime.as_ref();
         let snapshot = project_social(
             &self.social,
             &SocialProjectionContext {
                 auth: &self.auth_view,
                 auth_expired: self.social_auth_expired,
                 social_generation: self.social_generation,
-                known_games: &known_games,
+                known_games: &titles.known(),
+                invites: runtime.map_or(&[], |r| r.invites.invites()),
+                joins: self.join_context(),
             },
         );
         if self.last_social.as_ref() != Some(&snapshot) {
@@ -103,19 +96,41 @@ impl WorkerState {
                     SearchState::Searching(runtime.search(username.to_string()))
                 };
             }
+            SocialCommand::JoinInvite(key) => self.join_invite(key),
+            SocialCommand::DismissInvite(key) => self.dismiss_invite(key),
+            SocialCommand::JoinFriend(user_id) => self.join_friend(user_id),
         }
         self.push_social();
     }
 
-    /// Reports the comm server of an online game, so that the game gets live events.
+    /// Reports the comm server of an online game, and when the game signs in to it.
     pub(in crate::worker) fn game_ready_hook(&self, slug: &str) -> CommReadyHook {
         let (events, slug) = (self.ev_tx.clone(), slug.to_string());
         let social_generation = self.social_generation;
-        Box::new(move |comm| {
-            let event = SocialEvent::GameReady { slug, comm };
+        let send = move |event| {
             let _ = events.send(InternalEvent::Social {
                 social_generation,
                 event,
+            });
+        };
+        Box::new(move |comm: CommHandle| {
+            // Before the game starts, so that no sign-in is missed.
+            let mut game_events = comm.subscribe_events();
+            send(SocialEvent::GameReady {
+                slug: slug.clone(),
+                comm,
+            });
+            tokio::spawn(async move {
+                loop {
+                    match game_events.recv().await {
+                        Ok(CommEvent::ClientAuthenticated { client_id, .. }) => {
+                            let slug = slug.clone();
+                            send(SocialEvent::GameSignedIn { slug, client_id });
+                        }
+                        Ok(_) | Err(RecvError::Lagged(_)) => {}
+                        Err(RecvError::Closed) => return,
+                    }
+                }
             });
         })
     }
@@ -143,6 +158,9 @@ impl WorkerState {
             }
             if self.social_auth_expired {
                 self.recover_shown_account().await;
+            }
+            if let Some(game) = self.running_games.get_mut(&slug) {
+                game.comm = Some(comm.clone());
             }
             if let Some(runtime) = &mut self.social_runtime {
                 runtime.connect_game(slug, comm);
@@ -175,7 +193,10 @@ impl WorkerState {
                 Some(ParsedTopicEvent::PresenceUpdated { user_id }) => {
                     runtime.note_change(Some(user_id));
                 }
-                Some(ParsedTopicEvent::GameInviteReceived(_)) | None => {}
+                Some(ParsedTopicEvent::GameInviteReceived(invite)) => {
+                    self.receive_invites(vec![*invite], InviteSource::Push);
+                }
+                None => {}
             },
             SocialEvent::LiveLagged => runtime.note_change(None),
             SocialEvent::FetchChanges => {
@@ -184,15 +205,15 @@ impl WorkerState {
             }
             SocialEvent::Tick => {
                 let watching = self.friends_open;
+                runtime.invites.expire(current_unix_secs());
                 runtime.minutes_waited += 1;
-                if !(watching || runtime.minutes_waited >= 2) {
-                    return;
-                }
-                // While connected, live events say when a list changes.
-                if self.social.live != LiveStatus::Connected || runtime.out_of_date {
-                    runtime.refresh();
-                } else {
-                    runtime.recheck_presence();
+                if watching || runtime.minutes_waited >= 2 {
+                    // While connected, live events say when a list changes.
+                    if self.social.live != LiveStatus::Connected || runtime.out_of_date {
+                        runtime.refresh();
+                    } else {
+                        runtime.recheck_presence();
+                    }
                 }
             }
             SocialEvent::Friends { number, friends } => {
@@ -219,6 +240,17 @@ impl WorkerState {
                     }
                 }
             }
+            SocialEvent::InviteInbox(invites) => {
+                self.receive_invites(invites, InviteSource::Inbox);
+            }
+            SocialEvent::GameSignedIn { slug, client_id } => {
+                self.game_signed_in(&slug, &client_id);
+            }
+            SocialEvent::JoinSettled { join_id } => self.deliver_join(join_id),
+            SocialEvent::JoinDelivered { join_id, delivered } => {
+                self.finish_join(join_id, delivered);
+            }
+            SocialEvent::JoinTimedOut { join_id } => self.give_up_join(join_id),
             SocialEvent::Loaded {
                 lists_fetched,
                 result,

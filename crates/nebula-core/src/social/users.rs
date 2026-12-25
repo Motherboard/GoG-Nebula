@@ -29,8 +29,6 @@ struct IncomingItem {
     friend_username: String,
 }
 
-/// A friendship or a request, seen from our side. `status` is only read for a
-/// single relationship.
 /// A request we sent. `user_id` is the other user.
 #[derive(Deserialize)]
 struct SentItem {
@@ -38,6 +36,7 @@ struct SentItem {
     user_id: String,
 }
 
+/// A friendship or a request, seen from our side.
 #[derive(Deserialize)]
 struct RelationshipItem {
     #[serde(default)]

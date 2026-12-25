@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use nebula_core::auth::{is_terminal_auth_error, AuthClient, AuthTokens};
+use nebula_core::auth::{current_unix_secs, is_terminal_auth_error, AuthClient, AuthTokens};
 use nebula_core::comm::CommHandle;
 use nebula_core::error::NebulaError;
 use nebula_core::pusher::bridge::spawn_bridge;
@@ -12,12 +12,14 @@ use nebula_core::pusher::transport::{
     spawn_pusher, PusherCommands, PusherEvent, PusherHandle, PusherOptions, PusherTimings,
 };
 use nebula_core::social::heartbeat::{HeartbeatOptions, PresenceHeartbeat, HEARTBEAT_INTERVAL};
+use nebula_core::social::invites::InviteTracker;
 use nebula_core::social::models::AddFriendOutcome;
 use nebula_core::social::{SocialAuth, SocialClient};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
+use super::joins::PendingJoin;
 use super::{Change, SocialEvent};
 use crate::worker::events::InternalEvent;
 
@@ -112,6 +114,9 @@ impl Requests {
         let number = self.next_number();
         let presence = self.social.fetch_presence(auth, &user_ids).await;
         pass_on(presence.map(|presence| SocialEvent::Presence { number, presence }))?;
+
+        let invites = self.social.fetch_invite_inbox(auth).await;
+        pass_on(invites.map(SocialEvent::InviteInbox))?;
         Ok(lists_fetched)
     }
 
@@ -140,10 +145,10 @@ impl Requests {
     }
 }
 
-/// Passes live events on to a game until it is dropped.
-struct Bridge(JoinHandle<()>);
+/// A background task that ends when this is dropped.
+pub(super) struct OwnedTask(JoinHandle<()>);
 
-impl Drop for Bridge {
+impl Drop for OwnedTask {
     fn drop(&mut self) {
         self.0.abort();
     }
@@ -157,8 +162,11 @@ pub(in crate::worker) struct SocialRuntime {
     appear_online: watch::Sender<bool>,
     /// All requests and timers.
     tasks: JoinSet<()>,
-    /// Running games by slug.
-    games: HashMap<String, Bridge>,
+    /// What passes live events on to the running games, by slug.
+    bridges: HashMap<String, OwnedTask>,
+    pub(super) invites: InviteTracker,
+    /// The join under way.
+    pub(super) join: Option<PendingJoin>,
     /// The highest request number whose answer was used, for each list or user.
     used: HashMap<String, u64>,
     pub(super) refreshing: bool,
@@ -212,7 +220,9 @@ impl SocialRuntime {
             heartbeat,
             appear_online,
             tasks,
-            games: HashMap::new(),
+            bridges: HashMap::new(),
+            invites: InviteTracker::new(current_unix_secs()),
+            join: None,
             used: HashMap::new(),
             refreshing: false,
             friends: vec![],
@@ -233,7 +243,7 @@ impl SocialRuntime {
 
     /// Stops and shows the user as offline, in at most 3.5 seconds.
     pub(in crate::worker) async fn shutdown(self) {
-        drop((self.tasks, self.games));
+        drop((self.tasks, self.bridges, self.join));
         self.pusher.shutdown().await;
         self.heartbeat.stop_and_clear_status().await;
     }
@@ -367,17 +377,53 @@ impl SocialRuntime {
 
     pub(super) fn connect_game(&mut self, slug: String, comm: CommHandle) {
         let commands: PusherCommands = self.pusher.commands();
-        self.games
-            .insert(slug, Bridge(spawn_bridge(comm, commands)));
+        self.bridges
+            .insert(slug, OwnedTask(spawn_bridge(comm, commands)));
     }
 
+    /// Call when a game has ended.
     pub(in crate::worker) fn disconnect_game(&mut self, slug: &str) {
-        self.games.remove(slug);
+        self.bridges.remove(slug);
+        if self.join.as_ref().is_some_and(|join| join.slug == slug) {
+            self.join = None;
+        }
+    }
+
+    pub(super) fn next_join_id(&self) -> u64 {
+        self.requests.next_number()
+    }
+
+    /// Reports `event` after `delay`, unless the task is dropped before.
+    pub(super) fn send_after(&self, delay: Duration, event: SocialEvent) -> OwnedTask {
+        let requests = self.requests.clone();
+        OwnedTask(tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            requests.send(event);
+        }))
+    }
+
+    /// Tells the game behind `comm` to join, and reports whether it was told.
+    pub(super) fn deliver_join(&mut self, join: &PendingJoin, comm: CommHandle) {
+        let join_id = join.id;
+        let inviter_id = join.user_id.parse();
+        let client_id = join.client_id.clone();
+        let session = join.connection_string.clone();
+        self.spawn(move |requests| async move {
+            let delivered = match inviter_id {
+                Ok(inviter_id) => {
+                    let sent =
+                        comm.send_game_join_request(&client_id, inviter_id, session.expose());
+                    sent.await > 0
+                }
+                Err(_) => false,
+            };
+            requests.send(SocialEvent::JoinDelivered { join_id, delivered });
+        });
     }
 
     #[cfg(test)]
     pub(super) fn bridge(&self, slug: &str) -> Option<tokio::task::AbortHandle> {
-        self.games.get(slug).map(|b| b.0.abort_handle())
+        self.bridges.get(slug).map(|b| b.0.abort_handle())
     }
 }
 

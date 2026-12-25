@@ -2,7 +2,7 @@ import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme, SlintGameRow } from "theme.slint";
 import { PillBadge, NebulaButton, DarkInput, NebulaCheckBox, OsToggle, FormField, PathField, ProgressCard, LaunchProgressCard } from "widgets.slint";
 import { LoginModal, AccountModal, SignOutModal, AddExistingModal, LaunchOptionsModal, RunnerSettingsModal, ConfirmCancelUpdateModal, ConfirmCloseModal, ConfirmRemoveFriendModal, ShuttingDownOverlay } from "dialogs.slint";
-import { FriendsTab, SocialBridge } from "friends.slint";
+import { FriendsTab, InviteBanner, SocialBridge } from "friends.slint";
 
 export { SlintGameRow, SocialBridge }
 
@@ -488,6 +488,8 @@ export component MainWindow inherits Window {
         }
 
         if root.banner-visible: Rectangle { height: 1px; background: root.banner-is-error ? Theme.crimson : Theme.border; }
+
+        for invite in SocialBridge.invites: InviteBanner { invite: invite; }
 
         // 2. Main Split Content Area
         Rectangle {
