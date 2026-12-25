@@ -15,14 +15,28 @@ pub trait DesktopNotifier: Send + Sync {
 }
 
 pub fn notify_friend_request(n: &dyn DesktopNotifier, sender_name: &str) {
-    let sender = match sender_name.trim() {
-        "" => "A GOG friend",
-        name => name,
-    };
     n.notify(
         "Friend request".into(),
-        format!("{sender} wants to be friends on GOG"),
+        format!("{} wants to be friends on GOG", known_sender(sender_name)),
     );
+}
+
+pub fn notify_game_invite(n: &dyn DesktopNotifier, sender_name: &str, game_title: &str) {
+    let game = match game_title.trim() {
+        "" => "a multiplayer game",
+        title => title,
+    };
+    n.notify(
+        "Game invite".into(),
+        format!("{} invites you to play {game}", known_sender(sender_name)),
+    );
+}
+
+fn known_sender(name: &str) -> &str {
+    match name.trim() {
+        "" => "A GOG friend",
+        name => name,
+    }
 }
 
 /// Shows notifications with the `notify-send` program. Must be used on a Tokio
@@ -139,6 +153,24 @@ mod tests {
             std::fs::remove_file(&args).unwrap();
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_game_invite_names_the_sender_and_the_game() {
+        struct Shown(std::sync::Mutex<Vec<String>>);
+        impl DesktopNotifier for Shown {
+            fn notify(&self, title: String, body: String) {
+                self.0.lock().unwrap().push(format!("{title}: {body}"));
+            }
+        }
+        let shown = Shown(Default::default());
+        notify_game_invite(&shown, "Ann", "Some Game");
+        notify_game_invite(&shown, " ", "");
+        let expected = [
+            "Game invite: Ann invites you to play Some Game",
+            "Game invite: A GOG friend invites you to play a multiplayer game",
+        ];
+        assert_eq!(*shown.0.lock().unwrap(), expected);
     }
 
     #[tokio::test]

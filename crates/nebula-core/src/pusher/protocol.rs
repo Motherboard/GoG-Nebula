@@ -10,6 +10,7 @@ use crate::error::NebulaError;
 use crate::gogpb::{decode_frame_exact, encode_frame, is_ok};
 use crate::proto::pb;
 use crate::proto::webbroker::{self, MessageSort, MessageType};
+use crate::social::invites::{parse_invite_message, GameInvite};
 use crate::social::models::optional_gog_id;
 
 const SORT: u32 = MessageSort::MessageSort as u32;
@@ -138,7 +139,7 @@ pub enum ParsedTopicEvent {
     PresenceUpdated {
         user_id: String,
     },
-    OwnPresenceUpdated,
+    GameInviteReceived(Box<GameInvite>),
 }
 
 #[derive(Deserialize)]
@@ -167,6 +168,10 @@ struct EventUser {
 /// The event in a topic message's JSON `content`, or `None` if it is one we do
 /// not use or cannot read.
 pub fn parse_topic_event(topic: &str, content: &str) -> Option<ParsedTopicEvent> {
+    if topic == "chat" {
+        let invite = parse_invite_message(content)?;
+        return Some(ParsedTopicEvent::GameInviteReceived(Box::new(invite)));
+    }
     let Envelope { key, data } = serde_json::from_str(content).ok()?;
     match (topic, key.as_str()) {
         ("friends", "new_invite") => Some(match data.user_id {
@@ -183,9 +188,6 @@ pub fn parse_topic_event(topic: &str, content: &str) -> Option<ParsedTopicEvent>
         ("presence", "new_presence_status" | "delete_presence_status") => {
             let user_id = data.user_id?;
             Some(ParsedTopicEvent::PresenceUpdated { user_id })
-        }
-        ("own_presence", "new_own_presence_status" | "delete_own_presence_status") => {
-            Some(ParsedTopicEvent::OwnPresenceUpdated)
         }
         _ => None,
     }
@@ -332,9 +334,14 @@ mod tests {
                 assert_eq!(event("presence", key, data), Some(updated));
             }
         }
-        for key in ["new_own_presence_status", "delete_own_presence_status"] {
-            assert_eq!(event("own_presence", key, user), Some(OwnPresenceUpdated));
-        }
+        // Our own status: nothing needs it.
+        assert_eq!(event("presence", "new_own_presence_status", user), None);
+
+        let invite = r#"{"sender_id":"7","client_id":"555","connection_string":"lobby"}"#;
+        let Some(GameInviteReceived(invite)) = event("chat", "gameInvitation", invite) else {
+            panic!("no invite");
+        };
+        assert_eq!(invite.sender_id, "7");
 
         assert_eq!(event("chat", "message", r#"{"text":"hi"}"#), None);
         assert_eq!(event("friends", "brand_new_key", user), None);

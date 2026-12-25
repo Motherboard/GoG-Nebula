@@ -175,7 +175,7 @@ impl WorkerState {
                 Some(ParsedTopicEvent::PresenceUpdated { user_id }) => {
                     runtime.note_change(Some(user_id));
                 }
-                Some(ParsedTopicEvent::OwnPresenceUpdated) | None => {}
+                Some(ParsedTopicEvent::GameInviteReceived(_)) | None => {}
             },
             SocialEvent::LiveLagged => runtime.note_change(None),
             SocialEvent::FetchChanges => {

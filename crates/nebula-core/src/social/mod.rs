@@ -1,6 +1,7 @@
 //! GOG friends, friend requests, user lookup and presence over REST.
 
 pub mod heartbeat;
+pub mod invites;
 pub mod models;
 mod presence;
 mod users;
@@ -33,7 +34,6 @@ pub struct SocialClient {
     users_base_url: String,
     presence_base_url: String,
     chat_base_url: String,
-    #[allow(dead_code)] // the invite inbox comes with game invites
     notifications_base_url: String,
 }
 

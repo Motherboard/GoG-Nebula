@@ -25,7 +25,7 @@ use crate::ip_order::IP_ORDER;
 
 pub const PUSHER_URL: &str = "wss://notifications-pusher.gog.com/";
 /// The topics every connection subscribes to.
-pub const BASE_TOPICS: [&str; 4] = ["friends", "presence", "own_presence", "chat"];
+pub const BASE_TOPICS: [&str; 3] = ["friends", "presence", "chat"];
 const EVENT_CAPACITY: usize = 512;
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(300);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
@@ -750,12 +750,12 @@ mod tests {
         assert_eq!(peer.read_auth().await, "Bearer a");
         peer.send(2, None, vec![]).await;
         peer.read_base_topics().await;
-        for topic in &BASE_TOPICS[..3] {
+        for topic in &BASE_TOPICS[..2] {
             peer.confirm_topic(topic, None).await;
         }
         tokio::time::sleep(FAST * 3).await;
         client.no_event();
-        peer.confirm_topic(BASE_TOPICS[3], None).await;
+        peer.confirm_topic(BASE_TOPICS[2], None).await;
         client.expect_connected().await;
     }
 

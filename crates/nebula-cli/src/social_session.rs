@@ -5,23 +5,28 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
-use nebula_core::auth::AuthClient;
+use nebula_core::auth::{current_unix_secs, is_terminal_auth_error, AuthClient};
 use nebula_core::comm::{CommHandle, CommServer};
 use nebula_core::config::{AppConfig, SocialConfig};
 use nebula_core::error::NebulaError;
 use nebula_core::launcher::{launch_game_with_hooks, LaunchHooks, LaunchOptions};
-use nebula_core::notify::{notify_friend_request, DesktopNotifier, NotifySendNotifier};
+use nebula_core::notify::{
+    notify_friend_request, notify_game_invite, DesktopNotifier, NotifySendNotifier,
+};
 use nebula_core::pusher::bridge::spawn_bridge;
 use nebula_core::pusher::protocol::ParsedTopicEvent;
 use nebula_core::pusher::transport::{
     spawn_pusher, PusherEvent, PusherOptions, PusherTimings, PUSHER_URL,
 };
 use nebula_core::social::heartbeat::{HeartbeatOptions, PresenceHeartbeat, HEARTBEAT_INTERVAL};
-use nebula_core::social::SocialClient;
+use nebula_core::social::invites::{GameInvite, InviteSource, InviteTracker, NewInvite};
+use nebula_core::social::{SocialAuth, SocialClient};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
 use crate::finish_auth_shutdown;
@@ -59,6 +64,9 @@ impl SessionDeps {
 const SIGN_IN_LOST: &str = "GOG friends services are off: this sign-in has ended, or another \
     account signed in. If you are signed out, run `gog-nebula login`. Then start this command again.";
 
+/// How often to look for invites while live events are down.
+const INBOX_INTERVAL: Duration = Duration::from_secs(120);
+
 /// The running services. None of them can fail the command that uses them. They
 /// stop together: on [`Self::shutdown`], or when the GOG session is lost.
 pub struct SocialSession {
@@ -82,6 +90,12 @@ impl SocialSession {
         let events = commands.subscribe_events();
         let bridge = spawn_bridge(comm, commands);
 
+        let inbox = InviteInbox {
+            social: deps.social.clone(),
+            auth_client: deps.auth_client.clone(),
+            auth_path: deps.auth_path.clone(),
+            user_id: user_id.clone(),
+        };
         let (auth_lost_tx, auth_lost) = mpsc::unbounded_channel();
         let heartbeat = match &deps.config {
             Ok(config) => {
@@ -102,12 +116,16 @@ impl SocialSession {
             }
         };
         let notifications = deps.config.unwrap_or_default().desktop_notifications;
-        let notifier = notifications.then_some(deps.notifier);
+        let watcher = Watcher {
+            notifier: notifications.then_some(deps.notifier),
+            inbox,
+            inbox_interval: INBOX_INTERVAL,
+        };
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(async move {
             tokio::select! {
                 _ = stopped => {}
-                () = watch_events(events, auth_lost, notifier) => warn!("{SIGN_IN_LOST}"),
+                () = watcher.run(events, auth_lost) => warn!("{SIGN_IN_LOST}"),
             }
             bridge.abort();
             pusher.shutdown().await;
@@ -210,35 +228,108 @@ pub async fn serve(
     result
 }
 
-/// Tells the user what happens on GOG, until the GOG session is lost.
-async fn watch_events(
-    mut events: broadcast::Receiver<PusherEvent>,
-    mut auth_lost: mpsc::UnboundedReceiver<NebulaError>,
-    notifier: Option<Arc<dyn DesktopNotifier>>,
-) {
-    loop {
-        let event = tokio::select! {
-            event = events.recv() => event,
-            Some(error) = auth_lost.recv() => {
-                debug!("GOG refused the online status: {error}");
-                return;
-            }
+/// Where GOG keeps invites that we may have missed.
+#[derive(Clone)]
+struct InviteInbox {
+    social: SocialClient,
+    auth_client: AuthClient,
+    auth_path: PathBuf,
+    user_id: String,
+}
+
+impl InviteInbox {
+    async fn read(self) -> Result<Vec<GameInvite>, NebulaError> {
+        let mut tokens = self
+            .auth_client
+            .ensure_fresh_tokens_for_user(&self.auth_path, &self.user_id)
+            .await?;
+        let mut auth = SocialAuth {
+            auth_client: &self.auth_client,
+            auth_path: Some(&self.auth_path),
+            tokens: &mut tokens,
         };
-        match event {
-            Ok(PusherEvent::Connected) => info!("connected to GOG live events"),
-            Ok(PusherEvent::Disconnected) => {
-                info!("lost the connection to GOG live events, reconnecting");
-            }
-            Ok(PusherEvent::TopicMessage {
-                parsed: Some(ParsedTopicEvent::FriendRequestReceived { username, .. }),
-                ..
-            }) => {
-                if let Some(notifier) = &notifier {
-                    notify_friend_request(notifier.as_ref(), &username);
+        self.social.fetch_invite_inbox(&mut auth).await
+    }
+}
+
+/// Tells the user what happens on GOG.
+struct Watcher {
+    /// `None` if the user wants no notifications.
+    notifier: Option<Arc<dyn DesktopNotifier>>,
+    inbox: InviteInbox,
+    /// How often the inbox is read while live events are down.
+    inbox_interval: Duration,
+}
+
+impl Watcher {
+    /// Runs until the GOG session is lost.
+    async fn run(
+        self,
+        mut events: broadcast::Receiver<PusherEvent>,
+        mut auth_lost: mpsc::UnboundedReceiver<NebulaError>,
+    ) {
+        let mut invites = InviteTracker::new(current_unix_secs());
+        let mut connected = false;
+        let mut reads = JoinSet::new();
+        // The first tick comes at once.
+        let mut inbox_due = tokio::time::interval(self.inbox_interval);
+        inbox_due.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            let mut read_inbox = false;
+            tokio::select! {
+                event = events.recv() => match event {
+                    Ok(PusherEvent::Connected) => {
+                        info!("connected to GOG live events");
+                        connected = true;
+                        read_inbox = true;
+                    }
+                    Ok(PusherEvent::Disconnected) => {
+                        info!("lost the connection to GOG live events, reconnecting");
+                        connected = false;
+                        inbox_due.reset();
+                    }
+                    Ok(PusherEvent::TopicMessage { parsed, .. }) => match parsed {
+                        Some(ParsedTopicEvent::FriendRequestReceived { username, .. }) => {
+                            if let Some(notifier) = &self.notifier {
+                                notify_friend_request(notifier.as_ref(), &username);
+                            }
+                        }
+                        Some(ParsedTopicEvent::GameInviteReceived(invite)) => {
+                            self.show(&mut invites, *invite, InviteSource::Push);
+                        }
+                        _ => {}
+                    },
+                    Err(RecvError::Lagged(_)) => read_inbox = true,
+                    Ok(PusherEvent::AuthLost) | Err(RecvError::Closed) => return,
+                },
+                Some(error) = auth_lost.recv() => {
+                    debug!("GOG refused the online status: {error}");
+                    return;
                 }
+                _ = inbox_due.tick(), if !connected => read_inbox = true,
+                Some(Ok(read)) = reads.join_next() => match read {
+                    Ok(found) => for invite in found {
+                        self.show(&mut invites, invite, InviteSource::Inbox);
+                    },
+                    Err(e) if is_terminal_auth_error(&e) => {
+                        debug!("GOG refused the invite inbox: {e}");
+                        return;
+                    }
+                    Err(e) => debug!("could not look for missed invites: {e}"),
+                },
             }
-            Ok(PusherEvent::TopicMessage { .. }) | Err(RecvError::Lagged(_)) => {}
-            Ok(PusherEvent::AuthLost) | Err(RecvError::Closed) => return,
+            if read_inbox && self.notifier.is_some() {
+                reads.spawn(self.inbox.clone().read());
+            }
+        }
+    }
+
+    fn show(&self, invites: &mut InviteTracker, invite: GameInvite, source: InviteSource) {
+        let sender = invite.sender_username.clone();
+        let title = invite.game_title.clone().unwrap_or_default();
+        let new = invites.observe(invite, source, current_unix_secs());
+        if let (Some(notifier), Some(NewInvite { notify: true, .. })) = (&self.notifier, new) {
+            notify_game_invite(notifier.as_ref(), &sender, &title);
         }
     }
 }
@@ -248,7 +339,7 @@ mod tests {
     use std::future::Future;
     use std::sync::atomic::AtomicU64;
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use futures_util::{SinkExt, StreamExt};
     use nebula_core::auth::{load_tokens, save_tokens_atomic, AuthTokens};
@@ -282,7 +373,8 @@ mod tests {
         .await;
     }
 
-    /// GOG's web services: accepts everything and remembers the requests.
+    /// GOG's web services: accepts everything and remembers the requests, except
+    /// for reads of the empty invite inbox.
     async fn rest_server() -> (String, Arc<Mutex<Vec<String>>>) {
         slow_rest_server(None, Duration::ZERO).await
     }
@@ -309,6 +401,12 @@ mod tests {
                 let read = stream.read(&mut request).await.unwrap_or(0);
                 let request = String::from_utf8_lossy(&request[..read]);
                 let line = request.split(" HTTP").next().unwrap_or_default();
+                if line == INBOX {
+                    let _ = stream
+                        .write_all(json_answer(r#"{"items":[]}"#).as_bytes())
+                        .await;
+                    continue;
+                }
                 seen.lock().unwrap().push(line.to_string());
                 if line == OFFLINE {
                     tokio::time::sleep(offline_delay).await;
@@ -324,6 +422,36 @@ mod tests {
             }
         });
         (address, requests)
+    }
+
+    const INBOX: &str = "GET /clients/46899977096215655/users/111/notifications?types=chat";
+
+    fn json_answer(body: &str) -> String {
+        let length = body.len();
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}")
+    }
+
+    /// An invite that is new for the rest of this century.
+    const INVITE: &str = r#"{"key":"gameInvitation","data":{"sender_id":"222","sender_username":"Ann","client_id":"555","connection_string":"lobby","product_name":"Some Game","publish_date":"2099-01-01T00:00:00+00:00"}}"#;
+
+    /// An inbox with [`INVITE`] in it, and how often it was read.
+    async fn inbox_server() -> (String, Arc<AtomicU64>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let reads = Arc::new(AtomicU64::new(0));
+        let counted = reads.clone();
+        let payload = INVITE.replace('"', r#"\""#);
+        let answer = json_answer(&format!(r#"{{"items":[{{"payload":"{payload}"}}]}}"#));
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = vec![0; 4096];
+                let read = stream.read(&mut request).await.unwrap_or(0);
+                assert!(request[..read].starts_with(INBOX.as_bytes()));
+                counted.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        (address, reads)
     }
 
     #[derive(Default)]
@@ -486,6 +614,8 @@ mod tests {
         wait_for("the notification", || !shown.0.lock().unwrap().is_empty()).await;
         let bodies = shown.0.lock().unwrap().clone();
         assert_eq!(bodies, ["Ann wants to be friends on GOG"]);
+        gog.push("chat", INVITE).await;
+        wait_for("the invite", || shown.0.lock().unwrap().len() == 2).await;
         let seen = || requests.lock().unwrap().clone();
         wait_for("the online status", || !seen().is_empty()).await;
         assert_eq!(seen(), ["POST /users/111/status"]);
@@ -497,6 +627,89 @@ mod tests {
         );
         gog.expect_goodbye().await;
         server.abort();
+        let _ = std::fs::remove_dir_all(&setup.dir);
+    }
+
+    /// Watches for events on a channel that holds only one of them.
+    async fn watch_inbox(
+        rest: &str,
+        interval: Duration,
+    ) -> (Setup, broadcast::Sender<PusherEvent>, JoinHandle<()>) {
+        let setup = Setup::new(rest, NOBODY, Ok(SocialConfig::default())).await;
+        let (events, receiver) = broadcast::channel(1);
+        let (auth_lost_tx, auth_lost) = mpsc::unbounded_channel();
+        let watcher = Watcher {
+            notifier: Some(setup.shown.clone()),
+            inbox: InviteInbox {
+                social: setup.deps.social.clone(),
+                auth_client: setup.deps.auth_client.clone(),
+                auth_path: setup.deps.auth_path.clone(),
+                user_id: "111".into(),
+            },
+            inbox_interval: interval,
+        };
+        let task = tokio::spawn(async move {
+            let _open = auth_lost_tx;
+            watcher.run(receiver, auth_lost).await;
+        });
+        (setup, events, task)
+    }
+
+    fn message(content: &str) -> PusherEvent {
+        let parsed = nebula_core::pusher::protocol::parse_topic_event("chat", content);
+        PusherEvent::TopicMessage {
+            topic: "chat".into(),
+            content: content.into(),
+            id: 1,
+            parsed,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_session_reads_inbox_on_every_connected_and_after_lag() {
+        let (rest, reads) = inbox_server().await;
+        let (setup, events, task) = watch_inbox(&rest, Duration::from_secs(3600)).await;
+        let expect_reads = |expected| {
+            let reads = reads.clone();
+            async move {
+                let read = || reads.load(Ordering::SeqCst) >= expected;
+                wait_for("the inbox to be read", read).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert_eq!(reads.load(Ordering::SeqCst), expected);
+            }
+        };
+        expect_reads(1).await;
+        for expected in [2, 3] {
+            events.send(PusherEvent::Connected).unwrap();
+            expect_reads(expected).await;
+        }
+        // Both before the watcher runs, so it misses the first.
+        events.send(message("{}")).unwrap();
+        events.send(message("{}")).unwrap();
+        expect_reads(4).await;
+        events.send(message(INVITE)).unwrap();
+        expect_reads(4).await;
+        let shown = setup.shown.0.lock().unwrap().clone();
+        assert_eq!(shown, ["Ann invites you to play Some Game"], "once");
+        task.abort();
+        let _ = std::fs::remove_dir_all(&setup.dir);
+    }
+
+    #[tokio::test]
+    async fn test_inbox_is_read_again_and_again_only_while_disconnected() {
+        let (rest, reads) = inbox_server().await;
+        let interval = Duration::from_millis(50);
+        let (setup, events, task) = watch_inbox(&rest, interval).await;
+        let count = || reads.load(Ordering::SeqCst);
+        wait_for("repeated reads", || count() >= 3).await;
+        events.send(PusherEvent::Connected).unwrap();
+        tokio::time::sleep(4 * interval).await;
+        let connected = count();
+        tokio::time::sleep(6 * interval).await;
+        assert_eq!(count(), connected);
+        events.send(PusherEvent::Disconnected).unwrap();
+        wait_for("more reads", || count() > connected + 1).await;
+        task.abort();
         let _ = std::fs::remove_dir_all(&setup.dir);
     }
 

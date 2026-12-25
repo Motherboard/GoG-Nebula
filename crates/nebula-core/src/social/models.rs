@@ -51,16 +51,7 @@ pub enum PresenceState {
     InGame,
 }
 
-/// One status GOG lists for a user.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct PresenceEntry {
-    pub client_id: Option<String>,
-    pub game_id: Option<String>,
-    pub status: Option<String>,
-    pub connect: Option<String>,
-}
-
-/// What a user is doing, over all their [`PresenceEntry`]s.
+/// What a user is doing.
 #[derive(Clone, PartialEq, Eq)]
 pub struct FriendPresence {
     pub state: PresenceState,
@@ -72,17 +63,6 @@ pub struct FriendPresence {
 }
 
 // `connect` lets anyone join the session, so `Debug` never prints it.
-impl fmt::Debug for PresenceEntry {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PresenceEntry")
-            .field("client_id", &self.client_id)
-            .field("game_id", &self.game_id)
-            .field("status", &self.status)
-            .field("connect", &self.connect.as_ref().map(|_| "[REDACTED]"))
-            .finish()
-    }
-}
-
 impl fmt::Debug for FriendPresence {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FriendPresence")
@@ -95,49 +75,38 @@ impl fmt::Debug for FriendPresence {
     }
 }
 
-impl PresenceEntry {
-    fn client(&self) -> Option<&str> {
-        self.client_id.as_deref().filter(|id| !id.is_empty())
-    }
-
-    fn is_game(&self) -> bool {
-        self.client().is_some_and(|id| id != GALAXY_CLIENT_ID)
-            || self.game_id.as_deref().is_some_and(|id| !id.is_empty())
-    }
-
-    fn join_string(&self) -> Option<&str> {
-        let hidden = self.client() == Some(HIDDEN_GAME_CLIENT_ID);
-        self.connect
-            .as_deref()
-            .filter(|c| self.is_game() && !hidden && !c.is_empty())
-    }
-}
-
-/// Combines a user's entries: one that can be joined wins over any other game,
-/// and a game wins over a bare Galaxy client.
-pub fn merge_presence(entries: &[PresenceEntry]) -> FriendPresence {
-    let best = entries
-        .iter()
-        .max_by_key(|e| (e.is_game(), e.join_string().is_some()));
-    let Some(best) = best else {
-        return FriendPresence {
-            state: PresenceState::Offline,
-            client_id: None,
-            game_id: None,
-            status_text: None,
-            connect: None,
-        };
+impl FriendPresence {
+    pub const OFFLINE: Self = Self {
+        state: PresenceState::Offline,
+        client_id: None,
+        game_id: None,
+        status_text: None,
+        connect: None,
     };
-    FriendPresence {
-        state: if best.is_game() {
-            PresenceState::InGame
-        } else {
-            PresenceState::Online
-        },
-        client_id: best.client_id.clone(),
-        game_id: best.game_id.clone(),
-        status_text: best.status.clone().filter(|s| !s.is_empty()),
-        connect: best.join_string().map(str::to_string),
+
+    /// From the status GOG lists for a user.
+    pub(crate) fn from_status(
+        client_id: Option<String>,
+        game_id: Option<String>,
+        status_text: Option<String>,
+        connect: Option<String>,
+    ) -> Self {
+        let filled = |text: Option<String>| text.filter(|t| !t.is_empty());
+        let (client_id, game_id) = (filled(client_id), filled(game_id));
+        let client = client_id.as_deref();
+        let in_game = game_id.is_some() || client.is_some_and(|id| id != GALAXY_CLIENT_ID);
+        let joinable = in_game && client != Some(HIDDEN_GAME_CLIENT_ID);
+        Self {
+            state: if in_game {
+                PresenceState::InGame
+            } else {
+                PresenceState::Online
+            },
+            status_text: filled(status_text),
+            connect: filled(connect).filter(|_| joinable),
+            client_id,
+            game_id,
+        }
     }
 }
 
@@ -200,50 +169,32 @@ mod tests {
     use super::*;
     use crate::auth::GALAXY_CLIENT_ID;
 
-    fn entry(client_id: &str, connect: Option<&str>) -> PresenceEntry {
-        PresenceEntry {
-            client_id: Some(client_id.into()),
-            connect: connect.map(Into::into),
-            ..PresenceEntry::default()
-        }
+    fn status(client_id: &str, connect: Option<&str>) -> FriendPresence {
+        let connect = connect.map(Into::into);
+        FriendPresence::from_status(Some(client_id.into()), None, None, connect)
     }
 
     #[test]
-    fn test_merge_presence() {
-        let galaxy = entry(GALAXY_CLIENT_ID, None);
-        let game = entry("555", Some("lobby"));
-
-        assert_eq!(merge_presence(&[]).state, PresenceState::Offline);
-        let online = merge_presence(std::slice::from_ref(&galaxy));
-        assert_eq!(online.state, PresenceState::Online);
-        let unknown_client = merge_presence(&[PresenceEntry::default()]);
+    fn test_presence_from_status() {
+        assert_eq!(status(GALAXY_CLIENT_ID, None).state, PresenceState::Online);
+        let unknown_client = FriendPresence::from_status(None, None, None, None);
         assert_eq!(unknown_client.state, PresenceState::Online);
 
-        for entries in [[galaxy.clone(), game.clone()], [game, galaxy]] {
-            let merged = merge_presence(&entries);
-            assert_eq!(merged.state, PresenceState::InGame);
-            assert_eq!(merged.client_id.as_deref(), Some("555"));
-            assert_eq!(merged.connect.as_deref(), Some("lobby"));
-        }
-
-        let (lobby, other) = (entry("555", Some("lobby")), entry("666", None));
-        for entries in [[lobby.clone(), other.clone()], [other, lobby]] {
-            let merged = merge_presence(&entries);
-            assert_eq!(merged.client_id.as_deref(), Some("555"));
-            assert_eq!(merged.connect.as_deref(), Some("lobby"));
-        }
+        let game = status("555", Some("lobby"));
+        assert_eq!(game.state, PresenceState::InGame);
+        assert_eq!(game.connect.as_deref(), Some("lobby"));
+        assert_eq!(status("555", Some("")).connect, None);
 
         // Client "0" is a hidden game: in game, but never joinable.
-        let secret = merge_presence(&[entry("0", Some("lobby"))]);
+        let secret = status("0", Some("lobby"));
         assert_eq!(secret.state, PresenceState::InGame);
         assert_eq!(secret.connect, None);
     }
 
     #[test]
     fn test_debug_hides_the_join_string() {
-        let entry = entry("555", Some("lobby-secret"));
-        let merged = merge_presence(std::slice::from_ref(&entry));
-        assert!(!format!("{entry:?} {merged:?}").contains("lobby-secret"));
+        let presence = status("555", Some("lobby-secret"));
+        assert!(!format!("{presence:?}").contains("lobby-secret"));
     }
 
     #[test]
