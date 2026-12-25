@@ -1,6 +1,7 @@
 mod friends;
 mod social_session;
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::future::Future;
 use std::io::{self, Write};
@@ -222,8 +223,8 @@ fn main() -> ExitCode {
         }
     };
 
-    let writes_files = writes_game_files(&cli.command);
-    let code = match runtime.block_on(run(cli)) {
+    let writes_files = Cell::new(false);
+    let code = match runtime.block_on(run(cli, &writes_files)) {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(e) => {
             let hint = cli_error_hint(&e).unwrap_or_default();
@@ -231,7 +232,7 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     };
-    shut_down(runtime, writes_files);
+    shut_down(runtime, writes_files.get());
     code
 }
 
@@ -240,9 +241,9 @@ fn print_error(message: &str) {
     let _ = writeln!(io::stderr(), "{message}");
 }
 
-/// Commands that change a game's files finish writing them. The others have saved
-/// everything by now, and may be stuck looking up a host name, so they do not
-/// wait long.
+/// A command that began to change a game's files finishes writing them. Any other
+/// has saved everything by now, and may be stuck looking up a host name, so it
+/// does not wait long.
 fn shut_down(runtime: Runtime, writes_files: bool) {
     if !writes_files {
         runtime.shutdown_timeout(Duration::from_secs(1));
@@ -255,14 +256,6 @@ fn shut_down(runtime: Runtime, writes_files: bool) {
 /// downloads and hashing are not serialized.
 fn uses_current_thread_runtime(command: &Commands) -> bool {
     matches!(command, Commands::Play { .. } | Commands::Daemon { .. })
-}
-
-/// Whether the command changes the files of a game, on threads of the runtime.
-fn writes_game_files(command: &Commands) -> bool {
-    matches!(
-        command,
-        Commands::Install { .. } | Commands::Update { .. } | Commands::Verify { .. }
-    )
 }
 
 /// Whether the command connects to GOG friends services.
@@ -287,7 +280,8 @@ fn init_tracing() {
         .try_init();
 }
 
-async fn run(cli: Cli) -> Result<i32, NebulaError> {
+/// Sets `writes_files` before the files of a game are changed.
+async fn run(cli: Cli, writes_files: &Cell<bool>) -> Result<i32, NebulaError> {
     let config_dir = cli.config_dir.unwrap_or_else(default_config_dir);
     let cfg_path = config_file_path(&config_dir);
     let auth_path = auth_file_path(&config_dir);
@@ -471,6 +465,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
         } => {
             let mut ctx =
                 download_context(&cfg_path, &auth_path, &cache_path, shutdown.as_mut()).await?;
+            writes_files.set(true);
             let options = DownloadOptions {
                 lang,
                 include_dlcs: !no_dlcs,
@@ -520,6 +515,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
         } => {
             let ctx =
                 download_context(&cfg_path, &auth_path, &cache_path, shutdown.as_mut()).await?;
+            writes_files.set(true);
             let owned_ids = ctx.cache.owned_id_set();
             let include_dlcs = if no_dlcs {
                 Some(false)
@@ -572,6 +568,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
         Commands::Verify { game, concurrency } => {
             let ctx =
                 download_context(&cfg_path, &auth_path, &cache_path, shutdown.as_mut()).await?;
+            writes_files.set(true);
             let owned_ids = ctx.cache.owned_id_set();
 
             let res = verify_game(
@@ -1279,21 +1276,7 @@ mod tests {
     /// A lookup of a host name can block for much longer than anyone wants to
     /// wait after Ctrl+C.
     #[test]
-    fn test_only_commands_that_write_game_files_wait_for_blocked_threads() {
-        for (line, writes) in [
-            ("play some-game", false),
-            ("daemon", false),
-            ("library", false),
-            ("friends list", false),
-            ("updates", false),
-            ("install some-game", true),
-            ("update some-game", true),
-            ("verify some-game", true),
-        ] {
-            let args = ["gog-nebula"].into_iter().chain(line.split(' '));
-            let cli = Cli::try_parse_from(args).unwrap();
-            assert_eq!(writes_game_files(&cli.command), writes, "{line}");
-        }
+    fn test_commands_do_not_wait_long_for_blocked_threads() {
         let runtime = tokio::runtime::Builder::new_current_thread().build();
         let runtime = runtime.unwrap();
         runtime.block_on(async {

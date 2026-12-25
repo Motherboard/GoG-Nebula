@@ -132,9 +132,22 @@ impl SocialSession {
     }
 }
 
+/// The system tells only the first program of a terminal that it closes. That is
+/// a shell, which tells the others, unless the terminal was opened for this one.
+#[cfg(unix)]
+fn pass_on_hangup() {
+    // SAFETY: plain system calls. This program handles the signal, so it is not
+    // ended by sending it to its own process group.
+    unsafe {
+        if libc::getsid(0) == libc::getpid() {
+            libc::kill(0, libc::SIGHUP);
+        }
+    }
+}
+
 /// Runs a game until it exits, with the services in `deps` while it runs.
 /// `shutdown` stops the game. `terminal_closed` only stops a launch: a running
-/// game is told by the system as well, and decides for itself.
+/// game gets the signal as well, and decides for itself.
 #[allow(clippy::too_many_arguments)]
 pub async fn play(
     config: &AppConfig,
@@ -156,6 +169,8 @@ pub async fn play(
         let closed_before_start = async {
             terminal_closed.await;
             if game_started.load(Ordering::Relaxed) {
+                #[cfg(unix)]
+                pass_on_hangup();
                 std::future::pending::<()>().await;
             }
         };

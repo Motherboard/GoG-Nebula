@@ -970,6 +970,52 @@ fn open_terminal() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
     unsafe { (OwnedFd::from_raw_fd(window), OwnedFd::from_raw_fd(programs)) }
 }
 
+/// Settings with one Linux game, `stub`: a shell with `args` (a TOML list).
+#[cfg(unix)]
+fn write_stub_game(dir: &Path, args: &str) {
+    let config = format!(
+        r#"
+        [runner]
+        umu_path = "umu-run"
+        proton_path = "GE-Proton"
+        [games.stub]
+        name = "Stub"
+        gog_id = "1"
+        os = "linux"
+        exe = "/bin/sh"
+        args = {args}
+    "#
+    );
+    std::fs::write(dir.join("config.toml"), config).unwrap();
+}
+
+/// Undoes `nohup`, in case the tests run under it.
+#[cfg(unix)]
+fn accept_hangup(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    // SAFETY: `signal` may be called between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+}
+
+/// The exit code, or a panic if `child` does not end soon.
+#[cfg(unix)]
+fn ends_soon(mut child: std::process::Child) -> Option<i32> {
+    for _ in 0..500 {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.code();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    panic!("still running");
+}
+
 /// Starts `line` with an expired sign-in, and sends `signal` once it is being
 /// renewed. Returns the exit code and the error output. With `in_terminal`, the
 /// output goes to a terminal instead, which is gone by the time of the signal.
@@ -985,20 +1031,11 @@ fn signal_during_renewal(
 
     let dir = unique_test_dir("signal");
     sign_in_owning(&dir, &[1]);
-    let config = r#"
-        [runner]
-        umu_path = "umu-run"
-        proton_path = "GE-Proton"
-        [games.stub]
-        name = "Stub"
-        gog_id = "1"
-        os = "linux"
-        exe = "/bin/sh"
-    "#;
-    std::fs::write(dir.join("config.toml"), config).unwrap();
+    write_stub_game(&dir, "[]");
     let (proxy, held) = proxy_holding_token_requests();
     let (terminal, output) = open_terminal();
     let mut command = Command::new(program[0]);
+    accept_hangup(&mut command);
     if in_terminal {
         command
             .stdout(output.try_clone().unwrap())
@@ -1079,4 +1116,79 @@ fn test_nohup_keeps_a_command_running_when_the_terminal_closes() {
         assert_eq!(code, Some(1), "{line}: {stderr}");
         assert!(!stderr.contains("cancelled"), "{line}: {stderr}");
     }
+}
+
+/// The first program of a terminal is the only one told that it closes.
+#[cfg(unix)]
+#[test]
+fn test_closing_a_terminal_that_only_runs_play_reaches_the_game() {
+    use std::os::unix::process::CommandExt;
+
+    let dir = unique_test_dir("play_in_terminal");
+    let started = dir.join("started");
+    let script = format!("echo > '{}'; exec sleep 30", started.display());
+    write_stub_game(&dir, &format!(r#"["-c", "{script}"]"#));
+    let (terminal, programs) = open_terminal();
+    let mut command = cli();
+    accept_hangup(&mut command);
+    command
+        .args(["--config-dir", dir.to_str().unwrap()])
+        .args(["play", "stub", "--offline"])
+        .stdin(programs.try_clone().unwrap())
+        .stdout(programs.try_clone().unwrap())
+        .stderr(programs);
+    // SAFETY: both may be called between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn().unwrap();
+    for _ in 0..500 {
+        if started.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(started.exists(), "the game did not start");
+    drop(terminal);
+    // 1: the game was ended by a signal. 130 would mean that Nebula stopped it.
+    assert_eq!(ends_soon(child), Some(1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_closing_the_terminal_stops_a_running_daemon() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    let dir = unique_test_dir("daemon_hangup");
+    std::fs::write(
+        dir.join("auth.json"),
+        r#"{"user_id":"111","username":"u","access_token":"a","refresh_token":"r","expires_at":99999999999}"#,
+    )
+    .unwrap();
+    let mut command = cli();
+    accept_hangup(&mut command);
+    let mut child = command
+        .args(["--config-dir", dir.to_str().unwrap()])
+        .args(["daemon", "--port", "0", "--no-social"])
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = std::io::BufReader::new(child.stderr.take().unwrap()).lines();
+    let ready = lines.any(|line| line.unwrap().contains("daemon ready"));
+    assert!(ready, "the daemon did not start");
+    let pid = child.id().to_string();
+    let sent = Command::new("kill").args(["-HUP", &pid]).status();
+    assert!(sent.unwrap().success());
+    assert_eq!(ends_soon(child), Some(0));
+    let _ = std::fs::remove_dir_all(&dir);
 }
