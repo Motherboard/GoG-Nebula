@@ -950,8 +950,8 @@ mod tests {
 
     fn sample_tokens(expires_at: u64) -> AuthTokens {
         AuthTokens {
-            user_id: "46988776515139971".into(),
-            username: "cantfind".into(),
+            user_id: "12345678901234567".into(),
+            username: "test_user".into(),
             access_token: "acc_token_1".into(),
             refresh_token: "ref_token_1".into(),
             expires_at,
@@ -1053,11 +1053,11 @@ mod tests {
             let responses = [
                 (
                     200,
-                    r#"{"access_token":"secret_acc_tok","refresh_token":"ref1","expires_in":3600,"user_id":"46988776515139971"}"#,
+                    r#"{"access_token":"secret_acc_tok","refresh_token":"ref1","expires_in":3600,"user_id":"12345678901234567"}"#,
                 ),
                 (
                     200,
-                    r#"{"id":"46988776515139971","username":"private_user"}"#,
+                    r#"{"id":"12345678901234567","username":"private_user"}"#,
                 ),
             ];
             for (status, body) in responses {
@@ -1095,8 +1095,8 @@ mod tests {
     #[test]
     fn test_auth_tokens_redacted_in_debug() {
         let t = AuthTokens {
-            user_id: "46988776515139971".into(),
-            username: "cantfind".into(),
+            user_id: "12345678901234567".into(),
+            username: "test_user".into(),
             access_token: "SUPER_SECRET_ACCESS".into(),
             refresh_token: "SUPER_SECRET_REFRESH".into(),
             expires_at: 9_999_999_999,
@@ -1105,7 +1105,7 @@ mod tests {
         assert!(!dbg.contains("SUPER_SECRET_ACCESS"));
         assert!(!dbg.contains("SUPER_SECRET_REFRESH"));
         assert!(dbg.contains("[REDACTED]"));
-        assert!(dbg.contains("cantfind"));
+        assert!(dbg.contains("test_user"));
     }
 
     #[test]
@@ -1166,11 +1166,11 @@ mod tests {
     fn test_token_refresh_save_does_not_block_current_thread_runtime() {
         const SAVE_DELAY: Duration = Duration::from_millis(400);
         let refresh_body: String =
-            r#"{"access_token":"acc2","refresh_token":"ref2","expires_in":3600,"user_id":"46988776515139971"}"#
+            r#"{"access_token":"acc2","refresh_token":"ref2","expires_in":3600,"user_id":"12345678901234567"}"#
                 .into();
         let tokens = AuthTokens {
-            user_id: "46988776515139971".into(),
-            username: "cantfind".into(),
+            user_id: "12345678901234567".into(),
+            username: "test_user".into(),
             access_token: "acc1".into(),
             refresh_token: "ref1".into(),
             expires_at: current_unix_secs() + 60,
@@ -1226,16 +1226,16 @@ mod tests {
         let responses = vec![
             (
                 200,
-                r#"{"access_token":"acc1","refresh_token":"ref1","expires_in":3600,"user_id":"46988776515139971"}"#
+                r#"{"access_token":"acc1","refresh_token":"ref1","expires_in":3600,"user_id":"12345678901234567"}"#
                     .into(),
             ),
             (
                 200,
-                r#"{"id":"46988776515139971","username":"cantfind"}"#.into(),
+                r#"{"id":"12345678901234567","username":"test_user"}"#.into(),
             ),
             (
                 200,
-                r#"{"access_token":"acc2","refresh_token":"ref2","expires_in":3600,"user_id":"46988776515139971"}"#
+                r#"{"access_token":"acc2","refresh_token":"ref2","expires_in":3600,"user_id":"12345678901234567"}"#
                     .into(),
             ),
             (
@@ -1250,8 +1250,8 @@ mod tests {
 
         // 1. exchange_code fetches token + username
         let tokens = client.exchange_code("CODE123").await.unwrap();
-        assert_eq!(tokens.user_id, "46988776515139971");
-        assert_eq!(tokens.username, "cantfind");
+        assert_eq!(tokens.user_id, "12345678901234567");
+        assert_eq!(tokens.username, "test_user");
         assert_eq!(tokens.refresh_token, "ref1");
         assert!(!tokens.is_expired_or_near(current_unix_secs()));
 
@@ -1328,7 +1328,7 @@ mod tests {
         let auth_path = dir.join("auth.json");
         let stale = AuthTokens {
             user_id: "42".into(),
-            username: "cantfind".into(),
+            username: "test_user".into(),
             access_token: "old_acc".into(),
             refresh_token: "old_ref".into(),
             expires_at: 1,
@@ -1407,7 +1407,7 @@ mod tests {
         // On-disk auth.json was rotated earlier to (A1, R1), and A1 has now expired!
         let saved_expired = AuthTokens {
             user_id: "42".into(),
-            username: "cantfind".into(),
+            username: "test_user".into(),
             access_token: "acc_1".into(),
             refresh_token: "ref_1".into(),
             expires_at: 1,
@@ -1417,7 +1417,7 @@ mod tests {
         // Caller still holds older in-memory (A0, R0)
         let stale_caller = AuthTokens {
             user_id: "42".into(),
-            username: "cantfind".into(),
+            username: "test_user".into(),
             access_token: "acc_0".into(),
             refresh_token: "ref_0".into(),
             expires_at: 1,
@@ -1478,7 +1478,7 @@ mod tests {
             &auth_path,
             &AuthTokens {
                 user_id: "42".into(),
-                username: "cantfind".into(),
+                username: "test_user".into(),
                 access_token: "acc_old".into(),
                 refresh_token: "ref_old".into(),
                 expires_at: 1,
@@ -1545,7 +1545,7 @@ mod tests {
             &auth_path,
             &AuthTokens {
                 user_id: "42".into(),
-                username: "cantfind".into(),
+                username: "test_user".into(),
                 access_token: "acc_old".into(),
                 refresh_token: "ref_old".into(),
                 expires_at: 1,

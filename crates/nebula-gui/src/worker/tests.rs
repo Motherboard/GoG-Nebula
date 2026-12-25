@@ -1440,7 +1440,7 @@ async fn test_worker_request_quit_waits_for_startup_token_warm_before_quit_ready
         &auth_path,
         &AuthTokens {
             user_id: "42".into(),
-            username: "cantfind".into(),
+            username: "test_user".into(),
             access_token: "acc_old".into(),
             refresh_token: "ref_old".into(),
             expires_at: 1,
@@ -1526,7 +1526,7 @@ async fn test_worker_request_quit_waits_for_sync_token_refresh_before_quit_ready
         &auth_path,
         &AuthTokens {
             user_id: "42".into(),
-            username: "cantfind".into(),
+            username: "test_user".into(),
             access_token: "acc_valid".into(),
             refresh_token: "ref_valid".into(),
             expires_at: current_unix_secs() + 3600,
@@ -1575,7 +1575,7 @@ async fn test_worker_request_quit_waits_for_sync_token_refresh_before_quit_ready
         &auth_path,
         &AuthTokens {
             user_id: "42".into(),
-            username: "cantfind".into(),
+            username: "test_user".into(),
             access_token: "acc_exp".into(),
             refresh_token: "ref_exp".into(),
             expires_at: 1,

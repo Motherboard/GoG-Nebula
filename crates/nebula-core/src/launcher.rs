@@ -620,8 +620,8 @@ mod tests {
 
     fn valid_tokens() -> AuthTokens {
         AuthTokens {
-            user_id: "46988776515139971".into(),
-            username: "cantfind".into(),
+            user_id: "12345678901234567".into(),
+            username: "test_user".into(),
             access_token: "acc".into(),
             refresh_token: "ref".into(),
             expires_at: current_unix_secs() + 3600,
@@ -1348,8 +1348,8 @@ mod tests {
         save_tokens_atomic(
             &auth_path,
             &AuthTokens {
-                user_id: "46988776515139971".into(),
-                username: "cantfind".into(),
+                user_id: "12345678901234567".into(),
+                username: "test_user".into(),
                 access_token: "expired_acc".into(),
                 refresh_token: "revoked_ref".into(),
                 expires_at: 1000,
@@ -1404,8 +1404,8 @@ mod tests {
         save_tokens_atomic(
             &auth_path,
             &AuthTokens {
-                user_id: "46988776515139971".into(),
-                username: "cantfind".into(),
+                user_id: "12345678901234567".into(),
+                username: "test_user".into(),
                 access_token: "expired_acc".into(),
                 refresh_token: "old_ref".into(),
                 expires_at: 1000,
@@ -1417,7 +1417,7 @@ mod tests {
         let release_auth = std::sync::Arc::new(Notify::new());
         let mock = spawn_gated_token_server(
             200,
-            r#"{"access_token":"acc_new","refresh_token":"ref_new","expires_in":3600,"user_id":"46988776515139971"}"#,
+            r#"{"access_token":"acc_new","refresh_token":"ref_new","expires_in":3600,"user_id":"12345678901234567"}"#,
             auth_started.clone(),
             release_auth.clone(),
         )

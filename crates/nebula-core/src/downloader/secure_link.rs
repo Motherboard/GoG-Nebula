@@ -320,7 +320,7 @@ mod tests {
                 let req_line = req.lines().next().unwrap_or("");
 
                 if req_line.contains("/token") {
-                    let body = r#"{"access_token":"fresh_oauth_acc","refresh_token":"fresh_oauth_ref","expires_in":3600,"user_id":"46988776515139971"}"#;
+                    let body = r#"{"access_token":"fresh_oauth_acc","refresh_token":"fresh_oauth_ref","expires_in":3600,"user_id":"12345678901234567"}"#;
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -350,8 +350,8 @@ mod tests {
         let auth_client =
             crate::auth::AuthClient::with_base_urls(base.clone(), base.clone()).unwrap();
         let stale_tokens = AuthTokens {
-            user_id: "46988776515139971".into(),
-            username: "cantfind".into(),
+            user_id: "12345678901234567".into(),
+            username: "test_user".into(),
             access_token: "expired_oauth_acc".into(),
             refresh_token: "old_ref".into(),
             expires_at: u64::MAX, // force 401 path even when local clock thinks unexpired
