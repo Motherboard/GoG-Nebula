@@ -16,7 +16,7 @@ use nebula_core::social::SocialClient;
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 
-use super::{SocialCommand, SocialEvent};
+use super::{SocialCommand, SocialEvent, SocialRuntime};
 use crate::social_state::SocialSnapshot;
 use crate::state::{GameKey, RunnerSettingsDraft, TabKind};
 use crate::worker::events::InternalEvent;
@@ -198,7 +198,7 @@ impl Rig {
         self.state
             .social_runtime
             .as_ref()
-            .is_some_and(|r| r.refreshing)
+            .is_some_and(SocialRuntime::is_refreshing)
     }
 
     /// Until our online status was set (`POST`) or removed (`DELETE`) `count` times.
@@ -316,7 +316,7 @@ async fn test_events_from_an_old_generation_are_dropped() {
         rig.state.handle_internal(event).await;
     }
     assert_eq!(rig.friends().len(), 2);
-    assert!(!rig.state.social_auth_expired);
+    assert!(!rig.state.auth_view.expired);
 }
 
 #[tokio::test]
@@ -663,7 +663,7 @@ async fn test_fallback_refresh_runs_only_while_disconnected() {
     let started = tokio::time::Instant::now();
     let refreshes = |rig: &mut Rig| {
         let was = rig.refreshing();
-        rig.state.social_runtime.as_mut().unwrap().end_refresh();
+        rig.state.social_runtime.as_mut().unwrap().end_refresh(true);
         was
     };
     assert!(refreshes(&mut rig), "the first one");
@@ -941,10 +941,15 @@ async fn test_a_game_gets_live_events_until_it_or_the_session_ends() {
     let mut rig = Rig::new("social_bridge").await;
     let alice = comm_server(tokens_of("111", "alice")).await;
     let bob = comm_server(tokens_of("222", "bob")).await;
-    let ready = |server: &CommServer| SocialEvent::GameReady {
-        slug: "g1".into(),
-        comm: server.handle(),
-    };
+    // Reports to the generation on screen, which an expiry changes.
+    async fn ready(rig: &mut Rig, server: &CommServer) {
+        let event = InternalEvent::GameReady {
+            social_generation: rig.state.social_generation,
+            slug: "g1".into(),
+            comm: server.handle(),
+        };
+        rig.state.handle_internal(event).await;
+    }
     let bridge = |rig: &Rig| rig.state.social_runtime.as_ref().unwrap().bridge("g1");
     async fn ended(bridge: AbortHandle) {
         let limit = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -954,7 +959,7 @@ async fn test_a_game_gets_live_events_until_it_or_the_session_ends() {
         }
     }
 
-    rig.event(ready(&bob)).await;
+    ready(&mut rig, &bob).await;
     assert!(bridge(&rig).is_none(), "not this account's game");
     // As the launcher does it.
     rig.state.game_ready_hook("g1")(alice.handle());
@@ -974,15 +979,15 @@ async fn test_a_game_gets_live_events_until_it_or_the_session_ends() {
     assert!(bridge(&rig).is_none());
     ended(first).await;
 
-    rig.event(ready(&alice)).await;
+    ready(&mut rig, &alice).await;
     let second = bridge(&rig).unwrap();
     rig.event(SocialEvent::SignInLost).await;
-    assert!(rig.state.social_auth_expired);
+    assert!(rig.state.auth_view.expired);
     ended(second).await;
 
     // A game that starts after an expiry ends the expiry.
-    rig.event(ready(&alice)).await;
-    assert!(!rig.state.social_auth_expired);
+    ready(&mut rig, &alice).await;
+    assert!(!rig.state.auth_view.expired);
     assert!(bridge(&rig).is_some());
 }
 

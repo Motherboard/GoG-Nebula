@@ -343,8 +343,6 @@ struct WorkerState {
     /// Goes up whenever a GOG session ends or starts, so that late results of an
     /// earlier one can be told apart.
     social_generation: u64,
-    /// GOG refuses the account in `auth.json`; only a new sign-in helps.
-    social_auth_expired: bool,
     login_in_flight: bool,
     sync_slot: TaskSlot,
     update_scheduler: UpdateScheduler,
@@ -391,7 +389,6 @@ impl WorkerState {
             selected_key: None,
             auth_view: AuthView::default(),
             social_generation: 0,
-            social_auth_expired: false,
             login_in_flight: false,
             sync_slot: TaskSlot::default(),
             update_scheduler: UpdateScheduler::default(),
@@ -426,6 +423,13 @@ impl WorkerState {
 
     fn cache_path(&self) -> PathBuf {
         library_cache_path(&self.config_dir)
+    }
+
+    fn set_config(&mut self, config: AppConfig) {
+        if let Some(runtime) = &self.social_runtime {
+            runtime.set_appear_online(config.social.appear_online);
+        }
+        self.config = config;
     }
 
     /// Reads what the files of the installed games say about them.

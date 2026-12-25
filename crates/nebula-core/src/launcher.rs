@@ -809,6 +809,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Whether any process was started with `script`.
+    fn is_running(script: &Path) -> bool {
+        let processes = std::fs::read_dir("/proc").unwrap().flatten();
+        let mut commands = processes.flat_map(|p| std::fs::read(p.path().join("cmdline")));
+        commands.any(|c| String::from_utf8_lossy(&c).contains(script.to_str().unwrap()))
+    }
+
     #[tokio::test]
     async fn test_on_comm_ready_runs_before_the_game_starts() {
         let dir = unique_test_dir("comm_ready");
@@ -825,14 +832,12 @@ mod tests {
             comm_addr.port()
         );
         std::fs::write(&script, connect).unwrap();
+        let game = script.clone();
         let cfg = make_stub_config(script, dir.clone());
 
         let (ready_tx, mut ready_rx) = oneshot::channel();
-        let not_started = marker.clone();
         let on_comm_ready: CommReadyHook = Box::new(move |comm| {
-            // Long enough for a game started too early to leave its mark.
-            std::thread::sleep(Duration::from_millis(200));
-            assert!(!not_started.exists());
+            assert!(!is_running(&game));
             let _ = ready_tx.send((comm.user_id().to_string(), comm.subscribe_events()));
         });
         let code = launch_game_with_hooks(

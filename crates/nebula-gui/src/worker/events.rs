@@ -1,4 +1,5 @@
 use nebula_core::auth::{is_terminal_auth_error, AuthTokens};
+use nebula_core::comm::CommHandle;
 use nebula_core::config::AppConfig;
 use nebula_core::error::NebulaError;
 use nebula_core::launcher::LaunchPhase;
@@ -18,6 +19,12 @@ pub(super) enum InternalEvent {
     Social {
         social_generation: u64,
         event: SocialEvent,
+    },
+    /// The comm server of an online game is up.
+    GameReady {
+        social_generation: u64,
+        slug: String,
+        comm: CommHandle,
     },
     LoginFinished(Result<AuthTokens, String>),
     /// The saved tokens of the account on screen were read, and refreshed if needed.
@@ -74,6 +81,15 @@ impl WorkerState {
             } => {
                 if social_generation == self.social_generation {
                     self.handle_social_event(event).await;
+                }
+            }
+            InternalEvent::GameReady {
+                social_generation,
+                slug,
+                comm,
+            } => {
+                if social_generation == self.social_generation {
+                    self.connect_game(slug, comm).await;
                 }
             }
             InternalEvent::LoginFinished(Ok(tokens)) => {
@@ -289,7 +305,7 @@ impl WorkerState {
                             tokio::task::spawn_blocking(move || AppConfig::load_or_init(&cfg_path))
                                 .await
                         {
-                            self.config = reloaded;
+                            self.set_config(reloaded);
                         }
                         self.refresh_local_info().await;
                         if kind == JobKind::Install {

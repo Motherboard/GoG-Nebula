@@ -2,6 +2,7 @@ mod covers;
 mod join_state;
 mod social_state;
 mod state;
+mod ui_model;
 mod ui_social;
 mod worker;
 
@@ -25,7 +26,7 @@ use crate::state::{
     AddDetection, AddExistingDraft, BannerMessage, GameKey, JobView, LaunchOptionsDraft,
     RunnerSettingsDraft, TabKind,
 };
-use crate::ui_social::sync_vec_model;
+use crate::ui_model::sync_vec_model;
 use crate::worker::{
     spawn_worker, ModalKind, PickContext, PickerTarget, UiCommand, UiSink, UiSnapshot,
 };
@@ -315,6 +316,7 @@ impl UiSink for SlintUiSink {
             ui.set_auth_username(SharedString::from(snap.auth.username));
             ui.set_auth_user_id(SharedString::from(snap.auth.user_id));
             ui.set_auth_token_status(SharedString::from(snap.auth.token_status));
+            ui.set_auth_expired(snap.auth.expired);
             ui.set_syncing_library(snap.syncing_library);
             ui.set_checking_updates(snap.checking_updates);
             ui.set_has_active_work(snap.has_active_work);

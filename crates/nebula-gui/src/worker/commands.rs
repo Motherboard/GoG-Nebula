@@ -67,7 +67,7 @@ impl WorkerState {
             tokio::task::spawn_blocking(move || AppConfig::update_locked(&cfg_path, mutator)).await;
         match res {
             Ok(Ok((candidate, out))) => {
-                self.config = candidate;
+                self.set_config(candidate);
                 self.refresh_local_info().await;
                 self.sink.push_modal_closed(modal);
                 Some(out)
@@ -236,7 +236,7 @@ impl WorkerState {
                 match cfg_res {
                     Ok(cfg) => {
                         configure_network(cfg.network);
-                        self.config = cfg;
+                        self.set_config(cfg);
                     }
                     Err(e) => {
                         self.config.games.clear();
@@ -634,7 +634,7 @@ impl WorkerState {
                         return true;
                     }
                 };
-                self.config = fresh;
+                self.set_config(fresh);
                 self.refresh_local_info().await;
                 self.push_snapshot_and_maybe_cover();
                 if !self
@@ -738,7 +738,7 @@ impl WorkerState {
                         return true;
                     }
                 };
-                self.config = fresh;
+                self.set_config(fresh);
                 self.refresh_local_info().await;
                 self.push_snapshot_and_maybe_cover();
                 self.sink

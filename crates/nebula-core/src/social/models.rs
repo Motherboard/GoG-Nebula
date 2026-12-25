@@ -1,8 +1,12 @@
 //! Social data types and the pure rules on them.
 
+use std::collections::{BTreeMap, HashMap};
+
 use serde::{Deserialize, Deserializer};
 
 use crate::auth::GALAXY_CLIENT_ID;
+use crate::config::GameConfig;
+use crate::library::LibraryCache;
 use crate::redacted::RedactedString;
 
 /// The client ID GOG reports for a game its player keeps hidden.
@@ -104,6 +108,43 @@ pub struct KnownGame<'a> {
     pub title: &'a str,
 }
 
+/// The titles of all games known on this machine.
+pub struct GameTitles<'a> {
+    /// Client ID, product ID and title. What the user calls a game comes first.
+    games: Vec<(Option<&'a str>, String, &'a str)>,
+}
+
+impl<'a> GameTitles<'a> {
+    /// `client_ids` has what the installed games sign in with, by slug.
+    pub fn new(
+        configured: &'a BTreeMap<String, GameConfig>,
+        client_ids: &'a HashMap<String, String>,
+        library: Option<&'a LibraryCache>,
+    ) -> Self {
+        let configured = configured.iter().filter_map(|(slug, game)| {
+            let client_id = client_ids.get(slug).map(String::as_str);
+            Some((client_id, game.gog_id.clone()?, game.name.as_str()))
+        });
+        let owned = library.into_iter().flat_map(|l| &l.games);
+        let owned = owned.map(|g| (None, g.id.to_string(), g.title.as_str()));
+        Self {
+            games: configured.chain(owned).collect(),
+        }
+    }
+
+    pub fn known(&self) -> Vec<KnownGame<'_>> {
+        let known = self
+            .games
+            .iter()
+            .map(|(client_id, product_id, title)| KnownGame {
+                client_id: *client_id,
+                product_id: Some(product_id),
+                title,
+            });
+        known.collect()
+    }
+}
+
 /// The title of a friend's game: by client ID if any game has it, otherwise by
 /// product ID.
 pub fn resolve_game_title<'a>(
@@ -181,6 +222,33 @@ mod tests {
     fn test_debug_hides_the_join_string() {
         let presence = status("555", Some("lobby-secret"));
         assert!(!format!("{presence:?}").contains("lobby-secret"));
+    }
+
+    #[test]
+    fn test_game_titles_put_what_the_user_calls_a_game_first() {
+        let mut game = crate::config::AppConfig::default_for_host()
+            .games
+            .into_values()
+            .next()
+            .unwrap();
+        (game.name, game.gog_id) = ("From config".into(), Some("9".into()));
+        let configured = [("g".to_string(), game)].into();
+        let client_ids = [("g".to_string(), "59".to_string())].into();
+        let library = serde_json::from_str(
+            r#"{"synced_at":1,"games":[{"id":9,"title":"From library","slug":"g","image":"",
+                "works_on":{},"dlc_count":0}],"owned_ids":[9]}"#,
+        )
+        .unwrap();
+        let titles = GameTitles::new(&configured, &client_ids, Some(&library));
+        let game = |client_id, title| KnownGame {
+            client_id,
+            product_id: Some("9"),
+            title,
+        };
+        assert_eq!(
+            titles.known(),
+            [game(Some("59"), "From config"), game(None, "From library")]
+        );
     }
 
     #[test]

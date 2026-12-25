@@ -374,7 +374,7 @@ async fn test_pending_join_times_out_after_ten_minutes() {
     rig.state.start_social();
     rig.run();
     let start = |rig: &mut Rig| {
-        rig.state.social_runtime.as_mut().unwrap().end_refresh();
+        rig.state.social_runtime.as_mut().unwrap().end_refresh(true);
     };
     start(&mut rig);
     let key = rig.invite(invite_from_bob(1)).await;

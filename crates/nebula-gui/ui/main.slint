@@ -171,6 +171,7 @@ export component MainWindow inherits Window {
     in property <string> auth-username: "";
     in property <string> auth-user-id: "";
     in property <string> auth-token-status: "";
+    in property <bool> auth-expired: false;
     in property <string> auth-url: "";
     in property <bool> syncing-library: false;
     in property <bool> checking-updates: false;
@@ -979,7 +980,7 @@ export component MainWindow inherits Window {
         username: root.auth-username;
         user-id: root.auth-user-id;
         token-status: root.auth-token-status;
-        session-expired: SocialBridge.auth-expired;
+        session-expired: root.auth-expired;
         focus-active: !root.overlay-above-modals;
         sign-in-again => {
             root.account-modal-open = false;

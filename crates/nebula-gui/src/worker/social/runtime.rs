@@ -11,7 +11,9 @@ use nebula_core::pusher::bridge::spawn_bridge;
 use nebula_core::pusher::transport::{
     spawn_pusher, PusherCommands, PusherEvent, PusherHandle, PusherOptions, PusherTimings,
 };
-use nebula_core::social::heartbeat::{HeartbeatOptions, PresenceHeartbeat, HEARTBEAT_INTERVAL};
+use nebula_core::social::heartbeat::{
+    AppearOnline, HeartbeatOptions, PresenceHeartbeat, HEARTBEAT_INTERVAL,
+};
 use nebula_core::social::invites::InviteTracker;
 use nebula_core::social::models::AddFriendOutcome;
 use nebula_core::social::{SocialAuth, SocialClient};
@@ -169,19 +171,19 @@ pub(in crate::worker) struct SocialRuntime {
     pub(super) join: Option<PendingJoin>,
     /// The highest request number whose answer was used, for each list or user.
     used: HashMap<String, u64>,
-    pub(super) refreshing: bool,
+    refreshing: bool,
     /// User IDs of the friends on screen.
     pub(super) friends: Vec<String>,
     /// Something changed while a refresh was under way.
     refresh_again: bool,
     /// A request failed, so what is on screen may be old.
-    pub(super) out_of_date: bool,
+    out_of_date: bool,
     fetch_scheduled: bool,
     all_changed: bool,
     changed_users: HashSet<String>,
     /// Users whose change succeeded but is not in the lists yet.
     pub(super) settling: Vec<String>,
-    pub(super) minutes_waited: u32,
+    minutes_waited: u32,
 }
 
 impl SocialRuntime {
@@ -206,8 +208,7 @@ impl SocialRuntime {
                 auth_client: requests.auth_client.clone(),
                 auth_path: requests.auth_path.clone(),
                 user_id: requests.user_id.clone(),
-                appear_online: setting,
-                config_path: None,
+                appear_online: AppearOnline::Live(setting),
                 interval: HEARTBEAT_INTERVAL,
             },
             sign_in_lost_tx,
@@ -248,7 +249,7 @@ impl SocialRuntime {
         self.heartbeat.stop_and_clear_status().await;
     }
 
-    pub(super) fn set_appear_online(&self, appear_online: bool) {
+    pub(in crate::worker) fn set_appear_online(&self, appear_online: bool) {
         self.appear_online.send_if_modified(|current| {
             let changed = *current != appear_online;
             *current = appear_online;
@@ -293,8 +294,10 @@ impl SocialRuntime {
         });
     }
 
-    /// Call when a refresh has ended. Returns whether another one follows.
-    pub(in crate::worker) fn end_refresh(&mut self) -> bool {
+    /// Call when a refresh has ended. Without `success`, what is on screen may be
+    /// old. Returns whether another one follows.
+    pub(super) fn end_refresh(&mut self, success: bool) -> bool {
+        self.out_of_date = !success;
         self.refreshing = false;
         let again = std::mem::take(&mut self.refresh_again);
         if again {
@@ -320,19 +323,44 @@ impl SocialRuntime {
     }
 
     /// Fetches what changed. Only friends' presence is shown.
-    pub(super) fn fetch_changes(&mut self, is_friend: impl Fn(&str) -> bool) {
+    pub(super) fn fetch_changes(&mut self) {
         self.fetch_scheduled = false;
         let mut user_ids: Vec<String> = self.changed_users.drain().collect();
         if std::mem::take(&mut self.all_changed) {
             return self.refresh();
         }
-        user_ids.retain(|id| is_friend(id));
+        user_ids.retain(|id| self.friends.contains(id));
         self.fetch_presence(user_ids);
+    }
+
+    /// Call once a minute. Fetches what live events do not say: every minute while
+    /// someone is `watching`, else every other minute.
+    pub(super) fn tick(&mut self, watching: bool, connected: bool) {
+        self.invites.expire(current_unix_secs());
+        self.minutes_waited += 1;
+        if !watching && self.minutes_waited < 2 {
+            return;
+        }
+        // While connected, live events say when a list changes.
+        if connected && !self.out_of_date {
+            self.recheck_presence();
+        } else {
+            self.refresh();
+        }
+    }
+
+    /// Call when fetching presence alone has failed.
+    pub(super) fn presence_failed(&mut self) {
+        self.out_of_date = true;
+        if self.refreshing {
+            // It may have asked before the change that this was about.
+            self.refresh();
+        }
     }
 
     /// Fetches the presence of all friends. GOG announces who comes online, but
     /// not who leaves.
-    pub(super) fn recheck_presence(&mut self) {
+    fn recheck_presence(&mut self) {
         self.minutes_waited = 0;
         self.fetch_presence(self.friends.clone());
     }
@@ -419,6 +447,11 @@ impl SocialRuntime {
             };
             requests.send(SocialEvent::JoinDelivered { join_id, delivered });
         });
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_refreshing(&self) -> bool {
+        self.refreshing
     }
 
     #[cfg(test)]

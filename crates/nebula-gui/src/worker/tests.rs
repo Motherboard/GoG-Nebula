@@ -4251,7 +4251,7 @@ fn assert_switched_to_bob(state: &WorkerState, sink: &MockSink, dir: &Path) {
     assert_eq!(state.auth_view.user_id, "222");
     assert_eq!(state.auth_view.username, "bob");
     assert_eq!(state.social_generation, 1);
-    assert!(!state.social_auth_expired);
+    assert!(!state.auth_view.expired);
     assert!(state.library_cache.is_none());
     assert!(!library_cache_path(dir).exists());
     assert!(state.sync_slot.is_running(), "bob's library is synced");
@@ -4356,7 +4356,7 @@ async fn test_reconcile_three_cases() {
     assert!(state.reconcile_external_auth_change("111").await);
     assert!(!state.auth_view.logged_in);
     assert_eq!(state.social_generation, 1);
-    assert!(!state.social_auth_expired);
+    assert!(!state.auth_view.expired);
     assert!(!state.sync_slot.is_running());
     assert!(closed_account_modals(&sink));
     assert!(
@@ -4390,7 +4390,7 @@ async fn test_reconcile_three_cases() {
     let (mut state, sink, _ev_rx) = state_of_alice(&dir, Some(&tokens_of("111", "alice")));
     assert!(state.reconcile_external_auth_change("111").await);
     assert_eq!(saved_user(&dir).as_deref(), Some("111"));
-    assert!(state.social_auth_expired);
+    assert!(state.auth_view.expired);
     assert!(state.auth_view.logged_in);
     assert_eq!(state.auth_view.token_status, "Session expired");
     assert_eq!(state.social_generation, 1);
@@ -4420,7 +4420,7 @@ async fn test_login_after_expiry_starts_a_new_generation() {
         .handle_internal(InternalEvent::LoginFinished(Ok(alice)))
         .await;
 
-    assert!(!state.social_auth_expired);
+    assert!(!state.auth_view.expired);
     assert_eq!(state.social_generation, 2);
     assert_eq!(state.auth_view.user_id, "111");
     assert_eq!(state.auth_view.token_status, "Valid");
@@ -4456,7 +4456,7 @@ async fn test_background_token_checks_notice_an_account_change() {
         state.handle_internal(ev).await;
     }
     assert_eq!(state.social_generation, 0);
-    assert!(!state.social_auth_expired);
+    assert!(!state.auth_view.expired);
     let shown = banners(&sink);
     let failed = shown
         .iter()
@@ -4476,11 +4476,11 @@ async fn test_background_token_checks_notice_an_account_change() {
     state
         .handle_internal(warmed(0, Err(NebulaError::SocialHttp { status: 503 })))
         .await;
-    assert!(!state.social_auth_expired);
+    assert!(!state.auth_view.expired);
     state
         .handle_internal(warmed(0, Err(NebulaError::NotLoggedIn)))
         .await;
-    assert!(state.social_auth_expired);
+    assert!(state.auth_view.expired);
     assert_eq!(state.social_generation, 1);
     // One that was already queued when the session ended.
     state
@@ -4509,7 +4509,7 @@ async fn test_a_sign_in_that_works_again_ends_the_expiry() {
     let dir = temp_dir("sync_recovers");
     let (mut state, sink, mut ev_rx) = state_of_alice(&dir, Some(&tokens_of("111", "alice")));
     state.reconcile_external_auth_change("111").await;
-    assert!(state.social_auth_expired);
+    assert!(state.auth_view.expired);
     sink.modals_closed.lock().unwrap().clear();
 
     // Alice signed in again with the CLI. That the library fails is no matter.
@@ -4525,7 +4525,7 @@ async fn test_a_sign_in_that_works_again_ends_the_expiry() {
             let ev = ev_rx.recv().await.unwrap();
             state.handle_internal(ev).await;
         }
-        assert!(!state.social_auth_expired);
+        assert!(!state.auth_view.expired);
         assert_eq!(state.auth_view.token_status, "Valid");
         assert_eq!(state.social_generation, 1, "a sync ends no session");
         assert!(!closed_account_modals(&sink));
@@ -4560,7 +4560,7 @@ async fn test_startup_notices_a_refused_sign_in() {
         }
     };
     state.handle_internal(checked(&mut ev_rx).await).await;
-    assert!(state.social_auth_expired);
+    assert!(state.auth_view.expired);
     let _ = std::fs::remove_dir_all(&dir);
 
     // Bob signs in just after the window opened.

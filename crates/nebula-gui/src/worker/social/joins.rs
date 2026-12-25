@@ -9,11 +9,12 @@ use nebula_core::auth::current_unix_secs;
 use nebula_core::notify::notify_game_invite;
 use nebula_core::redacted::RedactedString;
 use nebula_core::social::invites::{GameInvite, InviteKey, InviteSource};
+use nebula_core::social::models::GameTitles;
 
 use super::runtime::OwnedTask;
 use super::{SocialEvent, SocialRuntime};
 use crate::join_state::{resolve_join, ActiveJoin, JoinAction, JoinContext, JoinTarget};
-use crate::social_state::{invite_title, GameTitles};
+use crate::social_state::invite_title;
 use crate::state::{GameKey, GameTab};
 use crate::worker::jobs::ActiveJobHandle;
 use crate::worker::WorkerState;
@@ -96,7 +97,7 @@ impl WorkerState {
             let new = runtime.invites.observe(invite.clone(), source, now);
             if new.is_some_and(|new| new.notify) && self.config.social.desktop_notifications {
                 let library = self.library_cache.as_ref();
-                let titles = GameTitles::new(&self.config, &self.local_client_ids, library);
+                let titles = GameTitles::new(&self.config.games, &self.local_client_ids, library);
                 let title = invite_title(&invite, &titles.known()).unwrap_or_default();
                 notify_game_invite(self.notifier.as_ref(), &invite.sender_username, title);
             }

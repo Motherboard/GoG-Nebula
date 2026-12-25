@@ -9,7 +9,6 @@ mod tests;
 
 use std::collections::HashMap;
 
-use nebula_core::comm::CommHandle;
 use nebula_core::error::NebulaError;
 use nebula_core::pusher::transport::PusherEvent;
 use nebula_core::social::invites::{GameInvite, InviteKey};
@@ -91,11 +90,6 @@ pub(super) enum SocialEvent {
         change: Change,
         /// `true` if we are friends now.
         result: Result<bool, NebulaError>,
-    },
-    /// The comm server of an online game is up.
-    GameReady {
-        slug: String,
-        comm: CommHandle,
     },
     /// An online game signed in to the comm server.
     GameSignedIn {

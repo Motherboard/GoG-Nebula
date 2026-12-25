@@ -20,11 +20,13 @@ use nebula_core::pusher::protocol::ParsedTopicEvent;
 use nebula_core::pusher::transport::{
     spawn_pusher, PusherEvent, PusherOptions, PusherTimings, PUSHER_URL,
 };
-use nebula_core::social::heartbeat::{HeartbeatOptions, PresenceHeartbeat, HEARTBEAT_INTERVAL};
+use nebula_core::social::heartbeat::{
+    AppearOnline, HeartbeatOptions, PresenceHeartbeat, HEARTBEAT_INTERVAL,
+};
 use nebula_core::social::invites::{GameInvite, InviteSource, InviteTracker, NewInvite};
 use nebula_core::social::{SocialAuth, SocialClient};
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
@@ -103,8 +105,10 @@ impl SocialSession {
                     auth_client: deps.auth_client.clone(),
                     auth_path: deps.auth_path,
                     user_id,
-                    appear_online: watch::channel(config.appear_online).1,
-                    config_path: Some(deps.config_path),
+                    appear_online: AppearOnline::File {
+                        path: deps.config_path,
+                        initially: config.appear_online,
+                    },
                     interval: HEARTBEAT_INTERVAL,
                 };
                 Some(PresenceHeartbeat::spawn(deps.social, opts, auth_lost_tx))

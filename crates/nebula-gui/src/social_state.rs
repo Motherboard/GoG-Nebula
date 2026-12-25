@@ -2,8 +2,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use nebula_core::config::AppConfig;
-use nebula_core::library::LibraryCache;
 use nebula_core::social::invites::{GameInvite, InviteKey, ListedInvite};
 use nebula_core::social::models::{
     resolve_game_title, Friend, FriendPresence, FriendRequest, KnownGame, PresenceState,
@@ -53,46 +51,8 @@ pub struct SocialState {
     pub live: LiveStatus,
 }
 
-/// The titles of all games known on this machine.
-pub struct GameTitles<'a> {
-    /// Client ID, product ID and title. What the user calls a game comes first.
-    games: Vec<(Option<&'a str>, String, &'a str)>,
-}
-
-impl<'a> GameTitles<'a> {
-    /// `client_ids` has what the installed games sign in with, by slug.
-    pub fn new(
-        config: &'a AppConfig,
-        client_ids: &'a HashMap<String, String>,
-        library: Option<&'a LibraryCache>,
-    ) -> Self {
-        let configured = config.games.iter().filter_map(|(slug, game)| {
-            let client_id = client_ids.get(slug).map(String::as_str);
-            Some((client_id, game.gog_id.clone()?, game.name.as_str()))
-        });
-        let owned = library.into_iter().flat_map(|l| &l.games);
-        let owned = owned.map(|g| (None, g.id.to_string(), g.title.as_str()));
-        Self {
-            games: configured.chain(owned).collect(),
-        }
-    }
-
-    pub fn known(&self) -> Vec<KnownGame<'_>> {
-        let known = self
-            .games
-            .iter()
-            .map(|(client_id, product_id, title)| KnownGame {
-                client_id: *client_id,
-                product_id: Some(product_id),
-                title,
-            });
-        known.collect()
-    }
-}
-
 pub struct SocialProjectionContext<'a> {
     pub auth: &'a AuthView,
-    pub auth_expired: bool,
     pub social_generation: u64,
     pub known_games: &'a [KnownGame<'a>],
     /// Newest first.
@@ -215,7 +175,7 @@ pub fn project_social(state: &SocialState, ctx: &SocialProjectionContext<'_>) ->
     let mut snapshot = SocialSnapshot {
         social_generation: ctx.social_generation,
         signed_in,
-        auth_expired: signed_in && ctx.auth_expired,
+        auth_expired: ctx.auth.expired,
         pill: pill(state, ctx),
         has_attention: false,
         invite: None,
@@ -229,7 +189,7 @@ pub fn project_social(state: &SocialState, ctx: &SocialProjectionContext<'_>) ->
         detail: None,
         search: SearchView::default(),
     };
-    if !signed_in || ctx.auth_expired {
+    if !signed_in || ctx.auth.expired {
         return snapshot;
     }
     let people = |list: &[FriendRequest]| {
@@ -263,7 +223,7 @@ fn pill(state: &SocialState, ctx: &SocialProjectionContext<'_>) -> String {
     if !ctx.auth.logged_in {
         return "Friends (Sign in)".into();
     }
-    if ctx.auth_expired {
+    if ctx.auth.expired {
         return "○ Friends: Session expired".into();
     }
     match state.live {
@@ -520,6 +480,7 @@ mod tests {
             username: "me".into(),
             user_id: ME.into(),
             token_status: "Valid".into(),
+            expired: false,
         };
         let known: Vec<KnownGame<'_>> = known
             .iter()
@@ -533,7 +494,6 @@ mod tests {
             state,
             &SocialProjectionContext {
                 auth: &auth,
-                auth_expired: false,
                 social_generation: 3,
                 known_games: &known,
                 invites: &[],
@@ -610,19 +570,19 @@ mod tests {
         state.live = LiveStatus::Reconnecting;
         assert_eq!(project(&state, &[]).pill, "○ Friends: Reconnecting");
 
-        let signed_in = AuthView {
+        let expired = AuthView {
             logged_in: true,
+            expired: true,
             ..AuthView::default()
         };
-        for (auth, auth_expired, pill) in [
-            (&signed_in, true, "○ Friends: Session expired"),
-            (&AuthView::default(), false, "Friends (Sign in)"),
+        for (auth, pill) in [
+            (&expired, "○ Friends: Session expired"),
+            (&AuthView::default(), "Friends (Sign in)"),
         ] {
             let snapshot = project_social(
                 &state,
                 &SocialProjectionContext {
                     auth,
-                    auth_expired,
                     social_generation: 0,
                     known_games: &[],
                     invites: &[],
@@ -656,7 +616,6 @@ mod tests {
                         logged_in: true,
                         ..AuthView::default()
                     },
-                    auth_expired: false,
                     social_generation: 0,
                     known_games: known,
                     invites: tracker.invites(),

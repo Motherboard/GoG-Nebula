@@ -101,11 +101,6 @@ impl Default for PusherTimings {
     }
 }
 
-enum Command {
-    Subscribe(String),
-    ReconnectNow,
-}
-
 /// Owner of the connection. Dropping it also ends the connection, but only
 /// [`Self::shutdown`] waits for that.
 pub struct PusherHandle {
@@ -117,7 +112,7 @@ pub struct PusherHandle {
 /// What the rest of the program can ask of the connection.
 #[derive(Clone)]
 pub struct PusherCommands {
-    commands: mpsc::UnboundedSender<Command>,
+    topics: mpsc::UnboundedSender<String>,
     events: broadcast::Sender<PusherEvent>,
 }
 
@@ -125,12 +120,7 @@ impl PusherCommands {
     /// Subscribes the current connection to one more topic. It does not carry
     /// over: subscribe again on every [`PusherEvent::Connected`].
     pub fn subscribe_topic(&self, topic: &str) {
-        let _ = self.commands.send(Command::Subscribe(topic.to_string()));
-    }
-
-    /// Ends the wait before the next retry. Does nothing while connected.
-    pub fn reconnect_now(&self) {
-        let _ = self.commands.send(Command::ReconnectNow);
+        let _ = self.topics.send(topic.to_string());
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<PusherEvent> {
@@ -157,17 +147,17 @@ impl PusherHandle {
 /// stopped or the GOG session ends.
 pub fn spawn_pusher(opts: PusherOptions) -> PusherHandle {
     let (events, _) = broadcast::channel(EVENT_CAPACITY);
-    let (command_tx, commands) = mpsc::unbounded_channel();
+    let (topic_tx, topics) = mpsc::unbounded_channel();
     let (stop, stop_rx) = oneshot::channel();
     let pusher = Pusher {
         opts,
         events: events.clone(),
-        commands,
+        topics,
         failures: 0,
     };
     PusherHandle {
         commands: PusherCommands {
-            commands: command_tx,
+            topics: topic_tx,
             events,
         },
         stop,
@@ -178,7 +168,8 @@ pub fn spawn_pusher(opts: PusherOptions) -> PusherHandle {
 struct Pusher {
     opts: PusherOptions,
     events: broadcast::Sender<PusherEvent>,
-    commands: mpsc::UnboundedReceiver<Command>,
+    /// Topics that were asked for.
+    topics: mpsc::UnboundedReceiver<String>,
     /// Retries since a connection last proved healthy by answering a ping.
     failures: usize,
 }
@@ -309,7 +300,7 @@ impl Pusher {
         .map_err(|_| failed("signing in timed out"))??;
         // Subscribers subscribe again on `Connected`, so what they asked for
         // before that is out of date.
-        while self.commands.try_recv().is_ok() {}
+        while self.topics.try_recv().is_ok() {}
         Ok(connection)
     }
 
@@ -363,10 +354,7 @@ impl Pusher {
                     message.map(|message| self.handle(message))
                 }
                 _ = keepalive.tick() => connection.ping().await,
-                Some(command) = self.commands.recv() => match command {
-                    Command::Subscribe(topic) => connection.subscribe(&topic).await,
-                    Command::ReconnectNow => Ok(()),
-                },
+                Some(topic) = self.topics.recv() => connection.subscribe(&topic).await,
             };
             if let Err(e) = result {
                 return e;
@@ -407,15 +395,7 @@ impl Pusher {
             .map_or(0, |now| now.subsec_nanos());
         let delay = retry_delay(&self.opts.timings.backoff, self.failures, nanos);
         self.failures += 1;
-        let reconnect_now = async {
-            while let Some(command) = self.commands.recv().await {
-                if matches!(command, Command::ReconnectNow) {
-                    return;
-                }
-            }
-            std::future::pending().await
-        };
-        let _ = timeout(delay, reconnect_now).await;
+        tokio::time::sleep(delay).await;
     }
 }
 
@@ -512,15 +492,15 @@ pub(super) mod test_util {
     /// The commands and events of a connection, without the connection.
     pub(crate) struct FakePusher {
         pub(crate) commands: PusherCommands,
-        requests: mpsc::UnboundedReceiver<Command>,
+        requests: mpsc::UnboundedReceiver<String>,
     }
 
     impl FakePusher {
         pub(crate) fn new() -> Self {
-            let (commands, requests) = mpsc::unbounded_channel();
+            let (topics, requests) = mpsc::unbounded_channel();
             let (events, _) = broadcast::channel(EVENT_CAPACITY);
             Self {
-                commands: PusherCommands { commands, events },
+                commands: PusherCommands { topics, events },
                 requests,
             }
         }
@@ -542,10 +522,7 @@ pub(super) mod test_util {
         }
 
         pub(crate) async fn requested_topic(&mut self) -> String {
-            match self.requests.recv().await {
-                Some(Command::Subscribe(topic)) => topic,
-                _ => panic!("not a subscription"),
-            }
+            self.requests.recv().await.expect("a subscription")
         }
 
         pub(crate) fn nothing_requested(&mut self) -> bool {
@@ -1124,7 +1101,6 @@ mod tests {
         commands.subscribe_topic("stale");
         peer.accept_session().await;
         client.expect_connected().await;
-        commands.reconnect_now(); // nothing to do while connected
         for topic in ["gameplay", "gameplay", "", "friends", "other"] {
             commands.subscribe_topic(topic);
         }
@@ -1148,25 +1124,6 @@ mod tests {
             commands.subscribe_topic(topic);
             assert_eq!(peer.topic_request().await, topic);
         }
-    }
-
-    #[tokio::test]
-    async fn test_reconnect_now_skips_the_wait() {
-        let server = Server::bind().await;
-        let backoff = vec![NEVER];
-        let client = Client::start(
-            &server,
-            PusherTimings {
-                backoff,
-                ..timings()
-            },
-        )
-        .await;
-        drop(server.accept().await);
-        client.handle.commands().subscribe_topic("x"); // ends no wait
-        server.assert_no_connection().await;
-        client.handle.commands().reconnect_now();
-        server.accept().await;
     }
 
     #[tokio::test]
