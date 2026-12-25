@@ -1,10 +1,9 @@
 //! What can be done about a friend's open game session, whether they sent an
 //! invite to it or their status shows it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
-use nebula_core::config::GameConfig;
-use nebula_core::library::LibraryCache;
+use nebula_core::social::games::KnownGames;
 
 use crate::state::{job_matches_game, JobRef};
 
@@ -37,10 +36,7 @@ pub enum GameRun {
 
 /// What decides whether a session can be joined.
 pub struct JoinContext<'a> {
-    pub games: &'a BTreeMap<String, GameConfig>,
-    /// What the installed games sign in with, by slug.
-    pub client_ids: &'a HashMap<String, String>,
-    pub library: Option<&'a LibraryCache>,
+    pub known: KnownGames<'a>,
     /// The running games by slug.
     pub running: HashMap<&'a str, GameRun>,
     pub job: Option<JobRef>,
@@ -102,15 +98,17 @@ impl JoinAction {
 }
 
 pub fn resolve_join(target: &JoinTarget<'_>, ctx: &JoinContext<'_>) -> JoinAction {
-    let Some((slug, game)) = installed_game(target, ctx) else {
-        let game_id = target.game_id.filter(|id| {
-            let owned = ctx.library.iter().flat_map(|l| &l.games);
-            id.parse::<u64>()
-                .is_ok_and(|id| owned.map(|g| g.id).any(|o| o == id))
-        });
-        return game_id.map_or(JoinAction::NotOwned, |id| JoinAction::ViewInLibrary {
-            game_id: id.to_string(),
-        });
+    let installed = ctx.known.installed(Some(target.client_id), target.game_id);
+    let Some((slug, game)) = installed else {
+        return match target.game_id {
+            Some(id) if ctx.known.owned(id).is_some() => {
+                let game_id = id.to_string();
+                JoinAction::ViewInLibrary { game_id }
+            }
+            Some(_) if ctx.known.library.is_some() => JoinAction::NotOwned,
+            // It may be owned all the same.
+            _ => JoinAction::Disabled("Not found among your installed games"),
+        };
     };
     if let Some(active) = &ctx.active {
         let is_this = active.slug == slug && active.user_id == target.user_id;
@@ -134,25 +132,13 @@ pub fn resolve_join(target: &JoinTarget<'_>, ctx: &JoinContext<'_>) -> JoinActio
     }
 }
 
-fn installed_game<'a>(
-    target: &JoinTarget<'_>,
-    ctx: &JoinContext<'a>,
-) -> Option<(&'a str, &'a GameConfig)> {
-    let games = || ctx.games.iter().map(|(slug, game)| (slug.as_str(), game));
-    let client_id = |slug: &str| ctx.client_ids.get(slug).map(String::as_str);
-    games()
-        .find(|(slug, _)| client_id(slug) == Some(target.client_id))
-        .or_else(|| {
-            games().find(|(_, g)| target.game_id.is_some() && g.gog_id.as_deref() == target.game_id)
-        })
-}
-
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
 
-    use nebula_core::config::GameOs;
-    use nebula_core::library::OwnedGame;
+    use nebula_core::config::{GameConfig, GameOs};
+    use nebula_core::library::{LibraryCache, OwnedGame};
 
     use super::*;
     use crate::state::{sample_game, JobKind};
@@ -193,9 +179,11 @@ mod tests {
 
         fn context(&self) -> JoinContext<'_> {
             JoinContext {
-                games: &self.games,
-                client_ids: &self.client_ids,
-                library: Some(&self.library),
+                known: KnownGames {
+                    configured: &self.games,
+                    client_ids: &self.client_ids,
+                    library: Some(&self.library),
+                },
                 running: HashMap::new(),
                 job: None,
                 active: None,
@@ -271,7 +259,9 @@ mod tests {
         };
         assert_eq!(resolve("777", Some("901"), &ctx), view);
         assert_eq!(resolve("777", Some("999"), &ctx), JoinAction::NotOwned);
-        assert_eq!(resolve("777", None, &ctx), JoinAction::NotOwned);
+        // Nobody knows whether it is owned.
+        let unknown = || JoinAction::Disabled("Not found among your installed games");
+        assert_eq!(resolve("777", None, &ctx), unknown());
         // It can be looked at whatever else goes on.
         ctx.running.insert("g2", GameRun::Online);
         ctx.active = Some(ActiveJoin {
@@ -280,8 +270,8 @@ mod tests {
             waiting: true,
         });
         assert_eq!(resolve("777", Some("901"), &ctx), view);
-        ctx.library = None;
-        assert_eq!(resolve("777", Some("901"), &ctx), JoinAction::NotOwned);
+        ctx.known.library = None;
+        assert_eq!(resolve("777", Some("901"), &ctx), unknown());
     }
 
     #[test]

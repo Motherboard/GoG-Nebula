@@ -445,6 +445,9 @@ impl WorkerState {
                     let _ = tx.send(());
                     self.banner_ok(format!("Stopping {name}..."));
                 }
+                if let Some(runtime) = self.social_runtime.as_mut() {
+                    runtime.disconnect_game(&slug);
+                }
                 self.push_social();
             }
             UiCommand::InstallGame {

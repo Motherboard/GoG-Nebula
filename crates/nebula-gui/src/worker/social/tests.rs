@@ -34,7 +34,7 @@ struct Site {
     answers: Mutex<HashMap<String, (&'static str, String)>>,
     requests: Mutex<Vec<String>>,
     /// While `true`, the list of friends gets no answer.
-    held: watch::Sender<bool>,
+    held: watch::Sender<Option<&'static str>>,
 }
 
 const FRIENDS: &str = "GET /users/111/friends";
@@ -71,9 +71,8 @@ impl Site {
                     let request = String::from_utf8_lossy(&buf[..n]);
                     let line = request.split(" HTTP").next().unwrap_or("").to_string();
                     shared.requests.lock().unwrap().push(line.clone());
-                    if line == FRIENDS {
-                        let _ = shared.held.subscribe().wait_for(|held| !held).await;
-                    }
+                    let released = |held: &Option<&str>| held.is_none_or(|h| !line.starts_with(h));
+                    let _ = shared.held.subscribe().wait_for(released).await;
                     let (status, body) = shared.answer_to(&line);
                     write_http(&mut stream, status, &body).await;
                 });
@@ -760,7 +759,7 @@ async fn test_sign_out_stops_everything() {
     rig.status_requests("POST", 1).await;
     rig.command(SocialCommand::SetFilter("bo".into())).await;
     rig.live(ParsedTopicEvent::FriendListChanged).await;
-    rig.site.held.send_replace(true);
+    rig.site.held.send_replace(Some(FRIENDS));
     let (friends, presence) = (rig.site.count(FRIENDS), rig.site.count(STATUSES));
     rig.command(SocialCommand::Refresh).await;
     let limit = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -770,7 +769,7 @@ async fn test_sign_out_stops_everything() {
     }
 
     rig.state.handle_command(sign_out("111")).await;
-    rig.site.held.send_replace(false);
+    rig.site.held.send_replace(None);
     let view = rig.view();
     assert!(!view.signed_in && view.friends.is_empty() && !view.has_attention);
     assert_eq!(view.pill, "Friends (Sign in)");

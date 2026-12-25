@@ -10,9 +10,9 @@ use nebula_core::config::{
 };
 use nebula_core::error::NebulaError;
 use nebula_core::library::{load_library_cache, LibraryCache};
+use nebula_core::social::games::KnownGames;
 use nebula_core::social::models::{
-    resolve_game_title, AddFriendOutcome, Friend, FriendPresence, GameTitles, PresenceState,
-    Relationship,
+    AddFriendOutcome, Friend, FriendPresence, PresenceState, Relationship,
 };
 use nebula_core::social::{SocialAuth, SocialClient};
 use tracing::warn;
@@ -85,11 +85,14 @@ async fn execute(
             let (configured, library) = games.unwrap_or_default();
             // GOG names the product for every game that we have seen so far.
             let client_ids = HashMap::new();
-            let titles = GameTitles::new(&configured, &client_ids, library.as_ref());
-            let known = titles.known();
+            let known = KnownGames {
+                configured: &configured,
+                client_ids: &client_ids,
+                library: library.as_ref(),
+            };
             for Row { username, presence } in &rows {
                 let client_id = presence.client_id.as_deref();
-                let title = resolve_game_title(client_id, presence.game_id.as_deref(), &known);
+                let title = known.title(client_id, presence.game_id.as_deref());
                 println!("{}", friend_line(username, presence, title));
             }
             if rows.is_empty() {

@@ -28,7 +28,7 @@ fn invite_from_bob(age: u64) -> GameInvite {
     }
 }
 
-/// `game` as GOG keeps it.
+/// GOG's inbox with one invite from `sender`, called Cleo.
 fn in_inbox(sender: &str, sent_at: &str) -> String {
     let payload = format!(
         r#"{{\"key\":\"gameInvitation\",\"data\":{{\"sender_id\":\"{sender}\",\"sender_username\":\"Cleo\",\"client_id\":\"555\",\"connection_string\":\"x\",\"publish_date\":\"{sent_at}\"}}}}"#
@@ -201,6 +201,29 @@ async fn test_missed_invite_is_read_from_the_inbox() {
     rig.loaded().await;
     assert_eq!(rig.friends().len(), 1);
     assert!(rig.shown_invite().is_some());
+    assert_eq!(rig.view().problem, "", "nothing about friends is old");
+
+    // Only the inbox is asked again.
+    let count = |r: &Rig| (r.site.count(INBOX), r.site.count(FRIENDS));
+    let missed = |r: &Rig| r.state.social_runtime.as_ref().unwrap().inbox_missed;
+    rig.until("the failure", missed).await;
+    rig.site
+        .answer(INBOX, "200 OK", &in_inbox("2", "2099-01-02T00:00:00+00:00"));
+    let before = count(&rig);
+    for _ in 0..2 {
+        rig.event(SocialEvent::Tick).await;
+    }
+    rig.until("a second invite", |r| r.shown_invite().unwrap().more == 1)
+        .await;
+    assert_eq!(count(&rig), (before.0 + 1, before.1));
+}
+
+#[tokio::test]
+async fn test_inbox_that_never_answers_holds_up_no_refresh() {
+    let mut rig = Rig::new("inbox_hangs").await;
+    rig.site.held.send_replace(Some(INBOX));
+    rig.command(SocialCommand::Refresh).await;
+    rig.loaded().await;
 }
 
 #[tokio::test]
@@ -364,7 +387,7 @@ async fn test_newer_invite_takes_over_the_waiting_join() {
     rig.until("the join", |r| !r.joining()).await;
     assert_eq!(game.next_join().await, "fourth");
     let left = rig.shown_invite().expect("the one to the other game");
-    assert_eq!((left.more, left.join.label), (0, ""));
+    assert_eq!((left.more, left.join.enabled), (0, false));
 }
 
 #[tokio::test]
@@ -384,15 +407,64 @@ async fn test_game_that_is_closing_cannot_be_joined() {
 }
 
 #[tokio::test]
+async fn test_stopping_the_game_ends_the_waiting_join() {
+    let mut rig = Rig::new("join_stop_waiting").await;
+    rig.run();
+    let key = rig.invite(invite_from_bob(1)).await;
+    rig.command(SocialCommand::JoinInvite(key)).await;
+    let slug = "g1".to_string();
+    rig.state.handle_command(UiCommand::StopGame { slug }).await;
+    assert!(!rig.joining());
+    assert!(rig.shown_invite().is_some());
+}
+
+/// The status is newer than what the inbox still has.
+#[tokio::test]
+async fn test_invite_from_the_inbox_does_not_replace_a_friends_session() {
+    let mut rig = Rig::new("join_friend_inbox").await;
+    rig.site.answer(
+        STATUSES,
+        "200 OK",
+        r#"{"items":[{"user_id":"2","client_id":"555","game_id":"900","data":{"connect":"open"}}]}"#,
+    );
+    rig.command(SocialCommand::Refresh).await;
+    rig.loaded().await;
+    rig.run();
+    rig.command(SocialCommand::JoinFriend("2".into())).await;
+    rig.event(SocialEvent::InviteInbox(Ok(vec![invite_from_bob(600)])))
+        .await;
+    let mut game = rig.sign_in().await;
+    rig.until("the join", |r| !r.joining()).await;
+    assert_eq!(game.next_join().await, "open");
+}
+
+#[tokio::test]
 async fn test_sign_out_forgets_invites_and_the_join() {
     let mut rig = Rig::new("join_sign_out").await;
     rig.run();
     let key = rig.invite(invite_from_bob(1)).await;
     rig.command(SocialCommand::JoinInvite(key)).await;
     rig.state.handle_command(sign_out("111")).await;
-    assert_eq!(rig.shown_invite(), None);
     rig.state.complete_login(tokens_of("111", "alice"));
     assert_eq!(rig.shown_invite(), None);
+    assert!(!rig.joining());
+}
+
+#[tokio::test]
+async fn test_expired_session_forgets_invites_and_the_join() {
+    let mut rig = Rig::new("join_expired").await;
+    rig.run();
+    let key = rig.invite(invite_from_bob(1)).await;
+    rig.command(SocialCommand::JoinInvite(key)).await;
+    rig.event(SocialEvent::SignInLost).await;
+    let (social_generation, result) = (1, Ok(tokens_of("111", "alice")));
+    rig.state
+        .handle_internal(InternalEvent::TokensChecked {
+            social_generation,
+            result,
+        })
+        .await;
+    assert!(!rig.view().auth_expired && rig.shown_invite().is_none());
     assert!(!rig.joining());
 }
 

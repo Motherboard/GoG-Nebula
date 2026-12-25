@@ -1,5 +1,6 @@
 //! GOG friends, friend requests, user lookup and presence over REST.
 
+pub mod games;
 pub mod heartbeat;
 pub mod invites;
 pub mod models;

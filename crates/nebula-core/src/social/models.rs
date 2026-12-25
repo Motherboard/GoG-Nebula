@@ -1,12 +1,8 @@
 //! Social data types and the pure rules on them.
 
-use std::collections::{BTreeMap, HashMap};
-
 use serde::{Deserialize, Deserializer};
 
 use crate::auth::GALAXY_CLIENT_ID;
-use crate::config::GameConfig;
-use crate::library::LibraryCache;
 use crate::redacted::RedactedString;
 
 /// The client ID GOG reports for a game its player keeps hidden.
@@ -65,6 +61,14 @@ pub struct FriendPresence {
     pub connect: Option<RedactedString>,
 }
 
+/// A game session that others can join.
+pub struct OpenSession<'a> {
+    pub client_id: &'a str,
+    /// The game's GOG product ID.
+    pub product_id: Option<&'a str>,
+    pub connect: &'a RedactedString,
+}
+
 impl FriendPresence {
     pub const OFFLINE: Self = Self {
         state: PresenceState::Offline,
@@ -85,7 +89,7 @@ impl FriendPresence {
         let (client_id, game_id) = (filled(client_id), filled(game_id));
         let client = client_id.as_deref();
         let in_game = game_id.is_some() || client.is_some_and(|id| id != GALAXY_CLIENT_ID);
-        let joinable = in_game && client != Some(HIDDEN_GAME_CLIENT_ID);
+        let joinable = client.is_some_and(|id| id != HIDDEN_GAME_CLIENT_ID) && in_game;
         Self {
             state: if in_game {
                 PresenceState::InGame
@@ -98,69 +102,15 @@ impl FriendPresence {
             game_id,
         }
     }
-}
 
-/// A game whose title is known on this machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KnownGame<'a> {
-    pub client_id: Option<&'a str>,
-    pub product_id: Option<&'a str>,
-    pub title: &'a str,
-}
-
-/// The titles of all games known on this machine.
-pub struct GameTitles<'a> {
-    /// Client ID, product ID and title. What the user calls a game comes first.
-    games: Vec<(Option<&'a str>, String, &'a str)>,
-}
-
-impl<'a> GameTitles<'a> {
-    /// `client_ids` has what the installed games sign in with, by slug.
-    pub fn new(
-        configured: &'a BTreeMap<String, GameConfig>,
-        client_ids: &'a HashMap<String, String>,
-        library: Option<&'a LibraryCache>,
-    ) -> Self {
-        let configured = configured.iter().filter_map(|(slug, game)| {
-            let client_id = client_ids.get(slug).map(String::as_str);
-            Some((client_id, game.gog_id.clone()?, game.name.as_str()))
-        });
-        let owned = library.into_iter().flat_map(|l| &l.games);
-        let owned = owned.map(|g| (None, g.id.to_string(), g.title.as_str()));
-        Self {
-            games: configured.chain(owned).collect(),
-        }
+    /// The user's game session, if it is open.
+    pub fn open_session(&self) -> Option<OpenSession<'_>> {
+        Some(OpenSession {
+            client_id: self.client_id.as_deref()?,
+            product_id: self.game_id.as_deref(),
+            connect: self.connect.as_ref()?,
+        })
     }
-
-    pub fn known(&self) -> Vec<KnownGame<'_>> {
-        let known = self
-            .games
-            .iter()
-            .map(|(client_id, product_id, title)| KnownGame {
-                client_id: *client_id,
-                product_id: Some(product_id),
-                title,
-            });
-        known.collect()
-    }
-}
-
-/// The title of a friend's game: by client ID if any game has it, otherwise by
-/// product ID.
-pub fn resolve_game_title<'a>(
-    client_id: Option<&str>,
-    game_id: Option<&str>,
-    known: &[KnownGame<'a>],
-) -> Option<&'a str> {
-    let by_client = known
-        .iter()
-        .find(|g| client_id.is_some() && g.client_id == client_id);
-    let by_product = || {
-        known
-            .iter()
-            .find(|g| game_id.is_some() && g.product_id == game_id)
-    };
-    by_client.or_else(by_product).map(|g| g.title)
 }
 
 #[derive(Deserialize)]
@@ -216,59 +166,17 @@ mod tests {
         let secret = status("0", Some("lobby"));
         assert_eq!(secret.state, PresenceState::InGame);
         assert_eq!(secret.connect, None);
+
+        // Without a client ID, no game can be told to join it.
+        let nameless =
+            FriendPresence::from_status(None, Some("9".into()), None, Some("lobby".into()));
+        assert_eq!(nameless.state, PresenceState::InGame);
+        assert_eq!(nameless.connect, None);
     }
 
     #[test]
     fn test_debug_hides_the_join_string() {
         let presence = status("555", Some("lobby-secret"));
         assert!(!format!("{presence:?}").contains("lobby-secret"));
-    }
-
-    #[test]
-    fn test_game_titles_put_what_the_user_calls_a_game_first() {
-        let mut game = crate::config::AppConfig::default_for_host()
-            .games
-            .into_values()
-            .next()
-            .unwrap();
-        (game.name, game.gog_id) = ("From config".into(), Some("9".into()));
-        let configured = [("g".to_string(), game)].into();
-        let client_ids = [("g".to_string(), "59".to_string())].into();
-        let library = serde_json::from_str(
-            r#"{"synced_at":1,"games":[{"id":9,"title":"From library","slug":"g","image":"",
-                "works_on":{},"dlc_count":0}],"owned_ids":[9]}"#,
-        )
-        .unwrap();
-        let titles = GameTitles::new(&configured, &client_ids, Some(&library));
-        let game = |client_id, title| KnownGame {
-            client_id,
-            product_id: Some("9"),
-            title,
-        };
-        assert_eq!(
-            titles.known(),
-            [game(Some("59"), "From config"), game(None, "From library")]
-        );
-    }
-
-    #[test]
-    fn test_resolve_game_title() {
-        let known = [
-            KnownGame {
-                client_id: None,
-                product_id: Some("9"),
-                title: "By product",
-            },
-            KnownGame {
-                client_id: Some("555"),
-                product_id: Some("10"),
-                title: "By client",
-            },
-        ];
-        let title = |client, game| resolve_game_title(client, game, &known);
-        assert_eq!(title(Some("555"), Some("9")), Some("By client"));
-        assert_eq!(title(Some("1"), Some("9")), Some("By product"));
-        assert_eq!(title(Some("1"), Some("2")), None);
-        assert_eq!(title(None, None), None);
     }
 }

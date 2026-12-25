@@ -6,7 +6,6 @@ use nebula_core::notify::notify_friend_request;
 use nebula_core::pusher::protocol::ParsedTopicEvent;
 use nebula_core::pusher::transport::PusherEvent;
 use nebula_core::social::invites::InviteSource;
-use nebula_core::social::models::GameTitles;
 use tokio::sync::broadcast::error::RecvError;
 use tracing::debug;
 
@@ -49,15 +48,12 @@ impl WorkerState {
 
     /// Shows friends, if anything about them looks different now.
     pub(in crate::worker) fn push_social(&mut self) {
-        let library = self.library_cache.as_ref();
-        let titles = GameTitles::new(&self.config.games, &self.local_client_ids, library);
         let runtime = self.social_runtime.as_ref();
         let snapshot = project_social(
             &self.social,
             &SocialProjectionContext {
                 auth: &self.auth_view,
                 social_generation: self.social_generation,
-                known_games: &titles.known(),
                 invites: runtime.map_or(&[], |r| r.invites.invites()),
                 joins: self.join_context(),
             },
@@ -224,8 +220,18 @@ impl WorkerState {
                     }
                 }
             }
-            SocialEvent::InviteInbox(invites) => {
-                self.receive_invites(invites, InviteSource::Inbox);
+            SocialEvent::InviteInbox(result) => {
+                if self.sign_in_was_lost(result.as_ref().err()).await {
+                    return;
+                }
+                match (result, self.social_runtime.as_mut()) {
+                    (Ok(invites), _) => self.receive_invites(invites, InviteSource::Inbox),
+                    (Err(e), Some(runtime)) => {
+                        debug!("could not read the invite inbox: {e}");
+                        runtime.inbox_missed = true;
+                    }
+                    (Err(_), None) => {}
+                }
             }
             SocialEvent::GameSignedIn { slug, client_id } => {
                 self.game_signed_in(&slug, &client_id);

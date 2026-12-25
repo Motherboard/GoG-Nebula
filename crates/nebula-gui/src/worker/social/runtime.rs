@@ -14,7 +14,7 @@ use nebula_core::pusher::transport::{
 use nebula_core::social::heartbeat::{
     AppearOnline, HeartbeatOptions, PresenceHeartbeat, HEARTBEAT_INTERVAL,
 };
-use nebula_core::social::invites::InviteTracker;
+use nebula_core::social::invites::{GameInvite, InviteTracker};
 use nebula_core::social::models::AddFriendOutcome;
 use nebula_core::social::{SocialAuth, SocialClient};
 use tokio::sync::broadcast::error::RecvError;
@@ -116,10 +116,13 @@ impl Requests {
         let number = self.next_number();
         let presence = self.social.fetch_presence(auth, &user_ids).await;
         pass_on(presence.map(|presence| SocialEvent::Presence { number, presence }))?;
-
-        let invites = self.social.fetch_invite_inbox(auth).await;
-        pass_on(invites.map(SocialEvent::InviteInbox))?;
         Ok(lists_fetched)
+    }
+
+    async fn load_inbox(&self) -> Result<Vec<GameInvite>, NebulaError> {
+        let mut tokens = self.tokens().await?;
+        let auth = &mut self.auth(&mut tokens);
+        self.social.fetch_invite_inbox(auth).await
     }
 
     async fn load_presence(&self, user_ids: &[String]) -> Result<(), NebulaError> {
@@ -167,6 +170,8 @@ pub(in crate::worker) struct SocialRuntime {
     /// What passes live events on to the running games, by slug.
     bridges: HashMap<String, OwnedTask>,
     pub(super) invites: InviteTracker,
+    /// Reading the inbox failed, so an invite may be missing.
+    pub(super) inbox_missed: bool,
     /// The join under way.
     pub(super) join: Option<PendingJoin>,
     /// The highest request number whose answer was used, for each list or user.
@@ -223,6 +228,7 @@ impl SocialRuntime {
             tasks,
             bridges: HashMap::new(),
             invites: InviteTracker::new(current_unix_secs()),
+            inbox_missed: false,
             join: None,
             used: HashMap::new(),
             refreshing: false,
@@ -276,7 +282,17 @@ impl SocialRuntime {
         newest
     }
 
-    /// Fetches all lists, now or right after the refresh under way.
+    /// On its own, as it is on a server that friends do not need.
+    fn read_inbox(&mut self) {
+        self.inbox_missed = false;
+        self.spawn(|requests| async move {
+            let result = requests.load_inbox().await;
+            requests.send(SocialEvent::InviteInbox(result));
+        });
+    }
+
+    /// Fetches all lists, now or right after the refresh under way, and the
+    /// invites.
     pub(in crate::worker) fn refresh(&mut self) {
         if self.refreshing {
             self.refresh_again = true;
@@ -284,6 +300,7 @@ impl SocialRuntime {
         }
         self.refreshing = true;
         self.minutes_waited = 0;
+        self.read_inbox();
         let friends = self.friends.clone();
         self.spawn(|requests| async move {
             let (lists_fetched, result) = requests.load(friends).await;
@@ -344,6 +361,9 @@ impl SocialRuntime {
         // While connected, live events say when a list changes.
         if connected && !self.out_of_date {
             self.recheck_presence();
+            if self.inbox_missed {
+                self.read_inbox();
+            }
         } else {
             self.refresh();
         }
@@ -409,7 +429,7 @@ impl SocialRuntime {
             .insert(slug, OwnedTask(spawn_bridge(comm, commands)));
     }
 
-    /// Call when a game has ended.
+    /// Call when a game ends or was told to. Also ends a join that waits for it.
     pub(in crate::worker) fn disconnect_game(&mut self, slug: &str) {
         self.bridges.remove(slug);
         if self.join.as_ref().is_some_and(|join| join.slug == slug) {

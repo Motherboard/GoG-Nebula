@@ -67,7 +67,7 @@ pub(super) enum SocialEvent {
         presence: HashMap<String, FriendPresence>,
     },
     /// The invites GOG kept for us.
-    InviteInbox(Vec<GameInvite>),
+    InviteInbox(Result<Vec<GameInvite>, NebulaError>),
     /// A refresh ended.
     Loaded {
         /// Friends and both kinds of requests are up to date.

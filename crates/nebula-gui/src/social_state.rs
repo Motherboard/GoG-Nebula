@@ -2,10 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use nebula_core::social::games::KnownGames;
 use nebula_core::social::invites::{GameInvite, InviteKey, ListedInvite};
 use nebula_core::social::models::{
-    resolve_game_title, Friend, FriendPresence, FriendRequest, KnownGame, PresenceState,
-    Relationship, UserSearchResult,
+    Friend, FriendPresence, FriendRequest, PresenceState, Relationship, UserSearchResult,
 };
 
 use crate::join_state::{resolve_join, JoinContext, JoinTarget, JoinView};
@@ -54,7 +54,6 @@ pub struct SocialState {
 pub struct SocialProjectionContext<'a> {
     pub auth: &'a AuthView,
     pub social_generation: u64,
-    pub known_games: &'a [KnownGame<'a>],
     /// Newest first.
     pub invites: &'a [ListedInvite],
     pub joins: JoinContext<'a>,
@@ -212,7 +211,7 @@ pub fn project_social(state: &SocialState, ctx: &SocialProjectionContext<'_>) ->
     snapshot.live = state.live == LiveStatus::Connected;
     snapshot.friend_count = state.friends.len();
     snapshot.incoming = people(&state.incoming);
-    snapshot.friends = friend_rows(state, ctx.known_games);
+    snapshot.friends = friend_rows(state, ctx.joins.known);
     snapshot.outgoing = people(&state.outgoing);
     snapshot.detail = detail(state, ctx);
     snapshot.search = search(state, ctx.auth);
@@ -257,7 +256,7 @@ fn pill(state: &SocialState, ctx: &SocialProjectionContext<'_>) -> String {
     }
 }
 
-fn friend_rows(state: &SocialState, known: &[KnownGame<'_>]) -> Vec<FriendRow> {
+fn friend_rows(state: &SocialState, known: KnownGames<'_>) -> Vec<FriendRow> {
     let filter = state.filter.trim().to_lowercase();
     let mut rows: Vec<FriendRow> = state
         .friends
@@ -270,7 +269,7 @@ fn friend_rows(state: &SocialState, known: &[KnownGame<'_>]) -> Vec<FriendRow> {
                 username: one_line(&f.username),
                 state: presence.map(|p| p.state),
                 subtitle: subtitle(presence, known),
-                joinable: presence.is_some_and(|p| p.connect.is_some()),
+                joinable: presence.is_some_and(|p| p.open_session().is_some()),
                 selected: state.selected.as_ref() == Some(&f.user_id),
             }
         })
@@ -285,9 +284,9 @@ fn friend_rows(state: &SocialState, known: &[KnownGame<'_>]) -> Vec<FriendRow> {
 }
 
 /// The title of the game that `invite` is for, if anyone knows it.
-pub fn invite_title<'a>(invite: &'a GameInvite, known: &[KnownGame<'a>]) -> Option<&'a str> {
-    let game_id = invite.game_id.as_deref();
-    resolve_game_title(Some(&invite.client_id), game_id, known).or(invite.game_title.as_deref())
+pub fn invite_title<'a>(invite: &'a GameInvite, known: KnownGames<'a>) -> Option<&'a str> {
+    let title = known.title(Some(&invite.client_id), invite.game_id.as_deref());
+    title.or(invite.game_title.as_deref())
 }
 
 fn newest_invite(ctx: &SocialProjectionContext<'_>) -> Option<InviteView> {
@@ -304,7 +303,7 @@ fn newest_invite(ctx: &SocialProjectionContext<'_>) -> Option<InviteView> {
             text
         }
     };
-    let title = invite_title(invite, ctx.known_games).unwrap_or_default();
+    let title = invite_title(invite, ctx.joins.known).unwrap_or_default();
     Some(InviteView {
         key: *key,
         from: or(one_line(&invite.sender_username), "a GOG friend"),
@@ -314,13 +313,9 @@ fn newest_invite(ctx: &SocialProjectionContext<'_>) -> Option<InviteView> {
     })
 }
 
-fn title<'a>(presence: Option<&FriendPresence>, known: &[KnownGame<'a>]) -> Option<&'a str> {
+fn title<'a>(presence: Option<&FriendPresence>, known: KnownGames<'a>) -> Option<&'a str> {
     let presence = presence?;
-    resolve_game_title(
-        presence.client_id.as_deref(),
-        presence.game_id.as_deref(),
-        known,
-    )
+    known.title(presence.client_id.as_deref(), presence.game_id.as_deref())
 }
 
 fn status_text(presence: Option<&FriendPresence>) -> String {
@@ -331,7 +326,7 @@ fn status_text(presence: Option<&FriendPresence>) -> String {
     )
 }
 
-fn subtitle(presence: Option<&FriendPresence>, known: &[KnownGame<'_>]) -> String {
+fn subtitle(presence: Option<&FriendPresence>, known: KnownGames<'_>) -> String {
     match presence.map(|p| p.state) {
         None => String::new(),
         Some(PresenceState::Offline) => "Offline".into(),
@@ -351,20 +346,18 @@ fn detail(state: &SocialState, ctx: &SocialProjectionContext<'_>) -> Option<Frie
     let presence = state.presence.get(user_id);
     let presence = presence.filter(|_| relationship == Relationship::Friends);
     let playing = presence.filter(|p| p.state == PresenceState::InGame);
-    let open = playing.filter(|p| p.connect.is_some());
-    let target = open.and_then(|p| {
-        Some(JoinTarget {
-            user_id,
-            client_id: p.client_id.as_deref()?,
-            game_id: p.game_id.as_deref(),
-        })
+    let session = presence.and_then(FriendPresence::open_session);
+    let target = session.map(|session| JoinTarget {
+        user_id,
+        client_id: session.client_id,
+        game_id: session.product_id,
     });
     Some(FriendDetail {
         user_id: user_id.to_string(),
         username: one_line(username?),
         relationship,
         state: presence.map(|p| p.state),
-        game: title(playing, ctx.known_games)
+        game: title(playing, ctx.joins.known)
             .unwrap_or_default()
             .to_string(),
         status_text: status_text(playing),
@@ -412,11 +405,14 @@ fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::path::PathBuf;
 
-    use nebula_core::config::GameConfig;
+    use nebula_core::config::{GameConfig, GameOs};
+    use nebula_core::library::{LibraryCache, OwnedGame};
     use nebula_core::social::invites::{InviteSource, InviteTracker};
 
     use super::*;
+    use crate::state::sample_game;
 
     const ME: &str = "12345678901234567";
     const GAME: &str = "1207658924";
@@ -458,15 +454,39 @@ mod tests {
         state
     }
 
-    /// Nothing is installed.
-    fn no_joins<'a>(
-        games: &'a BTreeMap<String, GameConfig>,
-        client_ids: &'a HashMap<String, String>,
-    ) -> JoinContext<'a> {
+    /// The games on this machine.
+    #[derive(Default)]
+    struct Machine {
+        configured: BTreeMap<String, GameConfig>,
+        client_ids: HashMap<String, String>,
+        library: LibraryCache,
+    }
+
+    impl Machine {
+        /// The IDs and titles of games in the library.
+        fn with_library(games: &[(&str, &str)]) -> Self {
+            let mut machine = Self::default();
+            let games = games.iter().map(|(id, title)| OwnedGame {
+                id: id.parse().unwrap(),
+                title: title.to_string(),
+                slug: String::new(),
+                image: None,
+                works_on: Default::default(),
+                dlc_count: 0,
+            });
+            machine.library.games = games.collect();
+            machine
+        }
+    }
+
+    /// Nothing runs.
+    fn idle(machine: &Machine) -> JoinContext<'_> {
         JoinContext {
-            games,
-            client_ids,
-            library: None,
+            known: KnownGames {
+                configured: &machine.configured,
+                client_ids: &machine.client_ids,
+                library: Some(&machine.library),
+            },
             running: HashMap::new(),
             job: None,
             active: None,
@@ -474,7 +494,6 @@ mod tests {
     }
 
     fn project(state: &SocialState, known: &[(&str, &str)]) -> SocialSnapshot {
-        let (games, client_ids) = (BTreeMap::new(), HashMap::new());
         let auth = AuthView {
             logged_in: true,
             username: "me".into(),
@@ -482,22 +501,13 @@ mod tests {
             token_status: "Valid".into(),
             expired: false,
         };
-        let known: Vec<KnownGame<'_>> = known
-            .iter()
-            .map(|(id, title)| KnownGame {
-                client_id: None,
-                product_id: Some(id),
-                title,
-            })
-            .collect();
         project_social(
             state,
             &SocialProjectionContext {
                 auth: &auth,
                 social_generation: 3,
-                known_games: &known,
                 invites: &[],
-                joins: no_joins(&games, &client_ids),
+                joins: idle(&Machine::with_library(known)),
             },
         )
     }
@@ -584,9 +594,8 @@ mod tests {
                 &SocialProjectionContext {
                     auth,
                     social_generation: 0,
-                    known_games: &[],
                     invites: &[],
-                    joins: no_joins(&BTreeMap::new(), &HashMap::new()),
+                    joins: idle(&Machine::default()),
                 },
             );
             assert_eq!(snapshot.pill, pill);
@@ -606,9 +615,8 @@ mod tests {
             published_at: Some(sent),
         };
         let mut tracker = InviteTracker::new(0);
-        let mut show = |invite: GameInvite, known: &[KnownGame<'_>]| {
+        let mut show = |invite: GameInvite, machine: &Machine| {
             tracker.observe(invite, InviteSource::Push, 1000);
-            let (games, client_ids) = (BTreeMap::new(), HashMap::new());
             let snapshot = project_social(
                 &state_with(&[]),
                 &SocialProjectionContext {
@@ -617,35 +625,31 @@ mod tests {
                         ..AuthView::default()
                     },
                     social_generation: 0,
-                    known_games: known,
                     invites: tracker.invites(),
-                    joins: no_joins(&games, &client_ids),
+                    joins: idle(machine),
                 },
             );
             let shown = snapshot.invite.unwrap();
             assert!(snapshot.has_attention);
             (snapshot.pill, shown.from, shown.game, shown.more)
         };
-        let mine = KnownGame {
-            client_id: Some(CLIENT),
-            product_id: None,
-            title: "My Game",
-        };
+        let nothing = Machine::default();
+        let mut mine = Machine::default();
+        let game = sample_game("My Game", None, GameOs::Linux, PathBuf::new());
+        mine.configured.insert("g".into(), game);
+        mine.client_ids.insert("g".into(), CLIENT.into());
         let row = |pill: &str, from: &str, game: &str, more| {
             let pill = format!("● Friends: 0 online · {pill}");
             (pill, from.to_string(), game.to_string(), more)
         };
         let first = invite("1", "Al\nice", Some("Their Game"), 1);
-        assert_eq!(
-            show(first, &[mine]),
-            row("1 invite", "Al ice", "My Game", 0)
-        );
+        assert_eq!(show(first, &mine), row("1 invite", "Al ice", "My Game", 0));
         let second = invite("2", " ", Some("Their\nGame"), 2);
         let expected = row("2 invites", "a GOG friend", "Their Game", 1);
-        assert_eq!(show(second, &[]), expected);
+        assert_eq!(show(second, &nothing), expected);
         let third = invite("3", "Cleo", None, 3);
         let expected = row("3 invites", "Cleo", "Multiplayer Game", 2);
-        assert_eq!(show(third, &[]), expected);
+        assert_eq!(show(third, &nothing), expected);
     }
 
     #[test]

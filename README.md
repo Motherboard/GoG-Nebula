@@ -6,7 +6,7 @@ GoG-Nebula replaces the heavy Wine/QtWebEngine GOG Galaxy client with a lightwei
 
 ## Features
 
-- **Lightweight native desktop GUI (`gog-nebula-gui`)**: built with Slint's `renderer-software` (native Wayland & X11, zero OpenGL/Vulkan/WebView overhead), compact searchable Installed/Library sidebar, Friends tab (who is online, friend requests, adding and removing friends) with desktop notifications for friend requests, lazy disk-cached cover banner for the selected game (`$XDG_CACHE_HOME/gog-nebula/covers/`), live download/update/verify progress & cancellation, auto-detecting Add Existing dialog, per-game Launch Options, and Runner Settings.
+- **Lightweight native desktop GUI (`gog-nebula-gui`)**: built with Slint's `renderer-software` (native Wayland & X11, zero OpenGL/Vulkan/WebView overhead), compact searchable Installed/Library sidebar, Friends tab (who is online, friend requests, adding and removing friends), joining friends' games from an invite or their status, desktop notifications for invites and friend requests, lazy disk-cached cover banner for the selected game (`$XDG_CACHE_HOME/gog-nebula/covers/`), live download/update/verify progress & cancellation, auto-detecting Add Existing dialog, per-game Launch Options, and Runner Settings.
 - **GOG OAuth2 authentication** with automatic token refresh and atomic `0600` credential storage (`~/.config/gog-nebula/auth.json`).
 - **Native `127.0.0.1:9977` Galaxy Communication Service** implementing GOG's protobuf wire framing (`AuthInfo`, `StartGameSession`, `LibraryInfo`, and `Webbroker` topic subscriptions) with zero Wine `GalaxyCommunication.exe` dependency.
 - **Direct Proton & Linux-native launching**: launches Windows games directly via `umu-run` + `GE-Proton` (bypassing third-party launchers such as Larian's launcher) and Linux-native games directly, with fail-fast online checks and an `--offline` mode.
@@ -112,9 +112,9 @@ gog-nebula play bg3 --offline
 gog-nebula daemon --port 9977
 
 # While they run, both show you as online to your GOG friends, pass GOG's live events to
-# the game and notify you of friend requests. --no-social turns all of that off; [social]
-# in config.toml turns off only the online status or the notifications. A change to
-# desktop_notifications applies from the next start
+# the game and notify you of game invites and friend requests. --no-social turns all of
+# that off; [social] in config.toml turns off only the online status or the notifications.
+# A change to desktop_notifications applies from the next start
 gog-nebula play bg3 --no-social
 gog-nebula daemon --no-social
 ```
