@@ -204,6 +204,19 @@ async fn test_missed_invite_is_read_from_the_inbox() {
 }
 
 #[tokio::test]
+async fn test_inbox_is_read_when_everything_else_fails() {
+    let mut rig = Rig::new("inbox_alone").await;
+    for part in [FRIENDS, INCOMING, OUTGOING, STATUSES] {
+        rig.site.answer(part, "503 Service Unavailable", "");
+    }
+    let body = in_inbox("3", "2099-01-01T00:00:00+00:00");
+    rig.site.answer(INBOX, "200 OK", &body);
+    rig.command(SocialCommand::Refresh).await;
+    rig.loaded().await;
+    assert_eq!(rig.shown_invite().unwrap().from, "Cleo");
+}
+
+#[tokio::test]
 async fn test_old_invite_disappears_by_itself() {
     let mut rig = Rig::new("invite_expires").await;
     let runtime = rig.state.social_runtime.as_mut().unwrap();
