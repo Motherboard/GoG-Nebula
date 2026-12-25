@@ -23,6 +23,7 @@ GoG-Nebula replaces the heavy Wine/QtWebEngine GOG Galaxy client with a lightwei
   - A C compiler (`gcc` or `clang`), for the bundled TLS library
   - `pkg-config` and the fontconfig development files, for the GUI's fonts: `pkg-config` and `libfontconfig1-dev` on Debian/Ubuntu; `pkgconf` and `fontconfig` on Arch/Manjaro
 - `umu-run` and `GE-Proton` (e.g. via Lutris / Steam compatibility tools) to launch Windows games
+- `notify-send` (optional), for desktop notifications: `libnotify-bin` on Debian/Ubuntu; `libnotify` on Arch/Manjaro
 
 ## Build & Install
 
@@ -107,8 +108,15 @@ gog-nebula play bg3
 # Launch offline (skips GOG auth and local 127.0.0.1:9977 server)
 gog-nebula play bg3 --offline
 
-# Run only the local Galaxy communication service
+# Run the local Galaxy communication service without starting a game
 gog-nebula daemon --port 9977
+
+# While they run, both show you as online to your GOG friends, pass GOG's live events to
+# the game and notify you of friend requests. --no-social turns all of that off; [social]
+# in config.toml turns off only the online status or the notifications. A change to
+# desktop_notifications applies from the next start
+gog-nebula play bg3 --no-social
+gog-nebula daemon --no-social
 ```
 
 ### Auto-Detection & Ownership
@@ -126,6 +134,10 @@ Configuration is stored in `$XDG_CONFIG_HOME/gog-nebula/config.toml` (default `~
 umu_path = "/home/user/.local/share/lutris/runtime/umu/umu-run"
 proton_path = "GE-Proton"
 install_root = "/home/user/Games/gog"
+
+[social]
+appear_online = true          # show you as online to GOG friends while `play` or `daemon` runs
+desktop_notifications = true
 
 [games.bg3]
 name = "Baldur's Gate 3"

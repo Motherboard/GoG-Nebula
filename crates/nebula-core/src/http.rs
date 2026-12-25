@@ -1,6 +1,8 @@
 //! Shared setup for the HTTP clients.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+
+use crate::error::NebulaError;
 
 /// Mozilla's root certificates, bundled in the binary.
 ///
@@ -29,6 +31,33 @@ pub fn client_builder() -> reqwest::ClientBuilder {
         .tls_certs_merge(bundled_root_certs().iter().cloned())
 }
 
+/// TLS settings for the live event WebSocket, trusting the same certificates as
+/// [`client_builder`]. Built once per process.
+///
+/// The first call reads the system's certificates from disk, so async code must
+/// call this through `spawn_blocking`.
+pub(crate) fn wss_tls_config() -> Result<Arc<rustls::ClientConfig>, NebulaError> {
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    if let Some(config) = CONFIG.get() {
+        return Ok(config.clone());
+    }
+    let config = build_wss_tls_config()
+        .map_err(|e| NebulaError::Pusher(format!("cannot set up TLS: {e}")))?;
+    Ok(CONFIG.get_or_init(|| Arc::new(config)).clone())
+}
+
+fn build_wss_tls_config() -> Result<rustls::ClientConfig, rustls::Error> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned();
+    let verifier =
+        rustls_platform_verifier::Verifier::new_with_extra_roots(roots, provider.clone())?;
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .dangerous() // the name of the API for any verifier passed in
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -39,5 +68,13 @@ mod tests {
             bundled_root_certs().len(),
             webpki_root_certs::TLS_SERVER_ROOT_CERTS.len()
         );
+    }
+
+    #[test]
+    fn test_wss_tls_config_is_cached() {
+        let config = wss_tls_config().unwrap();
+        assert!(Arc::ptr_eq(&config, &wss_tls_config().unwrap()));
+        // Offering h2 would let the server pick it, and a WebSocket needs HTTP/1.1.
+        assert!(config.alpn_protocols.is_empty());
     }
 }

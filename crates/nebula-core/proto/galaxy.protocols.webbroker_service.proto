@@ -15,6 +15,10 @@ enum MessageType {
     MESSAGE_FROM_TOPIC = 5;
 }
 
+message AuthRequest {
+    optional string auth_token = 1;
+}
+
 message SubscribeTopicRequest {
     optional string topic = 1;
 }

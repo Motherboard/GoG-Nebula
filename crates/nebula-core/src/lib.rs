@@ -9,6 +9,8 @@ pub mod http;
 pub mod launcher;
 pub mod library;
 pub mod manifest;
+pub mod notify;
+pub mod pusher;
 pub mod social;
 
 pub mod proto {
@@ -59,9 +61,16 @@ pub(crate) mod test_support {
         dir
     }
 
+    /// A port to bind a moment later. It is below the range the system takes
+    /// ports for outgoing connections from, or one of those could get it first.
     pub(crate) async fn free_local_addr() -> SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        listener.local_addr().unwrap()
+        loop {
+            let nth = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let port = 10_000 + (u64::from(std::process::id()) * 101 + nth) % 20_000;
+            if let Ok(listener) = TcpListener::bind(("127.0.0.1", port as u16)).await {
+                return listener.local_addr().unwrap();
+            }
+        }
     }
 
     /// Running mock OAuth/token HTTP server. Dropping this handle aborts the

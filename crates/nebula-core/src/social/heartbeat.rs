@@ -107,9 +107,7 @@ impl Heartbeat {
                 () = changed(&mut setting), if self.config_path.is_none() => continue,
                 result = self.beat() => match result {
                     Ok(()) => {}
-                    // Clearing never refreshes the token, so its 401 only means
-                    // the token is old, not that the session is over.
-                    Err(e) if self.online && is_terminal_auth_error(&e) => {
+                    Err(e) if is_terminal_auth_error(&e) => {
                         let _ = auth_lost.send(e);
                         break 'session stop.await;
                     }
@@ -138,17 +136,21 @@ impl Heartbeat {
             {
                 self.online = config.appear_online;
             }
-            if !self.online {
-                return Ok(());
-            }
         }
-        if !self.online {
-            return self.clear().await;
+        if !self.online && self.config_path.is_none() {
+            // Its token may be too old by now, which says nothing about the session.
+            if let Err(e) = self.clear().await {
+                warn!("failed to clear GOG online status: {e}");
+            }
         }
         let fresh = self
             .auth_client
             .ensure_fresh_tokens_for_user(&self.auth_path, &self.user_id)
             .await?;
+        if !self.online {
+            // Only checked that the user is still signed in.
+            return Ok(());
+        }
         let tokens = self.shown_with.insert(fresh);
         let mut auth = SocialAuth {
             auth_client: &self.auth_client,
@@ -333,6 +335,33 @@ mod tests {
         tokio::time::sleep(FAST * 5).await;
         assert_eq!(h.server.lines(), [POST]);
         drop(heartbeat);
+    }
+
+    #[tokio::test]
+    async fn test_hidden_user_still_notices_a_lost_sign_in() {
+        for (sign_out, cli) in [(true, true), (false, true), (true, false), (false, false)] {
+            let h = harness().await;
+            let config = h.auth_path.with_file_name("config.toml");
+            write_file_atomic(&config, b"[social]\nappear_online = false\n").unwrap();
+            let mut s = start(&h, false, cli.then_some(&*config), FAST);
+            tokio::time::sleep(FAST * 5).await;
+            assert!(s.auth_lost.try_recv().is_err());
+
+            if sign_out {
+                std::fs::remove_file(&h.auth_path).unwrap();
+            } else {
+                let mut other = h.tokens.clone();
+                other.user_id = "222".into();
+                save_tokens_atomic(&h.auth_path, &other).unwrap();
+            }
+            let lost = tokio::time::timeout(Duration::from_secs(5), s.auth_lost.recv()).await;
+            assert!(matches!(lost, Ok(Some(NebulaError::NotLoggedIn))));
+            s.heartbeat
+                .stop_and_clear_status(Duration::from_secs(5))
+                .await;
+            // Another Nebula process may be showing this user online.
+            assert!(h.server.recorded().is_empty());
+        }
     }
 
     #[tokio::test]

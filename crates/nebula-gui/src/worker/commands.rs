@@ -8,7 +8,7 @@ use nebula_core::comm::DEFAULT_COMM_ADDR;
 use nebula_core::config::AppConfig;
 use nebula_core::downloader::{install_game, ConcurrencyMode, DownloadOptions};
 use nebula_core::error::NebulaError;
-use nebula_core::launcher::{launch_game_with_progress, LaunchOptions, LaunchPhase};
+use nebula_core::launcher::{launch_game_with_hooks, LaunchHooks, LaunchOptions, LaunchPhase};
 use nebula_core::library::load_library_cache;
 use nebula_core::manifest::require_addable_gog_game;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -367,13 +367,17 @@ impl WorkerState {
                     let shutdown = async move {
                         let _ = stop_rx.await;
                     };
-                    let res = launch_game_with_progress(
+                    let hooks = LaunchHooks {
+                        progress_tx: Some(prog_tx),
+                        ..LaunchHooks::default()
+                    };
+                    let res = launch_game_with_hooks(
                         &cfg_clone,
                         &slug_clone,
                         &auth_client,
                         &auth_path,
                         opts,
-                        Some(prog_tx),
+                        hooks,
                         shutdown,
                     )
                     .await

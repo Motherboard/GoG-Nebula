@@ -30,6 +30,11 @@ pub enum NebulaError {
     #[error("{}", .code.user_message())]
     SocialApi { status: u16, code: SocialErrorCode },
 
+    /// GOG's live event service failed or sent something unreadable. Never
+    /// contains a token or a pushed message.
+    #[error("GOG live events: {0}")]
+    Pusher(String),
+
     // Messages here reach the GUI too: no CLI commands. The CLI adds its own
     // hints where it prints errors.
     #[error("not signed in to GOG")]

@@ -6,19 +6,29 @@ license.workspace = true
 
 [dependencies]
 flate2 = "1"
+futures-util = { version = "0.3", default-features = false, features = ["alloc", "sink"] }
 libc = "0.2"
+# Without this cap, `RUST_LOG=trace` makes tungstenite log every WebSocket
+# message, with the access token and invite join strings in them.
+log = { version = "0.4", features = ["max_level_debug"] }
 md-5 = "0.11"
 prost = "0.14"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "net", "io-util", "process", "signal", "sync", "time", "macros", "rt-multi-thread"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
 toml = "1"
 tracing = "0.1"
 url = "2"
 webpki-root-certs = "1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 
 [build-dependencies]
 prost-build = "0.14"

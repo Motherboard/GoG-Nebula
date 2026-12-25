@@ -1,5 +1,6 @@
 pub mod framing;
-pub mod handlers;
+pub(crate) mod handle;
+mod handlers;
 
 use std::fmt;
 use std::future::Future;
@@ -9,21 +10,23 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use prost::Message;
+use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use crate::auth::{AuthClient, AuthTokens};
-use crate::comm::framing::{read_frame, write_frame};
+use crate::comm::framing::{read_frame, write_frame, Frame};
+pub use crate::comm::handle::CommHandle;
+use crate::comm::handle::Registration;
 use crate::comm::handlers::{dispatch_frame, ConnectionState, HandlerState};
 use crate::error::NebulaError;
-use crate::proto::{pb, webbroker};
 
 pub const DEFAULT_COMM_ADDR: &str = "127.0.0.1:9977";
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
+/// Something a connected game did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommEvent {
     ClientConnected,
@@ -37,17 +40,13 @@ pub enum CommEvent {
     TopicSubscribed {
         topic: String,
     },
-    TopicMessage {
-        topic: String,
-        content: String,
-        id: u64,
-    },
 }
 
 pub struct CommServer {
     listener: TcpListener,
     local_addr: SocketAddr,
     state: Arc<HandlerState>,
+    handle: CommHandle,
     tracked_connections: Arc<AtomicUsize>,
 }
 
@@ -75,6 +74,7 @@ impl CommServer {
         })?;
         let local_addr = listener.local_addr()?;
         let (events, _) = broadcast::channel(64);
+        let handle = CommHandle::new(&tokens.user_id, events.clone());
         let state = Arc::new(HandlerState {
             auth_client,
             tokens: Arc::new(Mutex::new(tokens)),
@@ -86,6 +86,7 @@ impl CommServer {
             listener,
             local_addr,
             state,
+            handle,
             tracked_connections: Arc::new(AtomicUsize::new(0)),
         })
     }
@@ -94,8 +95,8 @@ impl CommServer {
         self.local_addr
     }
 
-    pub fn event_sender(&self) -> broadcast::Sender<CommEvent> {
-        self.state.events.clone()
+    pub fn handle(&self) -> CommHandle {
+        self.handle.clone()
     }
 
     pub fn tracked_connections(&self) -> Arc<AtomicUsize> {
@@ -126,9 +127,10 @@ impl CommServer {
                             debug!(%peer, "accepted Galaxy comm client");
                             let _ = self.state.events.send(CommEvent::ClientConnected);
                             let state = self.state.clone();
+                            let connection = self.handle.register();
                             let rx = shutdown_rx.clone();
                             self.tracked_connections.fetch_add(1, Ordering::Relaxed);
-                            connections.spawn(handle_connection(stream, peer, state, rx));
+                            connections.spawn(handle_connection(stream, peer, state, connection, rx));
                         }
                         Err(e) => {
                             warn!("TCP accept error on Galaxy comm listener: {e}");
@@ -157,10 +159,11 @@ async fn handle_connection(
     stream: TcpStream,
     peer: SocketAddr,
     state: Arc<HandlerState>,
+    (registration, outbound): (Registration, mpsc::Receiver<Arc<Frame>>),
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let (mut reader, mut writer) = stream.into_split();
-    let (frame_tx, mut frame_rx) = mpsc::channel(16);
+    let (mut reader, writer) = stream.into_split();
+    let (frame_tx, frames) = mpsc::channel(16);
 
     // Dedicated reader task ensures read_frame is never cancelled mid-frame by select!
     let reader_task = tokio::spawn(async move {
@@ -173,21 +176,33 @@ async fn handle_connection(
         }
     });
 
-    let mut conn = ConnectionState::default();
-    let mut events_rx = state.events.subscribe();
+    let conn = ConnectionState::new(registration);
+    // Shutdown also interrupts a write that is stuck because the game stopped
+    // reading.
+    tokio::select! {
+        _ = shutdown_rx.wait_for(|stopping| *stopping) => {
+            debug!(%peer, "closing Galaxy comm client on server shutdown");
+        }
+        () = serve_connection(writer, peer, &state, conn, frames, outbound) => {}
+    }
 
+    reader_task.abort();
+}
+
+async fn serve_connection(
+    mut writer: OwnedWriteHalf,
+    peer: SocketAddr,
+    state: &HandlerState,
+    mut conn: ConnectionState,
+    mut frames: mpsc::Receiver<Result<Option<Frame>, NebulaError>>,
+    mut outbound: mpsc::Receiver<Arc<Frame>>,
+) {
     loop {
         tokio::select! {
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    debug!(%peer, "closing Galaxy comm client on server shutdown");
-                    break;
-                }
-            }
-            maybe_frame = frame_rx.recv() => {
+            maybe_frame = frames.recv() => {
                 match maybe_frame {
                     Some(Ok(Some(frame))) => {
-                        let resp = dispatch_frame(frame, &state, &mut conn).await;
+                        let resp = dispatch_frame(frame, state, &mut conn).await;
                         if let Err(e) = write_frame(&mut writer, &resp.header, &resp.payload).await {
                             warn!(%peer, "failed to write Galaxy comm response: {e}");
                             break;
@@ -203,35 +218,14 @@ async fn handle_connection(
                     }
                 }
             }
-            event_res = events_rx.recv() => {
-                if let Ok(CommEvent::TopicMessage { topic, content, id }) = event_res {
-                    if conn.subscribed_topics.contains(&topic) {
-                        let body = webbroker::MessageFromTopic {
-                            topic: Some(topic),
-                            content: Some(content),
-                            id: Some(id),
-                        }.encode_to_vec();
-                        let header = pb::Header {
-                            sort: webbroker::MessageSort::MessageSort as u32,
-                            r#type: webbroker::MessageType::MessageFromTopic as u32,
-                            size: Some(body.len() as u32),
-                            oseq: None,
-                            rseq: None,
-                            code: None,
-                            description: None,
-                            retry_after: None,
-                        };
-                        if let Err(e) = write_frame(&mut writer, &header, &body).await {
-                            warn!(%peer, "failed to forward webbroker topic message: {e}");
-                            break;
-                        }
-                    }
+            Some(message) = outbound.recv() => {
+                if let Err(e) = write_frame(&mut writer, &message.header, &message.payload).await {
+                    warn!(%peer, "failed to forward webbroker topic message: {e}");
+                    break;
                 }
             }
         }
     }
-
-    reader_task.abort();
 }
 
 #[cfg(test)]
@@ -270,6 +264,183 @@ mod tests {
         }
     }
 
+    const LONG: Duration = Duration::from_secs(5);
+
+    async fn soon<T>(what: &str, future: impl Future<Output = T>) -> T {
+        tokio::time::timeout(LONG, future)
+            .await
+            .unwrap_or_else(|_| panic!("timed out: {what}"))
+    }
+
+    struct RunningServer {
+        comm: CommHandle,
+        addr: SocketAddr,
+        stop: oneshot::Sender<()>,
+        task: tokio::task::JoinHandle<Result<(), NebulaError>>,
+    }
+
+    impl RunningServer {
+        async fn start() -> Self {
+            let addr = "127.0.0.1:0".parse().unwrap();
+            let server = CommServer::bind(addr, AuthClient::new().unwrap(), sample_tokens(), None)
+                .await
+                .unwrap();
+            let (stop, stopped) = oneshot::channel::<()>();
+            Self {
+                comm: server.handle(),
+                addr: server.local_addr(),
+                stop,
+                task: tokio::spawn(server.run_until(async {
+                    let _ = stopped.await;
+                })),
+            }
+        }
+
+        async fn connect(&self) -> TcpStream {
+            TcpStream::connect(self.addr).await.unwrap()
+        }
+
+        async fn stop(self) {
+            let _ = self.stop.send(());
+            soon("the server to stop", self.task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    async fn subscribe(stream: &mut TcpStream, topic: &str) {
+        let body = webbroker::SubscribeTopicRequest {
+            topic: Some(topic.into()),
+        }
+        .encode_to_vec();
+        write_frame(stream, &req_header(2, 3, 1, body.len()), &body)
+            .await
+            .unwrap();
+        let response = soon("a response", read_frame(stream)).await;
+        assert_eq!(response.unwrap().unwrap().header.r#type, 4);
+    }
+
+    async fn read_topic_message(stream: &mut TcpStream) -> webbroker::MessageFromTopic {
+        let frame = soon("a topic message", read_frame(stream)).await;
+        let frame = frame.unwrap().unwrap();
+        assert_eq!((frame.header.sort, frame.header.r#type), (2, 5));
+        webbroker::MessageFromTopic::decode(frame.payload.as_slice()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_topic_messages_reach_only_subscribed_clients() {
+        let server = RunningServer::start().await;
+        assert_eq!(server.comm.user_id(), sample_tokens().user_id);
+        let mut subscribed = server.connect().await;
+        subscribe(&mut subscribed, "friends").await;
+        let mut other = server.connect().await;
+        subscribe(&mut other, "presence").await;
+
+        server.comm.forward_topic_message("chat", "nobody", 1);
+        server.comm.forward_topic_message("friends", "hello", 2);
+        let message = read_topic_message(&mut subscribed).await;
+        assert_eq!(message.topic.as_deref(), Some("friends"));
+        assert_eq!(message.content.as_deref(), Some("hello"));
+        assert_eq!(message.id, Some(2));
+        // Had the other client been sent "friends", it would come first here.
+        server.comm.forward_topic_message("presence", "", 3);
+        assert_eq!(read_topic_message(&mut other).await.id, Some(3));
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_disconnect_removes_topics() {
+        let server = RunningServer::start().await;
+        assert!(server.comm.subscribed_topics().is_empty());
+        let mut first = server.connect().await;
+        let mut second = server.connect().await;
+        for client in [&mut first, &mut second] {
+            subscribe(client, "friends").await;
+        }
+        subscribe(&mut second, "chat").await;
+        let topics = || {
+            let mut topics = server.comm.subscribed_topics();
+            topics.sort();
+            topics
+        };
+        assert_eq!(topics(), ["chat", "friends"], "each topic once");
+        drop(second);
+        soon("the topics to go", async {
+            while topics() != ["friends"] {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        drop(first);
+        soon("the topics to go", async {
+            while !topics().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_slow_client_does_not_block_others() {
+        let server = RunningServer::start().await;
+        let mut stalled = server.connect().await;
+        subscribe(&mut stalled, "chat").await;
+        let mut reading = server.connect().await;
+        subscribe(&mut reading, "chat").await;
+
+        let content = "x".repeat(64 * 1024);
+        let started = std::time::Instant::now();
+        for id in 0..1000 {
+            server.comm.forward_topic_message("chat", &content, id);
+            tokio::task::yield_now().await;
+        }
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+
+        // The burst may overrun the other client's queue as well, but it reads,
+        // so it gets later messages.
+        let comm = server.comm.clone();
+        soon("a later message", async {
+            let repeat = async {
+                loop {
+                    comm.forward_topic_message("chat", "later", 5000);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let read = async {
+                let mut from_burst = 0;
+                while read_topic_message(&mut reading).await.id != Some(5000) {
+                    from_burst += 1;
+                }
+                // The queue is bounded: a game that hangs cannot use up memory.
+                assert!(from_burst < 1000, "nothing was dropped");
+            };
+            tokio::select! {
+                () = repeat => {}
+                () = read => {}
+            }
+        })
+        .await;
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_stalled_client_does_not_block_shutdown() {
+        let server = RunningServer::start().await;
+        let mut stalled = server.connect().await;
+        subscribe(&mut stalled, "chat").await;
+        // More than the sockets can buffer, so the server is stuck writing.
+        let content = "x".repeat(1024 * 1024);
+        for id in 0..40 {
+            server.comm.forward_topic_message("chat", &content, id);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        server.stop().await;
+        drop(stalled);
+    }
+
     #[tokio::test]
     async fn test_comm_server_bg3_handshake_webbroker_and_unhandled_fallback() {
         let mock = spawn_mock_token_server(
@@ -288,7 +459,7 @@ mod tests {
         .await
         .unwrap();
         let addr = server.local_addr();
-        let mut events_rx = server.event_sender().subscribe();
+        let mut events_rx = server.handle().subscribe_events();
 
         let (tx, rx) = oneshot::channel::<()>();
         let handle = tokio::spawn(async move {
@@ -587,7 +758,7 @@ mod tests {
         .await
         .unwrap();
         let addr = server.local_addr();
-        let events_tx = server.event_sender();
+        let comm = server.handle();
         let (tx, rx) = oneshot::channel::<()>();
         let handle = tokio::spawn(async move {
             server
@@ -598,6 +769,7 @@ mod tests {
         });
 
         let mut stream = TcpStream::connect(addr).await.unwrap();
+        subscribe(&mut stream, "chat").await;
         let body = comm_service::StartGameSessionRequest {
             game_pid: Some(4242),
             overlay_support: Some(1),
@@ -612,11 +784,13 @@ mod tests {
         stream.flush().await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-        // Fire events that wake events_rx.recv() in handle_connection's select! loop
-        for i in 0..5 {
-            let _ = events_tx.send(CommEvent::GameSessionStarted { game_pid: i });
+        // Forwarded messages wake the connection's select! loop mid-frame
+        for id in 0..5 {
+            comm.forward_topic_message("chat", "{}", id);
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        for id in 0..5 {
+            assert_eq!(read_topic_message(&mut stream).await.id, Some(id));
+        }
 
         // Send remaining bytes; cancel-safe reader must reassemble the intact frame
         stream.write_all(&raw[3..]).await.unwrap();

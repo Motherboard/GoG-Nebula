@@ -2314,6 +2314,11 @@ mod tests {
             reason: "x".into(),
         };
         for (err, terminal) in [
+            // Quitting is not a lost session.
+            (
+                NebulaError::Auth("auth client is shutting down".into()),
+                false,
+            ),
             (NebulaError::NotLoggedIn, true),
             (corrupt, true),
             (http(400, "invalid_grant"), true),
