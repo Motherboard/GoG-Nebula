@@ -178,6 +178,7 @@ impl WorkerState {
             let hooks = LaunchHooks {
                 progress_tx: Some(prog_tx),
                 on_comm_ready: Some(on_comm_ready),
+                ..LaunchHooks::default()
             };
             let res = launch_game_with_hooks(
                 &cfg_clone,

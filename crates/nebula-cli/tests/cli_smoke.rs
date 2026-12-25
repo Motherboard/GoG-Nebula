@@ -926,3 +926,269 @@ fn test_friends_commands_need_sign_in() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Stands in for the way to GOG: refuses every connection but the one that
+/// renews the sign-in, which it hands over unanswered.
+#[cfg(unix)]
+fn proxy_holding_token_requests() -> (String, std::sync::mpsc::Receiver<std::net::TcpStream>) {
+    use std::io::Read;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (held_tx, held) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut request = [0; 1024];
+            let read = stream.read(&mut request).unwrap_or(0);
+            if request[..read].starts_with(b"CONNECT auth.gog.com:443")
+                && held_tx.send(stream).is_err()
+            {
+                return;
+            }
+        }
+    });
+    (url, held)
+}
+
+/// A new terminal: the side of its window, and the side of its programs.
+#[cfg(unix)]
+fn open_terminal() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    let null = std::ptr::null_mut();
+    let (mut window, mut programs) = (-1, -1);
+    // SAFETY: openpty fills in both, and the other arguments are optional.
+    let opened =
+        unsafe { libc::openpty(&mut window, &mut programs, null, null.cast(), null.cast()) };
+    assert_eq!(opened, 0);
+    for fd in [window, programs] {
+        // SAFETY: open and ours. Other children must not keep the window open.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    // SAFETY: open, and owned by nothing else.
+    unsafe { (OwnedFd::from_raw_fd(window), OwnedFd::from_raw_fd(programs)) }
+}
+
+/// Settings with one Linux game, `stub`: a shell with `args` (a TOML list).
+#[cfg(unix)]
+fn write_stub_game(dir: &Path, args: &str) {
+    let config = format!(
+        r#"
+        [runner]
+        umu_path = "umu-run"
+        proton_path = "GE-Proton"
+        [games.stub]
+        name = "Stub"
+        gog_id = "1"
+        os = "linux"
+        exe = "/bin/sh"
+        args = {args}
+    "#
+    );
+    std::fs::write(dir.join("config.toml"), config).unwrap();
+}
+
+/// Undoes `nohup`, in case the tests run under it.
+#[cfg(unix)]
+fn accept_hangup(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    // SAFETY: `signal` may be called between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+}
+
+/// The exit code, or a panic if `child` does not end soon.
+#[cfg(unix)]
+fn ends_soon(mut child: std::process::Child) -> Option<i32> {
+    for _ in 0..500 {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.code();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    panic!("still running");
+}
+
+/// Starts `line` with an expired sign-in, and sends `signal` once it is being
+/// renewed. Returns the exit code and the error output. With `in_terminal`, the
+/// output goes to a terminal instead, which is gone by the time of the signal.
+#[cfg(unix)]
+fn signal_during_renewal(
+    program: &[&str],
+    line: &str,
+    signal: &str,
+    in_terminal: bool,
+) -> (Option<i32>, String) {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = unique_test_dir("signal");
+    sign_in_owning(&dir, &[1]);
+    write_stub_game(&dir, "[]");
+    let (proxy, held) = proxy_holding_token_requests();
+    let (terminal, output) = open_terminal();
+    let mut command = Command::new(program[0]);
+    accept_hangup(&mut command);
+    if in_terminal {
+        command
+            .stdout(output.try_clone().unwrap())
+            .stderr(output.try_clone().unwrap());
+    } else {
+        command.stdout(Stdio::null()).stderr(Stdio::piped());
+    }
+    let mut child = command
+        .args(&program[1..])
+        .args(["--config-dir", dir.to_str().unwrap()])
+        .args(line.split(' '))
+        .env("HTTPS_PROXY", proxy)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let request = held.recv_timeout(Duration::from_secs(20));
+    let request = request.unwrap_or_else(|_| panic!("{line}: did not renew the sign-in"));
+
+    drop(terminal);
+    let pid = child.id().to_string();
+    let sent = Command::new("kill").args([signal, &pid]).status();
+    assert!(sent.unwrap().success());
+    std::thread::sleep(Duration::from_millis(500));
+    let ended = child.try_wait().unwrap();
+    assert_eq!(ended, None, "{line} {signal}: ended before GOG answered");
+
+    drop(request);
+    let answered = Instant::now();
+    let out = child.wait_with_output().unwrap();
+    assert!(answered.elapsed() < Duration::from_secs(10), "{line}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    (out.status.code(), stderr)
+}
+
+/// GOG may have sent a new sign-in already, and the saved one is then of no use.
+#[cfg(unix)]
+#[test]
+fn test_stopping_waits_for_a_sign_in_being_renewed() {
+    let program = [env!("CARGO_BIN_EXE_gog-nebula")];
+    std::thread::scope(|scope| {
+        // Ctrl+C, and closing the terminal window.
+        for (signal, in_terminal) in [("-INT", false), ("-HUP", false), ("-HUP", true)] {
+            for line in [
+                "library --refresh",
+                "friends list",
+                "updates",
+                "install stub",
+                "update stub",
+                "verify stub",
+                "daemon --port 0",
+            ] {
+                scope.spawn(move || {
+                    let (code, stderr) = signal_during_renewal(&program, line, signal, in_terminal);
+                    assert_eq!(code, Some(1), "{line} {signal}: {stderr}");
+                    let cancelled = in_terminal || stderr.contains("operation cancelled");
+                    assert!(cancelled, "{line} {signal}: {stderr}");
+                });
+            }
+            scope.spawn(move || {
+                let (code, stderr) =
+                    signal_during_renewal(&program, "play stub", signal, in_terminal);
+                assert_eq!(code, Some(130), "play {signal}: {stderr}");
+            });
+        }
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn test_nohup_keeps_a_command_running_when_the_terminal_closes() {
+    let program = ["nohup", env!("CARGO_BIN_EXE_gog-nebula")];
+    for line in ["friends list", "play stub"] {
+        let (code, stderr) = signal_during_renewal(&program, line, "-HUP", false);
+        // It went on, and noticed that the proxy hung up.
+        assert_eq!(code, Some(1), "{line}: {stderr}");
+        assert!(!stderr.contains("cancelled"), "{line}: {stderr}");
+    }
+}
+
+/// The first program of a terminal is the only one told that it closes.
+#[cfg(unix)]
+#[test]
+fn test_closing_a_terminal_that_only_runs_play_reaches_the_game() {
+    use std::os::unix::process::CommandExt;
+
+    let dir = unique_test_dir("play_in_terminal");
+    let started = dir.join("started");
+    let script = format!("echo > '{}'; exec sleep 30", started.display());
+    write_stub_game(&dir, &format!(r#"["-c", "{script}"]"#));
+    let (terminal, programs) = open_terminal();
+    let mut command = cli();
+    accept_hangup(&mut command);
+    command
+        .args(["--config-dir", dir.to_str().unwrap()])
+        .args(["play", "stub", "--offline"])
+        .stdin(programs.try_clone().unwrap())
+        .stdout(programs.try_clone().unwrap())
+        .stderr(programs);
+    // SAFETY: both may be called between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn().unwrap();
+    for _ in 0..500 {
+        if started.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(started.exists(), "the game did not start");
+    drop(terminal);
+    // 1: the game was ended by a signal. 130 would mean that Nebula stopped it.
+    assert_eq!(ends_soon(child), Some(1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_closing_the_terminal_stops_a_running_daemon() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    let dir = unique_test_dir("daemon_hangup");
+    std::fs::write(
+        dir.join("auth.json"),
+        r#"{"user_id":"111","username":"u","access_token":"a","refresh_token":"r","expires_at":99999999999}"#,
+    )
+    .unwrap();
+    let mut command = cli();
+    accept_hangup(&mut command);
+    let mut child = command
+        .args(["--config-dir", dir.to_str().unwrap()])
+        .args(["daemon", "--port", "0", "--no-social"])
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = std::io::BufReader::new(child.stderr.take().unwrap()).lines();
+    let ready = lines.any(|line| line.unwrap().contains("daemon ready"));
+    assert!(ready, "the daemon did not start");
+    let pid = child.id().to_string();
+    let sent = Command::new("kill").args(["-HUP", &pid]).status();
+    assert!(sent.unwrap().success());
+    assert_eq!(ends_soon(child), Some(0));
+    let _ = std::fs::remove_dir_all(&dir);
+}

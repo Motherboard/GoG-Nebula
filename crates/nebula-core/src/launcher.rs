@@ -146,6 +146,9 @@ pub struct LaunchHooks {
     /// nothing the game does is missed. Not called for offline launches. It runs
     /// on the async runtime and must not block.
     pub on_comm_ready: Option<CommReadyHook>,
+    /// Called once the game's process runs, also for offline launches. It must
+    /// not block.
+    pub on_game_started: Option<Box<dyn FnOnce() + Send>>,
 }
 
 pub fn build_launch_env(runner: &RunnerConfig, game: &GameConfig) -> BTreeMap<String, String> {
@@ -264,6 +267,7 @@ async fn launch_game_inner<F: Future<Output = ()>>(
     let LaunchHooks {
         progress_tx,
         on_comm_ready,
+        on_game_started,
     } = hooks;
     if let Some(ref tx) = progress_tx {
         let _ = tx.send(LaunchPhase::Validating);
@@ -378,6 +382,9 @@ async fn launch_game_inner<F: Future<Output = ()>>(
             return Err(NebulaError::Io(e));
         }
     };
+    if let Some(on_game_started) = on_game_started {
+        on_game_started();
+    }
 
     if let Some(tx) = progress_tx {
         if pipe_runtime_output {

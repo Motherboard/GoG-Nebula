@@ -3,6 +3,7 @@
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use nebula_core::auth::AuthClient;
@@ -131,7 +132,23 @@ impl SocialSession {
     }
 }
 
+/// The system tells only the first program of a terminal that it closes. That is
+/// a shell, which tells the others, unless the terminal was opened for this one.
+#[cfg(unix)]
+fn pass_on_hangup() {
+    // SAFETY: plain system calls. This program handles the signal, so it is not
+    // ended by sending it to its own process group.
+    unsafe {
+        if libc::getsid(0) == libc::getpid() {
+            libc::kill(0, libc::SIGHUP);
+        }
+    }
+}
+
 /// Runs a game until it exits, with the services in `deps` while it runs.
+/// `shutdown` stops the game. `terminal_closed` only stops a launch: a running
+/// game gets the signal as well, and decides for itself.
+#[allow(clippy::too_many_arguments)]
 pub async fn play(
     config: &AppConfig,
     game: &str,
@@ -140,8 +157,28 @@ pub async fn play(
     options: LaunchOptions,
     deps: Option<SessionDeps>,
     shutdown: impl Future<Output = ()>,
+    terminal_closed: impl Future<Output = ()>,
 ) -> Result<i32, NebulaError> {
-    let mut hooks = LaunchHooks::default();
+    let game_started = Arc::new(AtomicBool::new(false));
+    let started = game_started.clone();
+    let mut hooks = LaunchHooks {
+        on_game_started: Some(Box::new(move || started.store(true, Ordering::Relaxed))),
+        ..LaunchHooks::default()
+    };
+    let stop = async {
+        let closed_before_start = async {
+            terminal_closed.await;
+            if game_started.load(Ordering::Relaxed) {
+                #[cfg(unix)]
+                pass_on_hangup();
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            () = shutdown => {}
+            () = closed_before_start => {}
+        }
+    };
     let (session_tx, mut session) = oneshot::channel();
     if let Some(deps) = deps {
         hooks.on_comm_ready = Some(Box::new(move |comm| {
@@ -149,7 +186,7 @@ pub async fn play(
         }));
     }
     let result =
-        launch_game_with_hooks(config, game, client, auth_path, options, hooks, shutdown).await;
+        launch_game_with_hooks(config, game, client, auth_path, options, hooks, stop).await;
     if let Ok(session) = session.try_recv() {
         session.shutdown().await;
     }
@@ -209,7 +246,7 @@ async fn watch_events(
 #[cfg(test)]
 mod tests {
     use std::future::Future;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
@@ -488,6 +525,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&setup.dir);
     }
 
+    /// Settings with one game, `stub`, which runs `game.sh` in `dir`.
+    fn stub_game(dir: &Path) -> AppConfig {
+        let config = dir.join("play.toml");
+        let game = format!(
+            "[runner]\numu_path = \"/bin/sh\"\nproton_path = \"p\"\ninstall_root = \"/tmp\"\n\
+             [games.stub]\nname = \"Stub\"\nos = \"windows\"\nexe = \"{}\"\nprefix = \"{}\"\n",
+            dir.join("game.sh").display(),
+            dir.display()
+        );
+        std::fs::write(&config, game).unwrap();
+        AppConfig::load_or_init(&config).unwrap()
+    }
+
     #[tokio::test]
     async fn test_play_is_shown_offline_before_it_ends() {
         let (rest, requests) = rest_server().await;
@@ -498,15 +548,7 @@ mod tests {
             let (script, end) = (setup.dir.join("game.sh"), setup.dir.join("end"));
             let wait = format!("until [ -e '{}' ]; do sleep 0.02; done\n", end.display());
             std::fs::write(&script, wait).unwrap();
-            let config = setup.dir.join("play.toml");
-            let game = format!(
-                "[runner]\numu_path = \"/bin/sh\"\nproton_path = \"p\"\ninstall_root = \"/tmp\"\n\
-                 [games.stub]\nname = \"Stub\"\nos = \"windows\"\nexe = \"{}\"\nprefix = \"{}\"\n",
-                script.display(),
-                setup.dir.display()
-            );
-            std::fs::write(&config, game).unwrap();
-            let config = AppConfig::load_or_init(&config).unwrap();
+            let config = stub_game(&setup.dir);
             let client = setup.deps.auth_client.clone();
             let auth_path = setup.deps.auth_path.clone();
             let options = LaunchOptions {
@@ -514,8 +556,10 @@ mod tests {
                 ..LaunchOptions::default()
             };
             let deps = social.then_some(setup.deps);
-            let never = std::future::pending();
-            let game = play(&config, "stub", &client, &auth_path, options, deps, never);
+            let (never, closed) = (std::future::pending(), std::future::pending());
+            let game = play(
+                &config, "stub", &client, &auth_path, options, deps, never, closed,
+            );
             let ending = async {
                 if social {
                     wait_for("the online status", || !seen().is_empty()).await;
@@ -532,6 +576,46 @@ mod tests {
                 &[]
             };
             assert_eq!(seen(), expected);
+            let _ = std::fs::remove_dir_all(&setup.dir);
+        }
+    }
+
+    /// The game gets the signal too, and may live on; then it needs the services.
+    #[tokio::test]
+    async fn test_closing_the_terminal_does_not_stop_a_running_game() {
+        for offline in [false, true] {
+            let config = Ok(SocialConfig::default());
+            let setup = Setup::new(NOBODY, NOBODY, config).await;
+            let file = |name: &str| setup.dir.join(name).display().to_string();
+            let script = format!(
+                "echo > '{}'\nuntil [ -e '{}' ]; do sleep 0.02; done\nexit 7\n",
+                file("started"),
+                file("end")
+            );
+            std::fs::write(file("game.sh"), script).unwrap();
+            let config = stub_game(&setup.dir);
+            let client = setup.deps.auth_client.clone();
+            let auth_path = setup.deps.auth_path.clone();
+            let options = LaunchOptions {
+                comm_addr: "127.0.0.1:0".parse().unwrap(),
+                offline,
+                ..LaunchOptions::default()
+            };
+            let (close, closed) = oneshot::channel();
+            let closed = async { closed.await.unwrap() };
+            let never = std::future::pending();
+            let game = play(
+                &config, "stub", &client, &auth_path, options, None, never, closed,
+            );
+            let closing = async {
+                let started = file("started");
+                wait_for("the game", || Path::new(&started).exists()).await;
+                close.send(()).unwrap();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                std::fs::write(file("end"), "").unwrap();
+            };
+            let (code, ()) = soon("the end", async { tokio::join!(game, closing) }).await;
+            assert_eq!(code.unwrap(), 7, "offline: {offline}");
             let _ = std::fs::remove_dir_all(&setup.dir);
         }
     }

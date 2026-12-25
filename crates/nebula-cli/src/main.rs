@@ -1,10 +1,13 @@
 mod friends;
 mod social_session;
 
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::future::Future;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -220,22 +223,29 @@ fn main() -> ExitCode {
         }
     };
 
-    let long_lived = uses_current_thread_runtime(&cli.command);
-    let code = match runtime.block_on(run(cli)) {
+    let writes_files = Cell::new(false);
+    let code = match runtime.block_on(run(cli, &writes_files)) {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(e) => {
-            eprintln!("error: {e}{}", cli_error_hint(&e).unwrap_or_default());
+            let hint = cli_error_hint(&e).unwrap_or_default();
+            print_error(&format!("error: {e}{hint}"));
             ExitCode::FAILURE
         }
     };
-    shut_down(runtime, long_lived);
+    shut_down(runtime, writes_files.get());
     code
 }
 
-/// Long-lived commands have saved everything by now, and may be stuck looking up
-/// a host name, so they do not wait long. The others finish their file writes.
-fn shut_down(runtime: Runtime, long_lived: bool) {
-    if long_lived {
+/// Unlike `eprintln!`, this does not panic when the terminal is closed.
+fn print_error(message: &str) {
+    let _ = writeln!(io::stderr(), "{message}");
+}
+
+/// A command that began to change a game's files finishes writing them. Any other
+/// has saved everything by now, and may be stuck looking up a host name, so it
+/// does not wait long.
+fn shut_down(runtime: Runtime, writes_files: bool) {
+    if !writes_files {
         runtime.shutdown_timeout(Duration::from_secs(1));
     }
 }
@@ -265,16 +275,26 @@ fn init_tracing() {
         .with_env_filter(filter)
         .with_writer(io::stderr)
         .with_target(false)
+        // It would report them on stderr, and panic once the terminal is closed.
+        .log_internal_errors(false)
         .try_init();
 }
 
-async fn run(cli: Cli) -> Result<i32, NebulaError> {
+/// Sets `writes_files` before the files of a game are changed.
+async fn run(cli: Cli, writes_files: &Cell<bool>) -> Result<i32, NebulaError> {
     let config_dir = cli.config_dir.unwrap_or_else(default_config_dir);
     let cfg_path = config_file_path(&config_dir);
     let auth_path = auth_file_path(&config_dir);
     let cache_path = library_cache_path(&config_dir);
 
     let social = uses_social(&cli.command);
+    // One for the whole command: a Ctrl+C between two steps is not missed.
+    let mut shutdown = pin!(async {
+        tokio::select! {
+            () = shutdown_signal() => {}
+            () = terminal_closed() => {}
+        }
+    });
     match cli.command {
         Commands::Login { code } => {
             let raw_input = match code {
@@ -387,12 +407,16 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             } else {
                 None
             };
-            let shutdown = shutdown_signal();
-            play(&cfg, &game, &client, &auth_path, options, deps, shutdown).await
+            let (stop, closed) = (shutdown_signal(), terminal_closed());
+            play(
+                &cfg, &game, &client, &auth_path, options, deps, stop, closed,
+            )
+            .await
         }
         Commands::Daemon { port, .. } => {
             let client = AuthClient::new()?;
-            let tokens = client.ensure_fresh_tokens(&auth_path).await?;
+            let work = client.ensure_fresh_tokens(&auth_path);
+            let tokens = until_stopped(&client, shutdown.as_mut(), work).await?;
             let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
             let server =
                 CommServer::bind(addr, client.clone(), tokens, Some(auth_path.clone())).await?;
@@ -408,7 +432,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             } else {
                 None
             };
-            serve(server, &client, deps, shutdown_signal()).await?;
+            serve(server, &client, deps, shutdown).await?;
             Ok(0)
         }
         Commands::Library {
@@ -416,127 +440,20 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             search,
             installed,
         } => {
-            let cfg = AppConfig::load_or_init(&cfg_path)?;
-            let cache = load_or_sync_library(&auth_path, &cache_path, refresh).await?;
-
-            let installed_ids: HashSet<String> = cfg
-                .games
-                .values()
-                .filter_map(|g| g.gog_id.clone())
-                .collect();
-
-            let matched = match search.as_deref() {
-                Some(q) => cache.search(q),
-                None => cache.games.iter().collect(),
-            };
-
-            let mut shown = 0usize;
-            for g in matched {
-                let is_inst = installed_ids.contains(&g.id.to_string());
-                if installed && !is_inst {
-                    continue;
-                }
-                let mut os_tags = Vec::new();
-                if g.works_on.windows {
-                    os_tags.push("win");
-                }
-                if g.works_on.linux {
-                    os_tags.push("linux");
-                }
-                let os_label = os_tags.join("/");
-                let marker = if is_inst { " [installed]" } else { "" };
-                println!(
-                    "{}\t{}\t{}\t[{}]{}",
-                    g.id, g.slug, g.title, os_label, marker
-                );
-                shown += 1;
-            }
-            if shown == 0 {
-                println!("No matching games found.");
-            }
-            Ok(0)
+            let client = AuthClient::new()?;
+            let search = search.as_deref();
+            let work = library(&config_dir, &client, refresh, search, installed);
+            until_stopped(&client, shutdown, work).await
         }
-        Commands::Friends { command } => friends::run(command, &config_dir).await,
+        Commands::Friends { command } => {
+            let client = AuthClient::new()?;
+            let work = friends::run(command, &config_dir, &client);
+            until_stopped(&client, shutdown, work).await
+        }
         Commands::Updates { game } => {
-            let cfg = AppConfig::load_or_init(&cfg_path)?;
-            let lib_client = LibraryClient::new()?;
-            let slugs: Vec<String> = match game {
-                Some(s) => {
-                    let _ = cfg.get_game(&s)?;
-                    vec![s]
-                }
-                None => cfg
-                    .games
-                    .iter()
-                    .filter(|(_, g)| g.gog_id.is_some())
-                    .map(|(s, _)| s.clone())
-                    .collect(),
-            };
-
-            if slugs.is_empty() {
-                println!("No configured games with a `gog_id` to check.");
-                return Ok(0);
-            }
-
-            let auth_client = AuthClient::new().ok();
-            let mut linux_token_cache: Option<Option<String>> = None;
-            let mut had_error = false;
-            for slug in slugs {
-                let g = cfg.get_game(&slug)?;
-                let token_slot = &mut linux_token_cache;
-                let auth_client_ref = auth_client.as_ref();
-                let auth_path_ref = &auth_path;
-                match lib_client
-                    .check_update_with_token_provider(g, || async move {
-                        if let Some(cached) = token_slot.as_ref() {
-                            return cached.clone();
-                        }
-                        let fetched = match auth_client_ref {
-                            Some(client) => client
-                                .ensure_fresh_tokens(auth_path_ref)
-                                .await
-                                .ok()
-                                .map(|t| t.access_token),
-                            None => None,
-                        };
-                        *token_slot = Some(fetched.clone());
-                        fetched
-                    })
-                    .await
-                {
-                    Ok(UpdateCheckStatus::UpToDate {
-                        build_id,
-                        version_name,
-                    }) => {
-                        println!("{slug}\tup to date (build {build_id}, {version_name})");
-                    }
-                    Ok(UpdateCheckStatus::UpdateAvailable {
-                        installed_build_id,
-                        latest_build_id,
-                        latest_version_name,
-                    }) => {
-                        println!(
-                            "{slug}\tUPDATE AVAILABLE: {installed_build_id} -> {latest_build_id} ({latest_version_name})"
-                        );
-                    }
-                    Ok(UpdateCheckStatus::UnknownLocalBuild {
-                        latest_build_id,
-                        latest_version_name,
-                    }) => {
-                        println!(
-                            "{slug}\tunknown local build (latest: {latest_build_id}, {latest_version_name})"
-                        );
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "{slug}\tupdate check failed: {e}{}",
-                            cli_error_hint(&e).unwrap_or_default()
-                        );
-                        had_error = true;
-                    }
-                }
-            }
-            Ok(if had_error { 1 } else { 0 })
+            let client = AuthClient::new()?;
+            let work = updates(&config_dir, &client, game);
+            until_stopped(&client, shutdown, work).await
         }
         Commands::Install {
             game,
@@ -546,7 +463,9 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             no_dlcs,
             concurrency,
         } => {
-            let mut ctx = download_context(&cfg_path, &auth_path, &cache_path).await?;
+            let mut ctx =
+                download_context(&cfg_path, &auth_path, &cache_path, shutdown.as_mut()).await?;
+            writes_files.set(true);
             let options = DownloadOptions {
                 lang,
                 include_dlcs: !no_dlcs,
@@ -565,7 +484,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                 dir.as_deref(),
                 options,
                 Some(ctx.progress_tx),
-                shutdown_signal(),
+                shutdown,
             )
             .await;
             let _ = ctx.printer.await;
@@ -594,7 +513,9 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             with_dlcs,
             concurrency,
         } => {
-            let ctx = download_context(&cfg_path, &auth_path, &cache_path).await?;
+            let ctx =
+                download_context(&cfg_path, &auth_path, &cache_path, shutdown.as_mut()).await?;
+            writes_files.set(true);
             let owned_ids = ctx.cache.owned_id_set();
             let include_dlcs = if no_dlcs {
                 Some(false)
@@ -619,7 +540,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                 Some((&ctx.auth_client, Some(auth_path.as_path()))),
                 options,
                 Some(ctx.progress_tx),
-                shutdown_signal(),
+                shutdown,
             )
             .await;
             let _ = ctx.printer.await;
@@ -627,9 +548,9 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             if matches!(res, Err(NebulaError::Cancelled))
                 && progress_rx.borrow().cancel_leaves_unplayable
             {
-                eprintln!(
+                print_error(&format!(
                     "Warning: `{game}` will not be playable until the update is resumed and completed (`gog-nebula update {game}`)."
-                );
+                ));
             }
             let summary = res?;
 
@@ -645,7 +566,9 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             Ok(0)
         }
         Commands::Verify { game, concurrency } => {
-            let ctx = download_context(&cfg_path, &auth_path, &cache_path).await?;
+            let ctx =
+                download_context(&cfg_path, &auth_path, &cache_path, shutdown.as_mut()).await?;
+            writes_files.set(true);
             let owned_ids = ctx.cache.owned_id_set();
 
             let res = verify_game(
@@ -657,7 +580,7 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                 Some((&ctx.auth_client, Some(auth_path.as_path()))),
                 concurrency_mode(concurrency),
                 Some(ctx.progress_tx),
-                shutdown_signal(),
+                shutdown,
             )
             .await;
             let _ = ctx.printer.await;
@@ -674,6 +597,157 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             Ok(0)
         }
     }
+}
+
+/// Runs `work` until `shutdown`. A sign-in being renewed at that moment is still
+/// saved: GOG may have replaced the saved one already.
+async fn until_stopped<T>(
+    client: &AuthClient,
+    shutdown: impl Future<Output = ()>,
+    work: impl Future<Output = Result<T, NebulaError>>,
+) -> Result<T, NebulaError> {
+    tokio::select! {
+        result = work => result,
+        () = shutdown => {
+            finish_auth_shutdown(client).await;
+            Err(NebulaError::Cancelled)
+        }
+    }
+}
+
+async fn library(
+    config_dir: &Path,
+    auth_client: &AuthClient,
+    refresh: bool,
+    search: Option<&str>,
+    installed: bool,
+) -> Result<i32, NebulaError> {
+    let cfg = AppConfig::load_or_init(&config_file_path(config_dir))?;
+    let cache = load_or_sync_library(
+        auth_client,
+        &auth_file_path(config_dir),
+        &library_cache_path(config_dir),
+        refresh,
+    )
+    .await?;
+
+    let installed_ids: HashSet<String> = cfg
+        .games
+        .values()
+        .filter_map(|g| g.gog_id.clone())
+        .collect();
+
+    let matched = match search {
+        Some(q) => cache.search(q),
+        None => cache.games.iter().collect(),
+    };
+
+    let mut shown = 0usize;
+    for g in matched {
+        let is_inst = installed_ids.contains(&g.id.to_string());
+        if installed && !is_inst {
+            continue;
+        }
+        let mut os_tags = Vec::new();
+        if g.works_on.windows {
+            os_tags.push("win");
+        }
+        if g.works_on.linux {
+            os_tags.push("linux");
+        }
+        let os_label = os_tags.join("/");
+        let marker = if is_inst { " [installed]" } else { "" };
+        println!(
+            "{}\t{}\t{}\t[{}]{}",
+            g.id, g.slug, g.title, os_label, marker
+        );
+        shown += 1;
+    }
+    if shown == 0 {
+        println!("No matching games found.");
+    }
+    Ok(0)
+}
+
+async fn updates(
+    config_dir: &Path,
+    auth_client: &AuthClient,
+    game: Option<String>,
+) -> Result<i32, NebulaError> {
+    let cfg = AppConfig::load_or_init(&config_file_path(config_dir))?;
+    let lib_client = LibraryClient::new()?;
+    let slugs: Vec<String> = match game {
+        Some(s) => {
+            let _ = cfg.get_game(&s)?;
+            vec![s]
+        }
+        None => cfg
+            .games
+            .iter()
+            .filter(|(_, g)| g.gog_id.is_some())
+            .map(|(s, _)| s.clone())
+            .collect(),
+    };
+
+    if slugs.is_empty() {
+        println!("No configured games with a `gog_id` to check.");
+        return Ok(0);
+    }
+
+    let auth_path = &auth_file_path(config_dir);
+    let mut linux_token_cache: Option<Option<String>> = None;
+    let mut had_error = false;
+    for slug in slugs {
+        let g = cfg.get_game(&slug)?;
+        let token_slot = &mut linux_token_cache;
+        match lib_client
+            .check_update_with_token_provider(g, || async move {
+                if let Some(cached) = token_slot.as_ref() {
+                    return cached.clone();
+                }
+                let fetched = auth_client
+                    .ensure_fresh_tokens(auth_path)
+                    .await
+                    .ok()
+                    .map(|t| t.access_token);
+                *token_slot = Some(fetched.clone());
+                fetched
+            })
+            .await
+        {
+            Ok(UpdateCheckStatus::UpToDate {
+                build_id,
+                version_name,
+            }) => {
+                println!("{slug}\tup to date (build {build_id}, {version_name})");
+            }
+            Ok(UpdateCheckStatus::UpdateAvailable {
+                installed_build_id,
+                latest_build_id,
+                latest_version_name,
+            }) => {
+                println!(
+                "{slug}\tUPDATE AVAILABLE: {installed_build_id} -> {latest_build_id} ({latest_version_name})"
+            );
+            }
+            Ok(UpdateCheckStatus::UnknownLocalBuild {
+                latest_build_id,
+                latest_version_name,
+            }) => {
+                println!(
+                "{slug}\tunknown local build (latest: {latest_build_id}, {latest_version_name})"
+            );
+            }
+            Err(e) => {
+                eprintln!(
+                    "{slug}\tupdate check failed: {e}{}",
+                    cli_error_hint(&e).unwrap_or_default()
+                );
+                had_error = true;
+            }
+        }
+    }
+    Ok(if had_error { 1 } else { 0 })
 }
 
 /// Prevent new refreshes and wait up to the auth HTTP timeout for any already
@@ -698,12 +772,17 @@ async fn download_context(
     cfg_path: &std::path::Path,
     auth_path: &std::path::Path,
     cache_path: &std::path::Path,
+    shutdown: impl Future<Output = ()>,
 ) -> Result<DownloadContext, NebulaError> {
     let cfg = AppConfig::load_or_init(cfg_path)?;
     let auth_client = AuthClient::new()?;
-    let tokens = auth_client.ensure_fresh_tokens(auth_path).await?;
+    let work = async {
+        let tokens = auth_client.ensure_fresh_tokens(auth_path).await?;
+        let cache = load_or_sync_library(&auth_client, auth_path, cache_path, false).await?;
+        Ok((tokens, cache))
+    };
+    let (tokens, cache) = until_stopped(&auth_client, shutdown, work).await?;
     let lib_client = LibraryClient::new()?;
-    let cache = load_or_sync_library(auth_path, cache_path, false).await?;
     let (progress_tx, rx) = watch::channel(DownloadProgress::default());
     let printer = spawn_progress_printer(rx);
     Ok(DownloadContext {
@@ -930,6 +1009,7 @@ fn absolutize(path: PathBuf) -> PathBuf {
 }
 
 async fn load_or_sync_library(
+    auth_client: &AuthClient,
     auth_path: &std::path::Path,
     cache_path: &std::path::Path,
     force_refresh: bool,
@@ -944,7 +1024,6 @@ async fn load_or_sync_library(
             }
         }
     }
-    let auth_client = AuthClient::new()?;
     let tokens = auth_client.ensure_fresh_tokens(auth_path).await?;
     let lib_client = LibraryClient::new()?;
     let cache = lib_client.sync_library_for(&tokens).await?;
@@ -1009,6 +1088,31 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Waits until the terminal window is closed. Never returns under `nohup`, which
+/// is there to keep a command running then.
+async fn terminal_closed() {
+    #[cfg(unix)]
+    if !ignores_hangup() {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut hangup) = signal(SignalKind::hangup()) {
+            hangup.recv().await;
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
+/// Whether whoever started this program had it ignore `SIGHUP`.
+#[cfg(unix)]
+fn ignores_hangup() -> bool {
+    let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: only reads the current setting, into memory that is large enough.
+    let read = unsafe { libc::sigaction(libc::SIGHUP, std::ptr::null(), action.as_mut_ptr()) };
+    // SAFETY: filled in by the successful call.
+    read == 0 && unsafe { action.assume_init() }.sa_sigaction == libc::SIG_IGN
+}
+
+/// Waits for Ctrl+C, or for the system asking the program to end.
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -1136,17 +1240,50 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_a_stopped_command_still_saves_a_renewed_sign_in() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = temp_dir("stopped_renewal");
+        sign_in_owning(&dir, &[]);
+        let path = auth_file_path(&dir);
+        let gog = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", gog.local_addr().unwrap());
+        let client = AuthClient::with_base_urls(url.clone(), url).unwrap();
+
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let answer = async {
+            let (mut stream, _) = gog.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 4096]).await.unwrap();
+            stop.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let body =
+                r#"{"access_token":"a2","refresh_token":"r2","expires_in":3600,"user_id":"111"}"#;
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+            let _ = stream.write_all((head + body).as_bytes()).await;
+        };
+        let command = async {
+            let shutdown = async { stopped.await.unwrap() };
+            let result = until_stopped(&client, shutdown, client.ensure_fresh_tokens(&path)).await;
+            (result, load_tokens(&path).unwrap().refresh_token)
+        };
+        let ((), (result, saved)) = tokio::join!(answer, command);
+        assert!(matches!(result, Err(NebulaError::Cancelled)));
+        assert_eq!(saved, "r2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A lookup of a host name can block for much longer than anyone wants to
     /// wait after Ctrl+C.
     #[test]
-    fn test_long_lived_commands_do_not_wait_for_blocked_threads() {
+    fn test_commands_do_not_wait_long_for_blocked_threads() {
         let runtime = tokio::runtime::Builder::new_current_thread().build();
         let runtime = runtime.unwrap();
         runtime.block_on(async {
             tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(20)));
         });
         let started = std::time::Instant::now();
-        shut_down(runtime, true);
+        shut_down(runtime, false);
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 

@@ -49,13 +49,16 @@ pub enum FriendsCommand {
     },
 }
 
-pub async fn run(command: FriendsCommand, config_dir: &Path) -> Result<i32, NebulaError> {
+pub async fn run(
+    command: FriendsCommand,
+    config_dir: &Path,
+    auth_client: &AuthClient,
+) -> Result<i32, NebulaError> {
     let auth_path = auth_file_path(config_dir);
-    let auth_client = AuthClient::new()?;
     let mut tokens = auth_client.ensure_fresh_tokens(&auth_path).await?;
     let social = SocialClient::new()?;
     let auth = &mut SocialAuth {
-        auth_client: &auth_client,
+        auth_client,
         auth_path: Some(&auth_path),
         tokens: &mut tokens,
     };

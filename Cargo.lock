@@ -2880,6 +2880,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "futures-util",
+ "libc",
  "nebula-core",
  "prost",
  "tokio",
