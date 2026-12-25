@@ -433,9 +433,9 @@ impl SocialRuntime {
     /// Tells the game behind `comm` to join, and reports whether it was told.
     pub(super) fn deliver_join(&mut self, join: &PendingJoin, comm: CommHandle) {
         let join_id = join.id;
-        let inviter_id = join.user_id.parse();
-        let client_id = join.client_id.clone();
-        let session = join.connection_string.clone();
+        let inviter_id = join.session.user_id.parse();
+        let client_id = join.session.client_id.clone();
+        let session = join.session.connection_string.clone();
         self.spawn(move |requests| async move {
             let delivered = match inviter_id {
                 Ok(inviter_id) => {

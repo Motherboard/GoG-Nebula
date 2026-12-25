@@ -25,26 +25,22 @@ const JOIN_DEADLINE: Duration = Duration::from_secs(600);
 const SETTLE_DELAY: Duration = Duration::from_millis(500);
 
 /// A game session to join.
-struct Session {
+pub(super) struct Session {
     /// The invite it is from; none if it is from a friend's status.
     invite: Option<InviteKey>,
     /// The friend.
-    user_id: String,
+    pub(super) user_id: String,
     username: String,
-    client_id: String,
+    pub(super) client_id: String,
     game_id: Option<String>,
-    connection_string: RedactedString,
+    pub(super) connection_string: RedactedString,
 }
 
 /// Holds all it needs, because the invite may expire or be replaced meanwhile.
 pub(super) struct PendingJoin {
     pub(super) id: u64,
-    invite: Option<InviteKey>,
     pub(super) slug: String,
-    pub(super) user_id: String,
-    username: String,
-    pub(super) client_id: String,
-    pub(super) connection_string: RedactedString,
+    pub(super) session: Session,
     stage: JoinStage,
 }
 
@@ -82,7 +78,7 @@ impl WorkerState {
                 .and_then(|r| r.join.as_ref())
                 .map(|join| ActiveJoin {
                     slug: &join.slug,
-                    user_id: &join.user_id,
+                    user_id: &join.session.user_id,
                     waiting: matches!(join.stage, JoinStage::WaitingForGame(_)),
                 }),
         }
@@ -129,7 +125,7 @@ impl WorkerState {
         };
         runtime.invites.remove(key);
         let from_it = |join: &PendingJoin| {
-            join.invite == Some(key) && !matches!(join.stage, JoinStage::Delivering)
+            join.session.invite == Some(key) && !matches!(join.stage, JoinStage::Delivering)
         };
         if runtime.join.as_ref().is_some_and(from_it) {
             runtime.join = None;
@@ -185,12 +181,8 @@ impl WorkerState {
         let deadline = runtime.send_after(JOIN_DEADLINE, SocialEvent::JoinTimedOut { join_id: id });
         runtime.join = Some(PendingJoin {
             id,
-            invite: session.invite,
             slug,
-            user_id: session.user_id,
-            username: session.username,
-            client_id: session.client_id,
-            connection_string: session.connection_string,
+            session,
             stage: JoinStage::WaitingForGame(deadline),
         });
         if signed_in {
@@ -204,7 +196,7 @@ impl WorkerState {
         };
         let waits_for_it = |join: &PendingJoin| {
             join.slug == slug
-                && join.client_id == client_id
+                && join.session.client_id == client_id
                 && matches!(join.stage, JoinStage::WaitingForGame(_))
         };
         let Some(join_id) = runtime
@@ -243,11 +235,13 @@ impl WorkerState {
         };
         if !delivered {
             let game = self.game_name(&join.slug);
-            let friend = known_name(&join.username);
+            let friend = known_name(&join.session.username);
             self.banner_err(format!(
                 "{game} could not be told to join {friend}. Try again."
             ));
-        } else if let (Some(key), Some(runtime)) = (join.invite, self.social_runtime.as_mut()) {
+        } else if let (Some(key), Some(runtime)) =
+            (join.session.invite, self.social_runtime.as_mut())
+        {
             runtime.invites.remove(key);
         }
     }
@@ -255,7 +249,7 @@ impl WorkerState {
     pub(super) fn give_up_join(&mut self, join_id: u64) {
         if let Some(join) = self.take_join(join_id) {
             let game = self.game_name(&join.slug);
-            let friend = known_name(&join.username);
+            let friend = known_name(&join.session.username);
             self.banner_err(format!(
                 "{game} did not connect to GOG within 10 minutes, so it was not told to join {friend}."
             ));
