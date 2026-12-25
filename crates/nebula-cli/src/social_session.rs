@@ -66,7 +66,7 @@ impl SessionDeps {
 const SIGN_IN_LOST: &str = "GOG friends services are off: this sign-in has ended, or another \
     account signed in. If you are signed out, run `gog-nebula login`. Then start this command again.";
 
-/// How often to look for invites while live events are down.
+/// How often to look for invites while live events are down or a look failed.
 const INBOX_INTERVAL: Duration = Duration::from_secs(120);
 
 /// The running services. None of them can fail the command that uses them. They
@@ -261,7 +261,7 @@ struct Watcher {
     /// `None` if the user wants no notifications.
     notifier: Option<Arc<dyn DesktopNotifier>>,
     inbox: InviteInbox,
-    /// How often the inbox is read while live events are down.
+    /// How often the inbox is read while live events are down or it fails.
     inbox_interval: Duration,
 }
 
@@ -274,6 +274,8 @@ impl Watcher {
     ) {
         let mut invites = InviteTracker::new(current_unix_secs());
         let mut connected = false;
+        // The last read failed, so an invite may be missing.
+        let mut inbox_missed = false;
         let mut reads = JoinSet::new();
         // The first tick comes at once.
         let mut inbox_due = tokio::time::interval(self.inbox_interval);
@@ -310,7 +312,7 @@ impl Watcher {
                     debug!("GOG refused the online status: {error}");
                     return;
                 }
-                _ = inbox_due.tick(), if !connected => read_inbox = true,
+                _ = inbox_due.tick(), if !connected || inbox_missed => read_inbox = true,
                 Some(Ok(read)) = reads.join_next() => match read {
                     Ok(found) => for invite in found {
                         self.show(&mut invites, invite, InviteSource::Inbox);
@@ -319,10 +321,15 @@ impl Watcher {
                         debug!("GOG refused the invite inbox: {e}");
                         return;
                     }
-                    Err(e) => debug!("could not look for missed invites: {e}"),
+                    Err(e) => {
+                        debug!("could not look for missed invites: {e}");
+                        inbox_missed = true;
+                        inbox_due.reset();
+                    }
                 },
             }
             if read_inbox && self.notifier.is_some() {
+                inbox_missed = false;
                 reads.spawn(self.inbox.clone().read());
             }
         }
@@ -438,8 +445,9 @@ mod tests {
     /// An invite that is new for the rest of this century.
     const INVITE: &str = r#"{"key":"gameInvitation","data":{"sender_id":"222","sender_username":"Ann","client_id":"555","connection_string":"lobby","product_name":"Some Game","publish_date":"2099-01-01T00:00:00+00:00"}}"#;
 
-    /// An inbox with [`INVITE`] in it, and how often it was read.
-    async fn inbox_server() -> (String, Arc<AtomicU64>) {
+    /// An inbox with [`INVITE`] in it, which fails `failures` times first, and
+    /// how often it was read.
+    async fn inbox_server(failures: u64) -> (String, Arc<AtomicU64>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let reads = Arc::new(AtomicU64::new(0));
@@ -451,7 +459,11 @@ mod tests {
                 let mut request = vec![0; 4096];
                 let read = stream.read(&mut request).await.unwrap_or(0);
                 assert!(request[..read].starts_with(INBOX.as_bytes()));
-                counted.fetch_add(1, Ordering::SeqCst);
+                let failed = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+                let answer = match counted.fetch_add(1, Ordering::SeqCst) {
+                    read if read < failures => failed,
+                    _ => answer.as_str(),
+                };
                 let _ = stream.write_all(answer.as_bytes()).await;
             }
         });
@@ -671,7 +683,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_session_reads_inbox_on_every_connected_and_after_lag() {
-        let (rest, reads) = inbox_server().await;
+        let (rest, reads) = inbox_server(0).await;
         let (setup, events, task) = watch_inbox(&rest, Duration::from_secs(3600)).await;
         let expect_reads = |expected| {
             let reads = reads.clone();
@@ -701,7 +713,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_inbox_is_read_again_and_again_only_while_disconnected() {
-        let (rest, reads) = inbox_server().await;
+        let (rest, reads) = inbox_server(0).await;
         let interval = Duration::from_millis(50);
         let (setup, events, task) = watch_inbox(&rest, interval).await;
         let count = || reads.load(Ordering::SeqCst);
@@ -713,6 +725,20 @@ mod tests {
         assert_eq!(count(), connected);
         events.send(PusherEvent::Disconnected).unwrap();
         wait_for("more reads", || count() > connected + 1).await;
+        task.abort();
+        let _ = std::fs::remove_dir_all(&setup.dir);
+    }
+
+    #[tokio::test]
+    async fn test_failed_inbox_read_is_repeated_while_connected() {
+        let (rest, reads) = inbox_server(3).await;
+        let interval = Duration::from_millis(50);
+        let (setup, events, task) = watch_inbox(&rest, interval).await;
+        events.send(PusherEvent::Connected).unwrap();
+        let shown = || setup.shown.0.lock().unwrap().len();
+        wait_for("the invite", || shown() == 1).await;
+        tokio::time::sleep(6 * interval).await;
+        assert_eq!(reads.load(Ordering::SeqCst), 4, "until the first answer");
         task.abort();
         let _ = std::fs::remove_dir_all(&setup.dir);
     }
