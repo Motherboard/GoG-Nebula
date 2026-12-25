@@ -185,10 +185,14 @@ impl WorkerState {
             SocialEvent::Tick => {
                 let watching = self.friends_open;
                 runtime.minutes_waited += 1;
-                let due = watching || runtime.minutes_waited >= 2;
-                // While connected, live events say when something changes.
-                if due && (self.social.live != LiveStatus::Connected || runtime.out_of_date) {
+                if !(watching || runtime.minutes_waited >= 2) {
+                    return;
+                }
+                // While connected, live events say when a list changes.
+                if self.social.live != LiveStatus::Connected || runtime.out_of_date {
                     runtime.refresh();
+                } else {
+                    runtime.recheck_presence();
                 }
             }
             SocialEvent::Friends { number, friends } => {

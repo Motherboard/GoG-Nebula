@@ -317,6 +317,17 @@ impl SocialRuntime {
             return self.refresh();
         }
         user_ids.retain(|id| is_friend(id));
+        self.fetch_presence(user_ids);
+    }
+
+    /// Fetches the presence of all friends. GOG announces who comes online, but
+    /// not who leaves.
+    pub(super) fn recheck_presence(&mut self) {
+        self.minutes_waited = 0;
+        self.fetch_presence(self.friends.clone());
+    }
+
+    fn fetch_presence(&mut self, user_ids: Vec<String>) {
         if user_ids.is_empty() {
             return;
         }

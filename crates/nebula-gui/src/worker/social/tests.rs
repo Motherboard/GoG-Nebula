@@ -601,6 +601,42 @@ async fn test_first_connected_triggers_a_full_refresh() {
 }
 
 #[tokio::test]
+async fn test_friend_who_quits_goes_offline_while_connected() {
+    // GOG announces who comes online, but not who leaves.
+    let mut rig = Rig::new("social_friend_quits").await;
+    rig.event(SocialEvent::Live(PusherEvent::Connected)).await;
+    rig.loaded().await;
+    assert_eq!(rig.friends()[0], row("Bob", "In Game"));
+
+    rig.site.answer(STATUSES, "200 OK", r#"{"items":[]}"#);
+    let (lists, statuses) = (rig.site.count(FRIENDS), rig.site.count(STATUSES));
+    rig.event(SocialEvent::Tick).await;
+    rig.event(SocialEvent::Tick).await;
+    rig.until("Bob to be offline", |r| {
+        r.friends()[0] == row("Bob", "Offline")
+    })
+    .await;
+    assert_eq!(rig.site.count(STATUSES), statuses + 1, "every two minutes");
+    assert_eq!(
+        rig.site.count(FRIENDS),
+        lists,
+        "changes to it are announced"
+    );
+
+    // On the Friends tab, every minute.
+    rig.site.status("2", "900");
+    rig.state
+        .handle_command(UiCommand::SetTab(TabKind::Friends))
+        .await;
+    rig.event(SocialEvent::Tick).await;
+    rig.until("Bob to be back", |r| {
+        r.friends()[0] == row("Bob", "In Game")
+    })
+    .await;
+    assert_eq!(rig.site.count(FRIENDS), lists);
+}
+
+#[tokio::test]
 async fn test_a_change_during_a_refresh_is_not_missed() {
     let mut rig = Rig::new("social_again").await;
     rig.event(SocialEvent::Live(PusherEvent::Connected)).await;
