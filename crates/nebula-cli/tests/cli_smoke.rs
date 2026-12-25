@@ -926,3 +926,90 @@ fn test_friends_commands_need_sign_in() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Stands in for the way to GOG: refuses every connection but the one that
+/// renews the sign-in, which it hands over unanswered.
+#[cfg(unix)]
+fn proxy_holding_token_requests() -> (String, std::sync::mpsc::Receiver<std::net::TcpStream>) {
+    use std::io::Read;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (held_tx, held) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut request = [0; 1024];
+            let read = stream.read(&mut request).unwrap_or(0);
+            if request[..read].starts_with(b"CONNECT auth.gog.com:443")
+                && held_tx.send(stream).is_err()
+            {
+                return;
+            }
+        }
+    });
+    (url, held)
+}
+
+/// GOG may have sent a new sign-in already, and the saved one is then of no use.
+#[cfg(unix)]
+#[test]
+fn test_ctrl_c_waits_for_a_sign_in_being_renewed() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let check = |line: &str| {
+        let dir = unique_test_dir("ctrl_c");
+        sign_in_owning(&dir, &[1]);
+        std::fs::write(
+            dir.join("config.toml"),
+            "[runner]\numu_path = \"umu-run\"\nproton_path = \"GE-Proton\"\n[games.stub]\nname = \"Stub\"\ngog_id = \"1\"\nos = \"linux\"\nexe = \"/nowhere/stub.sh\"\n",
+        )
+        .unwrap();
+        let (proxy, held) = proxy_holding_token_requests();
+        let mut child = cli()
+            .args(["--config-dir", dir.to_str().unwrap()])
+            .args(line.split(' '))
+            .env("HTTPS_PROXY", proxy)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let request = held.recv_timeout(Duration::from_secs(20));
+        let request = request.unwrap_or_else(|_| panic!("{line}: did not renew the sign-in"));
+
+        let pid = child.id().to_string();
+        assert!(Command::new("kill")
+            .args(["-INT", &pid])
+            .status()
+            .unwrap()
+            .success());
+        std::thread::sleep(Duration::from_millis(500));
+        let ended = child.try_wait().unwrap();
+        assert_eq!(ended, None, "{line}: ended before GOG answered");
+
+        drop(request);
+        let answered = Instant::now();
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{line}: {stderr}");
+        assert!(stderr.contains("operation cancelled"), "{line}: {stderr}");
+        assert!(answered.elapsed() < Duration::from_secs(10), "{line}");
+        let _ = std::fs::remove_dir_all(&dir);
+    };
+    std::thread::scope(|scope| {
+        for line in [
+            "library --refresh",
+            "friends list",
+            "updates",
+            "install stub",
+            "update stub",
+            "verify stub",
+            "daemon --port 0",
+        ] {
+            scope.spawn(move || check(line));
+        }
+    });
+}
