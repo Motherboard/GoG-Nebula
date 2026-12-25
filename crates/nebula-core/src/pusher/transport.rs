@@ -215,10 +215,13 @@ impl Pusher {
     /// Returns only when the GOG session is over.
     async fn keep_connected(&mut self, connection: &mut Option<Connection>) {
         let mut refreshed = None;
+        let mut warned = false;
         loop {
             let was_refreshed = refreshed.is_some();
+            let mut was_connected = false;
             let error = match self.connect(connection, refreshed.take()).await {
                 Ok(connection) => {
+                    (was_connected, warned) = (true, false);
                     self.emit(PusherEvent::Connected);
                     let error = self.serve(connection).await;
                     self.emit(PusherEvent::Disconnected);
@@ -247,7 +250,12 @@ impl Pusher {
                 self.emit(PusherEvent::AuthLost);
                 return;
             }
-            debug!("GOG live events unavailable, retrying: {error}");
+            if was_connected || warned {
+                debug!("GOG live events unavailable, retrying: {error}");
+            } else {
+                warned = true;
+                warn!("cannot connect to GOG live events, retrying: {error}");
+            }
             self.wait_before_retry().await;
         }
     }
@@ -776,6 +784,50 @@ mod tests {
             .iter()
             .find(|line| line.contains("Bearer") || line.contains("426561726572"));
         assert!(leak.is_none(), "{leak:?}");
+    }
+
+    #[derive(Clone, Default)]
+    struct Warnings(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Warnings {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_each_outage_is_reported_once() {
+        let warnings = Warnings::default();
+        let writer = warnings.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _log = tracing::subscriber::set_default(subscriber);
+        let count = || {
+            let text = warnings.0.lock().unwrap().clone();
+            String::from_utf8(text).unwrap().lines().count()
+        };
+        let server = Server::bind().await;
+        let refuse = || async {
+            for _ in 0..3 {
+                drop(soon("a connection", server.0.accept()).await.unwrap());
+            }
+        };
+
+        let mut client = Client::start(&server, timings()).await;
+        refuse().await;
+        assert_eq!(count(), 1);
+        let mut peer = server.accept().await;
+        peer.accept_session().await;
+        client.expect_connected().await;
+        drop(peer);
+        refuse().await;
+        assert_eq!(count(), 2);
     }
 
     #[tokio::test]

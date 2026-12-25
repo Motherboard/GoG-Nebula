@@ -207,7 +207,8 @@ pub fn build_launch_command(runner: &RunnerConfig, game: &GameConfig) -> Command
     cmd
 }
 
-pub async fn launch_game<F: Future<Output = ()>>(
+#[cfg(test)]
+async fn launch_game<F: Future<Output = ()>>(
     config: &AppConfig,
     slug: &str,
     auth_client: &AuthClient,

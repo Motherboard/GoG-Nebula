@@ -1,14 +1,16 @@
 //! GOG friends services for `play` and `daemon`: live events, online status and
 //! notifications.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use nebula_core::auth::AuthClient;
-use nebula_core::comm::CommHandle;
-use nebula_core::config::SocialConfig;
+use nebula_core::comm::{CommHandle, CommServer};
+use nebula_core::config::{AppConfig, SocialConfig};
 use nebula_core::error::NebulaError;
+use nebula_core::launcher::{launch_game_with_hooks, LaunchHooks, LaunchOptions};
 use nebula_core::notify::{notify_friend_request, DesktopNotifier, NotifySendNotifier};
 use nebula_core::pusher::bridge::spawn_bridge;
 use nebula_core::pusher::protocol::ParsedTopicEvent;
@@ -21,6 +23,8 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
+
+use crate::finish_auth_shutdown;
 
 pub struct SessionDeps {
     pub social: SocialClient,
@@ -130,6 +134,48 @@ impl SocialSession {
     }
 }
 
+/// Runs a game until it exits, with the services in `deps` while it runs.
+pub async fn play(
+    config: &AppConfig,
+    game: &str,
+    client: &AuthClient,
+    auth_path: &Path,
+    options: LaunchOptions,
+    deps: Option<SessionDeps>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<i32, NebulaError> {
+    let mut hooks = LaunchHooks::default();
+    let (session_tx, mut session) = oneshot::channel();
+    if let Some(deps) = deps {
+        hooks.on_comm_ready = Some(Box::new(move |comm| {
+            let _ = session_tx.send(SocialSession::start(deps, comm));
+        }));
+    }
+    let result =
+        launch_game_with_hooks(config, game, client, auth_path, options, hooks, shutdown).await;
+    if let Ok(session) = session.try_recv() {
+        session.shutdown().await;
+    }
+    finish_auth_shutdown(client).await;
+    result
+}
+
+/// Runs the local Galaxy service until `shutdown`, with the services in `deps`.
+pub async fn serve(
+    server: CommServer,
+    client: &AuthClient,
+    deps: Option<SessionDeps>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), NebulaError> {
+    let session = deps.map(|deps| SocialSession::start(deps, server.handle()));
+    let result = server.run_until(shutdown).await;
+    if let Some(session) = session {
+        session.shutdown().await;
+    }
+    finish_auth_shutdown(client).await;
+    result
+}
+
 /// Tells the user what happens on GOG, until the GOG session is lost.
 async fn watch_events(
     mut events: broadcast::Receiver<PusherEvent>,
@@ -173,7 +219,6 @@ mod tests {
     use futures_util::{SinkExt, StreamExt};
     use nebula_core::auth::{load_tokens, save_tokens_atomic, AuthTokens};
     use nebula_core::comm::framing::{read_frame, write_frame};
-    use nebula_core::comm::CommServer;
     use nebula_core::config::config_file_path;
     use nebula_core::gogpb::{decode_frame_exact, encode_frame, Frame};
     use nebula_core::proto::{pb, webbroker};
@@ -408,6 +453,79 @@ mod tests {
         gog.expect_goodbye().await;
         server.abort();
         let _ = std::fs::remove_dir_all(&setup.dir);
+    }
+
+    // These look at the requests at once: a session that was only dropped goes
+    // offline too, but in a real run the program would have ended by then.
+    const ONLINE_THEN_OFFLINE: [&str; 2] = ["POST /users/111/status", "DELETE /users/111/status"];
+
+    #[tokio::test]
+    async fn test_daemon_is_shown_offline_before_it_ends() {
+        let (rest, requests) = rest_server().await;
+        let seen = || requests.lock().unwrap().clone();
+        let setup = Setup::new(&rest, NOBODY, Ok(SocialConfig::default())).await;
+        let client = setup.deps.auth_client.clone();
+        let online = wait_for("the online status", || !seen().is_empty());
+        serve(setup.server, &client, Some(setup.deps), online)
+            .await
+            .unwrap();
+        assert_eq!(seen(), ONLINE_THEN_OFFLINE);
+        let _ = std::fs::remove_dir_all(&setup.dir);
+
+        requests.lock().unwrap().clear();
+        let setup = Setup::new(&rest, NOBODY, Ok(SocialConfig::default())).await;
+        let a_while = tokio::time::sleep(Duration::from_millis(100));
+        serve(setup.server, &client, None, a_while).await.unwrap();
+        assert!(seen().is_empty());
+        let _ = std::fs::remove_dir_all(&setup.dir);
+    }
+
+    #[tokio::test]
+    async fn test_play_is_shown_offline_before_it_ends() {
+        let (rest, requests) = rest_server().await;
+        let seen = || requests.lock().unwrap().clone();
+        for social in [true, false] {
+            requests.lock().unwrap().clear();
+            let setup = Setup::new(&rest, NOBODY, Ok(SocialConfig::default())).await;
+            let (script, end) = (setup.dir.join("game.sh"), setup.dir.join("end"));
+            let wait = format!("until [ -e '{}' ]; do sleep 0.02; done\n", end.display());
+            std::fs::write(&script, wait).unwrap();
+            let config = setup.dir.join("play.toml");
+            let game = format!(
+                "[runner]\numu_path = \"/bin/sh\"\nproton_path = \"p\"\ninstall_root = \"/tmp\"\n\
+                 [games.stub]\nname = \"Stub\"\nos = \"windows\"\nexe = \"{}\"\nprefix = \"{}\"\n",
+                script.display(),
+                setup.dir.display()
+            );
+            std::fs::write(&config, game).unwrap();
+            let config = AppConfig::load_or_init(&config).unwrap();
+            let client = setup.deps.auth_client.clone();
+            let auth_path = setup.deps.auth_path.clone();
+            let options = LaunchOptions {
+                comm_addr: "127.0.0.1:0".parse().unwrap(),
+                ..LaunchOptions::default()
+            };
+            let deps = social.then_some(setup.deps);
+            let never = std::future::pending();
+            let game = play(&config, "stub", &client, &auth_path, options, deps, never);
+            let ending = async {
+                if social {
+                    wait_for("the online status", || !seen().is_empty()).await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                std::fs::write(&end, "").unwrap();
+            };
+            let (code, ()) = tokio::join!(game, ending);
+            assert_eq!(code.unwrap(), 0);
+            let expected = if social {
+                &ONLINE_THEN_OFFLINE[..]
+            } else {
+                &[]
+            };
+            assert_eq!(seen(), expected);
+            let _ = std::fs::remove_dir_all(&setup.dir);
+        }
     }
 
     #[tokio::test]

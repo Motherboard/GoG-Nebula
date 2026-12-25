@@ -23,14 +23,14 @@ use nebula_core::downloader::{
     DownloadProgress, UpdateOptions,
 };
 use nebula_core::error::NebulaError;
-use nebula_core::launcher::{launch_game_with_hooks, LaunchHooks, LaunchOptions};
+use nebula_core::launcher::LaunchOptions;
 use nebula_core::library::{
     load_library_cache, save_library_cache_atomic, LibraryClient, UpdateCheckStatus,
 };
 use nebula_core::manifest::{detect_wine_prefix, require_addable_gog_game, slugify_game_name};
-use social_session::{SessionDeps, SocialSession};
+use social_session::{play, serve, SessionDeps};
 use tokio::runtime::Runtime;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -375,29 +375,14 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                 offline,
                 ..LaunchOptions::default()
             };
-            let mut hooks = LaunchHooks::default();
-            let (session_tx, mut session) = oneshot::channel();
-            if social {
-                let deps = SessionDeps::new(&client, &auth_path, &cfg_path, Ok(cfg.social))?;
-                hooks.on_comm_ready = Some(Box::new(move |comm| {
-                    let _ = session_tx.send(SocialSession::start(deps, comm));
-                }));
-            }
-            let res = launch_game_with_hooks(
-                &cfg,
-                &game,
-                &client,
-                &auth_path,
-                options,
-                hooks,
-                shutdown_signal(),
-            )
-            .await;
-            if let Ok(session) = session.try_recv() {
-                session.shutdown().await;
-            }
-            finish_auth_shutdown(&client).await;
-            res
+            let deps = if social {
+                let config = Ok(cfg.social);
+                Some(SessionDeps::new(&client, &auth_path, &cfg_path, config)?)
+            } else {
+                None
+            };
+            let shutdown = shutdown_signal();
+            play(&cfg, &game, &client, &auth_path, options, deps, shutdown).await
         }
         Commands::Daemon { port, .. } => {
             let client = AuthClient::new()?;
@@ -409,21 +394,15 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
                 addr = %server.local_addr(),
                 "gog-nebula daemon ready (press Ctrl+C to stop)"
             );
-            let session = if !social {
-                None
-            } else {
+            let deps = if social {
                 let path = cfg_path.clone();
                 let config = tokio::task::spawn_blocking(move || load_social_config(&path)).await;
                 let config = config.unwrap_or_else(|e| Err(io::Error::other(e).into()));
-                let deps = SessionDeps::new(&client, &auth_path, &cfg_path, config)?;
-                Some(SocialSession::start(deps, server.handle()))
+                Some(SessionDeps::new(&client, &auth_path, &cfg_path, config)?)
+            } else {
+                None
             };
-            let res = server.run_until(shutdown_signal()).await;
-            if let Some(session) = session {
-                session.shutdown().await;
-            }
-            finish_auth_shutdown(&client).await;
-            res?;
+            serve(server, &client, deps, shutdown_signal()).await?;
             Ok(0)
         }
         Commands::Library {

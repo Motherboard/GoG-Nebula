@@ -27,5 +27,8 @@ url = "2"
 webpki-root-certs = "1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
+[dev-dependencies]
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+
 [build-dependencies]
 prost-build = "0.14"
