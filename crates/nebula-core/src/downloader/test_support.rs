@@ -228,8 +228,8 @@ pub(super) async fn spawn_full_mock_gog_server(
 
 pub(super) fn mock_tokens() -> AuthTokens {
     AuthTokens {
-        user_id: "46988776515139971".into(),
-        username: "cantfind".into(),
+        user_id: "12345678901234567".into(),
+        username: "test_user".into(),
         access_token: "acc".into(),
         refresh_token: "ref".into(),
         expires_at: u64::MAX,

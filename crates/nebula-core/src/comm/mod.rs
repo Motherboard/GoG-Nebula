@@ -243,8 +243,8 @@ mod tests {
 
     fn sample_tokens() -> AuthTokens {
         AuthTokens {
-            user_id: "46988776515139971".into(),
-            username: "cantfind".into(),
+            user_id: "12345678901234567".into(),
+            username: "test_user".into(),
             access_token: "galaxy_acc".into(),
             refresh_token: "galaxy_ref".into(),
             expires_at: current_unix_secs() + 3600,
@@ -522,9 +522,9 @@ mod tests {
         assert_eq!(auth_resp.refresh_token.as_deref(), Some("game_refresh_tok"));
         assert_eq!(
             auth_resp.user_id,
-            Some(encode_galaxy_user_id(46988776515139971))
+            Some(encode_galaxy_user_id(12345678901234567))
         );
-        assert_eq!(auth_resp.user_name.as_deref(), Some("cantfind"));
+        assert_eq!(auth_resp.user_name.as_deref(), Some("test_user"));
         assert_eq!(
             auth_resp.environment_type,
             Some(comm_service::EnvironmentType::EnvironmentProduction as i32)

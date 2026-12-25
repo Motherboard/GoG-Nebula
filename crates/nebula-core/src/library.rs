@@ -1235,13 +1235,13 @@ mod tests {
         // New cache with user_id round-trips cleanly
         let cache = LibraryCache {
             synced_at: 12345,
-            user_id: Some("46988776515139971".into()),
+            user_id: Some("12345678901234567".into()),
             games: vec![],
             owned_ids: vec![1, 2],
         };
         save_library_cache_atomic(&path, &cache).unwrap();
         let reloaded = load_library_cache(&path).unwrap().unwrap();
-        assert_eq!(reloaded.user_id.as_deref(), Some("46988776515139971"));
+        assert_eq!(reloaded.user_id.as_deref(), Some("12345678901234567"));
         assert_eq!(reloaded.owned_ids, vec![1, 2]);
 
         // Legacy cache JSON without `user_id` field loads with user_id == None

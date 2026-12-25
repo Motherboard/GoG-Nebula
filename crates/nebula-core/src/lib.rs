@@ -273,8 +273,8 @@ mod tests {
     #[test]
     fn test_encode_galaxy_user_id_sets_user_type_high_byte() {
         assert_eq!(
-            encode_galaxy_user_id(46988776515139971),
-            (2u64 << 56) | 46988776515139971
+            encode_galaxy_user_id(12345678901234567),
+            (2u64 << 56) | 12345678901234567
         );
         assert_eq!(encode_galaxy_user_id(12345), 0x0200_0000_0000_3039);
     }
