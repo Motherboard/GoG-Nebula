@@ -22,6 +22,14 @@ pub enum NebulaError {
     #[error("authentication HTTP {status}: {message}")]
     AuthHttp { status: u16, message: String },
 
+    /// A GOG friends, presence or invite request failed with this HTTP status.
+    #[error("GOG request failed (HTTP {status})")]
+    SocialHttp { status: u16 },
+
+    /// Like [`Self::SocialHttp`], with a reason GOG named and we know.
+    #[error("{}", .code.user_message())]
+    SocialApi { status: u16, code: SocialErrorCode },
+
     // Messages here reach the GUI too: no CLI commands. The CLI adds its own
     // hints where it prints errors.
     #[error("not signed in to GOG")]
@@ -106,4 +114,47 @@ pub enum NebulaError {
 
     #[error("download error: {0}")]
     Download(String),
+}
+
+/// Reasons GOG's social services give for refusing a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SocialErrorCode {
+    InviteExists,
+    FriendExists,
+    OppositeInviteExists,
+    InviteNotExist,
+    ReceiverDisallowedInviting,
+    SenderDisallowedInviting,
+    SenderBlockedReceiver,
+    ReceiverBlockedSender,
+}
+
+impl SocialErrorCode {
+    /// `None` for a reason we do not know.
+    pub fn from_gog(error: &str) -> Option<Self> {
+        Some(match error {
+            "invite_exists" => Self::InviteExists,
+            "friend_exists" => Self::FriendExists,
+            "opposite_invite_exists" => Self::OppositeInviteExists,
+            "invite_not_exist" => Self::InviteNotExist,
+            "receiver_disallowed_inviting" => Self::ReceiverDisallowedInviting,
+            "sender_disallowed_inviting" => Self::SenderDisallowedInviting,
+            "sender_blocked_receiver" => Self::SenderBlockedReceiver,
+            "receiver_blocked_sender" => Self::ReceiverBlockedSender,
+            _ => return None,
+        })
+    }
+
+    pub fn user_message(self) -> &'static str {
+        match self {
+            Self::InviteExists => "You already sent this person a friend request.",
+            Self::FriendExists => "You are already friends.",
+            Self::OppositeInviteExists => "This person already sent you a friend request.",
+            Self::InviteNotExist => "This friend request no longer exists.",
+            Self::ReceiverDisallowedInviting => "This person does not accept invites.",
+            Self::SenderDisallowedInviting => "Your GOG privacy settings do not allow invites.",
+            Self::SenderBlockedReceiver => "You have blocked this person.",
+            Self::ReceiverBlockedSender => "This person does not accept invites from you.",
+        }
+    }
 }

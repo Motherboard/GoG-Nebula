@@ -1,16 +1,9 @@
-use prost::Message;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::error::NebulaError;
+use crate::gogpb::{decode_header, encode_frame, payload_len};
+pub use crate::gogpb::{Frame, MAX_PAYLOAD_SIZE};
 use crate::proto::pb;
-
-pub const MAX_PAYLOAD_SIZE: usize = 4 * 1024 * 1024;
-
-#[derive(Debug, Clone)]
-pub struct Frame {
-    pub header: pb::Header,
-    pub payload: Vec<u8>,
-}
 
 pub fn response_header(
     req: &pb::Header,
@@ -61,17 +54,8 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
         }
     })?;
 
-    let header = pb::Header::decode(header_bytes.as_slice())
-        .map_err(|e| NebulaError::Protocol(format!("invalid protobuf header: {e}")))?;
-
-    let payload_len = header.size.unwrap_or(0) as usize;
-    if payload_len > MAX_PAYLOAD_SIZE {
-        return Err(NebulaError::FrameTooLarge {
-            size: payload_len,
-            max: MAX_PAYLOAD_SIZE,
-        });
-    }
-
+    let header = decode_header(&header_bytes)?;
+    let payload_len = payload_len(&header)?;
     let mut payload = vec![0u8; payload_len];
     if payload_len > 0 {
         reader.read_exact(&mut payload).await.map_err(|e| {
@@ -91,16 +75,7 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     header: &pb::Header,
     payload: &[u8],
 ) -> Result<(), NebulaError> {
-    let header_bytes = header.encode_to_vec();
-    let header_len = u16::try_from(header_bytes.len())
-        .map_err(|_| NebulaError::Protocol("header exceeds u16 length".into()))?;
-
-    let mut buf = Vec::with_capacity(2 + header_bytes.len() + payload.len());
-    buf.extend_from_slice(&header_len.to_be_bytes());
-    buf.extend_from_slice(&header_bytes);
-    buf.extend_from_slice(payload);
-
-    writer.write_all(&buf).await?;
+    writer.write_all(&encode_frame(header, payload)?).await?;
     writer.flush().await?;
     Ok(())
 }

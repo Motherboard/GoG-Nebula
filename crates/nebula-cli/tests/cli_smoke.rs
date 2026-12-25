@@ -908,3 +908,21 @@ fn test_cli_add_refuses_another_games_executable_for_a_folder() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_friends_commands_need_sign_in() {
+    let dir = unique_test_dir("friends_signed_out");
+    let dir_arg = dir.to_str().unwrap();
+    for args in [&["list"][..], &["requests"], &["add", "bob"]] {
+        let out = cli()
+            .args(["--config-dir", dir_arg, "friends"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("not signed in to GOG"), "stderr: {stderr}");
+        assert!(stderr.contains("gog-nebula login"), "stderr: {stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

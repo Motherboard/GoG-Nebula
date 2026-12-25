@@ -581,6 +581,7 @@ mod tests {
                 env: BTreeMap::new(),
             },
             updates: crate::config::UpdateConfig::default(),
+            social: crate::config::SocialConfig::default(),
             games,
         }
     }
@@ -849,6 +850,7 @@ mod tests {
                 env: BTreeMap::new(),
             },
             updates: crate::config::UpdateConfig::default(),
+            social: crate::config::SocialConfig::default(),
             games,
         };
         let auth_client = AuthClient::new().unwrap();

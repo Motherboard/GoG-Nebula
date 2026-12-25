@@ -102,6 +102,38 @@ impl UpdateConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SocialConfig {
+    /// Show the user as online to GOG friends while Nebula runs.
+    pub appear_online: bool,
+    pub desktop_notifications: bool,
+}
+
+impl Default for SocialConfig {
+    fn default() -> Self {
+        Self {
+            appear_online: true,
+            desktop_notifications: true,
+        }
+    }
+}
+
+/// Reads only the `[social]` section of the config file at `path`. A missing
+/// file or section gives the defaults, and nothing is created.
+pub fn load_social_config(path: &Path) -> Result<SocialConfig, NebulaError> {
+    #[derive(Deserialize)]
+    struct SocialSection {
+        #[serde(default)]
+        social: SocialConfig,
+    }
+    match fs::read_to_string(path) {
+        Ok(raw) => Ok(toml::from_str::<SocialSection>(&raw)?.social),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SocialConfig::default()),
+        Err(e) => Err(NebulaError::Io(e)),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunnerConfig {
     pub umu_path: PathBuf,
@@ -186,6 +218,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub updates: UpdateConfig,
     #[serde(default)]
+    pub social: SocialConfig,
+    #[serde(default)]
     pub games: BTreeMap<String, GameConfig>,
 }
 
@@ -260,6 +294,7 @@ impl AppConfig {
                 env: BTreeMap::new(),
             },
             updates: UpdateConfig::default(),
+            social: SocialConfig::default(),
             games,
         }
     }
@@ -401,6 +436,53 @@ mod tests {
 
         let reloaded = AppConfig::load_or_init(&path).unwrap();
         assert_eq!(reloaded.games.len(), cfg.games.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_social_config_defaults_and_errors() {
+        let dir = unique_test_dir("cfg_social");
+        let path = config_file_path(&dir);
+        let both_on = SocialConfig {
+            appear_online: true,
+            desktop_notifications: true,
+        };
+        assert_eq!(load_social_config(&path).unwrap(), both_on);
+        assert!(!path.exists(), "reading must not create the file");
+
+        std::fs::write(&path, "[runner]\numu_path = \"/u\"\n").unwrap();
+        assert_eq!(load_social_config(&path).unwrap(), both_on);
+
+        std::fs::write(&path, "[social]\nappear_online = false\n").unwrap();
+        let hidden = SocialConfig {
+            appear_online: false,
+            ..both_on
+        };
+        assert_eq!(load_social_config(&path).unwrap(), hidden);
+
+        std::fs::write(&path, "[social\nappear_online = false\n").unwrap();
+        assert!(load_social_config(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_config_without_social_section_still_loads_and_keeps_the_setting() {
+        let dir = unique_test_dir("cfg_social_old");
+        let path = config_file_path(&dir);
+        std::fs::write(
+            &path,
+            "[runner]\numu_path = \"/u\"\nproton_path = \"GE-Proton\"\n",
+        )
+        .unwrap();
+        let cfg = AppConfig::load_or_init(&path).unwrap();
+        assert!(cfg.social.appear_online && cfg.social.desktop_notifications);
+
+        AppConfig::update_locked(&path, |c| {
+            c.social.appear_online = false;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!load_social_config(&path).unwrap().appear_online);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
