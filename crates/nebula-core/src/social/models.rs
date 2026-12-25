@@ -1,10 +1,9 @@
 //! Social data types and the pure rules on them.
 
-use std::fmt;
-
 use serde::{Deserialize, Deserializer};
 
 use crate::auth::GALAXY_CLIENT_ID;
+use crate::redacted::RedactedString;
 
 /// The client ID GOG reports for a game its player keeps hidden.
 const HIDDEN_GAME_CLIENT_ID: &str = "0";
@@ -52,27 +51,14 @@ pub enum PresenceState {
 }
 
 /// What a user is doing.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FriendPresence {
     pub state: PresenceState,
     pub client_id: Option<String>,
     pub game_id: Option<String>,
     pub status_text: Option<String>,
     /// The string that joins the user's game session, if it is open.
-    pub connect: Option<String>,
-}
-
-// `connect` lets anyone join the session, so `Debug` never prints it.
-impl fmt::Debug for FriendPresence {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FriendPresence")
-            .field("state", &self.state)
-            .field("client_id", &self.client_id)
-            .field("game_id", &self.game_id)
-            .field("status_text", &self.status_text)
-            .field("connect", &self.connect.as_ref().map(|_| "[REDACTED]"))
-            .finish()
-    }
+    pub connect: Option<RedactedString>,
 }
 
 impl FriendPresence {
@@ -103,7 +89,7 @@ impl FriendPresence {
                 PresenceState::Online
             },
             status_text: filled(status_text),
-            connect: filled(connect).filter(|_| joinable),
+            connect: filled(connect).filter(|_| joinable).map(Into::into),
             client_id,
             game_id,
         }
@@ -182,7 +168,7 @@ mod tests {
 
         let game = status("555", Some("lobby"));
         assert_eq!(game.state, PresenceState::InGame);
-        assert_eq!(game.connect.as_deref(), Some("lobby"));
+        assert_eq!(game.connect.unwrap().expose(), "lobby");
         assert_eq!(status("555", Some("")).connect, None);
 
         // Client "0" is a hidden game: in game, but never joinable.

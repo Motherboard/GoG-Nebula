@@ -121,7 +121,7 @@ mod tests {
         assert_eq!(in_game.state, PresenceState::InGame);
         assert_eq!(in_game.game_id.as_deref(), Some("9"));
         assert_eq!(in_game.status_text.as_deref(), Some("Act 2"));
-        assert_eq!(in_game.connect.as_deref(), Some("lobby"));
+        assert_eq!(in_game.connect.as_ref().unwrap().expose(), "lobby");
         assert_eq!(presence["1200"].state, PresenceState::Offline);
 
         let expected = [ids[..200].join(","), ids[200..].join(",")]

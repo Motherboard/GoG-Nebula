@@ -418,6 +418,23 @@ pub fn read_local_build_info(
     Ok(None)
 }
 
+/// The client ID that the game installed in `install_dir` signs in with.
+pub fn read_local_client_id(install_dir: &Path, gog_id: &str) -> Option<String> {
+    let file = format!("goggame-{gog_id}.info");
+    // Linux games keep their files one folder down.
+    [
+        install_dir.join(&file),
+        install_dir.join("game").join(&file),
+    ]
+    .iter()
+    .find_map(|path| {
+        let raw = std::fs::read_to_string(path).ok()?;
+        let info: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let client_id = info["clientId"].as_str().filter(|id| !id.is_empty());
+        client_id.map(str::to_string)
+    })
+}
+
 pub fn update_goggame_info_build_id(
     install_dir: &Path,
     gog_id: &str,
@@ -1031,6 +1048,26 @@ mod tests {
         assert_eq!(preferred.build_id, "603999");
         assert_eq!(preferred.installed_dlcs, Some(vec!["1157299235".into()]));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_read_local_client_id() {
+        let dir = unique_test_dir("client_id");
+        let client_id = || read_local_client_id(&dir, "9");
+        assert_eq!(client_id(), None);
+        std::fs::create_dir_all(dir.join("game")).unwrap();
+        // Linux games keep it one folder down.
+        let write = |path: &str, json: &str| std::fs::write(dir.join(path), json).unwrap();
+        write("game/goggame-9.info", r#"{"clientId":"linux"}"#);
+        assert_eq!(client_id().as_deref(), Some("linux"));
+        for unusable in ["not json", "{}", r#"{"clientId":""}"#] {
+            write("goggame-9.info", unusable);
+            assert_eq!(client_id().as_deref(), Some("linux"), "{unusable}");
+        }
+        write("goggame-9.info", r#"{"clientId":"555"}"#);
+        assert_eq!(client_id().as_deref(), Some("555"));
+        assert_eq!(read_local_client_id(&dir, "10"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

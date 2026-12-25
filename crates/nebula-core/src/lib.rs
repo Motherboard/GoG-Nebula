@@ -12,6 +12,7 @@ pub mod library;
 pub mod manifest;
 pub mod notify;
 pub mod pusher;
+pub mod redacted;
 pub mod social;
 
 pub mod proto {
@@ -23,6 +24,13 @@ pub mod proto {
         include!(concat!(
             env!("OUT_DIR"),
             "/galaxy.protocols.communication_service.rs"
+        ));
+    }
+
+    pub mod overlay {
+        include!(concat!(
+            env!("OUT_DIR"),
+            "/galaxy.protocols.overlay_for_peer.rs"
         ));
     }
 

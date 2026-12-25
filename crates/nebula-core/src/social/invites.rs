@@ -1,7 +1,6 @@
 //! Game invites: reading them, and keeping track of the ones to show.
 
 use std::collections::HashMap;
-use std::fmt;
 
 use serde::Deserialize;
 
@@ -9,39 +8,26 @@ use super::models::optional_gog_id;
 use super::{checked_id, Items, SocialAuth, SocialClient};
 use crate::auth::GALAXY_CLIENT_ID;
 use crate::error::NebulaError;
+use crate::redacted::RedactedString;
 
 /// How long an invite is shown, in seconds.
 const INVITE_LIFETIME: u64 = 15 * 60;
 const MAX_INVITES: usize = 10;
 
 /// An invite from a friend to join their game.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameInvite {
     pub sender_id: String,
     /// Empty if GOG left it out.
     pub sender_username: String,
     pub client_id: String,
-    pub connection_string: String,
+    /// The code that joins the game session.
+    pub connection_string: RedactedString,
     /// The game's GOG product ID.
     pub game_id: Option<String>,
     pub game_title: Option<String>,
     /// When it was sent, in seconds since 1970.
     pub published_at: Option<u64>,
-}
-
-// `connection_string` lets anyone join the session, so `Debug` never prints it.
-impl fmt::Debug for GameInvite {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GameInvite")
-            .field("sender_id", &self.sender_id)
-            .field("sender_username", &self.sender_username)
-            .field("client_id", &self.client_id)
-            .field("connection_string", &"[REDACTED]")
-            .field("game_id", &self.game_id)
-            .field("game_title", &self.game_title)
-            .field("published_at", &self.published_at)
-            .finish()
-    }
 }
 
 /// Names a listed invite, in this process only.
@@ -233,7 +219,7 @@ pub fn parse_invite_message(content: &str) -> Option<GameInvite> {
         sender_id: filled(data.sender_id)?,
         sender_username: data.sender_username.unwrap_or_default(),
         client_id: filled(data.client_id)?,
-        connection_string: filled(data.connection_string)?,
+        connection_string: filled(data.connection_string)?.into(),
         game_id: filled(data.product_id),
         game_title: filled(data.product_name),
         published_at: data.publish_date.as_deref().and_then(parse_gog_date),
@@ -280,7 +266,7 @@ mod tests {
             sender_id: sender.into(),
             sender_username: sender.to_uppercase(),
             client_id: "555".into(),
-            connection_string: "lobby".into(),
+            connection_string: "lobby".to_string().into(),
             game_id: Some("9".into()),
             game_title: Some("Some Game".into()),
             published_at: Some(published_at),
@@ -446,7 +432,7 @@ mod tests {
         assert_eq!(invite.sender_id, "222");
         assert_eq!(invite.sender_username, "Ann");
         assert_eq!(invite.client_id, "555");
-        assert_eq!(invite.connection_string, "lobby-secret");
+        assert_eq!(invite.connection_string.expose(), "lobby-secret");
         assert_eq!(invite.game_id.as_deref(), Some("9"));
         assert_eq!(invite.game_title.as_deref(), Some("Some Game"));
         assert_eq!(invite.published_at, Some(1_798_131_600));
