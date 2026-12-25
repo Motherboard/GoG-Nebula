@@ -338,6 +338,64 @@ async fn test_dismissing_another_invite_does_not_cancel_the_join() {
     assert_eq!(rig.shown_invite().unwrap().key, key);
 }
 
+/// The friend may have closed the lobby of the first one.
+#[tokio::test]
+async fn test_newer_invite_takes_over_the_waiting_join() {
+    let mut rig = Rig::new("join_newer").await;
+    rig.run();
+    let key = rig.invite(invite_from_bob(9)).await;
+    rig.command(SocialCommand::JoinInvite(key)).await;
+    let newer = |age, code: &str| GameInvite {
+        connection_string: code.to_string().into(),
+        ..invite_from_bob(age)
+    };
+    let key = rig.invite(newer(8, "second")).await;
+    assert_eq!(rig.button().0, "Launching & joining...");
+    rig.command(SocialCommand::DismissInvite(key)).await;
+    assert!(!rig.joining());
+
+    let key = rig.invite(newer(7, "third")).await;
+    rig.command(SocialCommand::JoinInvite(key)).await;
+    let mut other_game = newer(6, "other");
+    (other_game.client_id, other_game.game_id) = ("666".into(), None);
+    rig.invite(other_game).await;
+    rig.invite(newer(5, "fourth")).await;
+    let mut game = rig.sign_in().await;
+    rig.until("the join", |r| !r.joining()).await;
+    assert_eq!(game.next_join().await, "fourth");
+    let left = rig.shown_invite().expect("the one to the other game");
+    assert_eq!((left.more, left.join.label), (0, ""));
+}
+
+#[tokio::test]
+async fn test_game_that_is_closing_cannot_be_joined() {
+    let mut rig = Rig::new("join_closing").await;
+    rig.run();
+    let key = rig.invite(invite_from_bob(1)).await;
+    assert_eq!(rig.button().0, "Join Game");
+    let slug = "g1".to_string();
+    rig.state.handle_command(UiCommand::StopGame { slug }).await;
+    let closing = ("Join Game".into(), "The game is closing".into(), false);
+    assert_eq!(rig.button(), closing);
+    rig.command(SocialCommand::JoinInvite(key)).await;
+    assert!(!rig.joining());
+    rig.exit("g1").await;
+    assert_eq!(rig.button().0, "Launch & Join");
+}
+
+#[tokio::test]
+async fn test_sign_out_forgets_invites_and_the_join() {
+    let mut rig = Rig::new("join_sign_out").await;
+    rig.run();
+    let key = rig.invite(invite_from_bob(1)).await;
+    rig.command(SocialCommand::JoinInvite(key)).await;
+    rig.state.handle_command(sign_out("111")).await;
+    assert_eq!(rig.shown_invite(), None);
+    rig.state.complete_login(tokens_of("111", "alice"));
+    assert_eq!(rig.shown_invite(), None);
+    assert!(!rig.joining());
+}
+
 #[tokio::test]
 async fn test_game_exit_clears_the_pending_join() {
     let mut rig = Rig::new("join_exit").await;

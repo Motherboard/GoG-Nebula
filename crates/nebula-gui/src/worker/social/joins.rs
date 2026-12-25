@@ -13,7 +13,7 @@ use nebula_core::social::models::GameTitles;
 
 use super::runtime::OwnedTask;
 use super::{SocialEvent, SocialRuntime};
-use crate::join_state::{resolve_join, ActiveJoin, JoinAction, JoinContext, JoinTarget};
+use crate::join_state::{resolve_join, ActiveJoin, GameRun, JoinAction, JoinContext, JoinTarget};
 use crate::social_state::invite_title;
 use crate::state::{GameKey, GameTab};
 use crate::worker::jobs::ActiveJobHandle;
@@ -51,6 +51,19 @@ enum JoinStage {
     Delivering,
 }
 
+impl PendingJoin {
+    /// Joins by a newer `invite` instead, if it is from the same friend to the
+    /// same game: they may have closed the first session.
+    fn take_over(&mut self, key: InviteKey, invite: &GameInvite) {
+        let same =
+            self.session.user_id == invite.sender_id && self.session.client_id == invite.client_id;
+        if same && !matches!(self.stage, JoinStage::Delivering) {
+            self.session.invite = Some(key);
+            self.session.connection_string = invite.connection_string.clone();
+        }
+    }
+}
+
 impl SocialRuntime {
     fn join_with_id(&mut self, join_id: u64) -> Option<&mut PendingJoin> {
         self.join.as_mut().filter(|join| join.id == join_id)
@@ -70,7 +83,14 @@ impl WorkerState {
                 .map(|(slug, game)| {
                     let this_session = game.social_generation == self.social_generation
                         && game.user_id.as_ref() == Some(&self.auth_view.user_id);
-                    (slug.as_str(), game.online && this_session)
+                    let run = if game.stop_requested {
+                        GameRun::Closing
+                    } else if game.online && this_session {
+                        GameRun::Online
+                    } else {
+                        GameRun::Offline
+                    };
+                    (slug.as_str(), run)
                 })
                 .collect(),
             job: self.active_job.as_ref().map(ActiveJobHandle::as_job_ref),
@@ -90,8 +110,13 @@ impl WorkerState {
         };
         let now = current_unix_secs();
         for invite in invites {
-            let new = runtime.invites.observe(invite.clone(), source, now);
-            if new.is_some_and(|new| new.notify) && self.config.social.desktop_notifications {
+            let Some(new) = runtime.invites.observe(invite.clone(), source, now) else {
+                continue;
+            };
+            if let Some(join) = &mut runtime.join {
+                join.take_over(new.key, &invite);
+            }
+            if new.notify && self.config.social.desktop_notifications {
                 let library = self.library_cache.as_ref();
                 let titles = GameTitles::new(&self.config.games, &self.local_client_ids, library);
                 let title = invite_title(&invite, &titles.known()).unwrap_or_default();

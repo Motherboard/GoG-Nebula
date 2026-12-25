@@ -445,6 +445,7 @@ impl WorkerState {
                     let _ = tx.send(());
                     self.banner_ok(format!("Stopping {name}..."));
                 }
+                self.push_social();
             }
             UiCommand::InstallGame {
                 id_or_slug,
