@@ -6,7 +6,7 @@ GoG-Nebula replaces the heavy Wine/QtWebEngine GOG Galaxy client with a lightwei
 
 ## Features
 
-- **Lightweight native desktop GUI (`gog-nebula-gui`)**: built with Slint's `renderer-software` (native Wayland & X11, zero OpenGL/Vulkan/WebView overhead), compact searchable Installed/Library sidebar, lazy disk-cached cover banner for the selected game (`$XDG_CACHE_HOME/gog-nebula/covers/`), live download/update/verify progress & cancellation, auto-detecting Add Existing dialog, per-game Launch Options, and Runner Settings.
+- **Lightweight native desktop GUI (`gog-nebula-gui`)**: built with Slint's `renderer-software` (native Wayland & X11, zero OpenGL/Vulkan/WebView overhead), compact searchable Installed/Library sidebar, Friends tab (who is online, friend requests, adding and removing friends) with desktop notifications for friend requests, lazy disk-cached cover banner for the selected game (`$XDG_CACHE_HOME/gog-nebula/covers/`), live download/update/verify progress & cancellation, auto-detecting Add Existing dialog, per-game Launch Options, and Runner Settings.
 - **GOG OAuth2 authentication** with automatic token refresh and atomic `0600` credential storage (`~/.config/gog-nebula/auth.json`).
 - **Native `127.0.0.1:9977` Galaxy Communication Service** implementing GOG's protobuf wire framing (`AuthInfo`, `StartGameSession`, `LibraryInfo`, and `Webbroker` topic subscriptions) with zero Wine `GalaxyCommunication.exe` dependency.
 - **Direct Proton & Linux-native launching**: launches Windows games directly via `umu-run` + `GE-Proton` (bypassing third-party launchers such as Larian's launcher) and Linux-native games directly, with fail-fast online checks and an `--offline` mode.
@@ -136,8 +136,12 @@ proton_path = "GE-Proton"
 install_root = "/home/user/Games/gog"
 
 [social]
-appear_online = true          # show you as online to GOG friends while `play` or `daemon` runs
+appear_online = true          # show you as online to GOG friends while the GUI, `play` or `daemon` runs
 desktop_notifications = true
+
+[network]                     # read when Nebula starts
+prefer_ipv4 = true            # false: let the operating system choose between IPv4 and IPv6
+ipv4_timeout_ms = 1000        # how long IPv4 may take to connect before IPv6 goes first (100-5000)
 
 [games.bg3]
 name = "Baldur's Gate 3"

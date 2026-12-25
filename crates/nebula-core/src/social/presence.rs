@@ -10,7 +10,9 @@ use super::models::{gog_id, merge_presence, optional_gog_id, FriendPresence, Pre
 use super::{check_status, checked_id, send, Items, SocialAuth, SocialClient, MAX_IDS_PER_REQUEST};
 use crate::error::NebulaError;
 
-const CLEAR_STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Quitting waits for this. GOG has taken 1.2 seconds on a slow route. Without
+/// it, GOG has shown the user online for another 7 minutes.
+const CLEAR_STATUS_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Deserialize)]
 struct StatusItem {

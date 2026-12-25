@@ -2,7 +2,9 @@
 
 use std::sync::{Arc, OnceLock};
 
+use crate::config::NetworkConfig;
 use crate::error::NebulaError;
+use crate::ip_order::{OrderedResolver, IP_ORDER};
 
 /// Mozilla's root certificates, bundled in the binary.
 ///
@@ -24,11 +26,19 @@ fn bundled_root_certs() -> &'static [reqwest::Certificate] {
     })
 }
 
-/// A client builder with the user agent and the bundled root certificates set.
+/// Sets how this program connects to servers. Call it before the first request:
+/// only the first call has an effect.
+pub fn configure_network(settings: NetworkConfig) {
+    IP_ORDER.configure(settings);
+}
+
+/// A client builder with the user agent and the bundled root certificates set,
+/// which connects over IPv4 or IPv6 as [`crate::ip_order`] says.
 pub fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(concat!("gog-nebula/", env!("CARGO_PKG_VERSION")))
         .tls_certs_merge(bundled_root_certs().iter().cloned())
+        .dns_resolver(OrderedResolver)
 }
 
 /// TLS settings for the live event WebSocket, trusting the same certificates as
@@ -60,7 +70,10 @@ fn build_wss_tls_config() -> Result<rustls::ClientConfig, rustls::Error> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+    use crate::ip_order::tests::{both_listeners, settle_ip_order};
 
     #[test]
     fn test_bundled_root_certs_are_all_loaded() {
@@ -68,6 +81,20 @@ mod tests {
             bundled_root_certs().len(),
             webpki_root_certs::TLS_SERVER_ROOT_CERTS.len()
         );
+    }
+
+    #[tokio::test]
+    async fn test_client_connects_over_ipv4_first() {
+        let Some((v4, _v6)) = both_listeners().await else {
+            return;
+        };
+        settle_ip_order().await;
+        let url = format!("http://localhost:{}/", v4.local_addr().unwrap().port());
+        let client = client_builder().no_proxy().build().unwrap();
+        let request = tokio::spawn(client.get(url).send());
+        let accepted = tokio::time::timeout(Duration::from_secs(3), v4.accept()).await;
+        assert!(accepted.is_ok(), "connected over IPv6");
+        request.abort();
     }
 
     #[test]

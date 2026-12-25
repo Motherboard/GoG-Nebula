@@ -613,6 +613,7 @@ mod tests {
             },
             updates: crate::config::UpdateConfig::default(),
             social: crate::config::SocialConfig::default(),
+            network: crate::config::NetworkConfig::default(),
             games,
         }
     }
@@ -1004,6 +1005,7 @@ mod tests {
             },
             updates: crate::config::UpdateConfig::default(),
             social: crate::config::SocialConfig::default(),
+            network: crate::config::NetworkConfig::default(),
             games,
         };
         let auth_client = AuthClient::new().unwrap();

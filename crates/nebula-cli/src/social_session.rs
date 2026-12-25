@@ -4,7 +4,6 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use nebula_core::auth::AuthClient;
 use nebula_core::comm::{CommHandle, CommServer};
@@ -112,9 +111,7 @@ impl SocialSession {
             bridge.abort();
             pusher.shutdown().await;
             if let Some(heartbeat) = heartbeat {
-                heartbeat
-                    .stop_and_clear_status(Duration::from_secs(1))
-                    .await;
+                heartbeat.stop_and_clear_status().await;
             }
         });
         Self {
@@ -124,7 +121,7 @@ impl SocialSession {
         }
     }
 
-    /// Disconnects and shows the user as offline, in at most 1.5 seconds. No
+    /// Disconnects and shows the user as offline, in at most 3.5 seconds. No
     /// token is refreshed any more after this.
     pub async fn shutdown(self) {
         self.auth_client.begin_shutdown();
@@ -214,7 +211,7 @@ mod tests {
     use std::future::Future;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use futures_util::{SinkExt, StreamExt};
     use nebula_core::auth::{load_tokens, save_tokens_atomic, AuthTokens};
@@ -250,12 +247,20 @@ mod tests {
 
     /// GOG's web services: accepts everything and remembers the requests.
     async fn rest_server() -> (String, Arc<Mutex<Vec<String>>>) {
-        rest_server_refusing(None).await
+        slow_rest_server(None, Duration::ZERO).await
     }
 
     /// Refuses the access token of the first request, once told to go on.
     async fn rest_server_refusing(
+        first: oneshot::Receiver<()>,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        slow_rest_server(Some(first), Duration::ZERO).await
+    }
+
+    /// Takes `offline_delay` to answer that the user is offline.
+    async fn slow_rest_server(
         mut first: Option<oneshot::Receiver<()>>,
+        offline_delay: Duration,
     ) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
@@ -268,6 +273,9 @@ mod tests {
                 let request = String::from_utf8_lossy(&request[..read]);
                 let line = request.split(" HTTP").next().unwrap_or_default();
                 seen.lock().unwrap().push(line.to_string());
+                if line == OFFLINE {
+                    tokio::time::sleep(offline_delay).await;
+                }
                 let mut status = "204 No Content";
                 if let Some(go_on) = first.take() {
                     let _ = go_on.await;
@@ -590,9 +598,29 @@ mod tests {
     const OFFLINE: &str = "DELETE /users/111/status";
 
     #[tokio::test]
+    async fn test_shutdown_waits_for_a_slow_offline_answer_but_not_forever() {
+        for (delay, longest) in [(2000, 2900), (60_000, 4000)] {
+            let (rest, requests) = slow_rest_server(None, Duration::from_millis(delay)).await;
+            let setup = Setup::new(&rest, NOBODY, Ok(SocialConfig::default())).await;
+            let session = SocialSession::start(setup.deps, setup.server.handle());
+            wait_for("the online status", || !requests.lock().unwrap().is_empty()).await;
+            let stopping = Instant::now();
+            session.shutdown().await;
+            let took = stopping.elapsed();
+            assert!(
+                took >= Duration::from_millis(2000),
+                "gave up after {took:?}"
+            );
+            assert!(took < Duration::from_millis(longest), "{took:?}");
+            assert_eq!(requests.lock().unwrap().last().unwrap(), OFFLINE);
+            let _ = std::fs::remove_dir_all(&setup.dir);
+        }
+    }
+
+    #[tokio::test]
     async fn test_session_ends_when_the_online_status_is_refused() {
         let (go_on, first) = oneshot::channel();
-        let (rest, requests) = rest_server_refusing(Some(first)).await;
+        let (rest, requests) = rest_server_refusing(first).await;
         let pusher = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = pusher.local_addr().unwrap().to_string();
         let setup = Setup::new(&rest, &address, Ok(SocialConfig::default())).await;

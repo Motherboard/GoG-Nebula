@@ -1,20 +1,30 @@
-use nebula_core::auth::AuthTokens;
+use nebula_core::auth::{is_terminal_auth_error, AuthTokens};
 use nebula_core::config::AppConfig;
+use nebula_core::error::NebulaError;
 use nebula_core::launcher::LaunchPhase;
 use nebula_core::library::{save_library_cache_atomic, LibraryCache, UpdateCheckStatus};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::covers::DecodedCover;
 use crate::state::{
-    format_bytes, AddDetection, GameKey, JobKind, JobView, TabKind, UpdateCheckRecord,
+    format_bytes, AddDetection, GameKey, GameTab, JobKind, JobView, UpdateCheckRecord,
 };
 
 use super::jobs::JobOutcome;
+use super::social::SocialEvent;
 use super::{ModalKind, WorkerState};
 
 pub(super) enum InternalEvent {
+    Social {
+        social_generation: u64,
+        event: SocialEvent,
+    },
     LoginFinished(Result<AuthTokens, String>),
-    TokenWarmed,
+    /// The saved tokens of the account on screen were read, and refreshed if needed.
+    TokensChecked {
+        social_generation: u64,
+        result: Result<AuthTokens, NebulaError>,
+    },
     SyncFinished {
         generation: u64,
         result: Result<LibraryCache, String>,
@@ -31,6 +41,8 @@ pub(super) enum InternalEvent {
     GameExited {
         slug: String,
         result: Result<i32, String>,
+        /// It did not start because its account is no longer signed in.
+        auth_lost: bool,
     },
     JobProgress {
         job_id: u64,
@@ -56,25 +68,18 @@ pub(super) enum InternalEvent {
 impl WorkerState {
     pub(super) async fn handle_internal(&mut self, ev: InternalEvent) {
         match ev {
+            InternalEvent::Social {
+                social_generation,
+                event,
+            } => {
+                if social_generation == self.social_generation {
+                    self.handle_social_event(event).await;
+                }
+            }
             InternalEvent::LoginFinished(Ok(tokens)) => {
                 self.login_in_flight = false;
                 self.sink.push_login_busy(false);
-                // If a kept library cache belongs to a different GOG user, clear it
-                // before starting the fresh sync so the new user never sees another
-                // account's library.
-                let different_owner = self
-                    .library_cache
-                    .as_ref()
-                    .is_some_and(|c| c.owned_by_other(&tokens.user_id));
-                if different_owner {
-                    self.drop_library_cache("previous account's");
-                    self.reset_cover();
-                }
-                self.reload_auth_view();
-                self.sink.push_modal_closed(ModalKind::Login);
-                self.banner_ok(format!("Signed in as {}.", tokens.username));
-                self.push_snapshot_and_maybe_cover();
-                let _ = self.start_library_sync();
+                self.complete_login(tokens);
             }
             InternalEvent::LoginFinished(Err(msg)) => {
                 self.login_in_flight = false;
@@ -82,10 +87,21 @@ impl WorkerState {
                 self.sink
                     .push_modal_error(ModalKind::Login, format!("Sign-in failed: {msg}"));
             }
-            InternalEvent::TokenWarmed => {
+            InternalEvent::TokensChecked {
+                social_generation,
+                result,
+            } => {
+                if social_generation != self.social_generation {
+                    return;
+                }
                 self.token_warm_task = None;
-                self.reload_auth_view();
-                self.push_snapshot_and_maybe_cover();
+                match result {
+                    Ok(tokens) => self.confirm_sign_in(&tokens),
+                    Err(e) if is_terminal_auth_error(&e) => {
+                        self.reconcile_shown_account().await;
+                    }
+                    Err(e) => info!("could not refresh the GOG sign-in yet: {e}"),
+                }
             }
             InternalEvent::SyncFinished { generation, result } => {
                 if !self.sync_slot.finish_if_current(generation) {
@@ -110,8 +126,8 @@ impl WorkerState {
                         self.reset_cover();
                         self.banner_ok(format!("Synced {count} owned GOG games."));
                     }
-                    Err(msg) => {
-                        self.banner_err(format!("Library sync failed: {msg}"));
+                    Err(e) => {
+                        self.banner_err(format!("Library sync failed: {e}"));
                     }
                 }
                 self.push_snapshot_and_maybe_cover();
@@ -193,8 +209,30 @@ impl WorkerState {
                     }
                 }
             }
-            InternalEvent::GameExited { slug, result } => {
+            InternalEvent::GameExited {
+                slug,
+                result,
+                auth_lost,
+            } => {
                 let handle = self.running_games.remove(&slug);
+                if let Some(social) = &mut self.social_runtime {
+                    social.disconnect_game(&slug);
+                }
+                let lost = handle
+                    .as_ref()
+                    .filter(|h| auth_lost && h.social_generation == self.social_generation)
+                    .and_then(|h| h.user_id.as_deref().zip(Some(&h.name)));
+                if let Some((user_id, name)) = lost {
+                    if self.reconcile_external_auth_change(user_id).await {
+                        if self.auth_view.logged_in && self.auth_view.user_id != user_id {
+                            self.banner_err(format!(
+                                "{name} was not started, because the GOG account changed to {}.",
+                                self.auth_view.username
+                            ));
+                        }
+                        return;
+                    }
+                }
                 let was_stopped = handle.as_ref().is_some_and(|h| h.stop_requested);
                 let display = handle.as_ref().map(|h| h.name.as_str()).unwrap_or(&slug);
                 match result {
@@ -255,7 +293,7 @@ impl WorkerState {
                         }
                         self.refresh_local_builds().await;
                         if kind == JobKind::Install {
-                            self.tab = TabKind::Installed;
+                            self.tab = GameTab::Installed;
                             self.selected_key = Some(GameKey::Installed(summary.slug.clone()));
                             self.reset_cover();
                         }

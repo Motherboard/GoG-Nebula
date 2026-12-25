@@ -1,13 +1,14 @@
 use std::path::PathBuf;
 
 use nebula_core::auth::{
-    authorization_url, current_unix_secs, extract_auth_code, load_tokens, save_tokens_atomic,
-    AuthTokens,
+    authorization_url, extract_auth_code, is_terminal_auth_error, save_tokens_atomic, AuthTokens,
+    SignOutOutcome,
 };
 use nebula_core::comm::DEFAULT_COMM_ADDR;
 use nebula_core::config::AppConfig;
 use nebula_core::downloader::{install_game, ConcurrencyMode, DownloadOptions};
 use nebula_core::error::NebulaError;
+use nebula_core::http::configure_network;
 use nebula_core::launcher::{launch_game_with_hooks, LaunchHooks, LaunchOptions, LaunchPhase};
 use nebula_core::library::load_library_cache;
 use nebula_core::manifest::require_addable_gog_game;
@@ -15,8 +16,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tracing::info;
 
 use crate::state::{
-    add_refusal_text, default_tab, detect_add_existing, parse_env_lines,
-    parse_parallel_update_checks, DetectSource, GameKey, JobKind, LaunchOptionsDraft,
+    add_refusal_text, default_tab, detect_add_existing, parse_env_lines, parse_ipv4_timeout_ms,
+    parse_parallel_update_checks, DetectSource, GameKey, GameTab, JobKind, LaunchOptionsDraft,
     RunnerSettingsDraft, TabKind,
 };
 
@@ -102,6 +103,117 @@ impl WorkerState {
         }
     }
 
+    /// Returns whether the launch began. Why it did not is on the banner.
+    pub(super) fn start_game_launch(&mut self, slug: &str, offline: bool) -> bool {
+        let guards = self.session_guards_for_configured_slug(slug);
+        let allowed = if offline {
+            guards.can_play_offline
+        } else {
+            guards.can_play_online
+        };
+        if !allowed {
+            if self.running_games.contains_key(slug) {
+                self.banner_err(format!("Game {slug} is already running."));
+            } else if self.is_job_on_configured_slug(slug) {
+                self.banner_err(format!(
+                    "Cannot launch {slug} while an install/update/verify job is running on it."
+                ));
+            } else {
+                self.banner_err(format!(
+                    "Another game is already running online on {DEFAULT_COMM_ADDR}. Stop it first or use Play Offline."
+                ));
+            }
+            return false;
+        }
+        let game_name = match self.config.get_game(slug) {
+            Ok(g) => g.name.clone(),
+            Err(e) => {
+                self.banner_err(e.to_string());
+                return false;
+            }
+        };
+        if let Err(e) = self.config.validate_game(slug) {
+            self.banner_err(e.to_string());
+            return false;
+        }
+
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let initial_phase = LaunchPhase::Validating;
+        let (prog_tx, mut prog_rx) = watch::channel(initial_phase);
+        let slug_for_prog = slug.to_string();
+        let ev_tx_prog = self.ev_tx.clone();
+        tokio::spawn(async move {
+            while prog_rx.changed().await.is_ok() {
+                let phase = *prog_rx.borrow();
+                if ev_tx_prog
+                    .send(InternalEvent::LaunchProgress {
+                        slug: slug_for_prog.clone(),
+                        phase,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let user_id =
+            (!offline && self.auth_view.logged_in).then(|| self.auth_view.user_id.clone());
+        let expected_user_id = user_id.clone();
+        let cfg_clone = self.config.clone();
+        let auth_client = self.auth_client.clone();
+        let auth_path = self.auth_path();
+        let slug_clone = slug.to_string();
+        let ev_tx = self.ev_tx.clone();
+        let on_comm_ready = self.game_ready_hook(slug);
+        let join = tokio::spawn(async move {
+            let opts = LaunchOptions {
+                offline,
+                expected_user_id,
+                ..LaunchOptions::default()
+            };
+            let shutdown = async move {
+                let _ = stop_rx.await;
+            };
+            let hooks = LaunchHooks {
+                progress_tx: Some(prog_tx),
+                on_comm_ready: Some(on_comm_ready),
+            };
+            let res = launch_game_with_hooks(
+                &cfg_clone,
+                &slug_clone,
+                &auth_client,
+                &auth_path,
+                opts,
+                hooks,
+                shutdown,
+            )
+            .await;
+            let _ = ev_tx.send(InternalEvent::GameExited {
+                slug: slug_clone,
+                auth_lost: res.as_ref().is_err_and(is_terminal_auth_error),
+                result: res.map_err(|e| e.to_string()),
+            });
+        });
+
+        self.running_games.insert(
+            slug.to_string(),
+            RunningGameHandle {
+                user_id,
+                social_generation: self.social_generation,
+                online: !offline,
+                name: game_name,
+                launch_phase: initial_phase,
+                stop_requested: false,
+                stop_tx: Some(stop_tx),
+                join,
+            },
+        );
+        info!(slug = %slug, offline, "launched game from GUI");
+        self.push_snapshot_and_maybe_cover();
+        true
+    }
+
     pub(super) async fn handle_command(&mut self, cmd: UiCommand) -> bool {
         match cmd {
             UiCommand::Init => {
@@ -120,14 +232,20 @@ impl WorkerState {
                     )
                 });
                 match cfg_res {
-                    Ok(cfg) => self.config = cfg,
+                    Ok(cfg) => {
+                        configure_network(cfg.network);
+                        self.config = cfg;
+                    }
                     Err(e) => {
                         self.config.games.clear();
+                        // The user may have turned either off.
+                        self.config.social.appear_online = false;
+                        self.config.social.desktop_notifications = false;
                         self.banner_err(format!("Failed to load config.toml: {e}"));
                     }
                 }
                 self.library_cache = cache_opt;
-                self.reload_auth_view();
+                let token_needs_refresh = self.load_auth_view().await;
                 let cache_owner_mismatch = self.auth_view.logged_in
                     && self
                         .library_cache
@@ -138,30 +256,40 @@ impl WorkerState {
                 }
                 self.refresh_local_builds().await;
                 self.tab = default_tab(&self.config);
+                self.start_social();
                 self.push_snapshot_and_maybe_cover();
                 if cache_owner_mismatch {
                     let _ = self.start_library_sync();
                 }
                 // Quietly refresh an expired/near-expiry token in the background on GUI startup
                 // so the token is already valid before the user clicks Play or Sync.
-                if let Ok(tokens) = load_tokens(&self.auth_path()) {
-                    if tokens.is_expired_or_near(current_unix_secs()) {
-                        let auth_client = self.auth_client.clone();
-                        let auth_path = self.auth_path();
-                        let ev_tx = self.ev_tx.clone();
-                        self.token_warm_task = Some(tokio::spawn(async move {
-                            if auth_client.ensure_fresh_tokens(&auth_path).await.is_ok() {
-                                let _ = ev_tx.send(InternalEvent::TokenWarmed);
-                            }
-                        }));
-                    }
+                if token_needs_refresh {
+                    let auth_client = self.auth_client.clone();
+                    let auth_path = self.auth_path();
+                    let user_id = self.auth_view.user_id.clone();
+                    let social_generation = self.social_generation;
+                    let ev_tx = self.ev_tx.clone();
+                    self.token_warm_task = Some(tokio::spawn(async move {
+                        let result = auth_client
+                            .ensure_fresh_tokens_for_user(&auth_path, &user_id)
+                            .await;
+                        let _ = ev_tx.send(InternalEvent::TokensChecked {
+                            social_generation,
+                            result,
+                        });
+                    }));
                 }
                 if self.config.updates.auto_check_updates {
                     self.enqueue_auto_update_checks();
                 }
             }
             UiCommand::SetTab(tab) => {
-                self.tab = tab;
+                self.friends_open = tab == TabKind::Friends;
+                match tab {
+                    TabKind::Installed => self.tab = GameTab::Installed,
+                    TabKind::Library => self.tab = GameTab::Library,
+                    TabKind::Friends => {}
+                }
                 self.push_snapshot_and_maybe_cover();
             }
             UiCommand::SetSearch(q) => {
@@ -233,25 +361,28 @@ impl WorkerState {
                     let _ = ev_tx.send(InternalEvent::LoginFinished(res));
                 });
             }
-            UiCommand::SignOut { remove_library } => {
-                let path = self.auth_path();
-                if let Err(e) = self.auth_client.sign_out(&path).await {
-                    self.banner_err(format!("Failed to remove auth.json: {e}"));
+            UiCommand::SignOut {
+                expected_user_id,
+                remove_library,
+            } => {
+                // The account may have changed since the dialog was opened.
+                if !self.auth_view.logged_in || self.auth_view.user_id != expected_user_id {
                     return true;
                 }
-                self.sync_slot.cancel();
-                if remove_library {
-                    self.drop_library_cache("signed-out");
+                let path = self.auth_path();
+                match self
+                    .auth_client
+                    .sign_out_for_user(&path, &expected_user_id)
+                    .await
+                {
+                    Ok(SignOutOutcome::SignedOut) => self.complete_sign_out(remove_library),
+                    Ok(SignOutOutcome::AccountSwitched(tokens)) => {
+                        self.switch_active_account(tokens)
+                    }
+                    Err(e) => self.banner_err(format!("Could not sign out: {e}")),
                 }
-                self.reset_cover();
-                self.reload_auth_view();
-                if remove_library {
-                    self.banner_ok("Signed out of GOG and removed cached library.");
-                } else {
-                    self.banner_ok("Signed out of GOG.");
-                }
-                self.push_snapshot_and_maybe_cover();
             }
+            UiCommand::Social(command) => self.handle_social_command(command),
             UiCommand::SyncLibrary => {
                 let _ = self.start_library_sync();
             }
@@ -302,105 +433,7 @@ impl WorkerState {
                 self.push_snapshot_and_maybe_cover();
             }
             UiCommand::LaunchGame { slug, offline } => {
-                let guards = self.session_guards_for_configured_slug(&slug);
-                let allowed = if offline {
-                    guards.can_play_offline
-                } else {
-                    guards.can_play_online
-                };
-                if !allowed {
-                    if self.running_games.contains_key(&slug) {
-                        self.banner_err(format!("Game {slug} is already running."));
-                    } else if self.is_job_on_configured_slug(&slug) {
-                        self.banner_err(format!(
-                            "Cannot launch {slug} while an install/update/verify job is running on it."
-                        ));
-                    } else {
-                        self.banner_err(format!(
-                            "Another game is already running online on {DEFAULT_COMM_ADDR}. Stop it first or use Play Offline."
-                        ));
-                    }
-                    return true;
-                }
-                let game_name = match self.config.get_game(&slug) {
-                    Ok(g) => g.name.clone(),
-                    Err(e) => {
-                        self.banner_err(e.to_string());
-                        return true;
-                    }
-                };
-                if let Err(e) = self.config.validate_game(&slug) {
-                    self.banner_err(e.to_string());
-                    return true;
-                }
-
-                let (stop_tx, stop_rx) = oneshot::channel();
-                let initial_phase = LaunchPhase::Validating;
-                let (prog_tx, mut prog_rx) = watch::channel(initial_phase);
-                let slug_for_prog = slug.clone();
-                let ev_tx_prog = self.ev_tx.clone();
-                tokio::spawn(async move {
-                    while prog_rx.changed().await.is_ok() {
-                        let phase = *prog_rx.borrow();
-                        if ev_tx_prog
-                            .send(InternalEvent::LaunchProgress {
-                                slug: slug_for_prog.clone(),
-                                phase,
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-
-                let cfg_clone = self.config.clone();
-                let auth_client = self.auth_client.clone();
-                let auth_path = self.auth_path();
-                let slug_clone = slug.clone();
-                let ev_tx = self.ev_tx.clone();
-                let join = tokio::spawn(async move {
-                    let opts = LaunchOptions {
-                        offline,
-                        ..LaunchOptions::default()
-                    };
-                    let shutdown = async move {
-                        let _ = stop_rx.await;
-                    };
-                    let hooks = LaunchHooks {
-                        progress_tx: Some(prog_tx),
-                        ..LaunchHooks::default()
-                    };
-                    let res = launch_game_with_hooks(
-                        &cfg_clone,
-                        &slug_clone,
-                        &auth_client,
-                        &auth_path,
-                        opts,
-                        hooks,
-                        shutdown,
-                    )
-                    .await
-                    .map_err(|e| e.to_string());
-                    let _ = ev_tx.send(InternalEvent::GameExited {
-                        slug: slug_clone,
-                        result: res,
-                    });
-                });
-
-                self.running_games.insert(
-                    slug.clone(),
-                    RunningGameHandle {
-                        online: !offline,
-                        name: game_name.clone(),
-                        launch_phase: initial_phase,
-                        stop_requested: false,
-                        stop_tx: Some(stop_tx),
-                        join,
-                    },
-                );
-                info!(slug = %slug, offline, "launched game from GUI");
-                self.push_snapshot_and_maybe_cover();
+                self.start_game_launch(&slug, offline);
             }
             UiCommand::StopGame { slug } => {
                 if let Some((tx, name)) = self.running_games.get_mut(&slug).and_then(|h| {
@@ -585,7 +618,8 @@ impl WorkerState {
                     return true;
                 }
                 self.invalidate_update_state_for_slug(&slug);
-                self.tab = TabKind::Installed;
+                self.tab = GameTab::Installed;
+                self.friends_open = false;
                 self.selected_key = Some(GameKey::Installed(slug.clone()));
                 self.banner_ok(format!("Added {name} ({slug}) to GoG-Nebula."));
                 self.push_snapshot_and_maybe_cover();
@@ -724,6 +758,13 @@ impl WorkerState {
                             return true;
                         }
                     };
+                let ipv4_timeout_ms = match parse_ipv4_timeout_ms(&draft.ipv4_timeout_ms) {
+                    Ok(ms) => ms,
+                    Err(msg) => {
+                        self.sink.push_modal_error(ModalKind::RunnerSettings, msg);
+                        return true;
+                    }
+                };
                 let was_auto = self.config.updates.auto_check_updates;
                 if self
                     .commit_config_edit(
@@ -737,6 +778,10 @@ impl WorkerState {
                             candidate.runner.env = env;
                             candidate.updates.auto_check_updates = draft.auto_check_updates;
                             candidate.updates.max_parallel_checks = max_parallel;
+                            candidate.social.appear_online = draft.appear_online;
+                            candidate.social.desktop_notifications = draft.desktop_notifications;
+                            candidate.network.prefer_ipv4 = draft.prefer_ipv4;
+                            candidate.network.ipv4_timeout_ms = ipv4_timeout_ms;
                             Ok(())
                         },
                     )

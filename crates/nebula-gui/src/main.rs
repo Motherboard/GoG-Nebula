@@ -1,5 +1,7 @@
 mod covers;
+mod social_state;
 mod state;
+mod ui_social;
 mod worker;
 
 use std::path::PathBuf;
@@ -17,10 +19,12 @@ use slint::{
 use tracing_subscriber::EnvFilter;
 
 use crate::covers::DecodedCover;
+use crate::social_state::SocialSnapshot;
 use crate::state::{
     AddDetection, AddExistingDraft, BannerMessage, GameKey, JobView, LaunchOptionsDraft,
     RunnerSettingsDraft, TabKind,
 };
+use crate::ui_social::sync_vec_model;
 use crate::worker::{
     spawn_worker, ModalKind, PickContext, PickerTarget, UiCommand, UiSink, UiSnapshot,
 };
@@ -166,27 +170,6 @@ fn reconcile_add_draft(
     (merged, auto_filled)
 }
 
-/// Indices of rows that differ between `old` and `new`, or `None` if the row
-/// count or any row's key changed (the caller then replaces the whole model, so
-/// a press can't be released onto a different game after a reorder).
-fn changed_rows<T: PartialEq, K: PartialEq>(
-    old: &[T],
-    new: &[T],
-    key: impl Fn(&T) -> K,
-) -> Option<Vec<usize>> {
-    if old.len() != new.len() || old.iter().zip(new).any(|(a, b)| key(a) != key(b)) {
-        return None;
-    }
-    Some(
-        old.iter()
-            .zip(new)
-            .enumerate()
-            .filter(|(_, (a, b))| a != b)
-            .map(|(i, _)| i)
-            .collect(),
-    )
-}
-
 /// Returns whether opening a base modal (`LaunchOptions`, `RunnerSettings`, `AddExisting`)
 /// is allowed. Refusing when another modal or shutdown overlay is already open prevents an
 /// in-flight async open reply from stacking a second base modal over (or under) another.
@@ -257,6 +240,15 @@ impl SlintUiSink {
 }
 
 impl UiSink for SlintUiSink {
+    fn push_social(&self, snapshot: SocialSnapshot) {
+        let weak = self.weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui_social::apply(&ui, &snapshot);
+            }
+        });
+    }
+
     fn push_snapshot(&self, snap: UiSnapshot) {
         let weak = self.weak.clone();
         let last_sel = self.last_selected_key.clone();
@@ -268,6 +260,7 @@ impl UiSink for SlintUiSink {
             ui.set_active_tab(match snap.tab {
                 TabKind::Installed => 0,
                 TabKind::Library => 1,
+                TabKind::Friends => 2,
             });
             ui.set_installed_count(snap.installed_count as i32);
             ui.set_library_count(snap.library_count as i32);
@@ -289,18 +282,7 @@ impl UiSink for SlintUiSink {
                 .collect();
             let existing = ui.get_game_rows();
             if let Some(vec_model) = existing.as_any().downcast_ref::<VecModel<SlintGameRow>>() {
-                // `set_vec` resets the model, which rebuilds every row instance and
-                // drops a click whose press landed on the old instance. With the same
-                // rows in the same order, update only the rows that changed, in place.
-                let old_rows: Vec<SlintGameRow> = vec_model.iter().collect();
-                match changed_rows(&old_rows, &rows, |r| r.key.clone()) {
-                    Some(changed) => {
-                        for i in changed {
-                            vec_model.set_row_data(i, rows[i].clone());
-                        }
-                    }
-                    None => vec_model.set_vec(rows),
-                }
+                sync_vec_model(vec_model, rows, |r| r.key.clone());
             } else {
                 let model = Rc::new(VecModel::from(rows));
                 ui.set_game_rows(ModelRc::from(model));
@@ -552,6 +534,10 @@ impl UiSink for SlintUiSink {
             ui.set_runner_max_parallel_update_checks(SharedString::from(
                 draft.max_parallel_update_checks,
             ));
+            ui.set_runner_appear_online(draft.appear_online);
+            ui.set_runner_desktop_notifications(draft.desktop_notifications);
+            ui.set_runner_prefer_ipv4(draft.prefer_ipv4);
+            ui.set_runner_ipv4_timeout_ms(SharedString::from(draft.ipv4_timeout_ms));
             ui.set_runner_error_text(SharedString::new());
             ui.set_runner_modal_open(true);
         });
@@ -601,6 +587,8 @@ impl UiSink for SlintUiSink {
             let s = SharedString::from(message);
             match modal {
                 ModalKind::Login => ui.set_login_error_text(s),
+                // These show no errors of their own.
+                ModalKind::Account | ModalKind::SignOut => {}
                 ModalKind::AddExisting => ui.set_add_error_text(s),
                 ModalKind::LaunchOptions => ui.set_launch_error_text(s),
                 ModalKind::RunnerSettings => ui.set_runner_error_text(s),
@@ -620,6 +608,8 @@ impl UiSink for SlintUiSink {
                     ui.set_login_code_input(SharedString::new());
                     ui.set_login_error_text(SharedString::new());
                 }
+                ModalKind::Account => ui.set_account_modal_open(false),
+                ModalKind::SignOut => ui.set_sign_out_modal_open(false),
                 ModalKind::AddExisting => {
                     ui.set_add_modal_open(false);
                     ui.set_add_error_text(SharedString::new());
@@ -701,13 +691,14 @@ fn main() {
     let cmd_tx = spawn_worker(config_dir, cache_dir, sink);
 
     // Wire UI callbacks -> worker commands
+    ui_social::bind(&ui, cmd_tx.clone());
     {
         let tx = cmd_tx.clone();
         ui.on_tab_changed(move |idx| {
-            let tab = if idx == 0 {
-                TabKind::Installed
-            } else {
-                TabKind::Library
+            let tab = match idx {
+                0 => TabKind::Installed,
+                1 => TabKind::Library,
+                _ => TabKind::Friends,
             };
             let _ = tx.send(UiCommand::SetTab(tab));
         });
@@ -764,8 +755,11 @@ fn main() {
     }
     {
         let tx = cmd_tx.clone();
-        ui.on_sign_out(move |remove_library| {
-            let _ = tx.send(UiCommand::SignOut { remove_library });
+        ui.on_sign_out(move |user_id, remove_library| {
+            let _ = tx.send(UiCommand::SignOut {
+                expected_user_id: user_id.to_string(),
+                remove_library,
+            });
         });
     }
     {
@@ -1134,6 +1128,10 @@ fn main() {
                     max_parallel_update_checks: u
                         .get_runner_max_parallel_update_checks()
                         .to_string(),
+                    appear_online: u.get_runner_appear_online(),
+                    desktop_notifications: u.get_runner_desktop_notifications(),
+                    prefer_ipv4: u.get_runner_prefer_ipv4(),
+                    ipv4_timeout_ms: u.get_runner_ipv4_timeout_ms().to_string(),
                 };
                 let _ = tx.send(UiCommand::SaveRunnerSettings(draft));
             }
@@ -1192,7 +1190,7 @@ mod tests {
     use nebula_core::config::GameOs;
 
     use super::{
-        changed_rows, reconcile_add_draft, reconcile_install_dir_override, should_apply_add_draft,
+        reconcile_add_draft, reconcile_install_dir_override, should_apply_add_draft,
         should_apply_picked_path, should_open_base_modal, AddAutoFill, PickState,
     };
     use crate::state::{AddDetection, AddExistingDraft, DetectSource};
@@ -1447,38 +1445,6 @@ mod tests {
         assert!(should_apply_add_draft(true, 3, 3));
         assert!(!should_apply_add_draft(true, 2, 3));
         assert!(!should_apply_add_draft(false, 3, 3));
-    }
-
-    #[test]
-    fn test_changed_rows_lists_only_differing_rows_when_count_and_keys_are_unchanged() {
-        // Rows are (key, status).
-        let key = |r: &(&str, i32)| r.0.to_string();
-        let rows = [("a", 1), ("b", 2), ("c", 3)];
-        assert_eq!(changed_rows(&rows, &rows[..2], key), None);
-        assert_eq!(changed_rows(&rows[..2], &rows, key), None);
-        assert_eq!(changed_rows(&rows, &rows, key), Some(vec![]));
-        assert_eq!(
-            changed_rows(&rows, &[("a", 1), ("b", 9), ("c", 3)], key),
-            Some(vec![1])
-        );
-        assert_eq!(
-            changed_rows(&rows, &[("a", 0), ("b", 2), ("c", 4)], key),
-            Some(vec![0, 2])
-        );
-        assert_eq!(
-            changed_rows::<(&str, i32), String>(&[], &[], key),
-            Some(vec![])
-        );
-        // Same count but a different game at a row (a reorder): replace the whole
-        // model, so a press can't be released onto another game.
-        assert_eq!(
-            changed_rows(&rows, &[("a", 1), ("c", 3), ("b", 2)], key),
-            None
-        );
-        assert_eq!(
-            changed_rows(&rows, &[("a", 1), ("b", 2), ("d", 3)], key),
-            None
-        );
     }
 
     fn pick_state() -> PickState {
