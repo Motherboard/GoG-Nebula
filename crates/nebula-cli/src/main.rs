@@ -226,12 +226,18 @@ fn main() -> ExitCode {
     let code = match runtime.block_on(run(cli)) {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(e) => {
-            eprintln!("error: {e}{}", cli_error_hint(&e).unwrap_or_default());
+            let hint = cli_error_hint(&e).unwrap_or_default();
+            print_error(&format!("error: {e}{hint}"));
             ExitCode::FAILURE
         }
     };
     shut_down(runtime, writes_files);
     code
+}
+
+/// Unlike `eprintln!`, this does not panic when the terminal is closed.
+fn print_error(message: &str) {
+    let _ = writeln!(io::stderr(), "{message}");
 }
 
 /// Commands that change a game's files finish writing them. The others have saved
@@ -276,6 +282,8 @@ fn init_tracing() {
         .with_env_filter(filter)
         .with_writer(io::stderr)
         .with_target(false)
+        // It would report them on stderr, and panic once the terminal is closed.
+        .log_internal_errors(false)
         .try_init();
 }
 
@@ -287,7 +295,12 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
 
     let social = uses_social(&cli.command);
     // One for the whole command: a Ctrl+C between two steps is not missed.
-    let mut shutdown = pin!(shutdown_signal());
+    let mut shutdown = pin!(async {
+        tokio::select! {
+            () = shutdown_signal() => {}
+            () = terminal_closed() => {}
+        }
+    });
     match cli.command {
         Commands::Login { code } => {
             let raw_input = match code {
@@ -400,7 +413,11 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             } else {
                 None
             };
-            play(&cfg, &game, &client, &auth_path, options, deps, shutdown).await
+            let (stop, closed) = (shutdown_signal(), terminal_closed());
+            play(
+                &cfg, &game, &client, &auth_path, options, deps, stop, closed,
+            )
+            .await
         }
         Commands::Daemon { port, .. } => {
             let client = AuthClient::new()?;
@@ -535,9 +552,9 @@ async fn run(cli: Cli) -> Result<i32, NebulaError> {
             if matches!(res, Err(NebulaError::Cancelled))
                 && progress_rx.borrow().cancel_leaves_unplayable
             {
-                eprintln!(
+                print_error(&format!(
                     "Warning: `{game}` will not be playable until the update is resumed and completed (`gog-nebula update {game}`)."
-                );
+                ));
             }
             let summary = res?;
 
@@ -1074,6 +1091,31 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Waits until the terminal window is closed. Never returns under `nohup`, which
+/// is there to keep a command running then.
+async fn terminal_closed() {
+    #[cfg(unix)]
+    if !ignores_hangup() {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut hangup) = signal(SignalKind::hangup()) {
+            hangup.recv().await;
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
+/// Whether whoever started this program had it ignore `SIGHUP`.
+#[cfg(unix)]
+fn ignores_hangup() -> bool {
+    let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: only reads the current setting, into memory that is large enough.
+    let read = unsafe { libc::sigaction(libc::SIGHUP, std::ptr::null(), action.as_mut_ptr()) };
+    // SAFETY: filled in by the successful call.
+    read == 0 && unsafe { action.assume_init() }.sa_sigaction == libc::SIG_IGN
+}
+
+/// Waits for Ctrl+C, or for the system asking the program to end.
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
