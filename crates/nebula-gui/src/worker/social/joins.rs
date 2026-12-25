@@ -27,8 +27,10 @@ const SETTLE_DELAY: Duration = Duration::from_millis(500);
 
 /// A game session to join.
 pub(super) struct Session {
-    /// The invite it is from; none if it is from a friend's status.
+    /// The listed invite to it, which goes once the join has succeeded.
     invite: Option<InviteKey>,
+    /// The connection string is from the friend's status.
+    from_status: bool,
     /// The friend.
     pub(super) user_id: String,
     username: String,
@@ -41,11 +43,20 @@ impl Session {
     fn from_invite(key: InviteKey, invite: GameInvite) -> Self {
         Self {
             invite: Some(key),
+            from_status: false,
             user_id: invite.sender_id,
             username: invite.sender_username,
             client_id: invite.client_id,
             game_id: invite.game_id,
             connection_string: invite.connection_string,
+        }
+    }
+    /// Takes the newest connection string from the friend's status. GOG leaves
+    /// an open session out of it at times, so that changes nothing.
+    fn update(&mut self, presence: Option<&FriendPresence>) {
+        let open = presence.and_then(FriendPresence::open_session);
+        if let Some(open) = open.filter(|open| open.client_id == self.client_id) {
+            self.connection_string = open.connect.clone();
         }
     }
 }
@@ -72,7 +83,7 @@ impl PendingJoin {
         let same =
             self.session.user_id == invite.sender_id && self.session.client_id == invite.client_id;
         // What the inbox has may be older than a friend's status.
-        let newer = self.session.invite.is_some() || source == InviteSource::Push;
+        let newer = !self.session.from_status || source == InviteSource::Push;
         if same && newer && !matches!(self.stage, JoinStage::Delivering) {
             self.session = Session::from_invite(key, invite.clone());
         }
@@ -176,8 +187,14 @@ impl WorkerState {
         let presence = self.social.presence.get(&user_id);
         let open = presence.and_then(FriendPresence::open_session);
         if let Some((friend, open)) = friend.zip(open) {
+            let runtime = self.social_runtime.as_ref();
+            let mut invites = runtime.iter().flat_map(|r| r.invites.invites());
+            let invite = invites.find(|listed| {
+                (&*listed.invite.sender_id, &*listed.invite.client_id) == (&user_id, open.client_id)
+            });
             let session = Session {
-                invite: None,
+                invite: invite.map(|listed| listed.key),
+                from_status: true,
                 username: friend.username.clone(),
                 client_id: open.client_id.into(),
                 game_id: open.product_id.map(Into::into),
@@ -260,6 +277,10 @@ impl WorkerState {
         let game = self.running_games.get(&join.slug);
         // It has signed in, so its comm server is known.
         if let Some(comm) = game.and_then(|game| game.comm.clone()) {
+            if join.session.from_status {
+                let presence = self.social.presence.get(&join.session.user_id);
+                join.session.update(presence);
+            }
             join.stage = JoinStage::Delivering;
             runtime.deliver_join(&join, comm);
             runtime.join = Some(join);

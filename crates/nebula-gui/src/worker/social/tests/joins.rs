@@ -77,6 +77,16 @@ impl Rig {
         (label.into(), hint.into(), enabled)
     }
 
+    /// Bob's status shows an open session with the code `connect`.
+    async fn bob_opens(&mut self, connect: &str) {
+        let status = format!(
+            r#"{{"items":[{{"user_id":"2","client_id":"555","game_id":"900","data":{{"connect":"{connect}"}}}}]}}"#
+        );
+        self.site.answer(STATUSES, "200 OK", &status);
+        self.command(SocialCommand::Refresh).await;
+        self.loaded().await;
+    }
+
     /// Installs Bob's game as `g1`.
     fn install(&mut self) {
         let exe = self.dir.join("game.sh");
@@ -298,13 +308,7 @@ async fn test_launch_and_join_delivers_after_the_settle_delay() {
 #[tokio::test]
 async fn test_join_a_friend_from_their_status() {
     let mut rig = Rig::new("join_friend").await;
-    rig.site.answer(
-        STATUSES,
-        "200 OK",
-        r#"{"items":[{"user_id":"2","client_id":"555","game_id":"900","data":{"connect":"open"}}]}"#,
-    );
-    rig.command(SocialCommand::Refresh).await;
-    rig.loaded().await;
+    rig.bob_opens("open").await;
     rig.command(SocialCommand::SelectFriend("3".into())).await;
     assert_eq!(rig.view().detail.unwrap().join, None);
     rig.command(SocialCommand::JoinFriend("3".into())).await;
@@ -422,13 +426,7 @@ async fn test_stopping_the_game_ends_the_waiting_join() {
 #[tokio::test]
 async fn test_invite_from_the_inbox_does_not_replace_a_friends_session() {
     let mut rig = Rig::new("join_friend_inbox").await;
-    rig.site.answer(
-        STATUSES,
-        "200 OK",
-        r#"{"items":[{"user_id":"2","client_id":"555","game_id":"900","data":{"connect":"open"}}]}"#,
-    );
-    rig.command(SocialCommand::Refresh).await;
-    rig.loaded().await;
+    rig.bob_opens("open").await;
     rig.run();
     rig.command(SocialCommand::JoinFriend("2".into())).await;
     rig.event(SocialEvent::InviteInbox(Ok(vec![invite_from_bob(600)])))
@@ -436,6 +434,63 @@ async fn test_invite_from_the_inbox_does_not_replace_a_friends_session() {
     let mut game = rig.sign_in().await;
     rig.until("the join", |r| !r.joining()).await;
     assert_eq!(game.next_join().await, "open");
+    assert!(rig.shown_invite().is_some(), "it may be to another session");
+}
+
+#[tokio::test]
+async fn test_joining_a_friend_uses_up_the_invite_on_screen() {
+    let mut rig = Rig::new("join_friend_invited").await;
+    rig.bob_opens("open").await;
+    rig.run();
+    let key = rig.invite(invite_from_bob(2)).await;
+    rig.command(SocialCommand::JoinFriend("2".into())).await;
+    assert_eq!(rig.button().0, "Launching & joining...");
+    rig.command(SocialCommand::DismissInvite(key)).await;
+    assert!(!rig.joining());
+
+    rig.invite(invite_from_bob(1)).await;
+    rig.command(SocialCommand::JoinFriend("2".into())).await;
+    let mut game = rig.sign_in().await;
+    rig.until("the join", |r| !r.joining()).await;
+    assert_eq!(
+        game.next_join().await,
+        "open",
+        "what the friend's page shows"
+    );
+    assert_eq!(rig.shown_invite(), None);
+}
+
+#[tokio::test]
+async fn test_joining_a_friend_uses_the_newest_code() {
+    let mut rig = Rig::new("join_friend_newest").await;
+    let join = SocialCommand::JoinFriend("2".into());
+    rig.bob_opens("first").await;
+    rig.run();
+    rig.command(join.clone()).await;
+    rig.bob_opens("second").await;
+    let mut game = rig.sign_in().await;
+    rig.until("the join", |r| !r.joining()).await;
+    assert_eq!(game.next_join().await, "second");
+
+    // GOG sometimes leaves the session out for a while.
+    rig.run();
+    rig.command(join.clone()).await;
+    rig.site.answer(STATUSES, "200 OK", r#"{"items":[]}"#);
+    rig.command(SocialCommand::Refresh).await;
+    rig.loaded().await;
+    let mut game = rig.sign_in().await;
+    rig.until("the join", |r| !r.joining()).await;
+    assert_eq!(game.next_join().await, "second");
+
+    // Bob invites meanwhile.
+    rig.bob_opens("third").await;
+    rig.run();
+    rig.command(join).await;
+    rig.invite(invite_from_bob(1)).await;
+    let mut game = rig.sign_in().await;
+    rig.until("the join", |r| !r.joining()).await;
+    assert_eq!(game.next_join().await, "lobby");
+    assert_eq!(rig.shown_invite(), None);
 }
 
 #[tokio::test]
