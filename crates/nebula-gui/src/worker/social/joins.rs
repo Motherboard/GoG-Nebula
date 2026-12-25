@@ -77,14 +77,19 @@ enum JoinStage {
 }
 
 impl PendingJoin {
+    /// Whether `invite` is from the friend it joins, to the same game, and the
+    /// game has not been told to join yet.
+    fn can_change_by(&self, invite: &GameInvite) -> bool {
+        invite.is_from(&self.session.user_id, &self.session.client_id)
+            && !matches!(self.stage, JoinStage::Delivering)
+    }
+
     /// Joins by a newer `invite` instead, if it is from the same friend to the
     /// same game: they may have closed the first session.
     fn take_over(&mut self, key: InviteKey, invite: &GameInvite, source: InviteSource) {
-        let same =
-            self.session.user_id == invite.sender_id && self.session.client_id == invite.client_id;
         // What the inbox has may be older than a friend's status.
         let newer = !self.session.from_status || source == InviteSource::Push;
-        if same && newer && !matches!(self.stage, JoinStage::Delivering) {
+        if newer && self.can_change_by(invite) {
             self.session = Session::from_invite(key, invite.clone());
         }
     }
@@ -166,18 +171,15 @@ impl WorkerState {
         self.join_session(Session::from_invite(key, invite));
     }
 
-    /// Also cancels the join it started, unless the game may know of it already.
-    /// A game that was launched for it keeps running.
+    /// Also cancels a join of the same friend in the same game, as the invite
+    /// shows it, unless the game may know of it already. A game that was launched
+    /// for it keeps running.
     pub(super) fn dismiss_invite(&mut self, key: InviteKey) {
         let Some(runtime) = self.social_runtime.as_mut() else {
             return;
         };
-        runtime.invites.remove(key);
-        let from_it = |join: &PendingJoin| {
-            join.session.invite == Some(key) && !matches!(join.stage, JoinStage::Delivering)
-        };
-        if runtime.join.as_ref().is_some_and(from_it) {
-            runtime.join = None;
+        if let Some(invite) = runtime.invites.remove(key) {
+            runtime.join.take_if(|join| join.can_change_by(&invite));
         }
     }
 
@@ -189,9 +191,7 @@ impl WorkerState {
         if let Some((friend, open)) = friend.zip(open) {
             let runtime = self.social_runtime.as_ref();
             let mut invites = runtime.iter().flat_map(|r| r.invites.invites());
-            let invite = invites.find(|listed| {
-                (&*listed.invite.sender_id, &*listed.invite.client_id) == (&user_id, open.client_id)
-            });
+            let invite = invites.find(|listed| listed.invite.is_from(&user_id, open.client_id));
             let session = Session {
                 invite: invite.map(|listed| listed.key),
                 from_status: true,

@@ -28,6 +28,13 @@ fn invite_from_bob(age: u64) -> GameInvite {
     }
 }
 
+fn newer(age: u64, code: &str) -> GameInvite {
+    GameInvite {
+        connection_string: code.to_string().into(),
+        ..invite_from_bob(age)
+    }
+}
+
 /// GOG's inbox with one invite from `sender`, called Cleo.
 fn in_inbox(sender: &str, sent_at: &str) -> String {
     let payload = format!(
@@ -372,10 +379,6 @@ async fn test_newer_invite_takes_over_the_waiting_join() {
     rig.run();
     let key = rig.invite(invite_from_bob(9)).await;
     rig.command(SocialCommand::JoinInvite(key)).await;
-    let newer = |age, code: &str| GameInvite {
-        connection_string: code.to_string().into(),
-        ..invite_from_bob(age)
-    };
     let key = rig.invite(newer(8, "second")).await;
     assert_eq!(rig.button().0, "Launching & joining...");
     rig.command(SocialCommand::DismissInvite(key)).await;
@@ -435,6 +438,54 @@ async fn test_invite_from_the_inbox_does_not_replace_a_friends_session() {
     rig.until("the join", |r| !r.joining()).await;
     assert_eq!(game.next_join().await, "open");
     assert!(rig.shown_invite().is_some(), "it may be to another session");
+    assert!(rig.shown.0.lock().unwrap().is_empty(), "it is old");
+}
+
+#[tokio::test]
+async fn test_dismissing_an_invite_from_the_inbox_cancels_the_join_it_shows() {
+    let mut rig = Rig::new("dismiss_inbox").await;
+    rig.bob_opens("open").await;
+    rig.run();
+    rig.command(SocialCommand::JoinFriend("2".into())).await;
+    rig.event(SocialEvent::InviteInbox(Ok(vec![invite_from_bob(600)])))
+        .await;
+    assert_eq!(rig.button().0, "Launching & joining...");
+    let key = rig.shown_invite().unwrap().key;
+    rig.command(SocialCommand::DismissInvite(key)).await;
+    assert!(!rig.joining());
+}
+
+#[tokio::test]
+async fn test_newer_invite_from_the_inbox_takes_over_an_invites_join() {
+    let mut rig = Rig::new("join_newer_inbox").await;
+    rig.run();
+    let key = rig.invite(invite_from_bob(9)).await;
+    rig.command(SocialCommand::JoinInvite(key)).await;
+    rig.event(SocialEvent::InviteInbox(Ok(vec![newer(8, "second")])))
+        .await;
+    let mut game = rig.sign_in().await;
+    rig.until("the join", |r| !r.joining()).await;
+    assert_eq!(game.next_join().await, "second");
+    assert_eq!(rig.shown_invite(), None);
+}
+
+#[tokio::test]
+async fn test_invite_that_comes_during_the_delivery_stays() {
+    let mut rig = Rig::new("join_newer_late").await;
+    rig.run();
+    let mut game = rig.sign_in().await;
+    rig.until("the sign-in", |r| {
+        let comm = &r.state.running_games["g1"].comm;
+        comm.as_ref().is_some_and(|c| c.is_signed_in("555"))
+    })
+    .await;
+    let key = rig.invite(invite_from_bob(9)).await;
+    rig.command(SocialCommand::JoinInvite(key)).await;
+    rig.invite(newer(8, "second")).await;
+    assert!(rig.joining());
+    rig.until("the join", |r| !r.joining()).await;
+    assert_eq!(game.next_join().await, "lobby");
+    assert!(rig.shown_invite().is_some());
 }
 
 #[tokio::test]

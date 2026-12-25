@@ -30,7 +30,14 @@ pub struct GameInvite {
     pub published_at: Option<u64>,
 }
 
-/// Names a listed invite, in this process only.
+impl GameInvite {
+    /// Whether `user_id` sent it, for the game with `client_id`.
+    pub fn is_from(&self, user_id: &str, client_id: &str) -> bool {
+        self.sender_id == user_id && self.client_id == client_id
+    }
+}
+
+/// Names a listed invite, within its [`InviteTracker`] only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct InviteKey(pub u64);
 
@@ -110,9 +117,8 @@ impl InviteTracker {
             }
             *newest = date;
         }
-        self.listed.retain(|l| {
-            (&l.invite.sender_id, &l.invite.client_id) != (&invite.sender_id, &invite.client_id)
-        });
+        self.listed
+            .retain(|l| !l.invite.is_from(&invite.sender_id, &invite.client_id));
         self.last_key += 1;
         let key = InviteKey(self.last_key);
         let place = self.listed.partition_point(|l| l.sent > sent);

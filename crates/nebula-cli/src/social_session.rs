@@ -646,6 +646,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&setup.dir);
     }
 
+    fn watcher(setup: &Setup, inbox_interval: Duration) -> Watcher {
+        Watcher {
+            notifier: Some(setup.shown.clone()),
+            inbox: InviteInbox {
+                social: setup.deps.social.clone(),
+                auth_client: setup.deps.auth_client.clone(),
+                auth_path: setup.deps.auth_path.clone(),
+                user_id: "111".into(),
+            },
+            inbox_interval,
+        }
+    }
+
     /// Watches for events on a channel that holds only one of them.
     async fn watch_inbox(
         rest: &str,
@@ -654,16 +667,7 @@ mod tests {
         let setup = Setup::new(rest, NOBODY, Ok(SocialConfig::default())).await;
         let (events, receiver) = broadcast::channel(1);
         let (auth_lost_tx, auth_lost) = mpsc::unbounded_channel();
-        let watcher = Watcher {
-            notifier: Some(setup.shown.clone()),
-            inbox: InviteInbox {
-                social: setup.deps.social.clone(),
-                auth_client: setup.deps.auth_client.clone(),
-                auth_path: setup.deps.auth_path.clone(),
-                user_id: "111".into(),
-            },
-            inbox_interval: interval,
-        };
+        let watcher = watcher(&setup, interval);
         let task = tokio::spawn(async move {
             let _open = auth_lost_tx;
             watcher.run(receiver, auth_lost).await;
@@ -679,6 +683,26 @@ mod tests {
             id: 1,
             parsed,
         }
+    }
+
+    #[tokio::test]
+    async fn test_invite_from_before_the_start_is_not_announced() {
+        let setup = Setup::new(NOBODY, NOBODY, Ok(SocialConfig::default())).await;
+        let now = current_unix_secs();
+        let mut invites = InviteTracker::new(now);
+        let old = GameInvite {
+            sender_id: "222".into(),
+            sender_username: "Ann".into(),
+            client_id: "555".into(),
+            connection_string: "lobby".to_string().into(),
+            game_id: None,
+            game_title: None,
+            published_at: Some(now - 60),
+        };
+        watcher(&setup, INBOX_INTERVAL).show(&mut invites, old, InviteSource::Inbox);
+        assert_eq!(invites.invites().len(), 1);
+        assert!(setup.shown.0.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&setup.dir);
     }
 
     #[tokio::test]
