@@ -6,7 +6,7 @@ mod view;
 
 use std::sync::{Arc, Weak};
 
-use smithay_client_toolkit::reexports::calloop::channel::{channel, Channel, Sender};
+use smithay_client_toolkit::reexports::calloop::channel::{channel, Sender};
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, warn};
 
@@ -31,15 +31,8 @@ impl PanelHandle {
     }
 }
 
-/// A panel that still needs someone to tell about clicks.
-pub struct Panel {
-    desktop: Desktop,
-    views: Channel<Option<PanelView>>,
-    running: Arc<()>,
-}
-
-/// Returns nothing if this desktop cannot show it.
-pub fn connect() -> Option<(PanelHandle, Panel)> {
+/// Clicks go to `commands`. Returns nothing if this desktop cannot show it.
+pub fn start(commands: UnboundedSender<UiCommand>) -> Option<PanelHandle> {
     let desktop = Desktop::connect()
         .inspect_err(|reason| debug!(reason, "cannot show friends over games"))
         .ok()?;
@@ -49,26 +42,16 @@ pub fn connect() -> Option<(PanelHandle, Panel)> {
         views: sender,
         running: Arc::downgrade(&running),
     };
-    let panel = Panel {
-        desktop,
-        views,
-        running,
-    };
-    Some((handle, panel))
-}
-
-impl Panel {
-    /// Slint has one window system per thread, so the panel has its own thread.
-    pub fn start(self, commands: UnboundedSender<UiCommand>) {
-        let thread = std::thread::Builder::new().name("nebula-gui-panel".into());
-        let started = thread.spawn(move || {
-            let _running = self.running;
-            if let Err(e) = surface::run(self.desktop, self.views, commands) {
-                warn!("cannot show friends over games any more: {e}");
-            }
-        });
-        if let Err(e) = started {
-            warn!("cannot show friends over games: {e}");
+    // Slint has one window system per thread, so the panel has its own thread.
+    let thread = std::thread::Builder::new().name("nebula-gui-panel".into());
+    let started = thread.spawn(move || {
+        let _running = running;
+        if let Err(e) = surface::run(desktop, views, commands) {
+            warn!("cannot show friends over games any more: {e}");
         }
-    }
+    });
+    started
+        .inspect_err(|e| warn!("cannot show friends over games: {e}"))
+        .ok()?;
+    Some(handle)
 }

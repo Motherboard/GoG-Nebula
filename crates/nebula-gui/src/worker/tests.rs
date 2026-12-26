@@ -146,6 +146,7 @@ fn services_nowhere() -> WorkerServices {
         cover_http: nebula_core::http::client_builder().build().unwrap(),
         social_client: SocialClient::with_base_urls(nowhere, nowhere, nowhere, nowhere).unwrap(),
         pusher_url: "ws://127.0.0.1:1/".into(),
+        comm_addr: "127.0.0.1:0".parse().unwrap(),
         notifier: Arc::new(NoNotifier),
     }
 }
@@ -4642,15 +4643,15 @@ async fn test_online_launch_is_for_the_account_on_screen() {
     let game = sample_game("Game One", Some("1001"), GameOs::Linux, exe);
     state.config.add_game("g1".into(), game);
 
-    assert!(!state.start_game_launch("missing", false, None));
-    assert!(state.start_game_launch("g1", false, None));
+    state.start_game_launch("missing", false, None);
+    assert!(state.running_games.is_empty());
+    state.start_game_launch("g1", false, None);
     let handle = &state.running_games["g1"];
     assert_eq!(handle.user_id.as_deref(), Some("111"));
     assert_eq!(handle.social_generation, 0);
-    assert!(
-        !state.start_game_launch("g1", false, None),
-        "already running"
-    );
+    state.start_game_launch("g1", false, None);
+    let banner = banners(&sink).pop().unwrap();
+    assert_eq!(banner, (true, "Game g1 is already running.".into()));
 
     sink.banners.lock().unwrap().clear();
     while !state.running_games.is_empty() {
@@ -4662,7 +4663,7 @@ async fn test_online_launch_is_for_the_account_on_screen() {
     assert_switched_to_bob(&state, &sink, &dir);
 
     // An offline game is nobody's.
-    assert!(state.start_game_launch("g1", true, None));
+    state.start_game_launch("g1", true, None);
     assert_eq!(state.running_games["g1"].user_id, None);
     assert_eq!(state.running_games["g1"].social_generation, 1);
     let _ = std::fs::remove_dir_all(&dir);
@@ -4674,7 +4675,7 @@ async fn test_online_launch_is_for_the_account_on_screen() {
     let (mut state, sink, mut ev_rx) = state_of_alice(&dir, Some(&tokens_of("111", "alice")));
     let game = sample_game("Game One", Some("1001"), GameOs::Linux, exe.clone());
     state.config.add_game("g1".into(), game);
-    assert!(state.start_game_launch("g1", false, None));
+    state.start_game_launch("g1", false, None);
     // The launch itself runs only once we wait for it.
     std::fs::remove_file(&exe).unwrap();
     while !state.running_games.is_empty() {

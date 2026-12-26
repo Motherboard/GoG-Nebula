@@ -9,17 +9,9 @@ use crate::state::{job_matches_game, JobRef};
 
 /// A friend's game session.
 pub struct JoinTarget<'a> {
-    pub user_id: &'a str,
     pub client_id: &'a str,
     /// The game's GOG product ID.
     pub game_id: Option<&'a str>,
-}
-
-/// The join under way.
-pub struct ActiveJoin<'a> {
-    pub slug: &'a str,
-    /// The friend it joins.
-    pub user_id: &'a str,
 }
 
 /// How a running game can be reached.
@@ -40,7 +32,6 @@ pub struct JoinContext<'a> {
     /// The running games by slug.
     pub running: HashMap<&'a str, GameRun>,
     pub job: Option<JobRef>,
-    pub active: Option<ActiveJoin<'a>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,8 +43,6 @@ pub enum JoinAction {
     LaunchAndJoin {
         slug: String,
     },
-    /// This is the join under way.
-    Waiting(&'static str),
     /// Not now, and why.
     Disabled(&'static str),
     /// It is not installed.
@@ -83,7 +72,6 @@ impl JoinAction {
         match self {
             Self::Join { .. } => button("Join Game", true),
             Self::LaunchAndJoin { .. } => button("Launch & Join", true),
-            Self::Waiting(label) => button(label, false),
             Self::Disabled(hint) => ActionView {
                 hint,
                 ..button("Join Game", false)
@@ -110,14 +98,6 @@ pub fn resolve_join(target: &JoinTarget<'_>, ctx: &JoinContext<'_>) -> JoinActio
             _ => JoinAction::Disabled("Not found among your installed games"),
         };
     };
-    if let Some(active) = &ctx.active {
-        let is_this = active.slug == slug && active.user_id == target.user_id;
-        return if is_this {
-            JoinAction::Waiting("Joining...")
-        } else {
-            JoinAction::Disabled("Another join is under way")
-        };
-    }
     let slug = slug.to_string();
     let job = ctx.job.as_ref();
     match ctx.running.get(slug.as_str()) {
@@ -187,17 +167,12 @@ mod tests {
                 },
                 running: HashMap::new(),
                 job: None,
-                active: None,
             }
         }
     }
 
     fn resolve(client_id: &str, game_id: Option<&str>, ctx: &JoinContext<'_>) -> JoinAction {
-        let target = JoinTarget {
-            user_id: "2",
-            client_id,
-            game_id,
-        };
+        let target = JoinTarget { client_id, game_id };
         resolve_join(&target, ctx)
     }
 
@@ -268,33 +243,8 @@ mod tests {
         assert_eq!(resolve("777", None, &ctx), unknown());
         // It can be looked at whatever else goes on.
         ctx.running.insert("g2", GameRun::Online);
-        ctx.active = Some(ActiveJoin {
-            slug: "g2",
-            user_id: "3",
-        });
         assert_eq!(resolve("777", Some("901"), &ctx), view);
         ctx.known.library = None;
         assert_eq!(resolve("777", Some("901"), &ctx), unknown());
-    }
-
-    #[test]
-    fn test_a_join_under_way_disables_all_others() {
-        let known = Known::new();
-        let mut ctx = known.context();
-        ctx.running.insert("g1", GameRun::Online);
-        let mut with = |user_id| {
-            ctx.active = Some(ActiveJoin {
-                slug: "g1",
-                user_id,
-            });
-            (
-                resolve("555", None, &ctx),
-                resolve("777", Some("902"), &ctx),
-            )
-        };
-        let other = || JoinAction::Disabled("Another join is under way");
-        assert_eq!(with("2"), (JoinAction::Waiting("Joining..."), other()));
-        // Someone else's session in the same game.
-        assert_eq!(with("3"), (other(), other()));
     }
 }

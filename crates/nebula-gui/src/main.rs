@@ -708,18 +708,15 @@ fn main() {
     let add_detect_gen = Arc::new(AtomicU64::new(0));
     let add_auto_filled = Arc::new(Mutex::new(AddAutoFill::default()));
     let add_session = Arc::new(AtomicU64::new(0));
-    let (panel_handle, panel) = panel::connect().unzip();
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
     let sink: Arc<dyn UiSink> = Arc::new(SlintUiSink::new(
         ui.as_weak(),
         add_detect_gen.clone(),
         add_session.clone(),
         add_auto_filled.clone(),
-        panel_handle,
+        panel::start(cmd_tx.clone()),
     ));
-    let cmd_tx = spawn_worker(config_dir, cache_dir, sink);
-    if let Some(panel) = panel {
-        panel.start(cmd_tx.clone());
-    }
+    spawn_worker(config_dir, cache_dir, sink, cmd_rx);
 
     // Wire UI callbacks -> worker commands
     ui_social::bind(&ui, cmd_tx.clone());

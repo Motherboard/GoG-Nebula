@@ -102,8 +102,10 @@ pub(super) enum SocialEvent {
         slug: String,
         client_id: String,
     },
+    /// A running game was told to join a friend, or could not be told.
     JoinDelivered {
-        join_id: u64,
+        slug: String,
+        username: String,
         delivered: bool,
     },
     /// GOG has answered to an invite of ours.

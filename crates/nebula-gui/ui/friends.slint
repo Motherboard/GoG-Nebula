@@ -133,6 +133,30 @@ export component PresenceDot inherits VerticalLayout {
     }
 }
 
+// Someone's name, with what they do below it.
+export component PersonText inherits VerticalLayout {
+    in property <string> name;
+    in property <string> subtitle;
+    in property <PresenceKind> presence;
+
+    horizontal-stretch: 1;
+    alignment: center;
+    spacing: 2px;
+    Text {
+        text: root.name;
+        color: root.presence == PresenceKind.offline ? Theme.text-muted : Theme.text;
+        font-size: 13px;
+        font-weight: 600;
+        overflow: elide;
+    }
+    if root.subtitle != "": Text {
+        text: root.subtitle;
+        color: root.presence == PresenceKind.offline ? Theme.text-dim : Theme.text-muted;
+        font-size: 11px;
+        overflow: elide;
+    }
+}
+
 component SocialRow inherits Rectangle {
     in property <SlintSocialRow> entry;
 
@@ -180,23 +204,10 @@ component SocialRow inherits Rectangle {
 
         if root.entry.kind == SocialRowKind.friend: PresenceDot { presence: root.entry.presence; }
 
-        VerticalLayout {
-            horizontal-stretch: 1;
-            alignment: center;
-            spacing: 2px;
-            Text {
-                text: root.entry.title;
-                color: root.entry.kind == SocialRowKind.friend && root.entry.presence == PresenceKind.offline ? Theme.text-muted : Theme.text;
-                font-size: 13px;
-                font-weight: 600;
-                overflow: elide;
-            }
-            if root.entry.subtitle != "": Text {
-                text: root.entry.subtitle;
-                color: root.entry.presence == PresenceKind.offline ? Theme.text-dim : Theme.text-muted;
-                font-size: 11px;
-                overflow: elide;
-            }
+        PersonText {
+            name: root.entry.title;
+            subtitle: root.entry.subtitle;
+            presence: root.entry.presence;
         }
 
         if root.entry.joinable: VerticalLayout {

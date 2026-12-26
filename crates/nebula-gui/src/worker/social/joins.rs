@@ -12,7 +12,7 @@ use nebula_core::social::invites::{GameInvite, InviteKey, InviteSource};
 use nebula_core::social::models::FriendPresence;
 use tracing::debug;
 
-use crate::join_state::{resolve_join, ActiveJoin, JoinAction, JoinContext, JoinTarget};
+use crate::join_state::{resolve_join, JoinAction, JoinContext, JoinTarget};
 use crate::social_state::invite_title;
 use crate::state::{GameKey, GameTab};
 use crate::worker::jobs::ActiveJobHandle;
@@ -22,24 +22,14 @@ use crate::worker::WorkerState;
 pub(super) struct Session {
     /// The friend.
     pub(super) user_id: String,
-    username: String,
+    pub(super) username: String,
     pub(super) client_id: String,
     game_id: Option<String>,
     pub(super) connection_string: RedactedString,
 }
 
-/// A running game is being told to join.
-pub(super) struct PendingJoin {
-    id: u64,
-    pub(super) slug: String,
-    /// The friend.
-    user_id: String,
-    username: String,
-}
-
 impl WorkerState {
     pub(super) fn join_context(&self) -> JoinContext<'_> {
-        let runtime = self.social_runtime.as_ref();
         JoinContext {
             known: KnownGames {
                 configured: &self.config.games,
@@ -55,12 +45,6 @@ impl WorkerState {
                 })
                 .collect(),
             job: self.active_job.as_ref().map(ActiveJobHandle::as_job_ref),
-            active: runtime
-                .and_then(|r| r.join.as_ref())
-                .map(|join| ActiveJoin {
-                    slug: &join.slug,
-                    user_id: &join.user_id,
-                }),
         }
     }
 
@@ -137,7 +121,6 @@ impl WorkerState {
 
     fn join_session(&mut self, session: Session) {
         let target = JoinTarget {
-            user_id: &session.user_id,
             client_id: &session.client_id,
             game_id: session.game_id.as_deref(),
         };
@@ -149,7 +132,7 @@ impl WorkerState {
                 self.start_game_launch(&slug, false, Some(session.connection_string));
             }
             JoinAction::ViewInLibrary { game_id } => self.show_in_library(game_id),
-            JoinAction::Waiting(_) | JoinAction::Disabled(_) | JoinAction::NotOwned => {}
+            JoinAction::Disabled(_) | JoinAction::NotOwned => {}
         }
     }
 
@@ -160,34 +143,19 @@ impl WorkerState {
             return;
         };
         debug!(slug, "telling the game to join");
-        let id = runtime.next_join_id();
-        runtime.join = Some(PendingJoin {
-            id,
-            slug,
-            user_id: session.user_id.clone(),
-            username: session.username.clone(),
-        });
-        runtime.deliver_join(id, session, comm);
+        runtime.deliver_join(slug, session, comm);
     }
 
-    pub(super) fn finish_join(&mut self, join_id: u64, delivered: bool) {
-        let runtime = self.social_runtime.as_mut();
-        let Some(join) = runtime.and_then(|r| r.join.take_if(|join| join.id == join_id)) else {
-            return;
-        };
-        debug!(slug = join.slug, delivered, "the join ended");
-        if !delivered {
-            let game = self.game_name(&join.slug);
-            let friend = known_name(&join.username);
+    pub(super) fn finish_join(&mut self, slug: &str, username: &str, delivered: bool) {
+        debug!(slug, delivered, "the join ended");
+        // Nobody needs an error about a game that was stopped.
+        let game = self.running_games.get(slug).filter(|g| !g.stop_requested);
+        if let (Some(game), false) = (game, delivered) {
+            let (game, friend) = (&game.name, known_name(username));
             self.banner_err(format!(
                 "{game} could not be told to join {friend}. Try again."
             ));
         }
-    }
-
-    fn game_name(&self, slug: &str) -> String {
-        let game = self.running_games.get(slug);
-        game.map_or_else(|| "The game".into(), |game| game.name.clone())
     }
 
     fn show_in_library(&mut self, game_id: String) {

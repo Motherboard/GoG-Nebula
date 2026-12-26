@@ -1,7 +1,7 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { NebulaButton } from "widgets.slint";
-import { PresenceDot, PresenceKind, SlintAction } from "friends.slint";
+import { PersonText, PresenceDot, PresenceKind, SlintAction } from "friends.slint";
 
 export struct SlintInviteRow {
     // A key for commands, never shown.
@@ -23,23 +23,10 @@ component InviteRow inherits HorizontalLayout {
     spacing: 8px;
 
     PresenceDot { presence: root.friend.presence; }
-    VerticalLayout {
-        horizontal-stretch: 1;
-        alignment: center;
-        spacing: 2px;
-        Text {
-            text: root.friend.username;
-            color: root.friend.presence == PresenceKind.offline ? Theme.text-muted : Theme.text;
-            font-size: 13px;
-            font-weight: 600;
-            overflow: elide;
-        }
-        if root.friend.subtitle != "": Text {
-            text: root.friend.subtitle;
-            color: Theme.text-muted;
-            font-size: 11px;
-            overflow: elide;
-        }
+    PersonText {
+        name: root.friend.username;
+        subtitle: root.friend.subtitle;
+        presence: root.friend.presence;
     }
     VerticalLayout {
         alignment: center;

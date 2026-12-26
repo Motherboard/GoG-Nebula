@@ -399,11 +399,13 @@ async fn launch_game_inner<F: Future<Output = ()>>(
 
     if let Some(tx) = progress_tx {
         if pipe_runtime_output {
+            // umu may print its command line, which has the session in it.
+            let log_output = options.join.is_none();
             if let Some(stdout) = child.stdout.take() {
-                background.spawn(monitor_runtime_stream(stdout, tx.clone()));
+                background.spawn(monitor_runtime_stream(stdout, tx.clone(), log_output));
             }
             if let Some(stderr) = child.stderr.take() {
-                background.spawn(monitor_runtime_stream(stderr, tx.clone()));
+                background.spawn(monitor_runtime_stream(stderr, tx.clone(), log_output));
             }
         }
         background.spawn(monitor_launch_completion(
@@ -462,6 +464,7 @@ async fn read_bounded_line<R: AsyncRead + Unpin>(
 async fn monitor_runtime_stream<R: AsyncRead + Unpin>(
     reader: R,
     progress_tx: watch::Sender<LaunchPhase>,
+    log_output: bool,
 ) {
     let mut buf_reader = BufReader::new(reader);
     let mut line = Vec::with_capacity(256);
@@ -477,7 +480,9 @@ async fn monitor_runtime_stream<R: AsyncRead + Unpin>(
                 let text = String::from_utf8_lossy(&line);
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
-                    debug!(target: "nebula_core::game_output", "{trimmed}");
+                    if log_output {
+                        debug!(target: "nebula_core::game_output", "{trimmed}");
+                    }
                     if let Some(phase) = classify_runtime_line(trimmed) {
                         advance_phase(Some(&progress_tx), phase);
                     }
@@ -1047,6 +1052,72 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(code, 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Clone, Default)]
+    struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// When told to debug, umu prints its whole command line.
+    #[tokio::test]
+    async fn test_output_of_a_launch_that_joins_is_not_logged() {
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _log = tracing::subscriber::set_default(subscriber);
+        // With a single subscriber, tracing turns off a log line for good if a
+        // test without one, on another thread, happens to reach it first.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+        let dir = unique_test_dir("launch_join_log");
+        let umu = dir.join("mock_umu.sh");
+        let script = "echo \"command: game $*\"\necho 'ntsync: up and running.'\nsleep 0.3\n";
+        std::fs::write(&umu, script).unwrap();
+        let cfg = make_stub_config(umu, dir.clone());
+        let auth_client = AuthClient::new().unwrap();
+        let auth_path = dir.join("unused.json");
+        for (join, logged) in [(None, true), (Some("their-code"), false)] {
+            log.0.lock().unwrap().clear();
+            let (progress_tx, progress) = watch::channel(LaunchPhase::default());
+            let options = LaunchOptions {
+                offline: true,
+                join: join.map(|code| code.to_string().into()),
+                ..LaunchOptions::default()
+            };
+            let hooks = LaunchHooks {
+                progress_tx: Some(progress_tx),
+                ..LaunchHooks::default()
+            };
+            let never = std::future::pending();
+            launch_game_with_hooks(
+                &cfg,
+                "stub",
+                &auth_client,
+                &auth_path,
+                options,
+                hooks,
+                never,
+            )
+            .await
+            .unwrap();
+            assert_eq!(*progress.borrow(), LaunchPhase::LaunchingExecutable);
+            let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            assert_eq!(text.contains("command: game"), logged, "{text}");
+            assert!(!text.contains("their-code"));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

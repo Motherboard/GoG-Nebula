@@ -10,6 +10,7 @@ mod tests;
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,7 +22,7 @@ use nebula_core::config::{
 };
 use nebula_core::downloader::DownloadPhase;
 use nebula_core::error::NebulaError;
-use nebula_core::launcher::LaunchPhase;
+use nebula_core::launcher::{LaunchOptions, LaunchPhase};
 use nebula_core::library::{LibraryCache, LibraryClient};
 use nebula_core::manifest::{read_local_build_info, read_local_client_id, LocalBuildInfo};
 use nebula_core::notify::{DesktopNotifier, NotifySendNotifier};
@@ -294,8 +295,8 @@ pub fn spawn_worker(
     config_dir: PathBuf,
     cache_dir: PathBuf,
     sink: Arc<dyn UiSink>,
-) -> mpsc::UnboundedSender<UiCommand> {
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
+) {
     std::thread::Builder::new()
         .name("nebula-gui-worker".into())
         .spawn(move || {
@@ -307,7 +308,6 @@ pub fn spawn_worker(
             rt.block_on(run_worker_loop(config_dir, cache_dir, sink, cmd_rx));
         })
         .expect("failed to spawn worker thread");
-    cmd_tx
 }
 
 /// Everything outside this program that the worker talks to.
@@ -317,6 +317,8 @@ struct WorkerServices {
     cover_http: reqwest::Client,
     social_client: SocialClient,
     pusher_url: String,
+    /// Where games find us.
+    comm_addr: SocketAddr,
     notifier: Arc<dyn DesktopNotifier>,
 }
 
@@ -346,6 +348,7 @@ impl WorkerServices {
                 .build()?,
             social_client,
             pusher_url,
+            comm_addr: LaunchOptions::default().comm_addr,
             notifier: Arc::new(NotifySendNotifier::new()),
         })
     }
@@ -384,6 +387,7 @@ struct WorkerState {
     cover_http: reqwest::Client,
     social_client: SocialClient,
     pusher_url: String,
+    comm_addr: SocketAddr,
     notifier: Arc<dyn DesktopNotifier>,
     social: SocialState,
     /// Runs while an account is signed in that GOG accepts.
@@ -430,6 +434,7 @@ impl WorkerState {
             cover_http: services.cover_http,
             social_client: services.social_client,
             pusher_url: services.pusher_url,
+            comm_addr: services.comm_addr,
             notifier: services.notifier,
             social: SocialState::default(),
             social_runtime: None,
@@ -724,6 +729,8 @@ impl WorkerState {
             }
             game_joins.push(g.join);
         }
+        // Takes the panel off the screen: nobody listens to its buttons now.
+        self.push_social();
 
         // Handle active job separately so critical-phase extraction / Gen 2
         // finalization is never cancelled and never cut short by the quit

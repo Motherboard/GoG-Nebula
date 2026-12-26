@@ -259,9 +259,11 @@ impl WorkerState {
                 // It can be told to join from now on.
                 debug!(slug, client_id, "a game signed in");
             }
-            SocialEvent::JoinDelivered { join_id, delivered } => {
-                self.finish_join(join_id, delivered);
-            }
+            SocialEvent::JoinDelivered {
+                slug,
+                username,
+                delivered,
+            } => self.finish_join(&slug, &username, delivered),
             SocialEvent::Invited {
                 user_id,
                 username,

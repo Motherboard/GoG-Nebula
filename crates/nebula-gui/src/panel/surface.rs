@@ -18,7 +18,8 @@ use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
 use smithay_client_toolkit::reexports::client::{Connection, EventQueue, QueueHandle};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::pointer::{
-    CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer, BTN_LEFT,
+    AxisScroll, CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec,
+    ThemedPointer, BTN_LEFT,
 };
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::wlr_layer::{
@@ -110,6 +111,18 @@ pub(super) fn run(
         surface.draw()?;
     }
     Ok(())
+}
+
+/// How far to scroll, in logical pixels.
+fn wheel(axis: &AxisScroll) -> f32 {
+    // As far as Slint scrolls in a normal window.
+    const STEP: f32 = 60.0;
+    // Down is positive here, and negative for Slint.
+    -match (axis.value120, axis.discrete) {
+        (0, 0) => axis.absolute as f32,
+        (0, steps) => steps as f32 * STEP,
+        (parts, _) => parts as f32 / 120.0 * STEP,
+    }
 }
 
 /// The panel while it is on screen.
@@ -305,8 +318,7 @@ impl PointerHandler for Surface {
                 PointerEventKind::Axis { vertical, .. } => WindowEvent::PointerScrolled {
                     position,
                     delta_x: 0.0,
-                    // Down is positive here, and negative for Slint.
-                    delta_y: -vertical.absolute as f32,
+                    delta_y: wheel(&vertical),
                 },
                 _ => continue,
             });
@@ -388,3 +400,22 @@ delegate_seat!(Surface);
 delegate_pointer!(Surface);
 delegate_layer!(Surface);
 delegate_registry!(Surface);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_a_wheel_step_scrolls_as_far_as_in_the_window() {
+        let axis = |absolute, discrete, value120| AxisScroll {
+            absolute,
+            discrete,
+            value120,
+            ..AxisScroll::default()
+        };
+        assert_eq!(wheel(&axis(15.0, 0, 120)), -60.0);
+        assert_eq!(wheel(&axis(-15.0, 0, -120)), 60.0);
+        assert_eq!(wheel(&axis(15.0, 1, 0)), -60.0, "an older desktop");
+        assert_eq!(wheel(&axis(7.5, 0, 0)), -7.5, "a touchpad");
+    }
+}

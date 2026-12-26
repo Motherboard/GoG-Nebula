@@ -21,7 +21,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
-use super::joins::{PendingJoin, Session};
+use super::joins::Session;
 use super::{Change, SocialEvent};
 use crate::worker::events::InternalEvent;
 
@@ -138,7 +138,7 @@ impl Requests {
 }
 
 /// A background task that ends when this is dropped.
-pub(super) struct OwnedTask(JoinHandle<()>);
+struct OwnedTask(JoinHandle<()>);
 
 impl Drop for OwnedTask {
     fn drop(&mut self) {
@@ -159,8 +159,6 @@ pub(in crate::worker) struct SocialRuntime {
     pub(super) invites: InviteTracker,
     /// Reading the inbox failed, so an invite may be missing.
     pub(super) inbox_missed: bool,
-    /// The join under way.
-    pub(super) join: Option<PendingJoin>,
     /// The highest request number whose answer was used, for each list or user.
     used: HashMap<String, u64>,
     refreshing: bool,
@@ -214,7 +212,6 @@ impl SocialRuntime {
             bridges: HashMap::new(),
             invites: InviteTracker::new(current_unix_secs()),
             inbox_missed: false,
-            join: None,
             used: HashMap::new(),
             refreshing: false,
             friends: vec![],
@@ -235,7 +232,7 @@ impl SocialRuntime {
 
     /// Stops and shows the user as offline, in at most 3.5 seconds.
     pub(in crate::worker) async fn shutdown(self) {
-        drop((self.tasks, self.bridges, self.join));
+        drop((self.tasks, self.bridges));
         self.pusher.shutdown().await;
         self.heartbeat.stop_and_clear_status().await;
     }
@@ -443,20 +440,13 @@ impl SocialRuntime {
             .insert(slug, OwnedTask(spawn_bridge(comm, commands)));
     }
 
-    /// Call when a game ends or was told to. Also ends a join in it.
+    /// Call when a game ends or was told to.
     pub(in crate::worker) fn disconnect_game(&mut self, slug: &str) {
         self.bridges.remove(slug);
-        if self.join.as_ref().is_some_and(|join| join.slug == slug) {
-            self.join = None;
-        }
-    }
-
-    pub(super) fn next_join_id(&self) -> u64 {
-        self.requests.next_number()
     }
 
     /// Tells the game behind `comm` to join, and reports whether it was told.
-    pub(super) fn deliver_join(&mut self, join_id: u64, session: Session, comm: CommHandle) {
+    pub(super) fn deliver_join(&mut self, slug: String, session: Session, comm: CommHandle) {
         self.spawn(move |requests| async move {
             let delivered = match session.user_id.parse() {
                 Ok(inviter_id) => {
@@ -466,7 +456,11 @@ impl SocialRuntime {
                 }
                 Err(_) => false,
             };
-            requests.send(SocialEvent::JoinDelivered { join_id, delivered });
+            requests.send(SocialEvent::JoinDelivered {
+                slug,
+                username: session.username,
+                delivered,
+            });
         });
     }
 

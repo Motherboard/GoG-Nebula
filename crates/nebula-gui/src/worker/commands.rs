@@ -104,13 +104,13 @@ impl WorkerState {
         }
     }
 
-    /// Returns whether the launch began. Why it did not is on the banner.
+    /// If it cannot be launched, the banner says why.
     pub(super) fn start_game_launch(
         &mut self,
         slug: &str,
         offline: bool,
         join_session: Option<RedactedString>,
-    ) -> bool {
+    ) {
         let guards = self.session_guards_for_configured_slug(slug);
         let allowed = if offline {
             guards.can_play_offline
@@ -129,18 +129,18 @@ impl WorkerState {
                     "Another game is already running online on {DEFAULT_COMM_ADDR}. Stop it first or use Play Offline."
                 ));
             }
-            return false;
+            return;
         }
         let game_name = match self.config.get_game(slug) {
             Ok(g) => g.name.clone(),
             Err(e) => {
                 self.banner_err(e.to_string());
-                return false;
+                return;
             }
         };
         if let Err(e) = self.config.validate_game(slug) {
             self.banner_err(e.to_string());
-            return false;
+            return;
         }
 
         let (stop_tx, stop_rx) = oneshot::channel();
@@ -169,6 +169,7 @@ impl WorkerState {
         let cfg_clone = self.config.clone();
         let auth_client = self.auth_client.clone();
         let auth_path = self.auth_path();
+        let comm_addr = self.comm_addr;
         let slug_clone = slug.to_string();
         let ev_tx = self.ev_tx.clone();
         let on_comm_ready = self.game_ready_hook(slug);
@@ -177,7 +178,7 @@ impl WorkerState {
                 offline,
                 expected_user_id,
                 join: join_session,
-                ..LaunchOptions::default()
+                comm_addr,
             };
             let shutdown = async move {
                 let _ = stop_rx.await;
@@ -221,7 +222,6 @@ impl WorkerState {
         );
         info!(slug = %slug, offline, "launched game from GUI");
         self.push_snapshot_and_maybe_cover();
-        true
     }
 
     pub(super) async fn handle_command(&mut self, cmd: UiCommand) -> bool {

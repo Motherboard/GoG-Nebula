@@ -338,7 +338,6 @@ pub fn invite_title<'a>(invite: &'a GameInvite, known: KnownGames<'a>) -> Option
 fn newest_invite(ctx: &SocialProjectionContext<'_>) -> Option<InviteView> {
     let ListedInvite { key, invite, .. } = ctx.invites.first()?;
     let target = JoinTarget {
-        user_id: &invite.sender_id,
         client_id: &invite.client_id,
         game_id: invite.game_id.as_deref(),
     };
@@ -394,7 +393,6 @@ fn detail(state: &SocialState, ctx: &SocialProjectionContext<'_>) -> Option<Frie
     let playing = presence.filter(|p| p.state == PresenceState::InGame);
     let session = presence.and_then(FriendPresence::open_session);
     let target = session.map(|session| JoinTarget {
-        user_id,
         client_id: session.client_id,
         game_id: session.product_id,
     });
@@ -583,7 +581,6 @@ mod tests {
             },
             running: HashMap::new(),
             job: None,
-            active: None,
         }
     }
 

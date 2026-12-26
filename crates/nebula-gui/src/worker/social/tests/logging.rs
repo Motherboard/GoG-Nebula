@@ -47,8 +47,9 @@ async fn test_debug_log_follows_an_invite_and_a_join_without_private_data() {
     rig.invited().await;
     let key = rig.invite(newer(1, "their-code")).await;
     rig.command(SocialCommand::JoinInvite(key)).await;
-    rig.until("the join", |r| !r.joining()).await;
     assert_eq!(game.next_join().await, "their-code");
+    rig.until("the answer", |_| log.text().contains("the join ended"))
+        .await;
 
     let text = log.text();
     let mut rest = text.as_str();

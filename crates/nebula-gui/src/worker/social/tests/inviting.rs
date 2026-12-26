@@ -364,3 +364,11 @@ async fn test_panel_goes_with_the_lobby_and_the_session() {
     assert_eq!(rig.panel(), None);
     assert_eq!(rig.tab(), TabKind::Friends);
 }
+
+#[tokio::test]
+async fn test_quitting_takes_the_panel_off_the_screen() {
+    let (mut rig, _game) = Rig::with_panel("panel_quit").await;
+    let soon = Duration::from_millis(10);
+    rig.state.perform_quit_with_timeout(soon).await;
+    assert_eq!(rig.panel(), None);
+}
