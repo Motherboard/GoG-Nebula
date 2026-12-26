@@ -1,7 +1,7 @@
 //! One window over the game: where it opens, and what is drawn into it when.
 
 use std::error::Error;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use slint::platform::WindowEvent;
 use smithay_client_toolkit::reexports::client::protocol::wl_callback::WlCallback;
@@ -17,15 +17,18 @@ use tracing::debug;
 use super::view::Canvas;
 
 /// At least this far from the edges of the screen, in logical pixels.
-pub(super) const MARGIN: i32 = 24;
+const MARGIN: i32 = 24;
 /// Between the pointer and the window, in logical pixels, to leave the game's
 /// invite button in sight.
 const GAP: i32 = 32;
+/// How long to look for the pointer. The desktop reports it only once the mouse
+/// button is up again.
+const LOOK: Duration = Duration::from_secs(1);
 
 /// The desktop tells where the pointer is only to the window below it. To open
 /// next to the pointer, a window first covers the whole screen, without being
 /// seen.
-pub(super) enum Stage {
+enum Stage {
     /// Looks for the pointer.
     Looking {
         until: Instant,
@@ -74,7 +77,27 @@ impl Popup {
         (size.width as u32, size.height as u32)
     }
 
-    pub(super) fn open(&mut self, layer: LayerSurface, stage: Stage) {
+    pub(super) fn open_at_pointer(&mut self, layer: LayerSurface) {
+        // The whole screen, also where the desktop has its bars.
+        layer.set_anchor(Anchor::all());
+        layer.set_exclusive_zone(-1);
+        let looking = Stage::Looking {
+            until: Instant::now() + LOOK,
+            screen: None,
+        };
+        self.open(layer, looking);
+    }
+
+    /// Opens at the top right.
+    pub(super) fn open_in_corner(&mut self, layer: LayerSurface) {
+        let (width, height) = self.size();
+        layer.set_anchor(Anchor::TOP | Anchor::RIGHT);
+        layer.set_margin(MARGIN, MARGIN, 0, 0);
+        layer.set_size(width, height);
+        self.open(layer, Stage::Placed);
+    }
+
+    fn open(&mut self, layer: LayerSurface, stage: Stage) {
         layer.commit();
         self.canvas.set_scale(1);
         self.canvas.redraw();

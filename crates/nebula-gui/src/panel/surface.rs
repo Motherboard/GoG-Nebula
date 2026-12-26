@@ -1,7 +1,7 @@
 //! Puts the views above everything else on a Wayland desktop.
 
 use std::error::Error;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use slint::platform::{PointerEventButton, WindowEvent};
 use slint::LogicalPosition;
@@ -23,7 +23,7 @@ use smithay_client_toolkit::seat::pointer::{
 };
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::wlr_layer::{
-    Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+    KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
     LayerSurfaceConfigure,
 };
 use smithay_client_toolkit::shell::WaylandSurface;
@@ -36,15 +36,12 @@ use smithay_client_toolkit::{
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, warn};
 
-use super::popup::{Popup, Stage, MARGIN};
+use super::popup::Popup;
 use super::view::{Views, PANEL};
 use crate::social_state::{InviteView, OverGame, PanelView};
 use crate::worker::{SocialCommand, UiCommand};
 
 const LAYER_SHELL: &str = "zwlr_layer_shell_v1";
-/// How long to look for the pointer. The desktop reports it only once the mouse
-/// button is up again.
-const LOOK: Duration = Duration::from_secs(1);
 
 /// A desktop that can show them.
 pub(super) struct Desktop {
@@ -177,15 +174,7 @@ impl Surface {
         debug!("putting friends over the game");
         self.clicked = Some(view.clicked);
         self.friends.hide();
-        let layer = self.new_layer();
-        // The whole screen, also where the desktop has its bars.
-        layer.set_anchor(Anchor::all());
-        layer.set_exclusive_zone(-1);
-        let looking = Stage::Looking {
-            until: Instant::now() + LOOK,
-            screen: None,
-        };
-        self.friends.open(layer, looking);
+        self.friends.open_at_pointer(self.new_layer());
     }
 
     fn show_invite(&mut self, view: Option<InviteView>) {
@@ -198,12 +187,7 @@ impl Surface {
         self.views.show_invite(&view);
         if !self.invite.is_shown() {
             debug!("putting an invite over the game");
-            let layer = self.new_layer();
-            layer.set_anchor(Anchor::TOP | Anchor::RIGHT);
-            layer.set_margin(MARGIN, MARGIN, 0, 0);
-            let (width, height) = self.invite.size();
-            layer.set_size(width, height);
-            self.invite.open(layer, Stage::Placed);
+            self.invite.open_in_corner(self.new_layer());
         }
     }
 
@@ -279,7 +263,7 @@ impl LayerShellHandler for Surface {
             let close = UiCommand::Social(SocialCommand::ClosePanel);
             let _ = self.commands.send(close);
         } else if self.invite.is_on(layer.wl_surface()) {
-            // Shown again on another screen, if its time is not over.
+            // The next change shows it again, if its time is not over.
             self.invite.hide();
         }
     }
@@ -297,7 +281,7 @@ impl LayerShellHandler for Surface {
             return;
         };
         if let Err(e) = popup.configure(configure.new_size, &self.shm) {
-            warn!("cannot show friends over the game: {e}");
+            warn!("cannot show a window over the game: {e}");
             self.closed(connection, requests, layer);
         }
     }
