@@ -449,12 +449,19 @@ async fn test_failed_launch_and_join_can_be_tried_again() {
 async fn test_click_on_a_replaced_invite_does_nothing() {
     let mut rig = Rig::new("join_replaced").await;
     rig.run();
+    let mut game = rig.sign_in().await;
     let old = rig.invite(invite_from_bob(5)).await;
     let new = rig.invite(invite_from_bob(1)).await;
     assert_ne!(old, new);
+    rig.until("the sign-in", |r| r.button().2).await;
     rig.command(SocialCommand::JoinInvite(old)).await;
     rig.command(SocialCommand::DismissInvite(old)).await;
     assert_eq!(rig.shown_invite().unwrap().key, new);
+
+    // Had the first click joined anything, that code would come first.
+    let third = rig.invite(newer(0, "third")).await;
+    rig.command(SocialCommand::JoinInvite(third)).await;
+    assert_eq!(game.next_join().await, "third");
 }
 
 #[tokio::test]

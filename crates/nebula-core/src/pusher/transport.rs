@@ -776,32 +776,10 @@ mod tests {
         assert!(leak.is_none(), "{leak:?}");
     }
 
-    #[derive(Clone, Default)]
-    struct Warnings(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Warnings {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().write(bytes)
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     #[tokio::test]
     async fn test_each_outage_is_reported_once() {
-        let warnings = Warnings::default();
-        let writer = warnings.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _log = tracing::subscriber::set_default(subscriber);
-        let count = || {
-            let text = warnings.0.lock().unwrap().clone();
-            String::from_utf8(text).unwrap().lines().count()
-        };
+        let (log, _capture) = crate::test_support::capture_log(tracing::Level::WARN);
+        let count = || log.text().lines().count();
         let server = Server::bind().await;
         let refuse = || async {
             for _ in 0..3 {

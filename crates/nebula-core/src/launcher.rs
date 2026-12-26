@@ -606,7 +606,8 @@ mod tests {
     use super::*;
     use crate::auth::{current_unix_secs, save_tokens_atomic, AuthTokens};
     use crate::test_support::{
-        free_local_addr, spawn_gated_token_server, spawn_mock_token_server, unique_test_dir,
+        capture_log, free_local_addr, spawn_gated_token_server, spawn_mock_token_server,
+        unique_test_dir,
     };
     use std::path::PathBuf;
     use tokio::net::TcpListener;
@@ -1055,32 +1056,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[derive(Clone, Default)]
-    struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Log {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().write(bytes)
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     /// When told to debug, umu prints its whole command line.
     #[tokio::test]
     async fn test_output_of_a_launch_that_joins_is_not_logged() {
-        let log = Log::default();
-        let writer = log.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _log = tracing::subscriber::set_default(subscriber);
-        // With a single subscriber, tracing turns off a log line for good if a
-        // test without one, on another thread, happens to reach it first.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let (log, _capture) = capture_log(tracing::Level::DEBUG);
 
         let dir = unique_test_dir("launch_join_log");
         let umu = dir.join("mock_umu.sh");
@@ -1090,7 +1069,7 @@ mod tests {
         let auth_client = AuthClient::new().unwrap();
         let auth_path = dir.join("unused.json");
         for (join, logged) in [(None, true), (Some("their-code"), false)] {
-            log.0.lock().unwrap().clear();
+            log.clear();
             let (progress_tx, progress) = watch::channel(LaunchPhase::default());
             let options = LaunchOptions {
                 offline: true,
@@ -1114,7 +1093,7 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(*progress.borrow(), LaunchPhase::LaunchingExecutable);
-            let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            let text = log.text();
             assert_eq!(text.contains("command: game"), logged, "{text}");
             assert!(!text.contains("their-code"));
         }
