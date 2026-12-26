@@ -50,6 +50,13 @@ gog-nebula-gui
 gog-nebula-gui --config-dir /path/to/config
 ```
 
+### Friends and game invites
+
+While it runs, the window **shows you as online to your GOG friends** and notifies you of game invites and friend requests. The settings (the gear button) turn each of these off.
+
+- **Join a friend:** an invite appears at the top of the window, and a friend whose game session is open has **Join Game** on their page in the Friends tab. If the game is not running, the button is **Launch & Join**. The game must be installed and configured in GoG-Nebula.
+- **Invite a friend:** start the game online from the window, open a multiplayer lobby and click the game's own invite button. The Friends tab then opens; pick a friend there and click **Invite to Game**. Only the game can say which lobby is yours, so the button does nothing until you have clicked invite in the game, and games started with `gog-nebula play` cannot invite.
+
 ## CLI Usage
 
 ```bash
@@ -111,10 +118,10 @@ gog-nebula play bg3 --offline
 # Run the local Galaxy communication service without starting a game
 gog-nebula daemon --port 9977
 
-# While they run, both show you as online to your GOG friends, pass GOG's live events to
-# the game and notify you of game invites and friend requests. --no-social turns all of
-# that off; [social] in config.toml turns off only the online status or the notifications.
-# A change to desktop_notifications applies from the next start
+# By default, both show you as online to your GOG friends while they run, pass GOG's live
+# events to the game and notify you of game invites and friend requests. --no-social turns
+# all of that off; [social] in config.toml turns off only the online status or the
+# notifications. A change to desktop_notifications applies from the next start
 gog-nebula play bg3 --no-social
 gog-nebula daemon --no-social
 ```
@@ -155,7 +162,7 @@ args = []
 
 ## Workspace Structure
 
-- `crates/nebula-core` — UI-agnostic core library (`auth`, `config`, `comm`, `launcher`, `manifest`, `library`, `downloader`, and clean-room GOG protobuf definitions).
+- `crates/nebula-core` — UI-agnostic core library (`auth`, `config`, `comm`, `launcher`, `manifest`, `library`, `downloader`, `social` for friends and invites, `pusher` for live events, and clean-room GOG protobuf definitions).
 - `crates/nebula-cli` — Thin headless CLI frontend (`gog-nebula`, zero GUI dependencies).
 - `crates/nebula-gui` — Lightweight native Slint desktop GUI (`gog-nebula-gui`, `renderer-software`).
 
