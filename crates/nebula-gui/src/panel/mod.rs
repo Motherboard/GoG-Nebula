@@ -2,6 +2,7 @@
 //! from friends. Only some Wayland desktops can show a window above a
 //! full-screen one.
 
+mod popup;
 mod surface;
 mod view;
 

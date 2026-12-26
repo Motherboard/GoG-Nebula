@@ -1,7 +1,7 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { NebulaButton } from "widgets.slint";
-import { PersonText, PresenceDot, PresenceKind, SlintAction, SlintInvite } from "friends.slint";
+import { InviteButtons, PersonText, PresenceDot, PresenceKind, SlintAction, SlintInvite } from "friends.slint";
 
 export struct SlintInviteRow {
     // A key for commands, never shown.
@@ -133,12 +133,22 @@ export component InviteNotice inherits Window {
             padding: 14px;
             spacing: 4px;
 
-            Text {
-                text: "Game invite from " + invite.from;
-                color: Theme.text;
-                font-size: 14px;
-                font-weight: 700;
-                overflow: elide;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Game invite from " + invite.from;
+                    color: Theme.text;
+                    font-size: 14px;
+                    font-weight: 700;
+                    overflow: elide;
+                }
+                if invite.more > 0: Text {
+                    text: "+ " + invite.more + " more";
+                    color: Theme.text-muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
             }
             Text {
                 text: invite.game;
@@ -158,23 +168,10 @@ export component InviteNotice inherits Window {
                     wrap: word-wrap;
                     vertical-alignment: center;
                 }
-                if invite.join.label != "": VerticalLayout {
-                    alignment: center;
-                    NebulaButton {
-                        label: invite.join.label;
-                        compact: true;
-                        primary: true;
-                        enabled: invite.join.enabled;
-                        clicked => { root.join(invite.key); }
-                    }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    NebulaButton {
-                        label: "Dismiss";
-                        compact: true;
-                        clicked => { root.dismiss(invite.key); }
-                    }
+                InviteButtons {
+                    invite: invite;
+                    join => { root.join(invite.key); }
+                    dismiss => { root.dismiss(invite.key); }
                 }
             }
         }

@@ -37,8 +37,8 @@ impl Platform for InMemory {
 
 /// Everything that can be shown over the game.
 pub(super) struct Views {
-    panel: InvitePanel,
-    notice: InviteNotice,
+    friends: InvitePanel,
+    invite: InviteNotice,
 }
 
 impl Views {
@@ -79,13 +79,17 @@ impl Views {
         notice.on_dismiss(send_key(SocialCommand::DismissInvite));
         notice.show()?;
         let invite = canvas(NOTICE)?;
-        Ok((Self { panel, notice }, friends, invite))
+        let views = Self {
+            friends: panel,
+            invite: notice,
+        };
+        Ok((views, friends, invite))
     }
 
     pub(super) fn show_friends(&self, panel: &PanelView) {
-        self.panel.set_game(panel.game.as_str().into());
-        self.panel.set_note(panel.note.into());
-        self.panel.set_problem(panel.problem.as_str().into());
+        self.friends.set_game(panel.game.as_str().into());
+        self.friends.set_note(panel.note.into());
+        self.friends.set_problem(panel.problem.as_str().into());
         let rows = panel.friends.iter().map(|f| SlintInviteRow {
             user_id: f.user_id.as_str().into(),
             username: f.username.as_str().into(),
@@ -94,10 +98,10 @@ impl Views {
             invite: action(f.invite),
         });
         show_rows(
-            self.panel.get_friends(),
+            self.friends.get_friends(),
             rows.collect(),
             |r| r.user_id.clone(),
-            |rows| self.panel.set_friends(rows),
+            |rows| self.friends.set_friends(rows),
         );
     }
 
@@ -105,10 +109,10 @@ impl Views {
         // As in the window: a press on an invite cannot be released onto the
         // next one.
         show_rows(
-            self.notice.get_invites(),
+            self.invite.get_invites(),
             vec![slint_invite(invite)],
             |i| i.key,
-            |invites| self.notice.set_invites(invites),
+            |invites| self.invite.set_invites(invites),
         );
     }
 }

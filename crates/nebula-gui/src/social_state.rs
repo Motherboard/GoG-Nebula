@@ -56,8 +56,8 @@ pub struct SocialState {
     /// Friends who were invited to the lobby that is open now.
     pub invited: HashSet<String>,
     pub panel: Option<PanelState>,
-    /// The game invite shown over the running game.
-    pub announced: Option<InviteKey>,
+    /// New game invites for over the running game. The newest is shown.
+    pub announced: Vec<InviteKey>,
     pub search: SearchState,
     pub live: LiveStatus,
 }
@@ -364,14 +364,18 @@ fn announced_invite(state: &SocialState, ctx: &SocialProjectionContext<'_>) -> O
     if ctx.joins.running.is_empty() {
         return None;
     }
-    let key = state.announced?;
-    let listed = ctx.invites.iter().find(|l| l.key == key)?;
+    let is_new = |listed: &&ListedInvite| state.announced.contains(&listed.key);
+    let mut new = ctx.invites.iter().filter(is_new);
+    let listed = new.next()?;
     let join = match join_action(&listed.invite, ctx) {
         // The library is behind the game.
         JoinAction::ViewInLibrary { .. } => JoinAction::Disabled("This game is not installed"),
         join => join,
     };
-    Some(invite_view(listed, &join, ctx))
+    Some(InviteView {
+        more: new.count(),
+        ..invite_view(listed, &join, ctx)
+    })
 }
 
 fn join_action(invite: &GameInvite, ctx: &SocialProjectionContext<'_>) -> JoinAction {

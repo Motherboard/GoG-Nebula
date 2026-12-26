@@ -76,7 +76,7 @@ impl WorkerState {
                 // A full-screen game hides the notification.
                 if !self.running_games.is_empty() && self.sink.shows_over_games() {
                     debug!("showing an invite over the game");
-                    self.social.announced = Some(new.key);
+                    self.social.announced.push(new.key);
                     runtime.end_announcement_later(new.key);
                 }
             }
@@ -103,7 +103,7 @@ impl WorkerState {
 
     /// Takes the invite off the game. It stays in the window.
     pub(super) fn end_announcement(&mut self, key: InviteKey) {
-        self.social.announced.take_if(|announced| *announced == key);
+        self.social.announced.retain(|announced| *announced != key);
     }
 
     /// Whatever was started for it goes on.

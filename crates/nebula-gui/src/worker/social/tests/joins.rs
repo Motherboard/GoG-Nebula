@@ -583,8 +583,9 @@ async fn test_new_invite_is_shown_over_the_game() {
     assert_eq!(rig.over_game(), None, "it is answered");
     assert!(rig.shown_invite().is_some());
 
+    rig.invite(newer(1, "another")).await;
     let second = rig.invite(newer(0, "second")).await;
-    assert_eq!(rig.over_game().unwrap().key, second);
+    assert_eq!(rig.over_game().unwrap().key, second, "of the same friend");
     rig.event(SocialEvent::AnnouncementEnded(first)).await;
     assert!(rig.over_game().is_some(), "that was the first one");
     rig.command(SocialCommand::DismissInvite(second)).await;
@@ -644,4 +645,22 @@ async fn test_invite_over_the_game_offers_nothing_behind_it() {
     let join = rig.over_game().unwrap().join;
     assert!(!join.enabled);
     assert_eq!(join.hint, "This game is not installed");
+}
+
+#[tokio::test]
+async fn test_invites_of_two_friends_wait_for_each_other() {
+    let (mut rig, _game) = Rig::in_game("announce_two").await;
+    let bob = rig.invite(invite_from_bob(1)).await;
+    let older = GameInvite {
+        sender_id: "3".into(),
+        sender_username: "Cleo".into(),
+        ..invite_from_bob(60)
+    };
+    rig.invite(older).await;
+    let shown = rig.over_game().unwrap();
+    assert_eq!((shown.key, shown.more), (bob, 1), "the newest one");
+
+    rig.command(SocialCommand::DismissInvite(bob)).await;
+    let shown = rig.over_game().unwrap();
+    assert_eq!((shown.from.as_str(), shown.more), ("Cleo", 0));
 }

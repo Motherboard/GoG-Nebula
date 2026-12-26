@@ -482,6 +482,34 @@ component SignInFirst inherits Rectangle {
     }
 }
 
+// What can be done with a game invite.
+export component InviteButtons inherits HorizontalLayout {
+    in property <SlintInvite> invite;
+    callback join();
+    callback dismiss();
+
+    spacing: 8px;
+
+    if root.invite.join.label != "": VerticalLayout {
+        alignment: center;
+        NebulaButton {
+            label: root.invite.join.label;
+            compact: true;
+            primary: true;
+            enabled: root.invite.join.enabled;
+            clicked => { root.join(); }
+        }
+    }
+    VerticalLayout {
+        alignment: center;
+        NebulaButton {
+            label: "Dismiss";
+            compact: true;
+            clicked => { root.dismiss(); }
+        }
+    }
+}
+
 // A game invite, shown on every tab.
 export component InviteBanner inherits Rectangle {
     in property <SlintInvite> invite;
@@ -518,23 +546,10 @@ export component InviteBanner inherits Rectangle {
             font-size: 12px;
             vertical-alignment: center;
         }
-        if root.invite.join.label != "": VerticalLayout {
-            alignment: center;
-            NebulaButton {
-                label: root.invite.join.label;
-                compact: true;
-                primary: true;
-                enabled: root.invite.join.enabled;
-                clicked => { SocialBridge.join-invite(root.invite.key); }
-            }
-        }
-        VerticalLayout {
-            alignment: center;
-            NebulaButton {
-                label: "Dismiss";
-                compact: true;
-                clicked => { SocialBridge.dismiss-invite(root.invite.key); }
-            }
+        InviteButtons {
+            invite: root.invite;
+            join => { SocialBridge.join-invite(root.invite.key); }
+            dismiss => { SocialBridge.dismiss-invite(root.invite.key); }
         }
     }
 }
