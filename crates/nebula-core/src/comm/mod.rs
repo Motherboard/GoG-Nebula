@@ -494,10 +494,11 @@ mod tests {
         assert_eq!(soon("the join", join).await, 1);
         let frame = next_frame(&mut game).await;
         assert_eq!(kind(&frame), (6, 3));
-        let request = overlay::GameJoinRequestNotification::decode(&frame.payload[..]).unwrap();
-        assert_eq!(request.inviter_id, Some(encode_galaxy_user_id(7)));
-        assert_eq!(request.connection_string.as_deref(), Some("lobby"));
-        assert_eq!(request.client_id.as_deref(), Some("555"));
+        // Byte for byte, because a game skips a field of the wrong wire type
+        // without a word: Galaxy64.dll reads the inviter only as a fixed64.
+        let inviter = encode_galaxy_user_id(7).to_le_bytes();
+        let expected = [b"\x09", &inviter[..], b"\x12\x05lobby", b"\x1a\x03555"].concat();
+        assert_eq!(frame.payload, expected);
 
         // Had the other game got the join, it would come first here.
         subscribe(&mut other, "friends").await;
