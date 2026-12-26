@@ -12,7 +12,7 @@ use crate::state::{
 };
 
 use super::jobs::JobOutcome;
-use super::social::SocialEvent;
+use super::social::{Lobby, SocialEvent};
 use super::{ModalKind, WorkerState};
 
 pub(super) enum InternalEvent {
@@ -25,6 +25,12 @@ pub(super) enum InternalEvent {
         social_generation: u64,
         slug: String,
         comm: CommHandle,
+    },
+    /// A game wants to invite friends. Not a `SocialEvent`, because the game
+    /// keeps its lobby while the GOG session is expired.
+    LobbyOpened {
+        slug: String,
+        lobby: Lobby,
     },
     LoginFinished(Result<AuthTokens, String>),
     /// The saved tokens of the account on screen were read, and refreshed if needed.
@@ -92,6 +98,7 @@ impl WorkerState {
                     self.connect_game(slug, comm).await;
                 }
             }
+            InternalEvent::LobbyOpened { slug, lobby } => self.lobby_opened(&slug, lobby),
             InternalEvent::LoginFinished(Ok(tokens)) => {
                 self.login_in_flight = false;
                 self.sink.push_login_busy(false);

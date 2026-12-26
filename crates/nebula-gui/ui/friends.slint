@@ -19,8 +19,8 @@ export struct SlintSocialRow {
     busy: bool,
 }
 
-// The button that joins a game session.
-export struct SlintJoin {
+// A button for something that can be done with a friend and a game.
+export struct SlintAction {
     // Empty if there is nothing to click.
     label: string,
     // Why it cannot be clicked.
@@ -33,7 +33,7 @@ export struct SlintInvite {
     key: int,
     from: string,
     game: string,
-    join: SlintJoin,
+    join: SlintAction,
     // How many others wait.
     more: int,
 }
@@ -48,7 +48,9 @@ export struct SlintPerson {
     presence: PresenceKind,
     game: string,
     status-text: string,
-    join: SlintJoin,
+    join: SlintAction,
+    // Invites them to our game.
+    invite: SlintAction,
     busy: bool,
 }
 
@@ -92,6 +94,7 @@ export global SocialBridge {
     callback search(string);
     callback send-request(string);
     callback join-friend(string);
+    callback invite-friend(string);
     callback join-invite(int);
     callback dismiss-invite(int);
 }
@@ -264,6 +267,11 @@ component PersonActions inherits HorizontalLayout {
         enabled: root.person.join.enabled;
         clicked => { SocialBridge.join-friend(root.person.user-id); }
     }
+    if root.person.invite.label != "": NebulaButton {
+        label: root.person.invite.label;
+        enabled: root.person.invite.enabled;
+        clicked => { SocialBridge.invite-friend(root.person.user-id); }
+    }
     if root.person.relation == RelationKind.friend && root.allow-remove: NebulaButton {
         label: "Remove Friend";
         danger: true;
@@ -337,6 +345,13 @@ component PersonView inherits VerticalLayout {
 
     if root.person.join.hint != "": Text {
         text: root.person.join.hint;
+        color: Theme.text-muted;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+
+    if root.person.invite.hint != "": Text {
+        text: root.person.invite.hint;
         color: Theme.text-muted;
         font-size: 12px;
         wrap: word-wrap;

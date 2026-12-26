@@ -26,6 +26,7 @@ use crate::worker::tests::{
 };
 use crate::worker::{UiCommand, WorkerState};
 
+mod inviting;
 mod joins;
 
 /// GOG's web services for account `111`. Unknown requests get a 404.

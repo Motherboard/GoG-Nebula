@@ -32,6 +32,14 @@ pub fn notify_game_invite(n: &dyn DesktopNotifier, sender_name: &str, game_title
     );
 }
 
+/// For a player who clicked invite in a game, which may cover our window.
+pub fn notify_lobby(n: &dyn DesktopNotifier, game_title: &str) {
+    n.notify(
+        "Invite friends".into(),
+        format!("Choose a friend in GoG-Nebula to invite to {game_title}"),
+    );
+}
+
 fn known_sender(name: &str) -> &str {
     match name.trim() {
         "" => "A GOG friend",

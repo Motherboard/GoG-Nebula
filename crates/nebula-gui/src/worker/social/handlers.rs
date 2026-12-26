@@ -11,7 +11,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tracing::debug;
 
 use super::runtime::Requests;
-use super::{Change, SocialCommand, SocialEvent, SocialRuntime};
+use super::{Change, Lobby, SocialCommand, SocialEvent, SocialRuntime};
 use crate::social_state::{
     project_social, LiveStatus, SearchState, SocialProjectionContext, SocialState,
 };
@@ -59,6 +59,7 @@ impl WorkerState {
                 social_generation: self.social_generation,
                 invites: runtime.map_or(&[], |r| r.invites.invites()),
                 joins: self.join_context(),
+                lobby: self.open_lobby().map(|_| ()),
             },
         );
         if self.last_social.as_ref() != Some(&snapshot) {
@@ -94,17 +95,20 @@ impl WorkerState {
             SocialCommand::JoinInvite(key) => self.join_invite(key),
             SocialCommand::DismissInvite(key) => self.dismiss_invite(key),
             SocialCommand::JoinFriend(user_id) => self.join_friend(user_id),
+            SocialCommand::InviteFriend(user_id) => self.invite_friend(user_id),
         }
         self.push_social();
     }
 
-    /// Reports the comm server of an online game, and when the game signs in to it.
+    /// Reports the comm server of an online game, when the game signs in to it,
+    /// and its lobbies.
     pub(in crate::worker) fn game_ready_hook(&self, slug: &str) -> CommReadyHook {
         let (events, slug) = (self.ev_tx.clone(), slug.to_string());
         let social_generation = self.social_generation;
         Box::new(move |comm: CommHandle| {
             // Before the game starts, so that no sign-in is missed.
             let mut game_events = comm.subscribe_events();
+            comm.announce_overlay();
             let _ = events.send(InternalEvent::GameReady {
                 social_generation,
                 slug: slug.clone(),
@@ -118,6 +122,18 @@ impl WorkerState {
                             let _ = events.send(InternalEvent::Social {
                                 social_generation,
                                 event: SocialEvent::GameSignedIn { slug, client_id },
+                            });
+                        }
+                        Ok(CommEvent::InviteDialogRequested {
+                            client_id,
+                            connection_string,
+                        }) => {
+                            let _ = events.send(InternalEvent::LobbyOpened {
+                                slug: slug.clone(),
+                                lobby: Lobby {
+                                    client_id,
+                                    connection_string,
+                                },
                             });
                         }
                         Ok(_) | Err(RecvError::Lagged(_)) => {}
@@ -241,6 +257,12 @@ impl WorkerState {
                 self.finish_join(join_id, delivered);
             }
             SocialEvent::JoinTimedOut { join_id } => self.give_up_join(join_id),
+            SocialEvent::Invited {
+                user_id,
+                username,
+                title,
+                result,
+            } => self.finish_invite(&user_id, &username, &title, result),
             SocialEvent::Loaded {
                 lists_fetched,
                 result,

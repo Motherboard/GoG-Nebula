@@ -10,7 +10,7 @@ use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 
 use super::*;
-use crate::join_state::JoinView;
+use crate::join_state::ActionView;
 use crate::social_state::InviteView;
 use crate::state::{sample_game, JobKind};
 use crate::worker::jobs::JobOutcome;
@@ -44,12 +44,29 @@ fn in_inbox(sender: &str, sent_at: &str) -> String {
 }
 
 /// A game that is signed in to our comm server.
-struct Game {
+pub(super) struct Game {
     stream: TcpStream,
     _stop: oneshot::Sender<()>,
 }
 
 impl Game {
+    /// The player clicks invite in a lobby with this code.
+    pub(super) async fn click_invite(&mut self, code: &str) {
+        let request = overlay::ShowInvitationDialog {
+            connection_string: Some(code.into()),
+        }
+        .encode_to_vec();
+        let header = pb::Header {
+            sort: 6,
+            r#type: 2,
+            size: Some(request.len() as u32),
+            ..Default::default()
+        };
+        write_frame(&mut self.stream, &header, &request)
+            .await
+            .unwrap();
+    }
+
     /// The invite code of the next join it is told about.
     async fn next_join(&mut self) -> String {
         loop {
@@ -76,7 +93,7 @@ impl Rig {
 
     /// Label and hint of the button, and whether it can be clicked.
     fn button(&self) -> (String, String, bool) {
-        let JoinView {
+        let ActionView {
             label,
             hint,
             enabled,
@@ -103,7 +120,7 @@ impl Rig {
     }
 
     /// `g1` runs, but has not connected.
-    fn run(&mut self) {
+    pub(super) fn run(&mut self) {
         self.install();
         let game = running_game(Some("111"), self.state.social_generation);
         self.state.running_games.insert("g1".into(), game);
@@ -115,7 +132,7 @@ impl Rig {
     }
 
     /// `g1` connects and signs in, as a real game does.
-    async fn sign_in(&mut self) -> Game {
+    pub(super) async fn sign_in(&mut self) -> Game {
         let token = r#"{"access_token":"a","refresh_token":"r","expires_in":3600,"user_id":"111","session_id":"1","scope":"","token_type":"bearer"}"#;
         self.site.answer("GET /token", "200 OK", token);
         let base = self.base.clone();
@@ -146,6 +163,8 @@ impl Rig {
             ..Default::default()
         };
         write_frame(&mut stream, &header, &request).await.unwrap();
+        let overlay = read_frame(&mut stream).await.unwrap().unwrap();
+        assert_eq!((overlay.header.sort, overlay.header.r#type), (1, 58));
         let answer = read_frame(&mut stream).await.unwrap().unwrap();
         assert_eq!(answer.header.code, Some(200));
         Game {
@@ -154,7 +173,7 @@ impl Rig {
         }
     }
 
-    async fn exit(&mut self, slug: &str) {
+    pub(super) async fn exit(&mut self, slug: &str) {
         self.state
             .handle_internal(InternalEvent::GameExited {
                 slug: slug.into(),

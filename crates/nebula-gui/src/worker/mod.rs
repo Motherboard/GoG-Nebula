@@ -46,7 +46,7 @@ use self::jobs::ActiveJobHandle;
 #[cfg(test)]
 use self::jobs::{spawn_progress_forwarder, JobOutcome};
 pub use self::social::SocialCommand;
-use self::social::SocialRuntime;
+use self::social::{Lobby, SocialRuntime};
 #[cfg(test)]
 use self::updates::UpdatePriority;
 use self::updates::UpdateScheduler;
@@ -260,6 +260,8 @@ struct RunningGameHandle {
     launch_phase: LaunchPhase,
     /// What an online game talks to, once that is up.
     comm: Option<CommHandle>,
+    /// The last one it reported. Whether it still exists is not known.
+    lobby: Option<Lobby>,
     stop_requested: bool,
     stop_tx: Option<oneshot::Sender<()>>,
     join: JoinHandle<()>,

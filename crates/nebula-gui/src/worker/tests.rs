@@ -4579,6 +4579,7 @@ pub(super) fn running_game(user_id: Option<&str>, social_generation: u64) -> Run
         name: "Game One".into(),
         launch_phase: LaunchPhase::Running,
         comm: None,
+        lobby: None,
         stop_requested: false,
         stop_tx: None,
         join: tokio::spawn(async {}),

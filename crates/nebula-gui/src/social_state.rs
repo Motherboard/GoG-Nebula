@@ -8,7 +8,7 @@ use nebula_core::social::models::{
     Friend, FriendPresence, FriendRequest, PresenceState, Relationship, UserSearchResult,
 };
 
-use crate::join_state::{resolve_join, JoinContext, JoinTarget, JoinView};
+use crate::join_state::{resolve_join, ActionView, JoinContext, JoinTarget};
 use crate::state::AuthView;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -47,6 +47,8 @@ pub struct SocialState {
     pub selected: Option<String>,
     /// Users with a change under way.
     pub busy: HashSet<String>,
+    /// Friends whose invite to our game is under way.
+    pub inviting: HashSet<String>,
     pub search: SearchState,
     pub live: LiveStatus,
 }
@@ -57,6 +59,8 @@ pub struct SocialProjectionContext<'a> {
     /// Newest first.
     pub invites: &'a [ListedInvite],
     pub joins: JoinContext<'a>,
+    /// Whether friends can be invited to our game, or why not.
+    pub lobby: Result<(), &'static str>,
 }
 
 /// Everything the window shows about friends. `user_id` fields are keys for
@@ -93,7 +97,7 @@ pub struct InviteView {
     pub from: String,
     /// The game's title.
     pub game: String,
-    pub join: JoinView,
+    pub join: ActionView,
     /// How many others wait.
     pub more: usize,
 }
@@ -129,7 +133,9 @@ pub struct FriendDetail {
     /// What the game says about them.
     pub status_text: String,
     /// For a friend whose game session is open.
-    pub join: Option<JoinView>,
+    pub join: Option<ActionView>,
+    /// For friends: invites them to our game.
+    pub invite: Option<ActionView>,
     pub busy: bool,
 }
 
@@ -362,6 +368,18 @@ fn detail(state: &SocialState, ctx: &SocialProjectionContext<'_>) -> Option<Frie
             .to_string(),
         status_text: status_text(playing),
         join: target.map(|target| resolve_join(&target, &ctx.joins).view()),
+        invite: (relationship == Relationship::Friends).then(|| {
+            let inviting = state.inviting.contains(user_id);
+            ActionView {
+                label: if inviting {
+                    "Inviting..."
+                } else {
+                    "Invite to Game"
+                },
+                hint: ctx.lobby.err().unwrap_or_default(),
+                enabled: ctx.lobby.is_ok() && !inviting,
+            }
+        }),
         busy: state.busy.contains(user_id),
     })
 }
@@ -504,6 +522,7 @@ mod tests {
         project_social(
             state,
             &SocialProjectionContext {
+                lobby: Err("no lobby"),
                 auth: &auth,
                 social_generation: 3,
                 invites: &[],
@@ -592,6 +611,7 @@ mod tests {
             let snapshot = project_social(
                 &state,
                 &SocialProjectionContext {
+                    lobby: Err("no lobby"),
                     auth,
                     social_generation: 0,
                     invites: &[],
@@ -620,6 +640,7 @@ mod tests {
             let snapshot = project_social(
                 &state_with(&[]),
                 &SocialProjectionContext {
+                    lobby: Err("no lobby"),
                     auth: &AuthView {
                         logged_in: true,
                         ..AuthView::default()

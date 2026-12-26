@@ -5,13 +5,13 @@ use nebula_core::social::models::{PresenceState, Relationship};
 use slint::{ComponentHandle, SharedString};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::join_state::JoinView;
+use crate::join_state::ActionView;
 use crate::social_state::{PersonRow, SocialSnapshot};
 use crate::state::title_monogram;
 use crate::ui_model::show_rows;
 use crate::worker::{SocialCommand, UiCommand};
 use crate::{
-    MainWindow, PresenceKind, RelationKind, SlintInvite, SlintJoin, SlintPerson, SlintSocialRow,
+    MainWindow, PresenceKind, RelationKind, SlintAction, SlintInvite, SlintPerson, SlintSocialRow,
     SocialBridge, SocialRowKind,
 };
 
@@ -109,8 +109,8 @@ fn sidebar_rows(snapshot: &SocialSnapshot, filtered: bool) -> Vec<SlintSocialRow
     rows
 }
 
-fn join_button(view: JoinView) -> SlintJoin {
-    SlintJoin {
+fn action(view: ActionView) -> SlintAction {
+    SlintAction {
         label: view.label.into(),
         hint: view.hint.into(),
         enabled: view.enabled,
@@ -156,7 +156,7 @@ pub fn apply(ui: &MainWindow, snapshot: &SocialSnapshot) {
         key: invite.key.0 as i32,
         from: invite.from.as_str().into(),
         game: invite.game.as_str().into(),
-        join: join_button(invite.join),
+        join: action(invite.join),
         more: invite.more as i32,
     });
     show_rows(
@@ -176,7 +176,8 @@ pub fn apply(ui: &MainWindow, snapshot: &SocialSnapshot) {
             presence: d.state.map_or(PresenceKind::Unknown, presence_kind),
             game: d.game.as_str().into(),
             status_text: d.status_text.as_str().into(),
-            join: d.join.map(join_button).unwrap_or_default(),
+            join: d.join.map(action).unwrap_or_default(),
+            invite: d.invite.map(action).unwrap_or_default(),
             busy: d.busy,
         });
     }
@@ -218,6 +219,7 @@ pub fn bind(ui: &MainWindow, commands: UnboundedSender<UiCommand>) {
     bridge.on_search(send(SocialCommand::Search));
     bridge.on_send_request(send(SocialCommand::SendRequest));
     bridge.on_join_friend(send(SocialCommand::JoinFriend));
+    bridge.on_invite_friend(send(SocialCommand::InviteFriend));
     let send_key = |command: fn(InviteKey) -> SocialCommand| {
         let commands = commands.clone();
         move |key: i32| {
@@ -266,6 +268,7 @@ mod tests {
                 game: String::new(),
                 status_text: String::new(),
                 join: None,
+                invite: None,
                 busy: false,
             }),
             search: SearchView::default(),

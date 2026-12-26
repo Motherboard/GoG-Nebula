@@ -38,7 +38,7 @@ pub(in crate::worker) struct Requests {
 }
 
 impl Requests {
-    fn send(&self, event: SocialEvent) {
+    pub(super) fn send(&self, event: SocialEvent) {
         let _ = self.events.send(InternalEvent::Social {
             social_generation: self.social_generation,
             event,
@@ -253,7 +253,7 @@ impl SocialRuntime {
         });
     }
 
-    fn spawn<F, Fut>(&mut self, run: F)
+    pub(super) fn spawn<F, Fut>(&mut self, run: F)
     where
         F: FnOnce(Requests) -> Fut,
         Fut: std::future::Future<Output = ()> + Send + 'static,

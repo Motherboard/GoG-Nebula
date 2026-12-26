@@ -206,6 +206,7 @@ impl WorkerState {
                 name: game_name,
                 launch_phase: initial_phase,
                 comm: None,
+                lobby: None,
                 stop_requested: false,
                 stop_tx: Some(stop_tx),
                 join,

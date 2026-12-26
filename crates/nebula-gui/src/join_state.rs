@@ -63,19 +63,19 @@ pub enum JoinAction {
     NotOwned,
 }
 
-/// The button for a session.
+/// The button for something that can be done with a friend and a game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct JoinView {
+pub struct ActionView {
     /// Empty if there is nothing to click.
     pub label: &'static str,
-    /// Why it cannot be joined.
+    /// Why it cannot be done.
     pub hint: &'static str,
     pub enabled: bool,
 }
 
 impl JoinAction {
-    pub fn view(&self) -> JoinView {
-        let button = |label, enabled| JoinView {
+    pub fn view(&self) -> ActionView {
+        let button = |label, enabled| ActionView {
             label,
             hint: "",
             enabled,
@@ -84,12 +84,12 @@ impl JoinAction {
             Self::Join { .. } => button("Join Game", true),
             Self::LaunchAndJoin { .. } => button("Launch & Join", true),
             Self::Waiting(label) => button(label, false),
-            Self::Disabled(hint) => JoinView {
+            Self::Disabled(hint) => ActionView {
                 hint,
                 ..button("Join Game", false)
             },
             Self::ViewInLibrary { .. } => button("View in Library", true),
-            Self::NotOwned => JoinView {
+            Self::NotOwned => ActionView {
                 hint: "Not in your library",
                 ..button("", false)
             },

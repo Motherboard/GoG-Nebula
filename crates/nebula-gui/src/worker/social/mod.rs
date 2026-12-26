@@ -1,6 +1,7 @@
 //! GOG friends: what the window can ask for, and what comes back.
 
 mod handlers;
+mod inviting;
 mod joins;
 mod runtime;
 
@@ -14,6 +15,7 @@ use nebula_core::pusher::transport::PusherEvent;
 use nebula_core::social::invites::{GameInvite, InviteKey};
 use nebula_core::social::models::{Friend, FriendPresence, FriendRequest, UserSearchResult};
 
+pub(super) use inviting::Lobby;
 pub(super) use runtime::SocialRuntime;
 
 /// People are named by their GOG user ID.
@@ -32,6 +34,8 @@ pub enum SocialCommand {
     JoinInvite(InviteKey),
     DismissInvite(InviteKey),
     JoinFriend(String),
+    /// To the lobby of the running game.
+    InviteFriend(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +111,14 @@ pub(super) enum SocialEvent {
     JoinTimedOut {
         join_id: u64,
     },
+    /// GOG has answered to an invite of ours.
+    Invited {
+        user_id: String,
+        username: String,
+        /// The game's.
+        title: String,
+        result: Result<(), NebulaError>,
+    },
 }
 
 impl SocialEvent {
@@ -118,6 +130,7 @@ impl SocialEvent {
             Self::Loaded { result, .. } => result.as_ref().err(),
             Self::Searched { result, .. } => result.as_ref().err(),
             Self::Changed { result, .. } => result.as_ref().err(),
+            Self::Invited { result, .. } => result.as_ref().err(),
             _ => None,
         }
     }
