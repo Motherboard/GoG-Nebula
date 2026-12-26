@@ -12,6 +12,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::timeout;
 use tracing::warn;
 
+use crate::auth::GameCredentials;
 use crate::comm::framing::Frame;
 use crate::comm::CommEvent;
 use crate::encode_galaxy_user_id;
@@ -57,7 +58,7 @@ impl CommHandle {
         let id = connections.next_id;
         connections.next_id += 1;
         let connection = Connection {
-            client_id: None,
+            credentials: None,
             topics: HashSet::new(),
             outbound,
         };
@@ -112,7 +113,15 @@ impl CommHandle {
     pub fn is_signed_in(&self, client_id: &str) -> bool {
         let connections = self.registry.lock();
         let mut games = connections.by_id.values();
-        games.any(|c| c.client_id.as_deref() == Some(client_id))
+        games.any(|c| c.client_id() == Some(client_id))
+    }
+
+    /// What the game with `client_id` has signed in with, while it is connected.
+    pub fn game_credentials(&self, client_id: &str) -> Option<GameCredentials> {
+        let connections = self.registry.lock();
+        let mut games = connections.by_id.values();
+        let game = games.find(|c| c.client_id() == Some(client_id))?;
+        game.credentials.clone()
     }
 
     /// Tells the game with `client_id` to join a friend's session, if it is
@@ -128,7 +137,7 @@ impl CommHandle {
             let connections = self.registry.lock();
             let signed_in = connections.by_id.values();
             signed_in
-                .filter(|c| c.client_id.as_deref() == Some(client_id))
+                .filter(|c| c.client_id() == Some(client_id))
                 .map(|c| c.outbound.clone())
                 .collect()
         };
@@ -207,10 +216,16 @@ struct Connections {
 }
 
 struct Connection {
-    /// The game's client ID, once it has signed in.
-    client_id: Option<String>,
+    /// Set once the game has signed in.
+    credentials: Option<GameCredentials>,
     topics: HashSet<String>,
     outbound: mpsc::Sender<Outbound>,
+}
+
+impl Connection {
+    fn client_id(&self) -> Option<&str> {
+        self.credentials.as_ref().map(|c| c.client_id.as_str())
+    }
 }
 
 impl Registry {
@@ -232,14 +247,16 @@ impl Registration {
         }
     }
 
-    pub(super) fn set_client_id(&self, client_id: &str) {
+    pub(super) fn set_credentials(&self, credentials: GameCredentials) {
         if let Some(connection) = self.registry.lock().by_id.get_mut(&self.id) {
-            connection.client_id = Some(client_id.to_string());
+            connection.credentials = Some(credentials);
         }
     }
 
     pub(super) fn client_id(&self) -> Option<String> {
-        self.registry.lock().by_id.get(&self.id)?.client_id.clone()
+        let connections = self.registry.lock();
+        let client_id = connections.by_id.get(&self.id)?.client_id()?;
+        Some(client_id.to_string())
     }
 
     pub(super) fn overlay_announced(&self) -> bool {

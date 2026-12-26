@@ -570,6 +570,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_credentials_only_after_a_sign_in_and_never_in_debug() {
+        let gog = spawn_mock_token_server(403, "{}").await;
+        let server = RunningServer::with_gog(&gog).await;
+        let mut game = server.connect().await;
+        request_sign_in(&mut game, "555").await;
+        assert_eq!(next_frame(&mut game).await.header.code, Some(401));
+        assert_eq!(server.comm.game_credentials("555"), None);
+        server.stop().await;
+
+        let gog = spawn_mock_token_server(200, GAME_TOKEN).await;
+        let server = RunningServer::with_gog(&gog).await;
+        let game = sign_in(&server, "555").await;
+        assert_eq!(server.comm.game_credentials("556"), None);
+        let credentials = server.comm.game_credentials("555").unwrap();
+        assert_eq!(credentials.client_id, "555");
+        assert_eq!(credentials.client_secret.expose(), "sec");
+        assert!(!format!("{credentials:?}").contains("sec\""));
+        drop(game);
+        soon("the credentials to go", async {
+            while server.comm.game_credentials("555").is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        server.stop().await;
+    }
+
+    #[tokio::test]
     async fn test_overlay_is_announced_right_before_the_sign_in_answer() {
         let gog = spawn_mock_token_server(200, GAME_TOKEN).await;
         let server = RunningServer::with_gog(&gog).await;

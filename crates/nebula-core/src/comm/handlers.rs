@@ -7,6 +7,7 @@ use tracing::{debug, info, warn};
 
 use crate::auth::{
     current_unix_secs, is_oauth_unauthorized, refresh_and_persist, AuthClient, AuthTokens,
+    GameCredentials,
 };
 use crate::comm::framing::{response_header, Frame};
 use crate::comm::handle::{notification_frame, Registration};
@@ -198,14 +199,16 @@ async fn handle_auth_info_request(
         }
     };
 
-    let (Some(client_id), Some(client_secret)) =
-        (req.client_id.as_deref(), req.client_secret.as_deref())
-    else {
+    let (Some(client_id), Some(client_secret)) = (req.client_id, req.client_secret) else {
         return error_frame(
             req_hdr,
             pb::ResponseStatus::BadRequest,
             "AuthInfoRequest missing client_id or client_secret".into(),
         );
+    };
+    let game = GameCredentials {
+        client_id: client_id.clone(),
+        client_secret: client_secret.into(),
     };
 
     let game_pid = req.game_pid.or(conn.game_pid);
@@ -267,7 +270,7 @@ async fn handle_auth_info_request(
     let openid = req.openid.unwrap_or(false);
     match state
         .auth_client
-        .exchange_game_token(client_id, client_secret, &snapshot.refresh_token, openid)
+        .exchange_game_token(&game, &snapshot.refresh_token, openid)
         .await
     {
         Ok(game_tok) => {
@@ -278,9 +281,9 @@ async fn handle_auth_info_request(
                 "authenticated game client with GOG"
             );
             // Before the event: whoever gets it may send something to the game.
-            conn.registration.set_client_id(client_id);
+            conn.registration.set_credentials(game);
             let _ = state.events.send(CommEvent::ClientAuthenticated {
-                client_id: client_id.to_string(),
+                client_id,
                 game_pid,
             });
             let body = comm_service::AuthInfoResponse {

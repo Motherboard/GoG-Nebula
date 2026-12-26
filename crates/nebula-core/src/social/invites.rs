@@ -1,12 +1,14 @@
-//! Game invites: reading them, and keeping track of the ones to show.
+//! Game invites: sending and reading them, and keeping track of the ones to show.
 
 use std::collections::HashMap;
 
+use reqwest::StatusCode;
 use serde::Deserialize;
+use serde_json::json;
 
 use super::models::optional_gog_id;
-use super::{checked_id, Items, SocialAuth, SocialClient};
-use crate::auth::GALAXY_CLIENT_ID;
+use super::{check_status, checked_id, send, Items, SocialAuth, SocialClient};
+use crate::auth::{GameCredentials, GALAXY_CLIENT_ID};
 use crate::error::NebulaError;
 use crate::redacted::RedactedString;
 
@@ -240,6 +242,36 @@ struct InboxItem {
 }
 
 impl SocialClient {
+    /// Invites the friend `user_id` to the session of `game` that
+    /// `connection_string` joins. GOG takes the game from the token, so this uses
+    /// one of the game's own, never that of `auth`. It is not saved, and that GOG
+    /// refuses it does not mean that the user's GOG session is over.
+    pub async fn send_game_invitation(
+        &self,
+        auth: &SocialAuth<'_>,
+        game: &GameCredentials,
+        user_id: &str,
+        connection_string: &RedactedString,
+    ) -> Result<(), NebulaError> {
+        let them = checked_id(user_id)?;
+        let url = format!("{}/users/{them}/game_invitations", self.chat_base_url);
+        let body = json!({ "connect": connection_string.expose() });
+        let send_once = || async {
+            let refresh_token = &auth.tokens.refresh_token;
+            let token = auth
+                .auth_client
+                .exchange_game_token(game, refresh_token, false);
+            let token = token.await.map_err(rejected)?.access_token;
+            send(self.client.post(&url).json(&body), &token).await
+        };
+        let mut response = send_once().await?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            response = send_once().await?;
+        }
+        check_status(response).await.map_err(rejected)?;
+        Ok(())
+    }
+
     /// The invites GOG kept for the user, whether they were pushed or not.
     pub async fn fetch_invite_inbox(
         &self,
@@ -255,6 +287,17 @@ impl SocialClient {
         Ok(open
             .filter_map(|item| parse_invite_message(&item.payload?))
             .collect())
+    }
+}
+
+/// A refused game token or invite, so that it is not taken for a lost sign-in. A
+/// reason that GOG names is kept.
+fn rejected(error: NebulaError) -> NebulaError {
+    match error {
+        NebulaError::AuthHttp { status, .. } | NebulaError::SocialHttp { status } => {
+            NebulaError::GameInviteRejected { status }
+        }
+        error => error,
     }
 }
 
@@ -486,5 +529,117 @@ mod tests {
         let from: Vec<_> = invites.iter().map(|i| i.sender_id.as_str()).collect();
         assert_eq!(from, ["222", "333"]);
         assert_eq!(h.server.lines(), [format!("GET {path}?types=chat")]);
+    }
+
+    const INVITATIONS: &str = "/users/222/game_invitations";
+
+    fn game() -> GameCredentials {
+        GameCredentials {
+            client_id: "555".into(),
+            client_secret: "game-secret".to_string().into(),
+        }
+    }
+
+    /// [`Harness`] with a GOG sign-in server that answers `token`.
+    async fn signed_in(
+        answers: &[(u16, &str)],
+        token: &[(u16, &str)],
+    ) -> (Harness, crate::test_support::RouteServer) {
+        let answers = answers.iter().map(|&(s, b)| ("POST", INVITATIONS, s, b));
+        let mut h = Harness::new(answers.collect()).await;
+        let token = token.iter().map(|&(s, b)| ("GET", "/token", s, b));
+        let gog = crate::test_support::spawn_route_server(token.collect()).await;
+        let url = gog.base_url.clone();
+        h.auth_client = crate::auth::AuthClient::with_base_urls(url.clone(), url).unwrap();
+        (h, gog)
+    }
+
+    async fn send_invite(h: &mut Harness) -> Result<(), NebulaError> {
+        let (social, lobby) = (h.social.clone(), "lobby".to_string().into());
+        let sent = social
+            .send_game_invitation(&h.auth(), &game(), "222", &lobby)
+            .await;
+        // The game's tokens never replace ours.
+        assert_eq!(
+            (&*h.tokens.access_token, &*h.tokens.refresh_token),
+            ("a", "r")
+        );
+        let saved = crate::auth::load_tokens(&h.auth_path).unwrap();
+        assert_eq!((&*saved.access_token, &*saved.refresh_token), ("a", "r"));
+        sent
+    }
+
+    const FIRST: (u16, &str) = (
+        200,
+        r#"{"access_token":"game1","refresh_token":"x","expires_in":3600}"#,
+    );
+    const SECOND: (u16, &str) = (
+        200,
+        r#"{"access_token":"game2","refresh_token":"x","expires_in":3600}"#,
+    );
+
+    #[tokio::test]
+    async fn test_invite_uses_the_game_token() {
+        let (mut h, gog) = signed_in(&[(204, "")], &[FIRST]).await;
+        send_invite(&mut h).await.unwrap();
+        let sent = h.server.recorded();
+        assert_eq!(sent.len(), 1);
+        assert_eq!((&*sent[0].path, &*sent[0].bearer), (INVITATIONS, "game1"));
+        assert_eq!(sent[0].body, r#"{"connect":"lobby"}"#);
+        let [exchange] = &gog.lines()[..] else {
+            panic!("one exchange");
+        };
+        for part in [
+            "client_id=555",
+            "client_secret=game-secret",
+            "refresh_token=r",
+        ] {
+            assert!(exchange.contains(part), "{part}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_refused_game_token_is_renewed_once() {
+        let (mut h, _gog) = signed_in(&[(401, "{}"), (204, "")], &[FIRST, SECOND]).await;
+        send_invite(&mut h).await.unwrap();
+        let sent = h.server.recorded().into_iter().map(|r| r.bearer);
+        assert_eq!(sent.collect::<Vec<_>>(), ["game1", "game2"]);
+    }
+
+    #[tokio::test]
+    async fn test_rejected_invite_is_not_a_lost_session() {
+        let rejected = r#"{"error":"receiver_disallowed_inviting"}"#;
+        for (answer, token, requests, message) in [
+            (
+                (401, "{}"),
+                FIRST,
+                2,
+                "GOG did not accept the invite (HTTP 401)",
+            ),
+            (
+                (204, ""),
+                (403, "{}"),
+                0,
+                "GOG did not accept the invite (HTTP 403)",
+            ),
+            (
+                (204, ""),
+                (400, r#"{"error":"invalid_grant"}"#),
+                0,
+                "GOG did not accept the invite (HTTP 400)",
+            ),
+            (
+                (403, rejected),
+                FIRST,
+                1,
+                "This person does not accept invites.",
+            ),
+        ] {
+            let (mut h, _gog) = signed_in(&[answer], &[token]).await;
+            let error = send_invite(&mut h).await.unwrap_err();
+            assert_eq!(error.to_string(), message);
+            assert!(!crate::auth::is_terminal_auth_error(&error), "{message}");
+            assert_eq!(h.server.recorded().len(), requests, "{message}");
+        }
     }
 }
