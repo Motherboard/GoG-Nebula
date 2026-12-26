@@ -1,14 +1,17 @@
 use nebula_core::auth::is_terminal_auth_error;
+use nebula_core::comm::{CommEvent, CommHandle};
 use nebula_core::error::NebulaError;
 use nebula_core::launcher::CommReadyHook;
 use nebula_core::notify::notify_friend_request;
 use nebula_core::pusher::protocol::ParsedTopicEvent;
 use nebula_core::pusher::transport::PusherEvent;
-use nebula_core::social::models::KnownGame;
+use nebula_core::social::invites::InviteSource;
+use nebula_core::social::AccountClient;
+use tokio::sync::broadcast::error::RecvError;
 use tracing::debug;
 
 use super::runtime::Requests;
-use super::{Change, SocialCommand, SocialEvent, SocialRuntime};
+use super::{Change, Lobby, SocialCommand, SocialEvent, SocialRuntime};
 use crate::social_state::{
     project_social, LiveStatus, SearchState, SocialProjectionContext, SocialState,
 };
@@ -19,19 +22,22 @@ impl WorkerState {
     /// Starts friends, live events and the online status for the account on
     /// screen, unless they run already or GOG refuses the account.
     pub(in crate::worker) fn start_social(&mut self) {
-        if self.social_runtime.is_some() || !self.auth_view.logged_in || self.social_auth_expired {
+        if self.social_runtime.is_some() || !self.auth_view.logged_in || self.auth_view.expired {
             return;
         }
         let requests = Requests {
-            social: self.social_client.clone(),
-            auth_client: self.auth_client.clone(),
-            auth_path: self.auth_path(),
-            user_id: self.auth_view.user_id.clone(),
+            account: AccountClient {
+                social: self.social_client.clone(),
+                auth_client: self.auth_client.clone(),
+                auth_path: self.auth_path(),
+                user_id: self.auth_view.user_id.clone(),
+            },
             social_generation: self.social_generation,
             events: self.ev_tx.clone(),
             numbers: Default::default(),
         };
         let appear_online = self.config.social.appear_online;
+        debug!(appear_online, "starting friends and live events");
         let mut runtime = SocialRuntime::start(requests, self.pusher_url.clone(), appear_online);
         runtime.refresh();
         self.social_runtime = Some(runtime);
@@ -39,38 +45,23 @@ impl WorkerState {
 
     pub(in crate::worker) fn stop_social(&mut self) {
         if let Some(runtime) = self.social_runtime.take() {
+            debug!("stopping friends and live events");
             runtime.stop();
         }
         self.social = SocialState::default();
     }
 
-    /// Shows friends, if anything about them looks different now, and applies the
-    /// settings, which may have changed in the file.
+    /// Shows friends, if anything about them looks different now.
     pub(in crate::worker) fn push_social(&mut self) {
-        if let Some(runtime) = &self.social_runtime {
-            runtime.set_appear_online(self.config.social.appear_online);
-        }
-        let configured = self.config.games.values();
-        let owned = self.library_cache.iter().flat_map(|c| &c.games);
-        let titles: Vec<(String, &str)> = configured
-            .filter_map(|g| Some((g.gog_id.clone()?, g.name.as_str())))
-            .chain(owned.map(|g| (g.id.to_string(), g.title.as_str())))
-            .collect();
-        let known_games: Vec<KnownGame<'_>> = titles
-            .iter()
-            .map(|(product_id, title)| KnownGame {
-                client_id: None,
-                product_id: Some(product_id),
-                title,
-            })
-            .collect();
+        let runtime = self.social_runtime.as_ref();
         let snapshot = project_social(
             &self.social,
             &SocialProjectionContext {
                 auth: &self.auth_view,
-                auth_expired: self.social_auth_expired,
                 social_generation: self.social_generation,
-                known_games: &known_games,
+                invites: runtime.map_or(&[], |r| r.invites.invites()),
+                joins: self.join_context(),
+                lobby: self.open_lobby().map(|(game, _)| game.name.as_str()),
             },
         );
         if self.last_social.as_ref() != Some(&snapshot) {
@@ -103,19 +94,55 @@ impl WorkerState {
                     SearchState::Searching(runtime.search(username.to_string()))
                 };
             }
+            SocialCommand::JoinInvite(key) => self.join_invite(key),
+            SocialCommand::DismissInvite(key) => self.dismiss_invite(key),
+            SocialCommand::JoinFriend(user_id) => self.join_friend(user_id),
+            SocialCommand::InviteFriend(user_id) => self.invite_friend(user_id),
+            SocialCommand::ClosePanel => self.social.panel = None,
         }
         self.push_social();
     }
 
-    /// Reports the comm server of an online game, so that the game gets live events.
+    /// Reports the comm server of an online game, when the game signs in to it,
+    /// and its lobbies.
     pub(in crate::worker) fn game_ready_hook(&self, slug: &str) -> CommReadyHook {
         let (events, slug) = (self.ev_tx.clone(), slug.to_string());
         let social_generation = self.social_generation;
-        Box::new(move |comm| {
-            let event = SocialEvent::GameReady { slug, comm };
-            let _ = events.send(InternalEvent::Social {
+        Box::new(move |comm: CommHandle| {
+            // Before the game starts, so that no sign-in is missed.
+            let mut game_events = comm.subscribe_events();
+            comm.announce_overlay();
+            let _ = events.send(InternalEvent::GameReady {
                 social_generation,
-                event,
+                slug: slug.clone(),
+                comm,
+            });
+            tokio::spawn(async move {
+                loop {
+                    match game_events.recv().await {
+                        Ok(CommEvent::ClientAuthenticated { client_id, .. }) => {
+                            let slug = slug.clone();
+                            let _ = events.send(InternalEvent::Social {
+                                social_generation,
+                                event: SocialEvent::GameSignedIn { slug, client_id },
+                            });
+                        }
+                        Ok(CommEvent::InviteDialogRequested {
+                            client_id,
+                            connection_string,
+                        }) => {
+                            let _ = events.send(InternalEvent::LobbyOpened {
+                                slug: slug.clone(),
+                                lobby: Lobby {
+                                    client_id,
+                                    connection_string,
+                                },
+                            });
+                        }
+                        Ok(_) | Err(RecvError::Lagged(_)) => {}
+                        Err(RecvError::Closed) => return,
+                    }
+                }
             });
         })
     }
@@ -132,28 +159,37 @@ impl WorkerState {
         };
         // A second click while the first one is under way does nothing.
         if self.social.busy.insert(user_id.clone()) {
+            debug!(?change, "changing a friend");
             runtime.change(user_id, username, change);
         }
     }
 
-    pub(in crate::worker) async fn handle_social_event(&mut self, event: SocialEvent) {
-        if let SocialEvent::GameReady { slug, comm } = event {
-            if !self.auth_view.logged_in || comm.user_id() != self.auth_view.user_id {
-                return;
-            }
-            if self.social_auth_expired {
-                self.recover_shown_account().await;
-            }
-            if let Some(runtime) = &mut self.social_runtime {
-                runtime.connect_game(slug, comm);
-            }
+    /// Connects an online game whose comm server is up.
+    pub(in crate::worker) async fn connect_game(&mut self, slug: String, comm: CommHandle) {
+        if !self.auth_view.logged_in || comm.user_id() != self.auth_view.user_id {
+            debug!(slug, "a game of another account gets no friends");
             return;
         }
+        if self.auth_view.expired {
+            self.recover_shown_account().await;
+        }
+        if let Some(game) = self.running_games.get_mut(&slug) {
+            game.comm = Some(comm.clone());
+        }
+        if let Some(runtime) = &mut self.social_runtime {
+            debug!(slug, "connected a game to friends");
+            runtime.connect_game(slug, comm);
+        }
+    }
+
+    pub(in crate::worker) async fn handle_social_event(&mut self, event: SocialEvent) {
         let Some(runtime) = self.social_runtime.as_mut() else {
             return;
         };
+        if event.error().is_some_and(is_terminal_auth_error) {
+            return self.reconcile_shown_account().await;
+        }
         match event {
-            SocialEvent::GameReady { .. } => {}
             SocialEvent::Live(PusherEvent::AuthLost) | SocialEvent::SignInLost => {
                 return self.reconcile_shown_account().await;
             }
@@ -175,21 +211,18 @@ impl WorkerState {
                 Some(ParsedTopicEvent::PresenceUpdated { user_id }) => {
                     runtime.note_change(Some(user_id));
                 }
-                Some(ParsedTopicEvent::OwnPresenceUpdated) | None => {}
+                Some(ParsedTopicEvent::GameInviteReceived(invite)) => {
+                    self.receive_invites(vec![*invite], InviteSource::Push);
+                }
+                None => {}
             },
             SocialEvent::LiveLagged => runtime.note_change(None),
             SocialEvent::FetchChanges => {
-                let friends = &self.social.friends;
-                runtime.fetch_changes(|id| friends.iter().any(|f| f.user_id == id));
+                runtime.fetch_changes();
             }
             SocialEvent::Tick => {
-                let watching = self.friends_open;
-                runtime.minutes_waited += 1;
-                let due = watching || runtime.minutes_waited >= 2;
-                // While connected, live events say when something changes.
-                if due && (self.social.live != LiveStatus::Connected || runtime.out_of_date) {
-                    runtime.refresh();
-                }
+                let connected = self.social.live == LiveStatus::Connected;
+                runtime.tick(self.friends_open, connected);
             }
             SocialEvent::Friends { number, friends } => {
                 if runtime.is_newest("friends", number) {
@@ -215,33 +248,41 @@ impl WorkerState {
                     }
                 }
             }
+            SocialEvent::InviteInbox(Ok(invites)) => {
+                self.receive_invites(invites, InviteSource::Inbox);
+            }
+            SocialEvent::InviteInbox(Err(e)) => {
+                debug!("could not read the invite inbox: {e}");
+                runtime.inbox_missed = true;
+            }
+            SocialEvent::GameSignedIn { slug, client_id } => {
+                // It can be told to join from now on.
+                debug!(slug, client_id, "a game signed in");
+            }
+            SocialEvent::JoinDelivered {
+                slug,
+                username,
+                delivered,
+            } => self.finish_join(&slug, &username, delivered),
+            SocialEvent::AnnouncementEnded(key) => self.end_announcement(key),
+            SocialEvent::Invited {
+                user_id,
+                username,
+                title,
+                result,
+            } => self.finish_invite(&user_id, &username, &title, result),
             SocialEvent::Loaded {
                 lists_fetched,
                 result,
             } => {
-                if self.sign_in_was_lost(result.as_ref().err()).await {
-                    return;
-                }
                 self.finish_refresh(lists_fetched, result);
             }
             SocialEvent::PresenceFailed(e) => {
-                if self.sign_in_was_lost(Some(&e)).await {
-                    return;
-                }
                 debug!("could not fetch who is online: {e}");
-                if let Some(runtime) = &mut self.social_runtime {
-                    runtime.out_of_date = true;
-                    if runtime.refreshing {
-                        // It may have asked before the change that this was about.
-                        runtime.refresh();
-                    }
-                }
+                runtime.presence_failed();
             }
             SocialEvent::Searched { number, result } => {
                 if self.social.search != SearchState::Searching(number) {
-                    return;
-                }
-                if self.sign_in_was_lost(result.as_ref().err()).await {
                     return;
                 }
                 self.social.search = match result {
@@ -256,35 +297,26 @@ impl WorkerState {
                 change,
                 result,
             } => {
-                if self.sign_in_was_lost(result.as_ref().err()).await {
-                    return;
-                }
                 self.finish_change(user_id, &username, change, result);
             }
         }
         self.push_social();
     }
 
-    async fn sign_in_was_lost(&mut self, error: Option<&NebulaError>) -> bool {
-        let lost = error.is_some_and(is_terminal_auth_error);
-        if lost {
-            self.reconcile_shown_account().await;
-        }
-        lost
-    }
-
     fn finish_refresh(&mut self, lists_fetched: bool, result: Result<(), NebulaError>) {
         let Some(runtime) = self.social_runtime.as_mut() else {
             return;
         };
-        runtime.out_of_date = result.is_err();
+        let another_follows = runtime.end_refresh(result.is_ok());
+        let error = result.as_ref().err().map(tracing::field::display);
+        debug!(lists_fetched, error, "refreshed friends");
         // Not a banner: nobody asked for most refreshes, and it could cover
         // something more important.
         self.social.problem = match result {
             Ok(()) => String::new(),
             Err(e) => format!("Could not update your friends: {e}"),
         };
-        if runtime.end_refresh() || !lists_fetched {
+        if another_follows || !lists_fetched {
             return;
         }
         for user_id in runtime.settling.drain(..) {
@@ -307,6 +339,8 @@ impl WorkerState {
         let Some(runtime) = self.social_runtime.as_mut() else {
             return;
         };
+        let error = result.as_ref().err().map(tracing::field::display);
+        debug!(?change, error, "GOG answered to a friend change");
         match &result {
             // The row stays disabled until the lists show the change.
             Ok(_) => runtime.settling.push(user_id),

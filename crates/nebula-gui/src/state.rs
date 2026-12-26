@@ -398,6 +398,8 @@ pub struct AuthView {
     pub username: String,
     pub user_id: String,
     pub token_status: String,
+    /// GOG refuses the account; only a new sign-in helps.
+    pub expired: bool,
 }
 
 impl AuthView {
@@ -412,6 +414,7 @@ impl AuthView {
             username: tokens.username.clone(),
             user_id: tokens.user_id.clone(),
             token_status: token_status.to_string(),
+            expired: false,
         }
     }
 }
@@ -423,6 +426,7 @@ impl Default for AuthView {
             username: String::new(),
             user_id: String::new(),
             token_status: "Not signed in".to_string(),
+            expired: false,
         }
     }
 }

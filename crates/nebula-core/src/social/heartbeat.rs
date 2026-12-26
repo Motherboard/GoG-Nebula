@@ -8,22 +8,26 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::warn;
 
-use super::{SocialAuth, SocialClient};
-use crate::auth::{is_terminal_auth_error, AuthClient, AuthTokens};
+use super::AccountClient;
+use crate::auth::{is_terminal_auth_error, AuthTokens};
 use crate::config::load_social_config;
 use crate::error::NebulaError;
 
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(240);
 
+/// Where the user's choice to appear online comes from.
+pub enum AppearOnline {
+    /// From the program that owns the settings, which clears our status as soon
+    /// as it is switched off.
+    Live(watch::Receiver<bool>),
+    /// Read from this file before every heartbeat, for a process that does not
+    /// own the settings. Until then it is `initially`.
+    File { path: PathBuf, initially: bool },
+}
+
 pub struct HeartbeatOptions {
-    pub auth_client: AuthClient,
-    pub auth_path: PathBuf,
-    pub user_id: String,
-    /// The user's setting. With `config_path`, only its first value is used.
-    pub appear_online: watch::Receiver<bool>,
-    /// Read the setting from this file before every heartbeat, for a process
-    /// that does not own the settings.
-    pub config_path: Option<PathBuf>,
+    pub account: AccountClient,
+    pub appear_online: AppearOnline,
     pub interval: Duration,
 }
 
@@ -37,19 +41,14 @@ pub struct PresenceHeartbeat {
 impl PresenceHeartbeat {
     /// Starts the heartbeat. If the GOG session ends, the error is sent to
     /// `auth_lost` once and no more heartbeats follow.
-    pub fn spawn(
-        client: SocialClient,
-        opts: HeartbeatOptions,
-        auth_lost: mpsc::UnboundedSender<NebulaError>,
-    ) -> Self {
+    pub fn spawn(opts: HeartbeatOptions, auth_lost: mpsc::UnboundedSender<NebulaError>) -> Self {
         let (stop, stop_rx) = oneshot::channel();
-        let online = *opts.appear_online.borrow();
+        let online = match &opts.appear_online {
+            AppearOnline::Live(setting) => *setting.borrow(),
+            AppearOnline::File { initially, .. } => *initially,
+        };
         let state = Heartbeat {
-            client,
-            auth_client: opts.auth_client,
-            auth_path: opts.auth_path,
-            user_id: opts.user_id,
-            config_path: opts.config_path,
+            account: opts.account,
             online,
             shown_with: None,
         };
@@ -72,11 +71,7 @@ impl PresenceHeartbeat {
 }
 
 struct Heartbeat {
-    client: SocialClient,
-    auth_client: AuthClient,
-    auth_path: PathBuf,
-    user_id: String,
-    config_path: Option<PathBuf>,
+    account: AccountClient,
     /// The latest known value of the user's setting.
     online: bool,
     /// Set from the first "online" we send until it is cleared: the tokens to
@@ -88,7 +83,7 @@ struct Heartbeat {
 impl Heartbeat {
     async fn run(
         mut self,
-        mut setting: watch::Receiver<bool>,
+        mut setting: AppearOnline,
         interval: Duration,
         mut stop: oneshot::Receiver<()>,
         auth_lost: mpsc::UnboundedSender<NebulaError>,
@@ -96,14 +91,18 @@ impl Heartbeat {
         // Every request is dropped as soon as the setting changes or we are
         // stopped, so a clear and an "online" are never under way together.
         let stopped = 'session: loop {
-            if self.config_path.is_none() {
+            if let AppearOnline::Live(setting) = &mut setting {
                 self.online = *setting.borrow_and_update();
             }
+            let file = match &setting {
+                AppearOnline::Live(_) => None,
+                AppearOnline::File { path, .. } => Some(path.clone()),
+            };
             tokio::select! {
                 biased;
                 stopped = &mut stop => break 'session stopped,
-                () = changed(&mut setting), if self.config_path.is_none() => continue,
-                result = self.beat() => match result {
+                () = changed(&mut setting) => continue,
+                result = self.beat(file) => match result {
                     Ok(()) => {}
                     Err(e) if is_terminal_auth_error(&e) => {
                         let _ = auth_lost.send(e);
@@ -114,7 +113,7 @@ impl Heartbeat {
             }
             tokio::select! {
                 stopped = &mut stop => break 'session stopped,
-                () = changed(&mut setting), if self.config_path.is_none() => {}
+                () = changed(&mut setting) => {}
                 () = tokio::time::sleep(interval) => {}
             }
         };
@@ -126,8 +125,10 @@ impl Heartbeat {
         }
     }
 
-    async fn beat(&mut self) -> Result<(), NebulaError> {
-        if let Some(path) = self.config_path.clone() {
+    /// `file` is where to read the setting, unless it is live.
+    async fn beat(&mut self, file: Option<PathBuf>) -> Result<(), NebulaError> {
+        let live = file.is_none();
+        if let Some(path) = file {
             // An unreadable file keeps the last known setting.
             if let Ok(Ok(config)) =
                 tokio::task::spawn_blocking(move || load_social_config(&path)).await
@@ -135,32 +136,26 @@ impl Heartbeat {
                 self.online = config.appear_online;
             }
         }
-        if !self.online && self.config_path.is_none() {
+        if !self.online && live {
             // Its token may be too old by now, which says nothing about the session.
             if let Err(e) = self.clear().await {
                 warn!("failed to clear GOG online status: {e}");
             }
         }
-        let fresh = self
-            .auth_client
-            .ensure_fresh_tokens_for_user(&self.auth_path, &self.user_id)
-            .await?;
+        let fresh = self.account.tokens().await?;
         if !self.online {
             // Only checked that the user is still signed in.
             return Ok(());
         }
         let tokens = self.shown_with.insert(fresh);
-        let mut auth = SocialAuth {
-            auth_client: &self.auth_client,
-            auth_path: Some(&self.auth_path),
-            tokens,
-        };
-        self.client.post_online(&mut auth).await
+        let mut auth = self.account.auth(tokens);
+        self.account.social.post_online(&mut auth).await
     }
 
     async fn clear(&mut self) -> Result<(), NebulaError> {
         if let Some(tokens) = &self.shown_with {
-            self.client
+            self.account
+                .social
                 .clear_status_with_token(&tokens.user_id, &tokens.access_token)
                 .await?;
             self.shown_with = None;
@@ -169,11 +164,14 @@ impl Heartbeat {
     }
 }
 
-/// Waits for the next change; forever if the sender is gone.
-async fn changed(setting: &mut watch::Receiver<bool>) {
-    if setting.changed().await.is_err() {
-        pending().await
+/// Waits for the next change; forever if none can be noticed.
+async fn changed(setting: &mut AppearOnline) {
+    if let AppearOnline::Live(setting) = setting {
+        if setting.changed().await.is_ok() {
+            return;
+        }
     }
+    pending().await
 }
 
 #[cfg(test)]
@@ -189,6 +187,7 @@ mod tests {
     use crate::auth::{load_tokens, save_tokens_atomic};
     use crate::fs_util::write_file_atomic;
     use crate::social::test_util::Harness;
+    use crate::social::SocialClient;
 
     const STATUS: &str = "/users/111/status";
     const POST: &str = "POST /users/111/status";
@@ -207,19 +206,23 @@ mod tests {
     }
 
     fn start(h: &Harness, online: bool, config: Option<&Path>, interval: Duration) -> Started {
-        let (online, appear_online) = watch::channel(online);
+        let (setting, live) = watch::channel(online);
+        let appear_online = match config {
+            Some(path) => AppearOnline::File {
+                path: path.into(),
+                initially: online,
+            },
+            None => AppearOnline::Live(live),
+        };
         let (lost_tx, auth_lost) = mpsc::unbounded_channel();
         let opts = HeartbeatOptions {
-            auth_client: h.auth_client.clone(),
-            auth_path: h.auth_path.clone(),
-            user_id: "111".into(),
+            account: h.account(),
             appear_online,
-            config_path: config.map(Path::to_path_buf),
             interval,
         };
         Started {
-            heartbeat: PresenceHeartbeat::spawn(h.social.clone(), opts, lost_tx),
-            online,
+            heartbeat: PresenceHeartbeat::spawn(opts, lost_tx),
+            online: setting,
             auth_lost,
         }
     }

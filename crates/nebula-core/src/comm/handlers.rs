@@ -7,13 +7,14 @@ use tracing::{debug, info, warn};
 
 use crate::auth::{
     current_unix_secs, is_oauth_unauthorized, refresh_and_persist, AuthClient, AuthTokens,
+    GameCredentials,
 };
 use crate::comm::framing::{response_header, Frame};
-use crate::comm::handle::Registration;
+use crate::comm::handle::{notification_frame, Registration};
 use crate::comm::CommEvent;
 use crate::encode_galaxy_user_id;
 use crate::error::NebulaError;
-use crate::proto::{comm_service, pb, webbroker};
+use crate::proto::{comm_service, overlay, pb, webbroker};
 
 pub struct HandlerState {
     pub auth_client: AuthClient,
@@ -36,26 +37,77 @@ impl ConnectionState {
     }
 }
 
+/// Handles a message from a game. Returns what to write to it, in order.
 pub async fn dispatch_frame(
     frame: Frame,
     state: &HandlerState,
     conn: &mut ConnectionState,
-) -> Frame {
+) -> Vec<Frame> {
     let sort = frame.header.sort;
     let msg_type = frame.header.r#type;
     debug!(sort, msg_type, oseq = ?frame.header.oseq, "received Galaxy comm frame");
 
     match sort {
-        1 => handle_comm_service(frame, state, conn).await,
-        2 => handle_webbroker(frame, state, conn),
+        1 => {
+            let answer = handle_comm_service(frame, state, conn).await;
+            let signed_in =
+                answer.header.r#type == comm_service::MessageType::AuthInfoResponse as u32;
+            if signed_in && conn.registration.overlay_announced() {
+                debug!("told the game that an overlay is ready");
+                vec![overlay_ready_frame(), answer]
+            } else {
+                vec![answer]
+            }
+        }
+        2 => vec![handle_webbroker(frame, state, conn)],
+        6 => {
+            handle_overlay(&frame, state, conn);
+            vec![]
+        }
         _ => {
             warn!(sort, msg_type, "unhandled Galaxy message sort");
-            error_frame(
+            vec![error_frame(
                 &frame.header,
                 pb::ResponseStatus::NotImplemented,
                 format!("unsupported message sort {sort}"),
-            )
+            )]
         }
+    }
+}
+
+/// Goes right before the answer to a sign-in. Without it, inviting friends in a
+/// game was seen to do nothing.
+fn overlay_ready_frame() -> Frame {
+    use comm_service::overlay_state_change_notification::OverlayState;
+    let payload = comm_service::OverlayStateChangeNotification {
+        overlay_state: Some(OverlayState::Initialized as i32),
+    }
+    .encode_to_vec();
+    notification_frame(
+        comm_service::MessageSort::MessageSort as u32,
+        comm_service::MessageType::OverlayStateChangeNotification as u32,
+        payload,
+    )
+}
+
+/// Games expect no answer to these.
+fn handle_overlay(frame: &Frame, state: &HandlerState, conn: &ConnectionState) {
+    if frame.header.r#type != overlay::MessageType::ShowInvitationDialog as u32 {
+        debug!(msg_type = frame.header.r#type, "ignored an overlay message");
+        return;
+    }
+    let request = overlay::ShowInvitationDialog::decode(frame.payload.as_slice());
+    let connection_string = request.ok().and_then(|r| r.connection_string);
+    let connection_string = connection_string.filter(|c| !c.is_empty());
+    match (conn.registration.client_id(), connection_string) {
+        (Some(client_id), Some(connection_string)) => {
+            debug!(client_id, "the game asks which friends to invite");
+            let _ = state.events.send(CommEvent::InviteDialogRequested {
+                client_id,
+                connection_string: connection_string.into(),
+            });
+        }
+        _ => warn!("ignored an unusable invite request from a game"),
     }
 }
 
@@ -150,14 +202,16 @@ async fn handle_auth_info_request(
         }
     };
 
-    let (Some(client_id), Some(client_secret)) =
-        (req.client_id.as_deref(), req.client_secret.as_deref())
-    else {
+    let (Some(client_id), Some(client_secret)) = (req.client_id, req.client_secret) else {
         return error_frame(
             req_hdr,
             pb::ResponseStatus::BadRequest,
             "AuthInfoRequest missing client_id or client_secret".into(),
         );
+    };
+    let game = GameCredentials {
+        client_id: client_id.clone(),
+        client_secret: client_secret.into(),
     };
 
     let game_pid = req.game_pid.or(conn.game_pid);
@@ -219,7 +273,7 @@ async fn handle_auth_info_request(
     let openid = req.openid.unwrap_or(false);
     match state
         .auth_client
-        .exchange_game_token(client_id, client_secret, &snapshot.refresh_token, openid)
+        .exchange_game_token(&game, &snapshot.refresh_token, openid)
         .await
     {
         Ok(game_tok) => {
@@ -229,8 +283,10 @@ async fn handle_auth_info_request(
                 user = %snapshot.username,
                 "authenticated game client with GOG"
             );
+            // Before the event: whoever gets it may send something to the game.
+            conn.registration.set_credentials(game);
             let _ = state.events.send(CommEvent::ClientAuthenticated {
-                client_id: client_id.to_string(),
+                client_id,
                 game_pid,
             });
             let body = comm_service::AuthInfoResponse {

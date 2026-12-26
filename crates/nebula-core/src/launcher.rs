@@ -15,6 +15,7 @@ use crate::auth::AuthClient;
 use crate::comm::{CommEvent, CommHandle, CommServer, DEFAULT_COMM_ADDR};
 use crate::config::{AppConfig, GameConfig, GameOs, RunnerConfig};
 use crate::error::NebulaError;
+use crate::redacted::RedactedString;
 
 pub const CANCELLED_EXIT_CODE: i32 = 130;
 
@@ -124,6 +125,9 @@ pub struct LaunchOptions {
     /// Fail with `NotLoggedIn` unless this is the signed-in GOG account.
     /// Offline launches ignore it.
     pub expected_user_id: Option<String>,
+    /// The connection string of a friend's session for the game to join, from
+    /// an invite or their status.
+    pub join: Option<RedactedString>,
 }
 
 impl Default for LaunchOptions {
@@ -132,6 +136,7 @@ impl Default for LaunchOptions {
             offline: false,
             comm_addr: DEFAULT_COMM_ADDR.parse().expect("valid DEFAULT_COMM_ADDR"),
             expected_user_id: None,
+            join: None,
         }
     }
 }
@@ -356,6 +361,12 @@ async fn launch_game_inner<F: Future<Output = ()>>(
     }
 
     let mut cmd = build_launch_command(&config.runner, game);
+    if let Some(join) = &options.join {
+        // As GOG documents it for a game that does not run yet. Telling the
+        // game after its sign-in is too early while it still loads.
+        cmd.args(join.expose().split_whitespace());
+        debug!("passing a friend's session to the game");
+    }
     let pipe_runtime_output = progress_tx.is_some() && game.os == GameOs::Windows;
     if pipe_runtime_output {
         cmd.stdout(Stdio::piped());
@@ -388,11 +399,13 @@ async fn launch_game_inner<F: Future<Output = ()>>(
 
     if let Some(tx) = progress_tx {
         if pipe_runtime_output {
+            // umu may print its command line, which has the session in it.
+            let log_output = options.join.is_none();
             if let Some(stdout) = child.stdout.take() {
-                background.spawn(monitor_runtime_stream(stdout, tx.clone()));
+                background.spawn(monitor_runtime_stream(stdout, tx.clone(), log_output));
             }
             if let Some(stderr) = child.stderr.take() {
-                background.spawn(monitor_runtime_stream(stderr, tx.clone()));
+                background.spawn(monitor_runtime_stream(stderr, tx.clone(), log_output));
             }
         }
         background.spawn(monitor_launch_completion(
@@ -451,6 +464,7 @@ async fn read_bounded_line<R: AsyncRead + Unpin>(
 async fn monitor_runtime_stream<R: AsyncRead + Unpin>(
     reader: R,
     progress_tx: watch::Sender<LaunchPhase>,
+    log_output: bool,
 ) {
     let mut buf_reader = BufReader::new(reader);
     let mut line = Vec::with_capacity(256);
@@ -466,7 +480,9 @@ async fn monitor_runtime_stream<R: AsyncRead + Unpin>(
                 let text = String::from_utf8_lossy(&line);
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
-                    debug!(target: "nebula_core::game_output", "{trimmed}");
+                    if log_output {
+                        debug!(target: "nebula_core::game_output", "{trimmed}");
+                    }
                     if let Some(phase) = classify_runtime_line(trimmed) {
                         advance_phase(Some(&progress_tx), phase);
                     }
@@ -590,7 +606,8 @@ mod tests {
     use super::*;
     use crate::auth::{current_unix_secs, save_tokens_atomic, AuthTokens};
     use crate::test_support::{
-        free_local_addr, spawn_gated_token_server, spawn_mock_token_server, unique_test_dir,
+        capture_log, free_local_addr, spawn_gated_token_server, spawn_mock_token_server,
+        unique_test_dir,
     };
     use std::path::PathBuf;
     use tokio::net::TcpListener;
@@ -809,6 +826,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Whether any process was started with `script`.
+    fn is_running(script: &Path) -> bool {
+        let processes = std::fs::read_dir("/proc").unwrap().flatten();
+        let mut commands = processes.flat_map(|p| std::fs::read(p.path().join("cmdline")));
+        commands.any(|c| String::from_utf8_lossy(&c).contains(script.to_str().unwrap()))
+    }
+
     #[tokio::test]
     async fn test_on_comm_ready_runs_before_the_game_starts() {
         let dir = unique_test_dir("comm_ready");
@@ -825,14 +849,12 @@ mod tests {
             comm_addr.port()
         );
         std::fs::write(&script, connect).unwrap();
+        let game = script.clone();
         let cfg = make_stub_config(script, dir.clone());
 
         let (ready_tx, mut ready_rx) = oneshot::channel();
-        let not_started = marker.clone();
         let on_comm_ready: CommReadyHook = Box::new(move |comm| {
-            // Long enough for a game started too early to leave its mark.
-            std::thread::sleep(Duration::from_millis(200));
-            assert!(!not_started.exists());
+            assert!(!is_running(&game));
             let _ = ready_tx.send((comm.user_id().to_string(), comm.subscribe_events()));
         });
         let code = launch_game_with_hooks(
@@ -1031,6 +1053,77 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(code, 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When told to debug, umu prints its whole command line.
+    #[tokio::test]
+    async fn test_output_of_a_launch_that_joins_is_not_logged() {
+        let (log, _capture) = capture_log(tracing::Level::DEBUG);
+
+        let dir = unique_test_dir("launch_join_log");
+        let umu = dir.join("mock_umu.sh");
+        let script = "echo \"command: game $*\"\necho 'ntsync: up and running.'\nsleep 0.3\n";
+        std::fs::write(&umu, script).unwrap();
+        let cfg = make_stub_config(umu, dir.clone());
+        let auth_client = AuthClient::new().unwrap();
+        let auth_path = dir.join("unused.json");
+        for (join, logged) in [(None, true), (Some("their-code"), false)] {
+            log.clear();
+            let (progress_tx, progress) = watch::channel(LaunchPhase::default());
+            let options = LaunchOptions {
+                offline: true,
+                join: join.map(|code| code.to_string().into()),
+                ..LaunchOptions::default()
+            };
+            let hooks = LaunchHooks {
+                progress_tx: Some(progress_tx),
+                ..LaunchHooks::default()
+            };
+            let never = std::future::pending();
+            launch_game_with_hooks(
+                &cfg,
+                "stub",
+                &auth_client,
+                &auth_path,
+                options,
+                hooks,
+                never,
+            )
+            .await
+            .unwrap();
+            assert_eq!(*progress.borrow(), LaunchPhase::LaunchingExecutable);
+            let text = log.text();
+            assert_eq!(text.contains("command: game"), logged, "{text}");
+            assert!(!text.contains("their-code"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_session_to_join_follows_the_games_own_arguments() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_test_dir("launch_join");
+        let script = dir.join("start.sh");
+        std::fs::write(&script, "#!/bin/sh\nprintf '%s\\n' \"$@\" > args\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg = make_stub_config(script, dir.clone());
+        let game = cfg.games.get_mut("stub").unwrap();
+        (game.os, game.args) = (GameOs::Linux, vec!["-windowed".into()]);
+        let options = LaunchOptions {
+            offline: true,
+            join: Some("+connect 123;$HOME".to_string().into()),
+            ..LaunchOptions::default()
+        };
+        assert!(!format!("{options:?}").contains("123"));
+        let auth_client = AuthClient::new().unwrap();
+        let auth_path = dir.join("unused.json");
+        let never = std::future::pending();
+        launch_game(&cfg, "stub", &auth_client, &auth_path, options, never)
+            .await
+            .unwrap();
+        let args = std::fs::read_to_string(dir.join("args")).unwrap();
+        assert_eq!(args, "-windowed\n+connect\n123;$HOME\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

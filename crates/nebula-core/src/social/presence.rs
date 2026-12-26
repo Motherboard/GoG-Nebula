@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::models::{gog_id, merge_presence, optional_gog_id, FriendPresence, PresenceEntry};
+use super::models::{gog_id, optional_gog_id, FriendPresence};
 use super::{check_status, checked_id, send, Items, SocialAuth, SocialClient, MAX_IDS_PER_REQUEST};
 use crate::error::NebulaError;
 
@@ -40,31 +40,27 @@ impl SocialClient {
         auth: &mut SocialAuth<'_>,
         user_ids: &[String],
     ) -> Result<HashMap<String, FriendPresence>, NebulaError> {
-        let mut entries: HashMap<String, Vec<PresenceEntry>> = HashMap::new();
+        let everyone = user_ids.iter().cloned();
+        let mut presence: HashMap<_, _> =
+            everyone.map(|id| (id, FriendPresence::OFFLINE)).collect();
         for chunk in user_ids.chunks(MAX_IDS_PER_REQUEST) {
             let ids = chunk.join(",");
             let url = format!("{}/statuses?user_id={ids}", self.presence_base_url);
             let list: Items<StatusItem> = self.get_json(auth, &url).await?;
             for item in list.items {
                 let data = item.data.unwrap_or_default();
-                entries
-                    .entry(item.user_id)
-                    .or_default()
-                    .push(PresenceEntry {
-                        client_id: item.client_id,
-                        game_id: item.game_id,
-                        status: data.status,
-                        connect: data.connect,
-                    });
+                // GOG keeps one status for each user.
+                if let Some(presence) = presence.get_mut(&item.user_id) {
+                    *presence = FriendPresence::from_status(
+                        item.client_id,
+                        item.game_id,
+                        data.status,
+                        data.connect,
+                    );
+                }
             }
         }
-        Ok(user_ids
-            .iter()
-            .map(|id| {
-                let user_entries = entries.get(id).map_or(&[][..], Vec::as_slice);
-                (id.clone(), merge_presence(user_entries))
-            })
-            .collect())
+        Ok(presence)
     }
 
     /// Shows the user as online. GOG forgets it after a while, so
@@ -125,7 +121,7 @@ mod tests {
         assert_eq!(in_game.state, PresenceState::InGame);
         assert_eq!(in_game.game_id.as_deref(), Some("9"));
         assert_eq!(in_game.status_text.as_deref(), Some("Act 2"));
-        assert_eq!(in_game.connect.as_deref(), Some("lobby"));
+        assert_eq!(in_game.connect.as_ref().unwrap().expose(), "lobby");
         assert_eq!(presence["1200"].state, PresenceState::Offline);
 
         let expected = [ids[..200].join(","), ids[200..].join(",")]

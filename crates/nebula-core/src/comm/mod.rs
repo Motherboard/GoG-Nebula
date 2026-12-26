@@ -19,9 +19,10 @@ use tracing::{debug, info, warn};
 use crate::auth::{AuthClient, AuthTokens};
 use crate::comm::framing::{read_frame, write_frame, Frame};
 pub use crate::comm::handle::CommHandle;
-use crate::comm::handle::Registration;
+use crate::comm::handle::{Outbound, Registration};
 use crate::comm::handlers::{dispatch_frame, ConnectionState, HandlerState};
 use crate::error::NebulaError;
+use crate::redacted::RedactedString;
 
 pub const DEFAULT_COMM_ADDR: &str = "127.0.0.1:9977";
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
@@ -39,6 +40,12 @@ pub enum CommEvent {
     },
     TopicSubscribed {
         topic: String,
+    },
+    /// The player wants to invite friends to the game's lobby. Only after
+    /// [`CommHandle::announce_overlay`].
+    InviteDialogRequested {
+        client_id: String,
+        connection_string: RedactedString,
     },
 }
 
@@ -159,7 +166,7 @@ async fn handle_connection(
     stream: TcpStream,
     peer: SocketAddr,
     state: Arc<HandlerState>,
-    (registration, outbound): (Registration, mpsc::Receiver<Arc<Frame>>),
+    (registration, outbound): (Registration, mpsc::Receiver<Outbound>),
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let (mut reader, writer) = stream.into_split();
@@ -195,17 +202,18 @@ async fn serve_connection(
     state: &HandlerState,
     mut conn: ConnectionState,
     mut frames: mpsc::Receiver<Result<Option<Frame>, NebulaError>>,
-    mut outbound: mpsc::Receiver<Arc<Frame>>,
+    mut outbound: mpsc::Receiver<Outbound>,
 ) {
     loop {
         tokio::select! {
             maybe_frame = frames.recv() => {
                 match maybe_frame {
                     Some(Ok(Some(frame))) => {
-                        let resp = dispatch_frame(frame, state, &mut conn).await;
-                        if let Err(e) = write_frame(&mut writer, &resp.header, &resp.payload).await {
-                            warn!(%peer, "failed to write Galaxy comm response: {e}");
-                            break;
+                        for resp in dispatch_frame(frame, state, &mut conn).await {
+                            if let Err(e) = write_frame(&mut writer, &resp.header, &resp.payload).await {
+                                warn!(%peer, "failed to write Galaxy comm response: {e}");
+                                return;
+                            }
                         }
                     }
                     Some(Ok(None)) | None => {
@@ -218,10 +226,16 @@ async fn serve_connection(
                     }
                 }
             }
-            Some(message) = outbound.recv() => {
-                if let Err(e) = write_frame(&mut writer, &message.header, &message.payload).await {
-                    warn!(%peer, "failed to forward webbroker topic message: {e}");
+            Some(Outbound { frame, written }) = outbound.recv() => {
+                if written.as_ref().is_some_and(|written| written.is_closed()) {
+                    continue;
+                }
+                if let Err(e) = write_frame(&mut writer, &frame.header, &frame.payload).await {
+                    warn!(%peer, "failed to send a message to the game: {e}");
                     break;
+                }
+                if let Some(written) = written {
+                    let _ = written.send(());
                 }
             }
         }
@@ -234,12 +248,13 @@ mod tests {
     use crate::auth::current_unix_secs;
     use crate::comm::framing::{read_frame, write_frame};
     use crate::encode_galaxy_user_id;
-    use crate::proto::{comm_service, pb, webbroker};
-    use crate::test_support::spawn_mock_token_server;
+    use crate::proto::{comm_service, overlay, pb, webbroker};
+    use crate::redacted::RedactedString;
+    use crate::test_support::{spawn_gated_token_server, spawn_mock_token_server, MockTokenServer};
     use prost::Message;
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
-    use tokio::sync::oneshot;
+    use tokio::sync::{oneshot, Notify};
 
     fn sample_tokens() -> AuthTokens {
         AuthTokens {
@@ -281,8 +296,18 @@ mod tests {
 
     impl RunningServer {
         async fn start() -> Self {
+            Self::with_auth_client(AuthClient::new().unwrap()).await
+        }
+
+        /// GOG answers a game's sign-in as `gog` does.
+        async fn with_gog(gog: &MockTokenServer) -> Self {
+            let url = gog.base_url.clone();
+            Self::with_auth_client(AuthClient::with_base_urls(url.clone(), url).unwrap()).await
+        }
+
+        async fn with_auth_client(auth_client: AuthClient) -> Self {
             let addr = "127.0.0.1:0".parse().unwrap();
-            let server = CommServer::bind(addr, AuthClient::new().unwrap(), sample_tokens(), None)
+            let server = CommServer::bind(addr, auth_client, sample_tokens(), None)
                 .await
                 .unwrap();
             let (stop, stopped) = oneshot::channel::<()>();
@@ -423,6 +448,176 @@ mod tests {
             }
         })
         .await;
+        server.stop().await;
+    }
+
+    const GAME_TOKEN: &str =
+        r#"{"access_token":"game_acc","refresh_token":"game_ref","expires_in":3600}"#;
+
+    async fn next_frame(stream: &mut TcpStream) -> Frame {
+        let frame = soon("a frame", read_frame(stream)).await;
+        frame.unwrap().unwrap()
+    }
+
+    fn kind(frame: &Frame) -> (u32, u32) {
+        (frame.header.sort, frame.header.r#type)
+    }
+
+    async fn request_sign_in(stream: &mut TcpStream, client_id: &str) {
+        let request = comm_service::AuthInfoRequest {
+            client_id: Some(client_id.into()),
+            client_secret: Some("sec".into()),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        write_frame(stream, &req_header(1, 3, 1, request.len()), &request)
+            .await
+            .unwrap();
+    }
+
+    async fn sign_in(server: &RunningServer, client_id: &str) -> TcpStream {
+        let mut game = server.connect().await;
+        request_sign_in(&mut game, client_id).await;
+        let answer = next_frame(&mut game).await;
+        assert_eq!((kind(&answer), answer.header.code), ((1, 4), Some(200)));
+        game
+    }
+
+    #[tokio::test]
+    async fn test_join_request_reaches_the_right_game() {
+        let gog = spawn_mock_token_server(200, GAME_TOKEN).await;
+        let server = RunningServer::with_gog(&gog).await;
+        let mut other = sign_in(&server, "666").await;
+        let mut game = sign_in(&server, "555").await;
+
+        let join = server.comm.send_game_join_request("555", 7, "lobby");
+        assert_eq!(soon("the join", join).await, 1);
+        let frame = next_frame(&mut game).await;
+        assert_eq!(kind(&frame), (6, 3));
+        // Byte for byte, because a game skips a field of the wrong wire type
+        // without a word: Galaxy64.dll reads the inviter only as a fixed64.
+        let inviter = encode_galaxy_user_id(7).to_le_bytes();
+        let expected = [b"\x09", &inviter[..], b"\x12\x05lobby", b"\x1a\x03555"].concat();
+        assert_eq!(frame.payload, expected);
+
+        // Had the other game got the join, it would come first here.
+        subscribe(&mut other, "friends").await;
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_join_request_without_a_matching_game() {
+        let gog = spawn_mock_token_server(200, GAME_TOKEN).await;
+        let server = RunningServer::with_gog(&gog).await;
+        let comm = server.comm.clone();
+        assert_eq!(comm.send_game_join_request("555", 7, "lobby").await, 0);
+        // Connected, but not signed in yet.
+        let mut game = server.connect().await;
+        subscribe(&mut game, "friends").await;
+        assert_eq!(comm.send_game_join_request("555", 7, "lobby").await, 0);
+        assert!(!comm.has_signed_in_game());
+        let _other = sign_in(&server, "666").await;
+        assert!(comm.has_signed_in_game());
+        assert_eq!(comm.send_game_join_request("555", 7, "lobby").await, 0);
+        server.stop().await;
+        assert_eq!(comm.send_game_join_request("666", 7, "lobby").await, 0);
+    }
+
+    #[tokio::test]
+    async fn test_abandoned_join_is_not_sent_later() {
+        let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let gog = spawn_gated_token_server(200, GAME_TOKEN, started.clone(), release.clone()).await;
+        let server = RunningServer::with_gog(&gog).await;
+        let mut game = server.connect().await;
+        request_sign_in(&mut game, "555").await;
+        soon("the sign-in", started.notified()).await;
+        release.notify_one();
+        assert_eq!(kind(&next_frame(&mut game).await), (1, 4));
+
+        // It signs in again, which holds up its connection for too long.
+        request_sign_in(&mut game, "555").await;
+        soon("the second sign-in", started.notified()).await;
+        let join = server.comm.send_game_join_request("555", 7, "lobby");
+        assert_eq!(soon("giving up", join).await, 0);
+        release.notify_one();
+        assert_eq!(kind(&next_frame(&mut game).await), (1, 4));
+        let late = tokio::time::timeout(Duration::from_millis(200), read_frame(&mut game)).await;
+        assert!(late.is_err(), "{late:?}");
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_invite_dialog_request_gets_no_reply() {
+        let gog = spawn_mock_token_server(200, GAME_TOKEN).await;
+        let server = RunningServer::with_gog(&gog).await;
+        let mut game = sign_in(&server, "555").await;
+        let mut events = server.comm.subscribe_events();
+        let request = overlay::ShowInvitationDialog {
+            connection_string: Some("lobby-secret".into()),
+        }
+        .encode_to_vec();
+        write_frame(&mut game, &req_header(6, 2, 2, request.len()), &request)
+            .await
+            .unwrap();
+        // The next answer is to the next request.
+        subscribe(&mut game, "friends").await;
+        let event = events.try_recv().unwrap();
+        assert!(!format!("{event:?}").contains("lobby-secret"));
+        let expected = CommEvent::InviteDialogRequested {
+            client_id: "555".into(),
+            connection_string: RedactedString::from("lobby-secret".to_string()),
+        };
+        assert_eq!(event, expected);
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_credentials_only_after_a_sign_in_and_never_in_debug() {
+        let gog = spawn_mock_token_server(403, "{}").await;
+        let server = RunningServer::with_gog(&gog).await;
+        let mut game = server.connect().await;
+        request_sign_in(&mut game, "555").await;
+        assert_eq!(next_frame(&mut game).await.header.code, Some(401));
+        assert_eq!(server.comm.game_credentials("555"), None);
+        server.stop().await;
+
+        let gog = spawn_mock_token_server(200, GAME_TOKEN).await;
+        let server = RunningServer::with_gog(&gog).await;
+        let game = sign_in(&server, "555").await;
+        assert_eq!(server.comm.game_credentials("556"), None);
+        let credentials = server.comm.game_credentials("555").unwrap();
+        assert_eq!(credentials.client_id, "555");
+        assert_eq!(credentials.client_secret.expose(), "sec");
+        assert!(!format!("{credentials:?}").contains("sec\""));
+        drop(game);
+        soon("the credentials to go", async {
+            while server.comm.game_credentials("555").is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_overlay_is_announced_right_before_the_sign_in_answer() {
+        let gog = spawn_mock_token_server(200, GAME_TOKEN).await;
+        let server = RunningServer::with_gog(&gog).await;
+        server.comm.announce_overlay();
+        let mut game = server.connect().await;
+        request_sign_in(&mut game, "555").await;
+        let announced = next_frame(&mut game).await;
+        assert_eq!(kind(&announced), (1, 58));
+        assert_eq!(announced.payload, [8, 3]);
+        assert_eq!(kind(&next_frame(&mut game).await), (1, 4));
+        server.stop().await;
+
+        let gog = spawn_mock_token_server(403, "{}").await;
+        let server = RunningServer::with_gog(&gog).await;
+        server.comm.announce_overlay();
+        let mut game = server.connect().await;
+        request_sign_in(&mut game, "555").await;
+        assert_eq!(next_frame(&mut game).await.header.code, Some(401));
         server.stop().await;
     }
 

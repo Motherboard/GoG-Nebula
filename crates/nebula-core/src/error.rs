@@ -30,6 +30,11 @@ pub enum NebulaError {
     #[error("{}", .code.user_message())]
     SocialApi { status: u16, code: SocialErrorCode },
 
+    /// GOG refused an invite to a game, or the game's token for it. Says nothing
+    /// about the user's own GOG session.
+    #[error("GOG did not accept the invite (HTTP {status})")]
+    GameInviteRejected { status: u16 },
+
     /// GOG's live event service failed or sent something unreadable. Never
     /// contains a token or a pushed message.
     #[error("GOG live events: {0}")]

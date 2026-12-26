@@ -1,16 +1,18 @@
 //! The `friends` command.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use clap::Subcommand;
 use nebula_core::auth::AuthClient;
-use nebula_core::config::{auth_file_path, config_file_path, library_cache_path, AppConfig};
+use nebula_core::config::{
+    auth_file_path, config_file_path, library_cache_path, AppConfig, GameConfig,
+};
 use nebula_core::error::NebulaError;
-use nebula_core::library::load_library_cache;
+use nebula_core::library::{load_library_cache, LibraryCache};
+use nebula_core::social::games::KnownGames;
 use nebula_core::social::models::{
-    resolve_game_title, AddFriendOutcome, Friend, FriendPresence, KnownGame, PresenceState,
-    Relationship,
+    AddFriendOutcome, Friend, FriendPresence, PresenceState, Relationship,
 };
 use nebula_core::social::{SocialAuth, SocialClient};
 use tracing::warn;
@@ -79,20 +81,18 @@ async fn execute(
             let rows = friend_rows(friends, presence, online);
 
             let dir = config_dir.to_path_buf();
-            let titles = tokio::task::spawn_blocking(move || load_known_titles(&dir))
-                .await
-                .unwrap_or_default();
-            let known: Vec<KnownGame<'_>> = titles
-                .iter()
-                .map(|(product_id, title)| KnownGame {
-                    client_id: None,
-                    product_id: Some(product_id),
-                    title,
-                })
-                .collect();
+            let games = tokio::task::spawn_blocking(move || load_games(&dir)).await;
+            let (configured, library) = games.unwrap_or_default();
+            // GOG names the product for every game that we have seen so far.
+            let client_ids = HashMap::new();
+            let known = KnownGames {
+                configured: &configured,
+                client_ids: &client_ids,
+                library: library.as_ref(),
+            };
             for Row { username, presence } in &rows {
                 let client_id = presence.client_id.as_deref();
-                let title = resolve_game_title(client_id, presence.game_id.as_deref(), &known);
+                let title = known.title(client_id, presence.game_id.as_deref());
                 println!("{}", friend_line(username, presence, title));
             }
             if rows.is_empty() {
@@ -247,32 +247,24 @@ fn printable(text: &str) -> String {
     text.replace(char::is_control, "?")
 }
 
-/// `(product ID, title)` of every game known on this machine, configured games
-/// first. Titles are a nicety, so an unreadable file only loses its titles.
-fn load_known_titles(config_dir: &Path) -> Vec<(String, String)> {
-    let mut titles = Vec::new();
+/// The configured games and the library, for their titles. Titles are a nicety,
+/// so an unreadable file only loses its titles.
+fn load_games(config_dir: &Path) -> (BTreeMap<String, GameConfig>, Option<LibraryCache>) {
     let config_path = config_file_path(config_dir);
-    if config_path.exists() {
-        match AppConfig::load_or_init(&config_path) {
-            Ok(config) => titles.extend(
-                config
-                    .games
-                    .into_values()
-                    .filter_map(|g| Some((g.gog_id?, g.name))),
-            ),
-            Err(e) => warn!("failed to read game titles from config.toml: {e}"),
-        }
-    }
-    match load_library_cache(&library_cache_path(config_dir)) {
-        Ok(cache) => titles.extend(
-            cache
-                .into_iter()
-                .flat_map(|c| c.games)
-                .map(|g| (g.id.to_string(), g.title)),
-        ),
-        Err(e) => warn!("failed to read game titles from the library cache: {e}"),
-    }
-    titles
+    let games = if config_path.exists() {
+        AppConfig::load_or_init(&config_path).map(|config| config.games)
+    } else {
+        Ok(BTreeMap::new())
+    };
+    let games = games.unwrap_or_else(|e| {
+        warn!("failed to read game titles from config.toml: {e}");
+        BTreeMap::new()
+    });
+    let library = load_library_cache(&library_cache_path(config_dir)).unwrap_or_else(|e| {
+        warn!("failed to read game titles from the library cache: {e}");
+        None
+    });
+    (games, library)
 }
 
 #[cfg(test)]
@@ -443,31 +435,23 @@ mod tests {
     }
 
     #[test]
-    fn test_known_titles_use_configured_games_before_the_library() {
+    fn test_load_games_without_files_creates_nothing() {
         let dir = std::env::temp_dir().join(format!("nebula_titles_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        // Neither file exists: no titles, and nothing is created.
-        assert!(load_known_titles(&dir).is_empty());
+        let (games, library) = load_games(&dir);
+        assert!(games.is_empty() && library.is_none());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 
-        std::fs::write(
-            library_cache_path(&dir),
-            r#"{"synced_at":1,"games":[{"id":9,"title":"From library","slug":"g","image":"",
-                "works_on":{},"dlc_count":0}],"owned_ids":[9]}"#,
-        )
-        .unwrap();
-        let mut cfg = AppConfig::default_for_host();
-        let mut game = cfg.games.values().next().unwrap().clone();
-        (game.name, game.gog_id) = ("From config".into(), Some("9".into()));
-        cfg.games = [("g".to_string(), game)].into();
+        // One unreadable file does not lose the titles of the other.
+        std::fs::write(library_cache_path(&dir), "not json").unwrap();
+        let config = AppConfig::default_for_host();
         AppConfig::update_locked(&config_file_path(&dir), |c| {
-            *c = cfg.clone();
+            *c = config.clone();
             Ok(())
         })
         .unwrap();
-        let titles = load_known_titles(&dir);
-        let titles: Vec<_> = titles.iter().map(|(id, t)| (&id[..], &t[..])).collect();
-        assert_eq!(titles, [("9", "From config"), ("9", "From library")]);
+        let (games, library) = load_games(&dir);
+        assert!(games.keys().eq(config.games.keys()) && library.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

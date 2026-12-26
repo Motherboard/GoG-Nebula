@@ -14,6 +14,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 nebula-core = { path = "../nebula-core" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 rfd = { version = "0.16", default-features = false, features = ["xdg-portal", "tokio"] }
+# Shows friends over a full-screen game. The clipboard of Slint needs it too.
+smithay-client-toolkit = { version = "0.20", default-features = false, features = ["calloop"] }
 slint = { version = "1", default-features = false, features = ["std", "backend-winit", "renderer-software", "software-renderer-systemfonts", "compat-1-2"] }
 tokio = { version = "1", features = ["fs", "rt-multi-thread", "signal", "sync", "time", "macros"] }
 tracing = "0.1"
@@ -23,4 +25,5 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 slint-build = "1"
 
 [dev-dependencies]
+prost = "0.14"
 tokio = { version = "1", features = ["net", "io-util", "test-util"] }

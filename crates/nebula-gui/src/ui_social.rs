@@ -1,54 +1,19 @@
 //! Connects the Friends tab, the status pill and the remove dialog to the worker.
 
-use std::rc::Rc;
-
+use nebula_core::social::invites::InviteKey;
 use nebula_core::social::models::{PresenceState, Relationship};
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, SharedString};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::social_state::{PersonRow, SocialSnapshot};
+use crate::join_state::ActionView;
+use crate::social_state::{InviteView, PersonRow, SocialSnapshot, NO_FRIENDS, WAITING_FOR_FRIENDS};
 use crate::state::title_monogram;
+use crate::ui_model::show_rows;
 use crate::worker::{SocialCommand, UiCommand};
 use crate::{
-    MainWindow, PresenceKind, RelationKind, SlintPerson, SlintSocialRow, SocialBridge,
-    SocialRowKind,
+    MainWindow, PresenceKind, RelationKind, SlintAction, SlintInvite, SlintPerson, SlintSocialRow,
+    SocialBridge, SocialRowKind,
 };
-
-/// Indices of rows that differ between `old` and `new`, or `None` if the row
-/// count or any row's key changed (the caller then replaces the whole model, so
-/// a press can't be released onto a different row after a reorder).
-fn changed_rows<T: PartialEq, K: PartialEq>(
-    old: &[T],
-    new: &[T],
-    key: impl Fn(&T) -> K,
-) -> Option<Vec<usize>> {
-    if old.len() != new.len() || old.iter().zip(new).any(|(a, b)| key(a) != key(b)) {
-        return None;
-    }
-    let pairs = old.iter().zip(new).enumerate();
-    Some(pairs.filter(|(_, (a, b))| a != b).map(|p| p.0).collect())
-}
-
-/// Shows `new` in `model`.
-///
-/// `set_vec` rebuilds every row and drops a click whose press landed on the old
-/// one. With the same rows in the same order, only those that changed are
-/// updated, in place.
-pub(crate) fn sync_vec_model<T: Clone + PartialEq + 'static, K: PartialEq>(
-    model: &VecModel<T>,
-    new: Vec<T>,
-    key: impl Fn(&T) -> K,
-) {
-    let old: Vec<T> = model.iter().collect();
-    match changed_rows(&old, &new, key) {
-        Some(changed) => {
-            for i in changed {
-                model.set_row_data(i, new[i].clone());
-            }
-        }
-        None => model.set_vec(new),
-    }
-}
 
 /// Whether something typed or opened in session `then` belongs to another
 /// session than the one on screen now.
@@ -67,7 +32,7 @@ fn closes_remove_dialog(opened_in: i32, user_id: &str, snapshot: &SocialSnapshot
     is_other_session(opened_in, snapshot.social_generation) || !still_friends
 }
 
-fn presence_kind(state: PresenceState) -> PresenceKind {
+pub fn presence_kind(state: PresenceState) -> PresenceKind {
     match state {
         PresenceState::Offline => PresenceKind::Offline,
         PresenceState::Online => PresenceKind::Online,
@@ -119,9 +84,9 @@ fn sidebar_rows(snapshot: &SocialSnapshot, filtered: bool) -> Vec<SlintSocialRow
     rows.push(text(SocialRowKind::Heading, friends_label(snapshot)));
     if snapshot.friends.is_empty() {
         let note = match (snapshot.loaded, filtered && snapshot.friend_count > 0) {
-            (false, _) => "Waiting for GOG...",
+            (false, _) => WAITING_FOR_FRIENDS,
             (true, true) => "No friend matches the filter.",
-            (true, false) => "No friends yet.",
+            (true, false) => NO_FRIENDS,
         };
         rows.push(text(SocialRowKind::Note, note.into()));
     }
@@ -142,6 +107,14 @@ fn sidebar_rows(snapshot: &SocialSnapshot, filtered: bool) -> Vec<SlintSocialRow
         rows.extend(outgoing.map(|p| person(SocialRowKind::Outgoing, "Pending", p)));
     }
     rows
+}
+
+pub fn action(view: ActionView) -> SlintAction {
+    SlintAction {
+        label: view.label.into(),
+        hint: view.hint.into(),
+        enabled: view.enabled,
+    }
 }
 
 pub fn apply(ui: &MainWindow, snapshot: &SocialSnapshot) {
@@ -170,11 +143,21 @@ pub fn apply(ui: &MainWindow, snapshot: &SocialSnapshot) {
 
     let filtered = !bridge.get_filter_text().trim().is_empty();
     let rows = sidebar_rows(snapshot, filtered);
-    let model = bridge.get_rows();
-    match model.as_any().downcast_ref::<VecModel<SlintSocialRow>>() {
-        Some(model) => sync_vec_model(model, rows, |r| (r.kind, r.user_id.clone())),
-        None => bridge.set_rows(ModelRc::from(Rc::new(VecModel::from(rows)))),
-    }
+    show_rows(
+        bridge.get_rows(),
+        rows,
+        |r| (r.kind, r.user_id.clone()),
+        |rows| bridge.set_rows(rows),
+    );
+
+    // As a list of one, so that a press on an invite cannot be released onto the
+    // next one.
+    show_rows(
+        bridge.get_invites(),
+        snapshot.invite.iter().map(slint_invite).collect(),
+        |i| i.key,
+        |invites| bridge.set_invites(invites),
+    );
 
     bridge.set_has_person(snapshot.detail.is_some());
     if let Some(d) = &snapshot.detail {
@@ -186,6 +169,8 @@ pub fn apply(ui: &MainWindow, snapshot: &SocialSnapshot) {
             presence: d.state.map_or(PresenceKind::Unknown, presence_kind),
             game: d.game.as_str().into(),
             status_text: d.status_text.as_str().into(),
+            join: d.join.map(action).unwrap_or_default(),
+            invite: d.invite.map(action).unwrap_or_default(),
             busy: d.busy,
         });
     }
@@ -211,6 +196,16 @@ pub fn apply(ui: &MainWindow, snapshot: &SocialSnapshot) {
     }
 }
 
+pub fn slint_invite(invite: &InviteView) -> SlintInvite {
+    SlintInvite {
+        key: invite.key.0 as i32,
+        from: invite.from.as_str().into(),
+        game: invite.game.as_str().into(),
+        join: action(invite.join),
+        more: invite.more as i32,
+    }
+}
+
 pub fn bind(ui: &MainWindow, commands: UnboundedSender<UiCommand>) {
     let bridge = ui.global::<SocialBridge>();
     let send = |command: fn(String) -> SocialCommand| {
@@ -226,6 +221,16 @@ pub fn bind(ui: &MainWindow, commands: UnboundedSender<UiCommand>) {
     bridge.on_remove(send(SocialCommand::Remove));
     bridge.on_search(send(SocialCommand::Search));
     bridge.on_send_request(send(SocialCommand::SendRequest));
+    bridge.on_join_friend(send(SocialCommand::JoinFriend));
+    bridge.on_invite_friend(send(SocialCommand::InviteFriend));
+    let send_key = |command: fn(InviteKey) -> SocialCommand| {
+        let commands = commands.clone();
+        move |key: i32| {
+            let _ = commands.send(UiCommand::Social(command(InviteKey(key as u64))));
+        }
+    };
+    bridge.on_join_invite(send_key(SocialCommand::JoinInvite));
+    bridge.on_dismiss_invite(send_key(SocialCommand::DismissInvite));
     bridge.on_refresh(move || {
         let _ = commands.send(UiCommand::Social(SocialCommand::Refresh));
     });
@@ -233,12 +238,8 @@ pub fn bind(ui: &MainWindow, commands: UnboundedSender<UiCommand>) {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-
-    use slint::ModelExt;
-
     use super::*;
-    use crate::social_state::{FriendDetail, FriendRow, SearchView};
+    use crate::social_state::{FriendDetail, FriendRow, OverGame, SearchView};
 
     fn snapshot() -> SocialSnapshot {
         SocialSnapshot {
@@ -247,6 +248,7 @@ mod tests {
             auth_expired: false,
             pill: String::new(),
             has_attention: true,
+            invite: None,
             loaded: true,
             problem: String::new(),
             live: true,
@@ -268,9 +270,12 @@ mod tests {
                 state: Some(PresenceState::Online),
                 game: String::new(),
                 status_text: String::new(),
+                join: None,
+                invite: None,
                 busy: false,
             }),
             search: SearchView::default(),
+            over_game: OverGame::default(),
         }
     }
 
@@ -285,64 +290,6 @@ mod tests {
             let rows = sidebar_rows(&snapshot, false);
             let friend = rows.iter().find(|r| r.kind == SocialRowKind::Friend);
             assert_eq!(friend.unwrap().presence, shown);
-        }
-    }
-
-    #[test]
-    fn test_changed_rows_lists_only_differing_rows_when_count_and_keys_are_unchanged() {
-        // Rows are (key, status).
-        let key = |r: &(&str, i32)| r.0.to_string();
-        let rows = [("a", 1), ("b", 2), ("c", 3)];
-        assert_eq!(changed_rows(&rows, &rows[..2], key), None);
-        assert_eq!(changed_rows(&rows[..2], &rows, key), None);
-        assert_eq!(changed_rows(&rows, &rows, key), Some(vec![]));
-        assert_eq!(
-            changed_rows(&rows, &[("a", 1), ("b", 9), ("c", 3)], key),
-            Some(vec![1])
-        );
-        assert_eq!(
-            changed_rows(&rows, &[("a", 0), ("b", 2), ("c", 4)], key),
-            Some(vec![0, 2])
-        );
-        assert_eq!(
-            changed_rows::<(&str, i32), String>(&[], &[], key),
-            Some(vec![])
-        );
-        // Same count but a different game at a row (a reorder): replace the whole
-        // model, so a press can't be released onto another game.
-        assert_eq!(
-            changed_rows(&rows, &[("a", 1), ("c", 3), ("b", 2)], key),
-            None
-        );
-        assert_eq!(
-            changed_rows(&rows, &[("a", 1), ("b", 2), ("d", 3)], key),
-            None
-        );
-    }
-
-    #[test]
-    fn test_sync_vec_model_updates_rows_in_place() {
-        let model = Rc::new(VecModel::from(vec![("a", 1), ("b", 2)]));
-        // Sees every row that is rebuilt.
-        let rebuilt = Rc::new(RefCell::new(vec![]));
-        let log = rebuilt.clone();
-        let window = model.clone().filter(move |row| {
-            log.borrow_mut().push(*row);
-            true
-        });
-        assert_eq!(window.row_count(), 2);
-        for (new, expected) in [
-            (vec![("a", 1), ("b", 9)], vec![("b", 9)]),
-            (vec![("a", 1), ("b", 9)], vec![]),
-            (vec![("b", 9), ("a", 1)], vec![("b", 9), ("a", 1)]),
-            (vec![("b", 9)], vec![("b", 9)]),
-            (vec![], vec![]),
-        ] {
-            rebuilt.borrow_mut().clear();
-            sync_vec_model(&model, new.clone(), |r| r.0);
-            assert_eq!(model.iter().collect::<Vec<_>>(), new);
-            assert_eq!(window.row_count(), new.len());
-            assert_eq!(*rebuilt.borrow(), expected);
         }
     }
 

@@ -73,3 +73,14 @@ message StartGameSessionRequest {
     optional uint32 game_pid = 1;
     optional uint32 overlay_support = 2;
 }
+
+message OverlayStateChangeNotification {
+    enum OverlayState {
+        OVERLAY_STATE_NOT_SUPPORTED = 0;
+        OVERLAY_STATE_DISABLED = 1;
+        OVERLAY_STATE_FAILED_TO_INITIALIZE = 2;
+        OVERLAY_STATE_INITIALIZED = 3;
+    }
+
+    optional OverlayState overlay_state = 1;
+}

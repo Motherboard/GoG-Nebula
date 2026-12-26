@@ -10,28 +10,30 @@ mod tests;
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use nebula_core::auth::AuthClient;
-use nebula_core::comm::DEFAULT_COMM_ADDR;
+use nebula_core::comm::{CommHandle, DEFAULT_COMM_ADDR};
 use nebula_core::config::{
     auth_file_path, config_file_path, covers_cache_dir, library_cache_path, AppConfig, GameOs,
 };
 use nebula_core::downloader::DownloadPhase;
 use nebula_core::error::NebulaError;
-use nebula_core::launcher::LaunchPhase;
+use nebula_core::launcher::{LaunchOptions, LaunchPhase};
 use nebula_core::library::{LibraryCache, LibraryClient};
-use nebula_core::manifest::{read_local_build_info, LocalBuildInfo};
+use nebula_core::manifest::{read_local_build_info, read_local_client_id, LocalBuildInfo};
 use nebula_core::notify::{DesktopNotifier, NotifySendNotifier};
 use nebula_core::pusher::transport::PUSHER_URL;
 use nebula_core::social::SocialClient;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::covers::{load_or_fetch_cover, DecodedCover};
+use crate::join_state::GameRun;
 use crate::social_state::{SocialSnapshot, SocialState};
 use crate::state::{
     compute_action_guards, launch_phase_label, launch_phase_progress_milli, project_detail,
@@ -45,7 +47,7 @@ use self::jobs::ActiveJobHandle;
 #[cfg(test)]
 use self::jobs::{spawn_progress_forwarder, JobOutcome};
 pub use self::social::SocialCommand;
-use self::social::SocialRuntime;
+use self::social::{Lobby, SocialRuntime};
 #[cfg(test)]
 use self::updates::UpdatePriority;
 use self::updates::UpdateScheduler;
@@ -128,6 +130,10 @@ pub trait UiSink: Send + Sync + 'static {
     fn push_snapshot(&self, snapshot: UiSnapshot);
     /// Friends. Sent only when something about them changed.
     fn push_social(&self, snapshot: SocialSnapshot);
+    /// Whether this desktop can show [`SocialSnapshot::over_game`].
+    fn shows_over_games(&self) -> bool;
+    /// Empties the search field of the game tabs.
+    fn clear_search(&self);
     fn push_cover(&self, generation: u64, cover: Option<DecodedCover>);
     fn push_job(&self, job: Option<JobView>);
     fn push_banner(&self, banner: BannerMessage);
@@ -255,17 +261,42 @@ struct RunningGameHandle {
     online: bool,
     name: String,
     launch_phase: LaunchPhase,
+    /// What an online game talks to, once that is up.
+    comm: Option<CommHandle>,
+    /// The last one it reported. Whether it still exists is not known.
+    lobby: Option<Lobby>,
     stop_requested: bool,
     stop_tx: Option<oneshot::Sender<()>>,
     join: JoinHandle<()>,
+}
+
+impl RunningGameHandle {
+    /// How the account `user_id` can reach it in the session `social_generation`.
+    fn run(&self, social_generation: u64, user_id: &str) -> GameRun {
+        let this_session =
+            self.social_generation == social_generation && self.user_id.as_deref() == Some(user_id);
+        if self.stop_requested {
+            GameRun::Closing
+        } else if !self.online || !this_session {
+            GameRun::Offline
+        } else if self
+            .comm
+            .as_ref()
+            .is_some_and(CommHandle::has_signed_in_game)
+        {
+            GameRun::Online
+        } else {
+            GameRun::NotConnected
+        }
+    }
 }
 
 pub fn spawn_worker(
     config_dir: PathBuf,
     cache_dir: PathBuf,
     sink: Arc<dyn UiSink>,
-) -> mpsc::UnboundedSender<UiCommand> {
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
+) {
     std::thread::Builder::new()
         .name("nebula-gui-worker".into())
         .spawn(move || {
@@ -277,7 +308,6 @@ pub fn spawn_worker(
             rt.block_on(run_worker_loop(config_dir, cache_dir, sink, cmd_rx));
         })
         .expect("failed to spawn worker thread");
-    cmd_tx
 }
 
 /// Everything outside this program that the worker talks to.
@@ -287,6 +317,8 @@ struct WorkerServices {
     cover_http: reqwest::Client,
     social_client: SocialClient,
     pusher_url: String,
+    /// Where games find us.
+    comm_addr: SocketAddr,
     notifier: Arc<dyn DesktopNotifier>,
 }
 
@@ -316,6 +348,7 @@ impl WorkerServices {
                 .build()?,
             social_client,
             pusher_url,
+            comm_addr: LaunchOptions::default().comm_addr,
             notifier: Arc::new(NotifySendNotifier::new()),
         })
     }
@@ -328,6 +361,8 @@ struct WorkerState {
     library_cache: Option<LibraryCache>,
     updates: HashMap<String, UpdateCheckRecord>,
     local_builds: HashMap<String, LocalBuildInfo>,
+    /// What the installed games sign in to GOG with, by slug.
+    local_client_ids: HashMap<String, String>,
     /// The games on screen, or behind the Friends tab.
     tab: GameTab,
     friends_open: bool,
@@ -337,8 +372,6 @@ struct WorkerState {
     /// Goes up whenever a GOG session ends or starts, so that late results of an
     /// earlier one can be told apart.
     social_generation: u64,
-    /// GOG refuses the account in `auth.json`; only a new sign-in helps.
-    social_auth_expired: bool,
     login_in_flight: bool,
     sync_slot: TaskSlot,
     update_scheduler: UpdateScheduler,
@@ -354,6 +387,7 @@ struct WorkerState {
     cover_http: reqwest::Client,
     social_client: SocialClient,
     pusher_url: String,
+    comm_addr: SocketAddr,
     notifier: Arc<dyn DesktopNotifier>,
     social: SocialState,
     /// Runs while an account is signed in that GOG accepts.
@@ -378,13 +412,13 @@ impl WorkerState {
             library_cache: None,
             updates: HashMap::new(),
             local_builds: HashMap::new(),
+            local_client_ids: HashMap::new(),
             tab: GameTab::Installed,
             friends_open: false,
             search: String::new(),
             selected_key: None,
             auth_view: AuthView::default(),
             social_generation: 0,
-            social_auth_expired: false,
             login_in_flight: false,
             sync_slot: TaskSlot::default(),
             update_scheduler: UpdateScheduler::default(),
@@ -400,6 +434,7 @@ impl WorkerState {
             cover_http: services.cover_http,
             social_client: services.social_client,
             pusher_url: services.pusher_url,
+            comm_addr: services.comm_addr,
             notifier: services.notifier,
             social: SocialState::default(),
             social_runtime: None,
@@ -421,7 +456,15 @@ impl WorkerState {
         library_cache_path(&self.config_dir)
     }
 
-    pub(super) async fn refresh_local_builds(&mut self) {
+    fn set_config(&mut self, config: AppConfig) {
+        if let Some(runtime) = &self.social_runtime {
+            runtime.set_appear_online(config.social.appear_online);
+        }
+        self.config = config;
+    }
+
+    /// Reads what the files of the installed games say about them.
+    pub(super) async fn refresh_local_info(&mut self) {
         let games: Vec<(String, nebula_core::config::GameConfig)> = self
             .config
             .games
@@ -429,22 +472,23 @@ impl WorkerState {
             .filter(|(_, game)| game.gog_id.is_some())
             .map(|(slug, game)| (slug.clone(), game.clone()))
             .collect();
-        let builds = tokio::task::spawn_blocking(move || {
-            let mut out = HashMap::new();
+        let info = tokio::task::spawn_blocking(move || {
+            let (mut builds, mut client_ids) = (HashMap::new(), HashMap::new());
             for (slug, game) in games {
                 if let (Some(gog_id), Some(dir)) =
                     (game.gog_id.as_deref(), game.resolve_install_dir())
                 {
+                    if let Some(client_id) = read_local_client_id(&dir, gog_id) {
+                        client_ids.insert(slug.clone(), client_id);
+                    }
                     if let Ok(Some(info)) = read_local_build_info(&dir, gog_id) {
-                        out.insert(slug, info);
+                        builds.insert(slug, info);
                     }
                 }
             }
-            out
-        })
-        .await
-        .unwrap_or_default();
-        self.local_builds = builds;
+            (builds, client_ids)
+        });
+        (self.local_builds, self.local_client_ids) = info.await.unwrap_or_default();
     }
 
     fn running_status_map(&self) -> HashMap<String, RunningGameStatus> {
@@ -646,7 +690,9 @@ impl WorkerState {
         }
     }
 
+    // The log does not repeat the text, because it may name friends.
     fn banner_ok(&self, text: impl Into<String>) {
+        debug!(is_error = false, "showing a banner");
         self.sink.push_banner(BannerMessage {
             is_error: false,
             text: text.into(),
@@ -654,6 +700,7 @@ impl WorkerState {
     }
 
     fn banner_err(&self, text: impl Into<String>) {
+        debug!(is_error = true, "showing a banner");
         self.sink.push_banner(BannerMessage {
             is_error: true,
             text: text.into(),
@@ -682,6 +729,8 @@ impl WorkerState {
             }
             game_joins.push(g.join);
         }
+        // Takes the panel off the screen: nobody listens to its buttons now.
+        self.push_social();
 
         // Handle active job separately so critical-phase extraction / Gen 2
         // finalization is never cancelled and never cut short by the quit
