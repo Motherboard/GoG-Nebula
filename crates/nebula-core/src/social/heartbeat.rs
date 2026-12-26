@@ -8,8 +8,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::warn;
 
-use super::{SocialAuth, SocialClient};
-use crate::auth::{is_terminal_auth_error, AuthClient, AuthTokens};
+use super::AccountClient;
+use crate::auth::{is_terminal_auth_error, AuthTokens};
 use crate::config::load_social_config;
 use crate::error::NebulaError;
 
@@ -26,9 +26,7 @@ pub enum AppearOnline {
 }
 
 pub struct HeartbeatOptions {
-    pub auth_client: AuthClient,
-    pub auth_path: PathBuf,
-    pub user_id: String,
+    pub account: AccountClient,
     pub appear_online: AppearOnline,
     pub interval: Duration,
 }
@@ -43,21 +41,14 @@ pub struct PresenceHeartbeat {
 impl PresenceHeartbeat {
     /// Starts the heartbeat. If the GOG session ends, the error is sent to
     /// `auth_lost` once and no more heartbeats follow.
-    pub fn spawn(
-        client: SocialClient,
-        opts: HeartbeatOptions,
-        auth_lost: mpsc::UnboundedSender<NebulaError>,
-    ) -> Self {
+    pub fn spawn(opts: HeartbeatOptions, auth_lost: mpsc::UnboundedSender<NebulaError>) -> Self {
         let (stop, stop_rx) = oneshot::channel();
         let online = match &opts.appear_online {
             AppearOnline::Live(setting) => *setting.borrow(),
             AppearOnline::File { initially, .. } => *initially,
         };
         let state = Heartbeat {
-            client,
-            auth_client: opts.auth_client,
-            auth_path: opts.auth_path,
-            user_id: opts.user_id,
+            account: opts.account,
             online,
             shown_with: None,
         };
@@ -80,10 +71,7 @@ impl PresenceHeartbeat {
 }
 
 struct Heartbeat {
-    client: SocialClient,
-    auth_client: AuthClient,
-    auth_path: PathBuf,
-    user_id: String,
+    account: AccountClient,
     /// The latest known value of the user's setting.
     online: bool,
     /// Set from the first "online" we send until it is cleared: the tokens to
@@ -154,26 +142,20 @@ impl Heartbeat {
                 warn!("failed to clear GOG online status: {e}");
             }
         }
-        let fresh = self
-            .auth_client
-            .ensure_fresh_tokens_for_user(&self.auth_path, &self.user_id)
-            .await?;
+        let fresh = self.account.tokens().await?;
         if !self.online {
             // Only checked that the user is still signed in.
             return Ok(());
         }
         let tokens = self.shown_with.insert(fresh);
-        let mut auth = SocialAuth {
-            auth_client: &self.auth_client,
-            auth_path: Some(&self.auth_path),
-            tokens,
-        };
-        self.client.post_online(&mut auth).await
+        let mut auth = self.account.auth(tokens);
+        self.account.social.post_online(&mut auth).await
     }
 
     async fn clear(&mut self) -> Result<(), NebulaError> {
         if let Some(tokens) = &self.shown_with {
-            self.client
+            self.account
+                .social
                 .clear_status_with_token(&tokens.user_id, &tokens.access_token)
                 .await?;
             self.shown_with = None;
@@ -205,6 +187,7 @@ mod tests {
     use crate::auth::{load_tokens, save_tokens_atomic};
     use crate::fs_util::write_file_atomic;
     use crate::social::test_util::Harness;
+    use crate::social::SocialClient;
 
     const STATUS: &str = "/users/111/status";
     const POST: &str = "POST /users/111/status";
@@ -233,14 +216,12 @@ mod tests {
         };
         let (lost_tx, auth_lost) = mpsc::unbounded_channel();
         let opts = HeartbeatOptions {
-            auth_client: h.auth_client.clone(),
-            auth_path: h.auth_path.clone(),
-            user_id: "111".into(),
+            account: h.account(),
             appear_online,
             interval,
         };
         Started {
-            heartbeat: PresenceHeartbeat::spawn(h.social.clone(), opts, lost_tx),
+            heartbeat: PresenceHeartbeat::spawn(opts, lost_tx),
             online: setting,
             auth_lost,
         }

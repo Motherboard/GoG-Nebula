@@ -14,7 +14,7 @@ use nebula_core::social::models::FriendPresence;
 
 use super::runtime::OwnedTask;
 use super::{SocialEvent, SocialRuntime};
-use crate::join_state::{resolve_join, ActiveJoin, GameRun, JoinAction, JoinContext, JoinTarget};
+use crate::join_state::{resolve_join, ActiveJoin, JoinAction, JoinContext, JoinTarget};
 use crate::social_state::invite_title;
 use crate::state::{GameKey, GameTab};
 use crate::worker::jobs::ActiveJobHandle;
@@ -114,15 +114,7 @@ impl WorkerState {
                 .running_games
                 .iter()
                 .map(|(slug, game)| {
-                    let this_session = game.social_generation == self.social_generation
-                        && game.user_id.as_ref() == Some(&self.auth_view.user_id);
-                    let run = if game.stop_requested {
-                        GameRun::Closing
-                    } else if game.online && this_session {
-                        GameRun::Online
-                    } else {
-                        GameRun::Offline
-                    };
+                    let run = game.run(self.social_generation, &self.auth_view.user_id);
                     (slug.as_str(), run)
                 })
                 .collect(),

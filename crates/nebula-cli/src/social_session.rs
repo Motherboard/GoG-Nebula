@@ -24,7 +24,7 @@ use nebula_core::social::heartbeat::{
     AppearOnline, HeartbeatOptions, PresenceHeartbeat, HEARTBEAT_INTERVAL,
 };
 use nebula_core::social::invites::{GameInvite, InviteSource, InviteTracker, NewInvite};
-use nebula_core::social::{SocialAuth, SocialClient};
+use nebula_core::social::{AccountClient, SocialClient};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
@@ -92,26 +92,24 @@ impl SocialSession {
         let events = commands.subscribe_events();
         let bridge = spawn_bridge(comm, commands);
 
-        let inbox = InviteInbox {
-            social: deps.social.clone(),
+        let account = AccountClient {
+            social: deps.social,
             auth_client: deps.auth_client.clone(),
-            auth_path: deps.auth_path.clone(),
-            user_id: user_id.clone(),
+            auth_path: deps.auth_path,
+            user_id,
         };
         let (auth_lost_tx, auth_lost) = mpsc::unbounded_channel();
         let heartbeat = match &deps.config {
             Ok(config) => {
                 let opts = HeartbeatOptions {
-                    auth_client: deps.auth_client.clone(),
-                    auth_path: deps.auth_path,
-                    user_id,
+                    account: account.clone(),
                     appear_online: AppearOnline::File {
                         path: deps.config_path,
                         initially: config.appear_online,
                     },
                     interval: HEARTBEAT_INTERVAL,
                 };
-                Some(PresenceHeartbeat::spawn(deps.social, opts, auth_lost_tx))
+                Some(PresenceHeartbeat::spawn(opts, auth_lost_tx))
             }
             Err(e) => {
                 // The user may have chosen not to be shown.
@@ -122,7 +120,7 @@ impl SocialSession {
         let notifications = deps.config.unwrap_or_default().desktop_notifications;
         let watcher = Watcher {
             notifier: notifications.then_some(deps.notifier),
-            inbox,
+            account,
             inbox_interval: INBOX_INTERVAL,
         };
         let (stop, stopped) = oneshot::channel();
@@ -233,34 +231,17 @@ pub async fn serve(
 }
 
 /// Where GOG keeps invites that we may have missed.
-#[derive(Clone)]
-struct InviteInbox {
-    social: SocialClient,
-    auth_client: AuthClient,
-    auth_path: PathBuf,
-    user_id: String,
-}
-
-impl InviteInbox {
-    async fn read(self) -> Result<Vec<GameInvite>, NebulaError> {
-        let mut tokens = self
-            .auth_client
-            .ensure_fresh_tokens_for_user(&self.auth_path, &self.user_id)
-            .await?;
-        let mut auth = SocialAuth {
-            auth_client: &self.auth_client,
-            auth_path: Some(&self.auth_path),
-            tokens: &mut tokens,
-        };
-        self.social.fetch_invite_inbox(&mut auth).await
-    }
+async fn load_inbox(account: AccountClient) -> Result<Vec<GameInvite>, NebulaError> {
+    let mut tokens = account.tokens().await?;
+    let mut auth = account.auth(&mut tokens);
+    account.social.fetch_invite_inbox(&mut auth).await
 }
 
 /// Tells the user what happens on GOG.
 struct Watcher {
     /// `None` if the user wants no notifications.
     notifier: Option<Arc<dyn DesktopNotifier>>,
-    inbox: InviteInbox,
+    account: AccountClient,
     /// How often the inbox is read while live events are down or it fails.
     inbox_interval: Duration,
 }
@@ -330,7 +311,7 @@ impl Watcher {
             }
             if read_inbox && self.notifier.is_some() {
                 inbox_missed = false;
-                reads.spawn(self.inbox.clone().read());
+                reads.spawn(load_inbox(self.account.clone()));
             }
         }
     }
@@ -649,7 +630,7 @@ mod tests {
     fn watcher(setup: &Setup, inbox_interval: Duration) -> Watcher {
         Watcher {
             notifier: Some(setup.shown.clone()),
-            inbox: InviteInbox {
+            account: AccountClient {
                 social: setup.deps.social.clone(),
                 auth_client: setup.deps.auth_client.clone(),
                 auth_path: setup.deps.auth_path.clone(),

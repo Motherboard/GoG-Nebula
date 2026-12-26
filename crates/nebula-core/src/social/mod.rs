@@ -7,7 +7,7 @@ pub mod models;
 mod presence;
 mod users;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use reqwest::{RequestBuilder, Response, StatusCode};
@@ -45,6 +45,34 @@ pub struct SocialAuth<'a> {
     pub auth_client: &'a AuthClient,
     pub auth_path: Option<&'a Path>,
     pub tokens: &'a mut AuthTokens,
+}
+
+/// Everything that requests for one GOG account need. It uses the saved tokens.
+#[derive(Clone)]
+pub struct AccountClient {
+    pub social: SocialClient,
+    pub auth_client: AuthClient,
+    pub auth_path: PathBuf,
+    pub user_id: String,
+}
+
+impl AccountClient {
+    /// The saved tokens, refreshed if needed. An error if they are of another
+    /// account by now.
+    pub async fn tokens(&self) -> Result<AuthTokens, NebulaError> {
+        self.auth_client
+            .ensure_fresh_tokens_for_user(&self.auth_path, &self.user_id)
+            .await
+    }
+
+    /// The session to make requests with.
+    pub fn auth<'a>(&'a self, tokens: &'a mut AuthTokens) -> SocialAuth<'a> {
+        SocialAuth {
+            auth_client: &self.auth_client,
+            auth_path: Some(&self.auth_path),
+            tokens,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -163,7 +191,7 @@ pub(crate) mod test_util {
     use std::path::PathBuf;
 
     use crate::auth::{save_tokens_atomic, AuthClient, AuthTokens};
-    use crate::social::{SocialAuth, SocialClient};
+    use crate::social::{AccountClient, SocialAuth, SocialClient};
     use crate::test_support::{
         spawn_mock_token_server, spawn_route_server, unique_test_dir, MockTokenServer, RouteServer,
     };
@@ -205,6 +233,15 @@ pub(crate) mod test_util {
                 token_server,
                 auth_path,
                 tokens,
+            }
+        }
+
+        pub(crate) fn account(&self) -> AccountClient {
+            AccountClient {
+                social: self.social.clone(),
+                auth_client: self.auth_client.clone(),
+                auth_path: self.auth_path.clone(),
+                user_id: self.tokens.user_id.clone(),
             }
         }
 

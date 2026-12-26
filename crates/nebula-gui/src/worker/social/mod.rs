@@ -108,3 +108,17 @@ pub(super) enum SocialEvent {
         join_id: u64,
     },
 }
+
+impl SocialEvent {
+    /// The error of a request that failed.
+    fn error(&self) -> Option<&NebulaError> {
+        match self {
+            Self::PresenceFailed(e) => Some(e),
+            Self::InviteInbox(result) => result.as_ref().err(),
+            Self::Loaded { result, .. } => result.as_ref().err(),
+            Self::Searched { result, .. } => result.as_ref().err(),
+            Self::Changed { result, .. } => result.as_ref().err(),
+            _ => None,
+        }
+    }
+}

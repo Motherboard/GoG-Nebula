@@ -32,6 +32,7 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::covers::{load_or_fetch_cover, DecodedCover};
+use crate::join_state::GameRun;
 use crate::social_state::{SocialSnapshot, SocialState};
 use crate::state::{
     compute_action_guards, launch_phase_label, launch_phase_progress_milli, project_detail,
@@ -262,6 +263,21 @@ struct RunningGameHandle {
     stop_requested: bool,
     stop_tx: Option<oneshot::Sender<()>>,
     join: JoinHandle<()>,
+}
+
+impl RunningGameHandle {
+    /// How the account `user_id` can reach it in the session `social_generation`.
+    fn run(&self, social_generation: u64, user_id: &str) -> GameRun {
+        let this_session =
+            self.social_generation == social_generation && self.user_id.as_deref() == Some(user_id);
+        if self.stop_requested {
+            GameRun::Closing
+        } else if self.online && this_session {
+            GameRun::Online
+        } else {
+            GameRun::Offline
+        }
+    }
 }
 
 pub fn spawn_worker(

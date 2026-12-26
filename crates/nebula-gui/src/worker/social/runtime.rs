@@ -1,10 +1,9 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use nebula_core::auth::{current_unix_secs, is_terminal_auth_error, AuthClient, AuthTokens};
+use nebula_core::auth::{current_unix_secs, is_terminal_auth_error};
 use nebula_core::comm::CommHandle;
 use nebula_core::error::NebulaError;
 use nebula_core::pusher::bridge::spawn_bridge;
@@ -16,7 +15,7 @@ use nebula_core::social::heartbeat::{
 };
 use nebula_core::social::invites::{GameInvite, InviteTracker};
 use nebula_core::social::models::AddFriendOutcome;
-use nebula_core::social::{SocialAuth, SocialClient};
+use nebula_core::social::AccountClient;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
@@ -32,10 +31,7 @@ const TICK: Duration = Duration::from_secs(60);
 /// What a request to GOG needs, and where its answer goes.
 #[derive(Clone)]
 pub(in crate::worker) struct Requests {
-    pub social: SocialClient,
-    pub auth_client: AuthClient,
-    pub auth_path: PathBuf,
-    pub user_id: String,
+    pub account: AccountClient,
     pub social_generation: u64,
     pub events: mpsc::UnboundedSender<InternalEvent>,
     pub numbers: Arc<AtomicU64>,
@@ -51,20 +47,6 @@ impl Requests {
 
     fn next_number(&self) -> u64 {
         self.numbers.fetch_add(1, Ordering::Relaxed) + 1
-    }
-
-    async fn tokens(&self) -> Result<AuthTokens, NebulaError> {
-        self.auth_client
-            .ensure_fresh_tokens_for_user(&self.auth_path, &self.user_id)
-            .await
-    }
-
-    fn auth<'a>(&'a self, tokens: &'a mut AuthTokens) -> SocialAuth<'a> {
-        SocialAuth {
-            auth_client: &self.auth_client,
-            auth_path: Some(&self.auth_path),
-            tokens,
-        }
     }
 
     /// Fetches everything, and sends each part as soon as it is there. GOG keeps
@@ -94,55 +76,65 @@ impl Requests {
             }
             Ok(first_error.is_none())
         };
-        let mut tokens = self.tokens().await?;
-        let auth = &mut self.auth(&mut tokens);
+        let mut tokens = self.account.tokens().await?;
+        let auth = &mut self.account.auth(&mut tokens);
 
         let number = self.next_number();
-        let friends = self.social.fetch_friends(auth).await;
+        let friends = self.account.social.fetch_friends(auth).await;
         let user_ids = friends.as_ref().map_or(known_friends, |friends| {
             friends.iter().map(|f| f.user_id.clone()).collect()
         });
         pass_on(friends.map(|friends| SocialEvent::Friends { number, friends }))?;
 
         let number = self.next_number();
-        let requests = self.social.fetch_incoming_requests(auth).await;
+        let requests = self.account.social.fetch_incoming_requests(auth).await;
         pass_on(requests.map(|requests| SocialEvent::Incoming { number, requests }))?;
 
         let number = self.next_number();
-        let requests = self.social.fetch_outgoing_requests(auth).await;
+        let requests = self.account.social.fetch_outgoing_requests(auth).await;
         let lists_fetched =
             pass_on(requests.map(|requests| SocialEvent::Outgoing { number, requests }))?;
 
         let number = self.next_number();
-        let presence = self.social.fetch_presence(auth, &user_ids).await;
+        let presence = self.account.social.fetch_presence(auth, &user_ids).await;
         pass_on(presence.map(|presence| SocialEvent::Presence { number, presence }))?;
         Ok(lists_fetched)
     }
 
     async fn load_inbox(&self) -> Result<Vec<GameInvite>, NebulaError> {
-        let mut tokens = self.tokens().await?;
-        let auth = &mut self.auth(&mut tokens);
-        self.social.fetch_invite_inbox(auth).await
+        let mut tokens = self.account.tokens().await?;
+        let auth = &mut self.account.auth(&mut tokens);
+        self.account.social.fetch_invite_inbox(auth).await
     }
 
     async fn load_presence(&self, user_ids: &[String]) -> Result<(), NebulaError> {
-        let mut tokens = self.tokens().await?;
+        let mut tokens = self.account.tokens().await?;
         let number = self.next_number();
-        let auth = &mut self.auth(&mut tokens);
-        let presence = self.social.fetch_presence(auth, user_ids).await?;
+        let auth = &mut self.account.auth(&mut tokens);
+        let presence = self.account.social.fetch_presence(auth, user_ids).await?;
         self.send(SocialEvent::Presence { number, presence });
         Ok(())
     }
 
     async fn change(&self, user_id: &str, change: Change) -> Result<bool, NebulaError> {
-        let mut tokens = self.tokens().await?;
-        let auth = &mut self.auth(&mut tokens);
+        let mut tokens = self.account.tokens().await?;
+        let auth = &mut self.account.auth(&mut tokens);
         match change {
-            Change::Accept => self.social.accept_friend_request(auth, user_id).await?,
-            Change::Decline => self.social.decline_friend_request(auth, user_id).await?,
-            Change::Remove => self.social.remove_friend(auth, user_id).await?,
+            Change::Accept => {
+                self.account
+                    .social
+                    .accept_friend_request(auth, user_id)
+                    .await?
+            }
+            Change::Decline => {
+                self.account
+                    .social
+                    .decline_friend_request(auth, user_id)
+                    .await?
+            }
+            Change::Remove => self.account.social.remove_friend(auth, user_id).await?,
             Change::SendRequest => {
-                let outcome = self.social.add_friend(auth, user_id).await?;
+                let outcome = self.account.social.add_friend(auth, user_id).await?;
                 return Ok(outcome == AddFriendOutcome::Accepted);
             }
         }
@@ -197,22 +189,20 @@ impl SocialRuntime {
         pusher_url: String,
         appear_online: bool,
     ) -> Self {
+        let account = requests.account.clone();
         let pusher = spawn_pusher(PusherOptions {
             url: pusher_url,
-            auth_client: requests.auth_client.clone(),
-            auth_path: requests.auth_path.clone(),
-            user_id: requests.user_id.clone(),
+            auth_client: account.auth_client.clone(),
+            auth_path: account.auth_path.clone(),
+            user_id: account.user_id.clone(),
             timings: PusherTimings::default(),
         });
         let live = pusher.commands().subscribe_events();
         let (appear_online, setting) = watch::channel(appear_online);
         let (sign_in_lost_tx, sign_in_lost) = mpsc::unbounded_channel();
         let heartbeat = PresenceHeartbeat::spawn(
-            requests.social.clone(),
             HeartbeatOptions {
-                auth_client: requests.auth_client.clone(),
-                auth_path: requests.auth_path.clone(),
-                user_id: requests.user_id.clone(),
+                account,
                 appear_online: AppearOnline::Live(setting),
                 interval: HEARTBEAT_INTERVAL,
             },
@@ -413,9 +403,9 @@ impl SocialRuntime {
         let number = self.requests.next_number();
         self.spawn(|requests| async move {
             let result = async {
-                let mut tokens = requests.tokens().await?;
-                let auth = &mut requests.auth(&mut tokens);
-                requests.social.find_user(auth, &username).await
+                let mut tokens = requests.account.tokens().await?;
+                let auth = &mut requests.account.auth(&mut tokens);
+                requests.account.social.find_user(auth, &username).await
             }
             .await;
             requests.send(SocialEvent::Searched { number, result });

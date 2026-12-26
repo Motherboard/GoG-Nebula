@@ -6,6 +6,7 @@ use nebula_core::notify::notify_friend_request;
 use nebula_core::pusher::protocol::ParsedTopicEvent;
 use nebula_core::pusher::transport::PusherEvent;
 use nebula_core::social::invites::InviteSource;
+use nebula_core::social::AccountClient;
 use tokio::sync::broadcast::error::RecvError;
 use tracing::debug;
 
@@ -25,10 +26,12 @@ impl WorkerState {
             return;
         }
         let requests = Requests {
-            social: self.social_client.clone(),
-            auth_client: self.auth_client.clone(),
-            auth_path: self.auth_path(),
-            user_id: self.auth_view.user_id.clone(),
+            account: AccountClient {
+                social: self.social_client.clone(),
+                auth_client: self.auth_client.clone(),
+                auth_path: self.auth_path(),
+                user_id: self.auth_view.user_id.clone(),
+            },
             social_generation: self.social_generation,
             events: self.ev_tx.clone(),
             numbers: Default::default(),
@@ -161,6 +164,9 @@ impl WorkerState {
         let Some(runtime) = self.social_runtime.as_mut() else {
             return;
         };
+        if event.error().is_some_and(is_terminal_auth_error) {
+            return self.reconcile_shown_account().await;
+        }
         match event {
             SocialEvent::Live(PusherEvent::AuthLost) | SocialEvent::SignInLost => {
                 return self.reconcile_shown_account().await;
@@ -220,18 +226,12 @@ impl WorkerState {
                     }
                 }
             }
-            SocialEvent::InviteInbox(result) => {
-                if self.sign_in_was_lost(result.as_ref().err()).await {
-                    return;
-                }
-                match (result, self.social_runtime.as_mut()) {
-                    (Ok(invites), _) => self.receive_invites(invites, InviteSource::Inbox),
-                    (Err(e), Some(runtime)) => {
-                        debug!("could not read the invite inbox: {e}");
-                        runtime.inbox_missed = true;
-                    }
-                    (Err(_), None) => {}
-                }
+            SocialEvent::InviteInbox(Ok(invites)) => {
+                self.receive_invites(invites, InviteSource::Inbox);
+            }
+            SocialEvent::InviteInbox(Err(e)) => {
+                debug!("could not read the invite inbox: {e}");
+                runtime.inbox_missed = true;
             }
             SocialEvent::GameSignedIn { slug, client_id } => {
                 self.game_signed_in(&slug, &client_id);
@@ -245,25 +245,14 @@ impl WorkerState {
                 lists_fetched,
                 result,
             } => {
-                if self.sign_in_was_lost(result.as_ref().err()).await {
-                    return;
-                }
                 self.finish_refresh(lists_fetched, result);
             }
             SocialEvent::PresenceFailed(e) => {
-                if self.sign_in_was_lost(Some(&e)).await {
-                    return;
-                }
                 debug!("could not fetch who is online: {e}");
-                if let Some(runtime) = &mut self.social_runtime {
-                    runtime.presence_failed();
-                }
+                runtime.presence_failed();
             }
             SocialEvent::Searched { number, result } => {
                 if self.social.search != SearchState::Searching(number) {
-                    return;
-                }
-                if self.sign_in_was_lost(result.as_ref().err()).await {
                     return;
                 }
                 self.social.search = match result {
@@ -278,21 +267,10 @@ impl WorkerState {
                 change,
                 result,
             } => {
-                if self.sign_in_was_lost(result.as_ref().err()).await {
-                    return;
-                }
                 self.finish_change(user_id, &username, change, result);
             }
         }
         self.push_social();
-    }
-
-    async fn sign_in_was_lost(&mut self, error: Option<&NebulaError>) -> bool {
-        let lost = error.is_some_and(is_terminal_auth_error);
-        if lost {
-            self.reconcile_shown_account().await;
-        }
-        lost
     }
 
     fn finish_refresh(&mut self, lists_fetched: bool, result: Result<(), NebulaError>) {
