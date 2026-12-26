@@ -372,3 +372,15 @@ async fn test_quitting_takes_the_panel_off_the_screen() {
     rig.state.perform_quit_with_timeout(soon).await;
     assert_eq!(rig.panel(), None);
 }
+
+#[tokio::test]
+async fn test_clicking_invite_again_moves_an_open_panel() {
+    let (mut rig, _game) = Rig::with_panel("panel_moves").await;
+    let clicked = |rig: &Rig| rig.panel().unwrap().clicked;
+    let first = clicked(&rig);
+    rig.invite_bob().await;
+    rig.invited().await;
+    assert_eq!(clicked(&rig), first, "it stays while it is used");
+    rig.lobby_opened("lobby").await;
+    assert!(clicked(&rig) > first);
+}

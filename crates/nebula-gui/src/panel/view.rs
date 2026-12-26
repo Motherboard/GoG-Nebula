@@ -116,6 +116,8 @@ mod tests {
     use slint::LogicalPosition;
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
+    use std::time::Instant;
+
     use super::*;
     use crate::join_state::ActionView;
     use crate::social_state::PanelRow;
@@ -142,6 +144,7 @@ mod tests {
             },
         });
         PanelView {
+            clicked: Instant::now(),
             game: "Game One".into(),
             note: "",
             problem: String::new(),

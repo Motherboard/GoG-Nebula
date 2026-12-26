@@ -1,5 +1,7 @@
 //! Inviting friends to the user's own game.
 
+use std::time::Instant;
+
 use nebula_core::error::NebulaError;
 use nebula_core::notify::notify_lobby;
 use nebula_core::redacted::RedactedString;
@@ -55,7 +57,10 @@ impl WorkerState {
         match self.open_lobby() {
             Ok(_) if signed_in && self.sink.shows_friends_over_games() => {
                 debug!("showing friends over the game");
-                self.social.panel = Some(PanelState::default());
+                self.social.panel = Some(PanelState {
+                    clicked: Instant::now(),
+                    problem: String::new(),
+                });
                 return self.push_social();
             }
             // It comes with every click.

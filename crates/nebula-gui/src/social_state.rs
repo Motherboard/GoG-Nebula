@@ -1,6 +1,7 @@
 //! What the worker knows about GOG friends, and what the window shows of it.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use nebula_core::social::games::KnownGames;
 use nebula_core::social::invites::{GameInvite, InviteKey, ListedInvite};
@@ -61,8 +62,9 @@ pub struct SocialState {
 
 /// The friends shown over the game, from a click on its invite button until the
 /// user closes them.
-#[derive(Default)]
 pub struct PanelState {
+    /// When the player clicked.
+    pub clicked: Instant,
     /// Why the last invite failed, if it did.
     pub problem: String,
 }
@@ -107,6 +109,8 @@ pub struct SocialSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PanelView {
+    /// When the player clicked. The panel opens where the mouse is then.
+    pub clicked: Instant,
     /// The title of the game to invite friends to.
     pub game: String,
     /// Said in place of the friends, if there are none.
@@ -447,6 +451,7 @@ fn panel(state: &SocialState, ctx: &SocialProjectionContext<'_>) -> Option<Panel
         })
         .collect();
     Some(PanelView {
+        clicked: panel.clicked,
         game: one_line(game),
         note: match (friends.is_empty(), state.loaded) {
             (false, _) => "",
