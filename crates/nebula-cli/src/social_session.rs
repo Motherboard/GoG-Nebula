@@ -230,13 +230,6 @@ pub async fn serve(
     result
 }
 
-/// Where GOG keeps invites that we may have missed.
-async fn load_inbox(account: AccountClient) -> Result<Vec<GameInvite>, NebulaError> {
-    let mut tokens = account.tokens().await?;
-    let mut auth = account.auth(&mut tokens);
-    account.social.fetch_invite_inbox(&mut auth).await
-}
-
 /// Tells the user what happens on GOG.
 struct Watcher {
     /// `None` if the user wants no notifications.
@@ -311,7 +304,8 @@ impl Watcher {
             }
             if read_inbox && self.notifier.is_some() {
                 inbox_missed = false;
-                reads.spawn(load_inbox(self.account.clone()));
+                let account = self.account.clone();
+                reads.spawn(async move { account.load_invite_inbox().await });
             }
         }
     }

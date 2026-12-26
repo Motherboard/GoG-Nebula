@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::models::optional_gog_id;
-use super::{check_status, checked_id, send, Items, SocialAuth, SocialClient};
+use super::{check_status, checked_id, send, AccountClient, Items, SocialAuth, SocialClient};
 use crate::auth::{GameCredentials, GALAXY_CLIENT_ID};
 use crate::error::NebulaError;
 use crate::redacted::RedactedString;
@@ -287,6 +287,15 @@ impl SocialClient {
         Ok(open
             .filter_map(|item| parse_invite_message(&item.payload?))
             .collect())
+    }
+}
+
+impl AccountClient {
+    /// Where GOG keeps invites that we may have missed.
+    pub async fn load_invite_inbox(&self) -> Result<Vec<GameInvite>, NebulaError> {
+        let mut tokens = self.tokens().await?;
+        let auth = &mut self.auth(&mut tokens);
+        self.social.fetch_invite_inbox(auth).await
     }
 }
 

@@ -3,17 +3,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use nebula_core::auth::{current_unix_secs, is_terminal_auth_error};
+use nebula_core::auth::{current_unix_secs, is_terminal_auth_error, GameCredentials};
 use nebula_core::comm::CommHandle;
 use nebula_core::error::NebulaError;
 use nebula_core::pusher::bridge::spawn_bridge;
 use nebula_core::pusher::transport::{
     spawn_pusher, PusherCommands, PusherEvent, PusherHandle, PusherOptions, PusherTimings,
 };
+use nebula_core::redacted::RedactedString;
 use nebula_core::social::heartbeat::{
     AppearOnline, HeartbeatOptions, PresenceHeartbeat, HEARTBEAT_INTERVAL,
 };
-use nebula_core::social::invites::{GameInvite, InviteTracker};
+use nebula_core::social::invites::InviteTracker;
 use nebula_core::social::models::AddFriendOutcome;
 use nebula_core::social::AccountClient;
 use tokio::sync::broadcast::error::RecvError;
@@ -38,7 +39,7 @@ pub(in crate::worker) struct Requests {
 }
 
 impl Requests {
-    pub(super) fn send(&self, event: SocialEvent) {
+    fn send(&self, event: SocialEvent) {
         let _ = self.events.send(InternalEvent::Social {
             social_generation: self.social_generation,
             event,
@@ -99,12 +100,6 @@ impl Requests {
         let presence = self.account.social.fetch_presence(auth, &user_ids).await;
         pass_on(presence.map(|presence| SocialEvent::Presence { number, presence }))?;
         Ok(lists_fetched)
-    }
-
-    async fn load_inbox(&self) -> Result<Vec<GameInvite>, NebulaError> {
-        let mut tokens = self.account.tokens().await?;
-        let auth = &mut self.account.auth(&mut tokens);
-        self.account.social.fetch_invite_inbox(auth).await
     }
 
     async fn load_presence(&self, user_ids: &[String]) -> Result<(), NebulaError> {
@@ -253,7 +248,7 @@ impl SocialRuntime {
         });
     }
 
-    pub(super) fn spawn<F, Fut>(&mut self, run: F)
+    fn spawn<F, Fut>(&mut self, run: F)
     where
         F: FnOnce(Requests) -> Fut,
         Fut: std::future::Future<Output = ()> + Send + 'static,
@@ -276,7 +271,7 @@ impl SocialRuntime {
     fn read_inbox(&mut self) {
         self.inbox_missed = false;
         self.spawn(|requests| async move {
-            let result = requests.load_inbox().await;
+            let result = requests.account.load_invite_inbox().await;
             requests.send(SocialEvent::InviteInbox(result));
         });
     }
@@ -393,6 +388,35 @@ impl SocialRuntime {
                 user_id,
                 username,
                 change,
+                result,
+            });
+        });
+    }
+
+    /// Invites the friend to the session of the game `title`.
+    pub(super) fn invite(
+        &mut self,
+        credentials: GameCredentials,
+        connection_string: RedactedString,
+        user_id: String,
+        username: String,
+        title: String,
+    ) {
+        self.spawn(|requests| async move {
+            let account = &requests.account;
+            let result = async {
+                let mut tokens = account.tokens().await?;
+                let auth = account.auth(&mut tokens);
+                let social = &account.social;
+                social
+                    .send_game_invitation(&auth, &credentials, &user_id, &connection_string)
+                    .await
+            }
+            .await;
+            requests.send(SocialEvent::Invited {
+                user_id,
+                username,
+                title,
                 result,
             });
         });

@@ -4,7 +4,6 @@ use nebula_core::error::NebulaError;
 use nebula_core::notify::notify_lobby;
 use nebula_core::redacted::RedactedString;
 
-use super::SocialEvent;
 use crate::join_state::GameRun;
 use crate::worker::{RunningGameHandle, WorkerState};
 
@@ -43,16 +42,19 @@ impl WorkerState {
         let Some(game) = self.running_games.get_mut(slug) else {
             return;
         };
-        // It comes with every click.
-        if game.lobby.as_ref() == Some(&lobby) {
-            return;
-        }
+        let repeated = game.lobby.as_ref() == Some(&lobby);
         game.lobby = Some(lobby);
-        let notify = self.social_runtime.is_some() && self.config.social.desktop_notifications;
-        if let (true, Ok((game, _))) = (notify, self.open_lobby()) {
-            notify_lobby(self.notifier.as_ref(), &game.name);
+        let signed_in = self.social_runtime.is_some();
+        match self.open_lobby() {
+            // It comes with every click.
+            Ok(_) if repeated => return,
+            Ok((game, _)) if signed_in && self.config.social.desktop_notifications => {
+                notify_lobby(self.notifier.as_ref(), &game.name);
+            }
+            Err(reason) if signed_in => self.banner_err(reason),
+            // The tab says that the user has to sign in.
+            _ => {}
         }
-        // Also if they cannot be invited now: it says why.
         self.friends_open = true;
         self.push_snapshot_and_maybe_cover();
     }
@@ -79,24 +81,7 @@ impl WorkerState {
         if !self.social.inviting.insert(user_id.clone()) {
             return;
         }
-        runtime.spawn(|requests| async move {
-            let account = &requests.account;
-            let result = async {
-                let mut tokens = account.tokens().await?;
-                let auth = account.auth(&mut tokens);
-                let social = &account.social;
-                social
-                    .send_game_invitation(&auth, &credentials, &user_id, &connection_string)
-                    .await
-            }
-            .await;
-            requests.send(SocialEvent::Invited {
-                user_id,
-                username,
-                title,
-                result,
-            });
-        });
+        runtime.invite(credentials, connection_string, user_id, username, title);
     }
 
     pub(super) fn finish_invite(

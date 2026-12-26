@@ -218,16 +218,57 @@ async fn test_a_new_lobby_opens_friends_and_notifies_once() {
 }
 
 #[tokio::test]
-async fn test_a_lobby_is_not_lost_while_the_session_is_expired() {
-    let mut rig = Rig::with_bob("lobby_expired").await;
+async fn test_invite_click_after_the_session_ended_says_why() {
+    let (mut rig, _game) = Rig::with_lobby("lobby_expired").await;
+    let notified = rig.notified();
     rig.event(SocialEvent::SignInLost).await;
-    rig.run();
+    let mut errors = rig.errors();
+    rig.open_tab(TabKind::Installed).await;
     rig.lobby_opened("lobby").await;
     // It says that the session has expired.
     assert_eq!(rig.tab(), TabKind::Friends);
-    assert!(rig.notified().is_empty());
+    assert_eq!(rig.errors(), errors);
+
     rig.state.recover_shown_account().await;
     rig.loaded().await;
-    rig.command(SocialCommand::SelectFriend("2".into())).await;
+    for code in ["lobby", "second", "second"] {
+        rig.open_tab(TabKind::Installed).await;
+        rig.lobby_opened(code).await;
+        assert_eq!(rig.tab(), TabKind::Friends, "{code}");
+        errors.push("Restart the game online to invite friends".into());
+        assert_eq!(rig.errors(), errors, "{code}");
+    }
+    assert_eq!(rig.notified(), notified);
+}
+
+#[tokio::test]
+async fn test_offline_games_do_not_hide_the_lobby() {
+    let (mut rig, _game) = Rig::with_lobby("lobby_offline").await;
+    // Several, because their order is random.
+    for n in 0..8 {
+        let mut game = running_game(Some("111"), rig.state.social_generation);
+        game.online = false;
+        rig.state.running_games.insert(format!("offline{n}"), game);
+    }
+    rig.state.push_social();
     assert_eq!(rig.invite_button(), ready());
+}
+
+#[tokio::test]
+async fn test_sign_in_lost_while_inviting() {
+    let (mut rig, _game) = Rig::with_lobby("invite_lost").await;
+    let lost = NebulaError::AuthHttp {
+        status: 400,
+        message: "invalid_grant".into(),
+    };
+    rig.event(SocialEvent::Invited {
+        user_id: "2".into(),
+        username: "Bob".into(),
+        title: "Game One".into(),
+        result: Err(lost),
+    })
+    .await;
+    assert!(rig.view().auth_expired);
+    let errors = rig.errors();
+    assert!(!errors.iter().any(|e| e.starts_with("Could not invite")));
 }
