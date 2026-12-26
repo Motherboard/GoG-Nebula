@@ -1,8 +1,10 @@
-//! What the panel looks like and what its buttons do. Knows nothing of where it
-//! is shown.
+//! What is shown over the game looks like this, and its buttons do this. Knows
+//! nothing of where it is shown.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
+use nebula_core::social::invites::InviteKey;
 use slint::platform::software_renderer::{
     MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
 };
@@ -10,59 +12,80 @@ use slint::platform::{Platform, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, LogicalSize, PlatformError};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::social_state::PanelView;
+use crate::social_state::{InviteView, PanelView};
 use crate::ui_model::show_rows;
-use crate::ui_social::{action, presence_kind};
+use crate::ui_social::{action, presence_kind, slint_invite};
 use crate::worker::{SocialCommand, UiCommand};
-use crate::{InvitePanel, PresenceKind, SlintInviteRow};
+use crate::{InviteNotice, InvitePanel, PresenceKind, SlintInviteRow};
 
-/// In logical pixels.
-pub(super) const SIZE: LogicalSize = LogicalSize::new(360.0, 440.0);
+/// Of the friends, in logical pixels.
+pub(super) const PANEL: LogicalSize = LogicalSize::new(360.0, 440.0);
+/// Of an invite, in logical pixels.
+pub(super) const NOTICE: LogicalSize = LogicalSize::new(360.0, 112.0);
 
-/// Slint for this thread: draws one window into memory.
-struct InMemory(Rc<MinimalSoftwareWindow>);
+/// Slint for this thread: draws windows into memory. Holds the newest one.
+#[derive(Clone, Default)]
+struct InMemory(Rc<RefCell<Option<Rc<MinimalSoftwareWindow>>>>);
 
 impl Platform for InMemory {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-        Ok(self.0.clone())
-    }
-}
-
-pub(super) struct View {
-    window: Rc<MinimalSoftwareWindow>,
-    ui: InvitePanel,
-}
-
-impl View {
-    /// Takes over Slint for this thread, so there can be only one per thread.
-    pub(super) fn new(commands: UnboundedSender<UiCommand>) -> Result<Self, PlatformError> {
         let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-        slint::platform::set_platform(Box::new(InMemory(window.clone())))
+        self.0.replace(Some(window.clone()));
+        Ok(window)
+    }
+}
+
+/// Everything that can be shown over the game.
+pub(super) struct Views {
+    panel: InvitePanel,
+    notice: InviteNotice,
+}
+
+impl Views {
+    /// With the pictures of the friends and of an invite. Takes over Slint for
+    /// this thread, so call it only once per thread.
+    pub(super) fn new(
+        commands: &UnboundedSender<UiCommand>,
+    ) -> Result<(Self, Canvas, Canvas), PlatformError> {
+        let windows = InMemory::default();
+        slint::platform::set_platform(Box::new(windows.clone()))
             .map_err(|e| PlatformError::Other(e.to_string()))?;
-        let ui = InvitePanel::new()?;
-        let invites = commands.clone();
-        ui.on_invite(move |user_id| {
+        let canvas = |size| {
+            let window = windows.0.take().ok_or(PlatformError::NoPlatform)?;
+            Ok::<_, PlatformError>(Canvas { window, size })
+        };
+
+        let panel = InvitePanel::new()?;
+        let send = commands.clone();
+        panel.on_invite(move |user_id| {
             let invite = SocialCommand::InviteFriend(user_id.into());
-            let _ = invites.send(UiCommand::Social(invite));
+            let _ = send.send(UiCommand::Social(invite));
         });
-        ui.on_close_clicked(move || {
-            let _ = commands.send(UiCommand::Social(SocialCommand::ClosePanel));
+        let send = commands.clone();
+        panel.on_close_clicked(move || {
+            let _ = send.send(UiCommand::Social(SocialCommand::ClosePanel));
         });
-        ui.show()?;
-        Ok(Self { window, ui })
+        panel.show()?;
+        let friends = canvas(PANEL)?;
+
+        let notice = InviteNotice::new()?;
+        let send_key = |command: fn(InviteKey) -> SocialCommand| {
+            let send = commands.clone();
+            move |key: i32| {
+                let _ = send.send(UiCommand::Social(command(InviteKey(key as u64))));
+            }
+        };
+        notice.on_join(send_key(SocialCommand::JoinInvite));
+        notice.on_dismiss(send_key(SocialCommand::DismissInvite));
+        notice.show()?;
+        let invite = canvas(NOTICE)?;
+        Ok((Self { panel, notice }, friends, invite))
     }
 
-    /// How many real pixels a logical one has in each direction.
-    pub(super) fn set_scale(&self, scale: i32) {
-        let scale_factor = scale as f32;
-        self.input(WindowEvent::ScaleFactorChanged { scale_factor });
-        self.window.set_size(SIZE);
-    }
-
-    pub(super) fn show(&self, panel: &PanelView) {
-        self.ui.set_game(panel.game.as_str().into());
-        self.ui.set_note(panel.note.into());
-        self.ui.set_problem(panel.problem.as_str().into());
+    pub(super) fn show_friends(&self, panel: &PanelView) {
+        self.panel.set_game(panel.game.as_str().into());
+        self.panel.set_note(panel.note.into());
+        self.panel.set_problem(panel.problem.as_str().into());
         let rows = panel.friends.iter().map(|f| SlintInviteRow {
             user_id: f.user_id.as_str().into(),
             username: f.username.as_str().into(),
@@ -71,11 +94,38 @@ impl View {
             invite: action(f.invite),
         });
         show_rows(
-            self.ui.get_friends(),
+            self.panel.get_friends(),
             rows.collect(),
             |r| r.user_id.clone(),
-            |rows| self.ui.set_friends(rows),
+            |rows| self.panel.set_friends(rows),
         );
+    }
+
+    pub(super) fn show_invite(&self, invite: &InviteView) {
+        // As in the window: a press on an invite cannot be released onto the
+        // next one.
+        show_rows(
+            self.notice.get_invites(),
+            vec![slint_invite(invite)],
+            |i| i.key,
+            |invites| self.notice.set_invites(invites),
+        );
+    }
+}
+
+/// A window that is drawn into memory.
+pub(super) struct Canvas {
+    window: Rc<MinimalSoftwareWindow>,
+    /// In logical pixels.
+    pub(super) size: LogicalSize,
+}
+
+impl Canvas {
+    /// How many real pixels a logical one has in each direction.
+    pub(super) fn set_scale(&self, scale: i32) {
+        let scale_factor = scale as f32;
+        self.input(WindowEvent::ScaleFactorChanged { scale_factor });
+        self.window.set_size(self.size);
     }
 
     pub(super) fn input(&self, event: WindowEvent) {
@@ -122,7 +172,7 @@ mod tests {
     use crate::join_state::ActionView;
     use crate::social_state::PanelRow;
 
-    const WIDTH: usize = SIZE.width as usize;
+    const WIDTH: usize = PANEL.width as usize;
     const CLOSE: (f32, f32) = (325.0, 32.0);
 
     /// The middle of the button of a friend, with nothing above the list.
@@ -152,18 +202,21 @@ mod tests {
         }
     }
 
-    /// A view on a thread of its own, as Slint needs it.
-    fn with_view(test: impl FnOnce(View, UnboundedReceiver<UiCommand>) + Send + 'static) {
+    /// Views on a thread of their own, as Slint needs it.
+    fn with_views(
+        test: impl FnOnce(Views, [Canvas; 2], UnboundedReceiver<UiCommand>) + Send + 'static,
+    ) {
         let thread = std::thread::spawn(|| {
             let (commands, sent) = unbounded_channel();
-            let view = View::new(commands).unwrap();
-            view.set_scale(1);
-            test(view, sent);
+            let (views, friends, invite) = Views::new(&commands).unwrap();
+            friends.set_scale(1);
+            invite.set_scale(1);
+            test(views, [friends, invite], sent);
         });
         thread.join().unwrap();
     }
 
-    fn click(view: &View, (x, y): (f32, f32)) {
+    fn click(view: &Canvas, (x, y): (f32, f32)) {
         let position = LogicalPosition::new(x, y);
         let button = PointerEventButton::Left;
         view.input(WindowEvent::PointerMoved { position });
@@ -180,8 +233,8 @@ mod tests {
 
     #[test]
     fn test_buttons_invite_the_friend_next_to_them() {
-        with_view(|view, mut commands| {
-            view.show(&panel(3));
+        with_views(|views, [view, _], mut commands| {
+            views.show_friends(&panel(3));
             view.draw();
             for row in [0, 2] {
                 click(&view, button(row));
@@ -197,8 +250,8 @@ mod tests {
 
     #[test]
     fn test_long_list_scrolls() {
-        with_view(|view, mut commands| {
-            view.show(&panel(100));
+        with_views(|views, [view, _], mut commands| {
+            views.show_friends(&panel(100));
             view.draw();
             let position = LogicalPosition::new(100.0, 200.0);
             view.input(WindowEvent::PointerScrolled {
@@ -215,21 +268,55 @@ mod tests {
 
     #[test]
     fn test_draws_only_what_changed_with_clear_corners() {
-        with_view(|view, _commands| {
-            view.show(&panel(1));
+        with_views(|views, [view, _], _commands| {
+            views.show_friends(&panel(1));
             let first = view.draw().expect("nothing was drawn yet");
-            assert_eq!(first.len(), WIDTH * SIZE.height as usize * 4);
+            assert_eq!(first.len(), WIDTH * PANEL.height as usize * 4);
             assert_eq!(first[..4], [0; 4], "the corner is round");
             let middle = (430 * WIDTH + WIDTH / 2) * 4;
             // Blue, green, red, alpha.
             assert_eq!(first[middle..middle + 4], [0x1a, 0x14, 0x12, 0xff]);
 
-            view.show(&panel(1));
+            views.show_friends(&panel(1));
             assert_eq!(view.draw(), None);
-            view.show(&panel(2));
+            views.show_friends(&panel(2));
             assert!(view.draw().is_some());
             view.set_scale(2);
             assert_eq!(view.draw().unwrap().len(), first.len() * 4);
+        });
+    }
+
+    #[test]
+    fn test_buttons_of_an_invite_answer_it() {
+        with_views(|views, [_, view], mut commands| {
+            let (join, dismiss) = ((230.0, 83.0), (313.0, 83.0));
+            let mut invite = InviteView {
+                key: InviteKey(7),
+                from: "Bob".into(),
+                game: "Game One".into(),
+                join: ActionView {
+                    label: "Join Game",
+                    hint: "",
+                    enabled: true,
+                },
+                more: 0,
+            };
+            views.show_invite(&invite);
+            let pixels = view.draw().expect("nothing was drawn yet");
+            assert_eq!(pixels.len(), (NOTICE.width * NOTICE.height) as usize * 4);
+            click(&view, join);
+            let joined = SocialCommand::JoinInvite(InviteKey(7));
+            assert_eq!(sent(&mut commands), Some(joined));
+
+            invite.key = InviteKey(8);
+            invite.join.enabled = false;
+            views.show_invite(&invite);
+            view.draw();
+            click(&view, join);
+            assert_eq!(sent(&mut commands), None);
+            click(&view, dismiss);
+            let dismissed = SocialCommand::DismissInvite(InviteKey(8));
+            assert_eq!(sent(&mut commands), Some(dismissed));
         });
     }
 }

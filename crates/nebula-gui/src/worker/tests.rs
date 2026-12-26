@@ -47,7 +47,7 @@ pub(super) struct MockSink {
     shutting_down: Mutex<bool>,
     pub(super) quit_ready: Mutex<bool>,
     pub(super) search_cleared: Mutex<usize>,
-    pub(super) shows_friends_over_games: AtomicBool,
+    pub(super) shows_over_games: AtomicBool,
     notify: Notify,
 }
 
@@ -60,8 +60,8 @@ impl UiSink for MockSink {
         self.snapshots.lock().unwrap().push(snapshot);
         self.notify.notify_waiters();
     }
-    fn shows_friends_over_games(&self) -> bool {
-        self.shows_friends_over_games.load(Ordering::Relaxed)
+    fn shows_over_games(&self) -> bool {
+        self.shows_over_games.load(Ordering::Relaxed)
     }
     fn clear_search(&self) {
         *self.search_cleared.lock().unwrap() += 1;

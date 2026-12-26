@@ -9,7 +9,7 @@ use nebula_core::social::models::{
     Friend, FriendPresence, FriendRequest, PresenceState, Relationship, UserSearchResult,
 };
 
-use crate::join_state::{resolve_join, ActionView, JoinContext, JoinTarget};
+use crate::join_state::{resolve_join, ActionView, JoinAction, JoinContext, JoinTarget};
 use crate::state::AuthView;
 
 pub const WAITING_FOR_FRIENDS: &str = "Waiting for GOG...";
@@ -56,6 +56,8 @@ pub struct SocialState {
     /// Friends who were invited to the lobby that is open now.
     pub invited: HashSet<String>,
     pub panel: Option<PanelState>,
+    /// The game invite shown over the running game.
+    pub announced: Option<InviteKey>,
     pub search: SearchState,
     pub live: LiveStatus,
 }
@@ -103,8 +105,16 @@ pub struct SocialSnapshot {
     pub outgoing: Vec<PersonRow>,
     pub detail: Option<FriendDetail>,
     pub search: SearchView,
-    /// The friends to show over the game, while the user can invite them.
-    pub panel: Option<PanelView>,
+    pub over_game: OverGame,
+}
+
+/// What is shown over the running game.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OverGame {
+    /// The friends, while the user can invite them.
+    pub friends: Option<PanelView>,
+    /// A game invite that has just come.
+    pub invite: Option<InviteView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,7 +244,7 @@ pub fn project_social(state: &SocialState, ctx: &SocialProjectionContext<'_>) ->
         outgoing: vec![],
         detail: None,
         search: SearchView::default(),
-        panel: None,
+        over_game: OverGame::default(),
     };
     if !signed_in || ctx.auth.expired {
         return snapshot;
@@ -263,7 +273,10 @@ pub fn project_social(state: &SocialState, ctx: &SocialProjectionContext<'_>) ->
     snapshot.outgoing = people(&state.outgoing);
     snapshot.detail = detail(state, ctx);
     snapshot.search = search(state, ctx.auth);
-    snapshot.panel = panel(state, ctx);
+    snapshot.over_game = OverGame {
+        friends: panel(state, ctx),
+        invite: announced_invite(state, ctx),
+    };
     snapshot
 }
 
@@ -340,11 +353,41 @@ pub fn invite_title<'a>(invite: &'a GameInvite, known: KnownGames<'a>) -> Option
 }
 
 fn newest_invite(ctx: &SocialProjectionContext<'_>) -> Option<InviteView> {
-    let ListedInvite { key, invite, .. } = ctx.invites.first()?;
+    let newest = ctx.invites.first()?;
+    Some(InviteView {
+        more: ctx.invites.len() - 1,
+        ..invite_view(newest, &join_action(&newest.invite, ctx), ctx)
+    })
+}
+
+fn announced_invite(state: &SocialState, ctx: &SocialProjectionContext<'_>) -> Option<InviteView> {
+    if ctx.joins.running.is_empty() {
+        return None;
+    }
+    let key = state.announced?;
+    let listed = ctx.invites.iter().find(|l| l.key == key)?;
+    let join = match join_action(&listed.invite, ctx) {
+        // The library is behind the game.
+        JoinAction::ViewInLibrary { .. } => JoinAction::Disabled("This game is not installed"),
+        join => join,
+    };
+    Some(invite_view(listed, &join, ctx))
+}
+
+fn join_action(invite: &GameInvite, ctx: &SocialProjectionContext<'_>) -> JoinAction {
     let target = JoinTarget {
         client_id: &invite.client_id,
         game_id: invite.game_id.as_deref(),
     };
+    resolve_join(&target, &ctx.joins)
+}
+
+fn invite_view(
+    listed: &ListedInvite,
+    join: &JoinAction,
+    ctx: &SocialProjectionContext<'_>,
+) -> InviteView {
+    let ListedInvite { key, invite, .. } = listed;
     let or = |text: String, fallback: &str| {
         if text.is_empty() {
             fallback.into()
@@ -353,13 +396,13 @@ fn newest_invite(ctx: &SocialProjectionContext<'_>) -> Option<InviteView> {
         }
     };
     let title = invite_title(invite, ctx.joins.known).unwrap_or_default();
-    Some(InviteView {
+    InviteView {
         key: *key,
         from: or(one_line(&invite.sender_username), "a GOG friend"),
         game: or(one_line(title), "Multiplayer Game"),
-        join: resolve_join(&target, &ctx.joins).view(),
-        more: ctx.invites.len() - 1,
-    })
+        join: join.view(),
+        more: 0,
+    }
 }
 
 fn title<'a>(presence: Option<&FriendPresence>, known: KnownGames<'a>) -> Option<&'a str> {

@@ -1,4 +1,4 @@
-//! Puts the view above everything else on a Wayland desktop.
+//! Puts the views above everything else on a Wayland desktop.
 
 use std::error::Error;
 use std::time::{Duration, Instant};
@@ -37,8 +37,8 @@ use smithay_client_toolkit::{
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, warn};
 
-use super::view::{View, SIZE};
-use crate::social_state::PanelView;
+use super::view::{Canvas, Views, NOTICE, PANEL};
+use crate::social_state::{InviteView, OverGame, PanelView};
 use crate::worker::{SocialCommand, UiCommand};
 
 const LAYER_SHELL: &str = "zwlr_layer_shell_v1";
@@ -77,7 +77,7 @@ impl Desktop {
 /// Shows what `views` says until its sender is gone.
 pub(super) fn run(
     desktop: Desktop,
-    views: Channel<Option<PanelView>>,
+    views: Channel<OverGame>,
     commands: UnboundedSender<UiCommand>,
 ) -> Result<(), Box<dyn Error>> {
     let Desktop {
@@ -87,18 +87,21 @@ pub(super) fn run(
     } = desktop;
     let requests = queue.handle();
     let shm = Shm::bind(&globals, &requests)?;
+    let (ui, friends, invite) = Views::new(&commands)?;
     let mut surface = Surface {
         registry: RegistryState::new(&globals),
         seats: SeatState::new(&globals, &requests),
         outputs: OutputState::new(&globals, &requests),
         compositor: CompositorState::bind(&globals, &requests)?,
         layer_shell: LayerShell::bind(&globals, &requests)?,
-        pool: SlotPool::new((SIZE.width * SIZE.height) as usize * 4, &shm)?,
+        pool: SlotPool::new((PANEL.width * PANEL.height) as usize * 4, &shm)?,
         shm,
         requests,
         pointer: None,
-        view: View::new(commands.clone())?,
-        shown: None,
+        views: ui,
+        friends: Popup::new(friends),
+        clicked: None,
+        invite: Popup::new(invite),
         commands,
         ended: false,
     };
@@ -113,15 +116,16 @@ pub(super) fn run(
     source.map_err(|e| e.error)?;
     while !surface.ended {
         let timer = slint::platform::duration_until_next_timer_update();
-        let timer = timer.filter(|_| surface.shown.is_some());
-        let look = surface.look_until();
+        let timer = timer.filter(|_| surface.friends.is_shown() || surface.invite.is_shown());
+        let look = surface.friends.look_until();
         let look = look.map(|until| until.saturating_duration_since(Instant::now()));
         events.dispatch(timer.into_iter().chain(look).min(), &mut surface)?;
         if surface
+            .friends
             .look_until()
             .is_some_and(|until| until <= Instant::now())
         {
-            surface.place(None);
+            surface.friends.place(None);
         }
         surface.draw()?;
     }
@@ -131,7 +135,7 @@ pub(super) fn run(
 /// The panel's left and top on a `screen` of this size, so that it is next to
 /// the invite button in the game, where the pointer is.
 fn position(pointer: Option<(f64, f64)>, screen: (i32, i32)) -> (i32, i32) {
-    let (width, height) = (SIZE.width as i32, SIZE.height as i32);
+    let (width, height) = (PANEL.width as i32, PANEL.height as i32);
     let Some((x, y)) = pointer else {
         return (screen.0 - width - MARGIN, (screen.1 - height) / 2);
     };
@@ -158,8 +162,9 @@ fn wheel(axis: &AxisScroll) -> f32 {
     }
 }
 
-/// The desktop tells where the pointer is only to the window below it. So the
-/// panel first covers the whole screen, without being seen.
+/// The desktop tells where the pointer is only to the window below it. To open
+/// next to the pointer, a window first covers the whole screen, without being
+/// seen.
 enum Stage {
     /// Looks for the pointer.
     Looking {
@@ -173,66 +178,60 @@ enum Stage {
     Ready,
 }
 
-/// The panel while it is on screen.
+/// A window while it is on screen.
 struct Shown {
     layer: LayerSurface,
-    /// The click that it was opened with.
-    clicked: Instant,
     stage: Stage,
     scale: i32,
 }
 
-struct Surface {
-    registry: RegistryState,
-    seats: SeatState,
-    outputs: OutputState,
-    compositor: CompositorState,
-    layer_shell: LayerShell,
-    shm: Shm,
-    pool: SlotPool,
-    requests: QueueHandle<Self>,
-    pointer: Option<ThemedPointer>,
-    view: View,
+/// A window over the game.
+struct Popup {
+    canvas: Canvas,
     shown: Option<Shown>,
-    commands: UnboundedSender<UiCommand>,
-    ended: bool,
 }
 
-impl Surface {
-    fn show(&mut self, view: Option<PanelView>) {
-        let Some(view) = view else {
-            return self.hide();
-        };
-        self.view.show(&view);
-        let shown = self.shown.as_ref();
-        if shown.is_none_or(|shown| shown.clicked != view.clicked) {
-            self.hide();
-            debug!("putting friends over the game");
-            let layer = self.layer_shell.create_layer_surface(
-                &self.requests,
-                self.compositor.create_surface(&self.requests),
-                Layer::Overlay,
-                Some("gog-nebula-friends"),
-                None,
-            );
-            // The whole screen, also where the desktop has its bars.
-            layer.set_anchor(Anchor::all());
-            layer.set_exclusive_zone(-1);
-            // The keyboard stays with the game.
-            layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-            layer.commit();
-            self.view.set_scale(1);
-            self.view.redraw();
-            self.shown = Some(Shown {
-                layer,
-                clicked: view.clicked,
-                stage: Stage::Looking {
-                    until: Instant::now() + LOOK,
-                    screen: None,
-                },
-                scale: 1,
-            });
+impl Popup {
+    fn new(canvas: Canvas) -> Self {
+        Self {
+            canvas,
+            shown: None,
         }
+    }
+
+    fn is_shown(&self) -> bool {
+        self.shown.is_some()
+    }
+
+    fn is_on(&self, surface: &WlSurface) -> bool {
+        let shown = self.shown.as_ref();
+        shown.is_some_and(|shown| shown.layer.wl_surface() == surface)
+    }
+
+    /// The size on screen, in logical pixels.
+    fn size(&self) -> (u32, u32) {
+        let size = self.canvas.size;
+        (size.width as u32, size.height as u32)
+    }
+
+    fn open(&mut self, layer: LayerSurface, stage: Stage) {
+        layer.commit();
+        self.canvas.set_scale(1);
+        self.canvas.redraw();
+        self.shown = Some(Shown {
+            layer,
+            stage,
+            scale: 1,
+        });
+    }
+
+    /// Returns whether it was shown.
+    fn hide(&mut self) -> bool {
+        let was_shown = self.shown.take().is_some();
+        if was_shown {
+            self.canvas.input(WindowEvent::PointerExited);
+        }
+        was_shown
     }
 
     fn look_until(&self) -> Option<Instant> {
@@ -245,27 +244,9 @@ impl Surface {
         }
     }
 
-    /// Covers the screen without being seen, to find the pointer.
-    fn look(&mut self, screen: (i32, i32)) -> Result<(), Box<dyn Error>> {
-        let Some(shown) = &mut self.shown else {
-            return Ok(());
-        };
-        if let Stage::Looking { screen: known, .. } = &mut shown.stage {
-            let (width, height) = screen;
-            // Not the panel's pool, which would stay this big. It starts as
-            // zeros, which cannot be seen.
-            let mut pool = SlotPool::new((width * height) as usize * 4, &self.shm)?;
-            let format = wl_shm::Format::Argb8888;
-            let (buffer, _) = pool.create_buffer(width, height, width * 4, format)?;
-            buffer.attach_to(shown.layer.wl_surface())?;
-            shown.layer.commit();
-            *known = Some(screen);
-        }
-        Ok(())
-    }
-
-    /// Moves the panel next to the pointer, if it is still looking for it.
+    /// Moves next to the pointer, if it is still looking for it.
     fn place(&mut self, pointer: Option<(f64, f64)>) {
+        let (width, height) = self.size();
         let Some(shown) = &mut self.shown else {
             return;
         };
@@ -278,43 +259,155 @@ impl Surface {
             let (left, top) = position(pointer, screen);
             shown.layer.set_anchor(Anchor::TOP | Anchor::LEFT);
             shown.layer.set_margin(top, 0, 0, left);
-            let (width, height) = (SIZE.width as u32, SIZE.height as u32);
             shown.layer.set_size(width, height);
             shown.layer.commit();
             shown.stage = Stage::Placed;
         }
     }
 
-    fn hide(&mut self) {
-        if self.shown.take().is_some() {
-            debug!("took friends off the game");
-            self.view.input(WindowEvent::PointerExited);
+    /// The desktop gave it this size.
+    fn configure(&mut self, given: (u32, u32), shm: &Shm) -> Result<(), Box<dyn Error>> {
+        let size = self.size();
+        let Some(shown) = &mut self.shown else {
+            return Ok(());
+        };
+        match &mut shown.stage {
+            Stage::Looking { screen, .. } => {
+                let (width, height) = (given.0 as i32, given.1 as i32);
+                // Not the shared pool, which would stay this big. It starts as
+                // zeros, which cannot be seen.
+                let mut pool = SlotPool::new((width * height) as usize * 4, shm)?;
+                let format = wl_shm::Format::Argb8888;
+                let (buffer, _) = pool.create_buffer(width, height, width * 4, format)?;
+                buffer.attach_to(shown.layer.wl_surface())?;
+                shown.layer.commit();
+                *screen = Some((width, height));
+            }
+            Stage::Placed if given == size => shown.stage = Stage::Ready,
+            Stage::Placed | Stage::Ready => {}
         }
+        Ok(())
     }
 
-    fn draw(&mut self) -> Result<(), Box<dyn Error>> {
+    fn draw(
+        &mut self,
+        pool: &mut SlotPool,
+        requests: &QueueHandle<Surface>,
+    ) -> Result<(), Box<dyn Error>> {
         let shown = self.shown.as_ref();
         let Some(shown) = shown.filter(|shown| matches!(shown.stage, Stage::Ready)) else {
             return Ok(());
         };
-        let Some(pixels) = self.view.draw() else {
+        let Some(pixels) = self.canvas.draw() else {
             return Ok(());
         };
-        let (width, height) = (SIZE.width as i32, SIZE.height as i32);
-        let (width, height) = (width * shown.scale, height * shown.scale);
+        let (width, height) = self.size();
+        let (width, height) = (width as i32 * shown.scale, height as i32 * shown.scale);
         let format = wl_shm::Format::Argb8888;
-        let (buffer, canvas) = self.pool.create_buffer(width, height, width * 4, format)?;
+        let (buffer, canvas) = pool.create_buffer(width, height, width * 4, format)?;
         canvas.copy_from_slice(&pixels);
         let surface = shown.layer.wl_surface();
         surface.set_buffer_scale(shown.scale);
         surface.damage_buffer(0, 0, width, height);
         buffer.attach_to(surface)?;
-        if self.view.is_animating() {
+        if self.canvas.is_animating() {
             // Wakes the loop for the next picture.
-            surface.frame(&self.requests, surface.clone());
+            surface.frame(requests, surface.clone());
         }
         shown.layer.commit();
         Ok(())
+    }
+}
+
+/// The one of `popups` that is shown on `surface`.
+fn popup_on<'a>(popups: [&'a mut Popup; 2], surface: &WlSurface) -> Option<&'a mut Popup> {
+    popups.into_iter().find(|popup| popup.is_on(surface))
+}
+
+struct Surface {
+    registry: RegistryState,
+    seats: SeatState,
+    outputs: OutputState,
+    compositor: CompositorState,
+    layer_shell: LayerShell,
+    shm: Shm,
+    pool: SlotPool,
+    requests: QueueHandle<Self>,
+    pointer: Option<ThemedPointer>,
+    views: Views,
+    friends: Popup,
+    /// The click that the friends were opened with.
+    clicked: Option<Instant>,
+    invite: Popup,
+    commands: UnboundedSender<UiCommand>,
+    ended: bool,
+}
+
+impl Surface {
+    fn show(&mut self, view: OverGame) {
+        self.show_friends(view.friends);
+        self.show_invite(view.invite);
+    }
+
+    fn show_friends(&mut self, view: Option<PanelView>) {
+        let Some(view) = view else {
+            if self.friends.hide() {
+                debug!("took friends off the game");
+            }
+            return;
+        };
+        self.views.show_friends(&view);
+        if self.friends.is_shown() && self.clicked == Some(view.clicked) {
+            return;
+        }
+        debug!("putting friends over the game");
+        self.clicked = Some(view.clicked);
+        self.friends.hide();
+        let layer = self.new_layer();
+        // The whole screen, also where the desktop has its bars.
+        layer.set_anchor(Anchor::all());
+        layer.set_exclusive_zone(-1);
+        let looking = Stage::Looking {
+            until: Instant::now() + LOOK,
+            screen: None,
+        };
+        self.friends.open(layer, looking);
+    }
+
+    fn show_invite(&mut self, view: Option<InviteView>) {
+        let Some(view) = view else {
+            if self.invite.hide() {
+                debug!("took the invite off the game");
+            }
+            return;
+        };
+        self.views.show_invite(&view);
+        if !self.invite.is_shown() {
+            debug!("putting an invite over the game");
+            let layer = self.new_layer();
+            layer.set_anchor(Anchor::TOP | Anchor::RIGHT);
+            layer.set_margin(MARGIN, MARGIN, 0, 0);
+            layer.set_size(NOTICE.width as u32, NOTICE.height as u32);
+            self.invite.open(layer, Stage::Placed);
+        }
+    }
+
+    fn new_layer(&self) -> LayerSurface {
+        let layer = self.layer_shell.create_layer_surface(
+            &self.requests,
+            self.compositor.create_surface(&self.requests),
+            Layer::Overlay,
+            Some("gog-nebula-friends"),
+            None,
+        );
+        // The keyboard stays with the game.
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer
+    }
+
+    fn draw(&mut self) -> Result<(), Box<dyn Error>> {
+        self.friends.draw(&mut self.pool, &self.requests)?;
+        self.invite.draw(&mut self.pool, &self.requests)
     }
 }
 
@@ -327,10 +420,12 @@ impl CompositorHandler for Surface {
         scale: i32,
     ) {
         // The pointer has a surface too.
-        let shown = self.shown.as_mut();
-        if let Some(shown) = shown.filter(|shown| shown.layer.wl_surface() == surface) {
+        let Some(popup) = popup_on([&mut self.friends, &mut self.invite], surface) else {
+            return;
+        };
+        if let Some(shown) = &mut popup.shown {
             shown.scale = scale;
-            self.view.set_scale(scale);
+            popup.canvas.set_scale(scale);
         }
     }
 
@@ -366,10 +461,14 @@ impl CompositorHandler for Surface {
 
 impl LayerShellHandler for Surface {
     /// The desktop took it away, for example with its screen.
-    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
-        self.hide();
-        let close = UiCommand::Social(SocialCommand::ClosePanel);
-        let _ = self.commands.send(close);
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        if self.friends.is_on(layer.wl_surface()) {
+            self.friends.hide();
+            let close = UiCommand::Social(SocialCommand::ClosePanel);
+            let _ = self.commands.send(close);
+        } else if self.invite.is_on(layer.wl_surface()) {
+            self.invite.hide();
+        }
     }
 
     fn configure(
@@ -380,22 +479,13 @@ impl LayerShellHandler for Surface {
         configure: LayerSurfaceConfigure,
         _: u32,
     ) {
-        let shown = self.shown.as_mut();
-        let Some(shown) = shown.filter(|shown| shown.layer == *layer) else {
+        let popups = [&mut self.friends, &mut self.invite];
+        let Some(popup) = popup_on(popups, layer.wl_surface()) else {
             return;
         };
-        let (width, height) = configure.new_size;
-        match shown.stage {
-            Stage::Looking { .. } => {
-                if let Err(e) = self.look((width as i32, height as i32)) {
-                    warn!("cannot show friends over the game: {e}");
-                    self.closed(connection, requests, layer);
-                }
-            }
-            Stage::Placed if (width, height) == (SIZE.width as u32, SIZE.height as u32) => {
-                shown.stage = Stage::Ready;
-            }
-            Stage::Placed | Stage::Ready => {}
+        if let Err(e) = popup.configure(configure.new_size, &self.shm) {
+            warn!("cannot show friends over the game: {e}");
+            self.closed(connection, requests, layer);
         }
     }
 }
@@ -409,17 +499,21 @@ impl PointerHandler for Surface {
         events: &[PointerEvent],
     ) {
         for event in events {
-            let ready = self.shown.as_ref().map(|s| matches!(s.stage, Stage::Ready));
-            if ready == Some(false) {
+            let popups = [&mut self.friends, &mut self.invite];
+            let Some(popup) = popup_on(popups, &event.surface) else {
+                continue;
+            };
+            let shown = popup.shown.as_ref();
+            if !shown.is_some_and(|shown| matches!(shown.stage, Stage::Ready)) {
                 if let PointerEventKind::Enter { .. } = event.kind {
-                    self.place(Some(event.position));
+                    popup.place(Some(event.position));
                 }
                 continue;
             }
             let (x, y) = event.position;
             let position = LogicalPosition::new(x as f32, y as f32);
             let left = PointerEventButton::Left;
-            self.view.input(match event.kind {
+            popup.canvas.input(match event.kind {
                 PointerEventKind::Enter { .. } => {
                     // The game may have hidden it.
                     if let Some(pointer) = &self.pointer {

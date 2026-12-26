@@ -131,7 +131,7 @@ pub trait UiSink: Send + Sync + 'static {
     /// Friends. Sent only when something about them changed.
     fn push_social(&self, snapshot: SocialSnapshot);
     /// Whether this desktop can show [`SocialSnapshot::panel`] over a game.
-    fn shows_friends_over_games(&self) -> bool;
+    fn shows_over_games(&self) -> bool;
     /// Empties the search field of the game tabs.
     fn clear_search(&self);
     fn push_cover(&self, generation: u64, cover: Option<DecodedCover>);

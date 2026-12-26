@@ -73,6 +73,12 @@ impl WorkerState {
             if new.notify && self.config.social.desktop_notifications {
                 let title = invite_title(&invite, known).unwrap_or_default();
                 notify_game_invite(self.notifier.as_ref(), &invite.sender_username, title);
+                // A full-screen game hides the notification.
+                if !self.running_games.is_empty() && self.sink.shows_over_games() {
+                    debug!("showing an invite over the game");
+                    self.social.announced = Some(new.key);
+                    runtime.end_announcement_later(new.key);
+                }
             }
         }
     }
@@ -85,6 +91,7 @@ impl WorkerState {
             debug!("cannot join: the invite is gone");
             return;
         };
+        self.end_announcement(key);
         self.join_session(Session {
             user_id: invite.sender_id,
             username: invite.sender_username,
@@ -92,6 +99,11 @@ impl WorkerState {
             game_id: invite.game_id,
             connection_string: invite.connection_string,
         });
+    }
+
+    /// Takes the invite off the game. It stays in the window.
+    pub(super) fn end_announcement(&mut self, key: InviteKey) {
+        self.social.announced.take_if(|announced| *announced == key);
     }
 
     /// Whatever was started for it goes on.

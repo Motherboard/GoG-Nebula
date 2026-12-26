@@ -1,6 +1,7 @@
 //! Game invites, and joining a friend's game.
 
 use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::Ordering::Relaxed;
 
 use nebula_core::auth::current_unix_secs;
 use nebula_core::comm::framing::{read_frame, write_frame};
@@ -548,4 +549,99 @@ async fn test_finished_install_changes_the_invite_button() {
         .await;
     assert_eq!(rig.button().0, "Launch & Join");
     assert_eq!(rig.state.local_client_ids["g1"], "777");
+}
+
+impl Rig {
+    /// `g1` runs on a desktop that can show things over it.
+    async fn in_game(tag: &str) -> (Self, Game) {
+        let mut rig = Self::new(tag).await;
+        rig.sink.shows_over_games.store(true, Relaxed);
+        rig.run();
+        let game = rig.sign_in().await;
+        rig.until("the game", |r| r.state.running_games["g1"].comm.is_some())
+            .await;
+        (rig, game)
+    }
+
+    fn over_game(&self) -> Option<InviteView> {
+        self.view().over_game.invite
+    }
+}
+
+#[tokio::test]
+async fn test_new_invite_is_shown_over_the_game() {
+    let (mut rig, mut game) = Rig::in_game("announce").await;
+    let first = rig.invite(invite_from_bob(1)).await;
+    let shown = rig.over_game().expect("over the game");
+    assert_eq!((shown.key, shown.from.as_str()), (first, "Bob"));
+    rig.until("the sign-in", |r| r.button().2).await;
+    assert_eq!(rig.over_game().unwrap().join.label, "Join Game");
+    assert!(rig.over_game().unwrap().join.enabled);
+
+    rig.command(SocialCommand::JoinInvite(first)).await;
+    assert_eq!(game.next_join().await, "lobby");
+    assert_eq!(rig.over_game(), None, "it is answered");
+    assert!(rig.shown_invite().is_some());
+
+    let second = rig.invite(newer(0, "second")).await;
+    assert_eq!(rig.over_game().unwrap().key, second);
+    rig.event(SocialEvent::AnnouncementEnded(first)).await;
+    assert!(rig.over_game().is_some(), "that was the first one");
+    rig.command(SocialCommand::DismissInvite(second)).await;
+    assert_eq!((rig.over_game(), rig.shown_invite()), (None, None));
+}
+
+#[tokio::test]
+async fn test_invite_leaves_the_game_by_itself() {
+    let (mut rig, _game) = Rig::in_game("announce_ends").await;
+    rig.invite(invite_from_bob(1)).await;
+    assert!(rig.over_game().is_some());
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    while rig.over_game().is_some() {
+        let event = rig.ev_rx.recv().await.unwrap();
+        rig.state.handle_internal(event).await;
+        assert!(start.elapsed() < Duration::from_secs(30), "still there");
+    }
+    assert!(start.elapsed() >= Duration::from_secs(19));
+    assert!(rig.shown_invite().is_some(), "it stays in the window");
+}
+
+#[tokio::test]
+async fn test_invite_is_shown_only_over_a_game_and_if_wanted() {
+    let mut rig = Rig::new("announce_no_game").await;
+    rig.sink.shows_over_games.store(true, Relaxed);
+    rig.invite(invite_from_bob(1)).await;
+    rig.run();
+    rig.state.push_social();
+    assert_eq!(rig.over_game(), None, "it came before the game");
+
+    let (mut rig, _game) = Rig::in_game("announce_off").await;
+    rig.state.config.social.desktop_notifications = false;
+    rig.invite(invite_from_bob(1)).await;
+    assert_eq!(rig.over_game(), None, "not wanted");
+
+    let (mut rig, _game) = Rig::in_game("announce_exit").await;
+    rig.invite(invite_from_bob(1)).await;
+    assert!(rig.over_game().is_some());
+    rig.exit("g1").await;
+    assert_eq!(rig.over_game(), None, "the game has ended");
+}
+
+#[tokio::test]
+async fn test_invite_over_the_game_offers_nothing_behind_it() {
+    let (mut rig, _game) = Rig::in_game("announce_library").await;
+    let mut cache = cache_of("111");
+    cache.games = library_games("901", "Another Game");
+    rig.state.library_cache = Some(cache);
+    let other = GameInvite {
+        client_id: "777".into(),
+        game_id: Some("901".into()),
+        ..invite_from_bob(1)
+    };
+    rig.invite(other).await;
+    assert_eq!(rig.button().0, "View in Library");
+    let join = rig.over_game().unwrap().join;
+    assert!(!join.enabled);
+    assert_eq!(join.hint, "This game is not installed");
 }

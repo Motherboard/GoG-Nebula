@@ -108,6 +108,8 @@ pub(super) enum SocialEvent {
         username: String,
         delivered: bool,
     },
+    /// A game invite has been over the game for long enough.
+    AnnouncementEnded(InviteKey),
     /// GOG has answered to an invite of ours.
     Invited {
         user_id: String,

@@ -87,7 +87,7 @@ impl Rig {
 
     /// The friends shown over the game.
     fn panel(&self) -> Option<PanelView> {
-        self.view().panel
+        self.view().over_game.friends
     }
 
     /// Each friend in the panel with the button's label.
@@ -99,7 +99,7 @@ impl Rig {
     /// The desktop can show friends over a game.
     async fn with_panel(tag: &str) -> (Self, Game) {
         let mut rig = Self::with_bob(tag).await;
-        rig.sink.shows_friends_over_games.store(true, Relaxed);
+        rig.sink.shows_over_games.store(true, Relaxed);
         rig.run();
         let mut game = rig.sign_in().await;
         rig.open_tab(TabKind::Installed).await;

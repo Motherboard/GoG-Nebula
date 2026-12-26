@@ -249,9 +249,9 @@ impl SlintUiSink {
 
 impl UiSink for SlintUiSink {
     fn push_social(&self, mut snapshot: SocialSnapshot) {
-        let friends_over_game = snapshot.panel.take();
+        let over_game = std::mem::take(&mut snapshot.over_game);
         if let Some(panel) = &self.panel {
-            panel.show(friends_over_game);
+            panel.show(over_game);
         }
         let weak = self.weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
@@ -261,7 +261,7 @@ impl UiSink for SlintUiSink {
         });
     }
 
-    fn shows_friends_over_games(&self) -> bool {
+    fn shows_over_games(&self) -> bool {
         self.panel.as_ref().is_some_and(PanelHandle::is_running)
     }
 

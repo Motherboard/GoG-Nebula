@@ -6,7 +6,7 @@ use slint::{ComponentHandle, SharedString};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::join_state::ActionView;
-use crate::social_state::{PersonRow, SocialSnapshot, NO_FRIENDS, WAITING_FOR_FRIENDS};
+use crate::social_state::{InviteView, PersonRow, SocialSnapshot, NO_FRIENDS, WAITING_FOR_FRIENDS};
 use crate::state::title_monogram;
 use crate::ui_model::show_rows;
 use crate::worker::{SocialCommand, UiCommand};
@@ -152,16 +152,9 @@ pub fn apply(ui: &MainWindow, snapshot: &SocialSnapshot) {
 
     // As a list of one, so that a press on an invite cannot be released onto the
     // next one.
-    let invites = snapshot.invite.iter().map(|invite| SlintInvite {
-        key: invite.key.0 as i32,
-        from: invite.from.as_str().into(),
-        game: invite.game.as_str().into(),
-        join: action(invite.join),
-        more: invite.more as i32,
-    });
     show_rows(
         bridge.get_invites(),
-        invites.collect(),
+        snapshot.invite.iter().map(slint_invite).collect(),
         |i| i.key,
         |invites| bridge.set_invites(invites),
     );
@@ -203,6 +196,16 @@ pub fn apply(ui: &MainWindow, snapshot: &SocialSnapshot) {
     }
 }
 
+pub fn slint_invite(invite: &InviteView) -> SlintInvite {
+    SlintInvite {
+        key: invite.key.0 as i32,
+        from: invite.from.as_str().into(),
+        game: invite.game.as_str().into(),
+        join: action(invite.join),
+        more: invite.more as i32,
+    }
+}
+
 pub fn bind(ui: &MainWindow, commands: UnboundedSender<UiCommand>) {
     let bridge = ui.global::<SocialBridge>();
     let send = |command: fn(String) -> SocialCommand| {
@@ -236,7 +239,7 @@ pub fn bind(ui: &MainWindow, commands: UnboundedSender<UiCommand>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::social_state::{FriendDetail, FriendRow, SearchView};
+    use crate::social_state::{FriendDetail, FriendRow, OverGame, SearchView};
 
     fn snapshot() -> SocialSnapshot {
         SocialSnapshot {
@@ -272,7 +275,7 @@ mod tests {
                 busy: false,
             }),
             search: SearchView::default(),
-            panel: None,
+            over_game: OverGame::default(),
         }
     }
 

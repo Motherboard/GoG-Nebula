@@ -55,7 +55,7 @@ impl WorkerState {
         let problem = self.open_lobby().err();
         debug!(slug, repeated, signed_in, problem, "a game opened a lobby");
         match self.open_lobby() {
-            Ok(_) if signed_in && self.sink.shows_friends_over_games() => {
+            Ok(_) if signed_in && self.sink.shows_over_games() => {
                 debug!("showing friends over the game");
                 self.social.panel = Some(PanelState {
                     clicked: Instant::now(),

@@ -14,7 +14,7 @@ use nebula_core::redacted::RedactedString;
 use nebula_core::social::heartbeat::{
     AppearOnline, HeartbeatOptions, PresenceHeartbeat, HEARTBEAT_INTERVAL,
 };
-use nebula_core::social::invites::InviteTracker;
+use nebula_core::social::invites::{InviteKey, InviteTracker};
 use nebula_core::social::models::AddFriendOutcome;
 use nebula_core::social::AccountClient;
 use tokio::sync::broadcast::error::RecvError;
@@ -27,6 +27,8 @@ use crate::worker::events::InternalEvent;
 
 /// Live events come in bursts; one request answers them all.
 const FETCH_DELAY: Duration = Duration::from_millis(500);
+/// How long a new game invite is shown over the running game.
+const ANNOUNCED_FOR: Duration = Duration::from_secs(20);
 const TICK: Duration = Duration::from_secs(60);
 
 /// What a request to GOG needs, and where its answer goes.
@@ -262,6 +264,14 @@ impl SocialRuntime {
         let newest = number > *used;
         *used = number.max(*used);
         newest
+    }
+
+    /// Reports when an invite has been over the game for long enough.
+    pub(super) fn end_announcement_later(&mut self, key: InviteKey) {
+        self.spawn(move |requests| async move {
+            tokio::time::sleep(ANNOUNCED_FOR).await;
+            requests.send(SocialEvent::AnnouncementEnded(key));
+        });
     }
 
     /// On its own, as it is on a server that friends do not need.

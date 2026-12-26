@@ -264,6 +264,7 @@ impl WorkerState {
                 username,
                 delivered,
             } => self.finish_join(&slug, &username, delivered),
+            SocialEvent::AnnouncementEnded(key) => self.end_announcement(key),
             SocialEvent::Invited {
                 user_id,
                 username,

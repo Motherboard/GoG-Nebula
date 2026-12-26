@@ -4,9 +4,9 @@ import { PillBadge, NebulaButton, DarkInput, NebulaCheckBox, OsToggle, FormField
 import { LoginModal, AccountModal, SignOutModal, AddExistingModal, LaunchOptionsModal, RunnerSettingsModal, ConfirmCancelUpdateModal, ConfirmCloseModal, ConfirmRemoveFriendModal, ShuttingDownOverlay } from "dialogs.slint";
 import { FriendsTab, InviteBanner, SocialBridge } from "friends.slint";
 
-import { InvitePanel } from "panel.slint";
+import { InviteNotice, InvitePanel } from "panel.slint";
 
-export { SlintGameRow, SocialBridge, InvitePanel }
+export { SlintGameRow, SocialBridge, InvitePanel, InviteNotice }
 
 component DetailCoverBox inherits Rectangle {
     in property <bool> has-cover;
