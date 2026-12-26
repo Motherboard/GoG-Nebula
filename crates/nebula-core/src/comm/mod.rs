@@ -515,8 +515,9 @@ mod tests {
         let mut game = server.connect().await;
         subscribe(&mut game, "friends").await;
         assert_eq!(comm.send_game_join_request("555", 7, "lobby").await, 0);
+        assert!(!comm.has_signed_in_game());
         let _other = sign_in(&server, "666").await;
-        assert!(comm.is_signed_in("666") && !comm.is_signed_in("555"));
+        assert!(comm.has_signed_in_game());
         assert_eq!(comm.send_game_join_request("555", 7, "lobby").await, 0);
         server.stop().await;
         assert_eq!(comm.send_game_join_request("666", 7, "lobby").await, 0);

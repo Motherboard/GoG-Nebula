@@ -26,7 +26,7 @@ impl WorkerState {
         for game in self.running_games.values() {
             match game.run(self.social_generation, &self.auth_view.user_id) {
                 // There is only one of these at a time.
-                GameRun::Online => {
+                GameRun::Online | GameRun::NotConnected => {
                     let lobby = game.lobby.as_ref().ok_or(NO_LOBBY)?;
                     return Ok((game, lobby));
                 }

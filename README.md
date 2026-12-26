@@ -54,7 +54,7 @@ gog-nebula-gui --config-dir /path/to/config
 
 While it runs, the window **shows you as online to your GOG friends** and notifies you of game invites and friend requests. The settings (the gear button) turn each of these off.
 
-- **Join a friend:** an invite appears at the top of the window, and a friend whose game session is open has **Join Game** on their page in the Friends tab. If the game is not running, the button is **Launch & Join**. The game must be installed and configured in GoG-Nebula.
+- **Join a friend:** an invite appears at the top of the window, and a friend whose game session is open has **Join Game** on their page in the Friends tab. If the game is not running, the button is **Launch & Join**, and the game joins once it has loaded. An invite stays for 15 minutes or until you dismiss it, so if a game was not ready for it, click **Join Game** again at its main menu. The game must be installed and configured in GoG-Nebula.
 - **Invite a friend:** start the game online from the window, open a multiplayer lobby and click the game's own invite button. The Friends tab then opens; pick a friend there and click **Invite to Game**. Only the game can say which lobby is yours, so the button does nothing until you have clicked invite in the game, and games started with `gog-nebula play` cannot invite.
 
 ## CLI Usage

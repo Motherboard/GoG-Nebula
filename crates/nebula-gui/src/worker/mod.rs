@@ -274,10 +274,16 @@ impl RunningGameHandle {
             self.social_generation == social_generation && self.user_id.as_deref() == Some(user_id);
         if self.stop_requested {
             GameRun::Closing
-        } else if self.online && this_session {
+        } else if !self.online || !this_session {
+            GameRun::Offline
+        } else if self
+            .comm
+            .as_ref()
+            .is_some_and(CommHandle::has_signed_in_game)
+        {
             GameRun::Online
         } else {
-            GameRun::Offline
+            GameRun::NotConnected
         }
     }
 }

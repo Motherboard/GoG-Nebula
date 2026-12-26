@@ -20,8 +20,6 @@ pub struct ActiveJoin<'a> {
     pub slug: &'a str,
     /// The friend it joins.
     pub user_id: &'a str,
-    /// The game has not signed in yet.
-    pub waiting: bool,
 }
 
 /// How a running game can be reached.
@@ -29,6 +27,8 @@ pub struct ActiveJoin<'a> {
 pub enum GameRun {
     /// Online in the GOG session on screen.
     Online,
+    /// The same, but it has not signed in to GOG, or has disconnected.
+    NotConnected,
     Offline,
     /// It was told to stop.
     Closing,
@@ -112,16 +112,17 @@ pub fn resolve_join(target: &JoinTarget<'_>, ctx: &JoinContext<'_>) -> JoinActio
     };
     if let Some(active) = &ctx.active {
         let is_this = active.slug == slug && active.user_id == target.user_id;
-        return match (is_this, active.waiting) {
-            (true, true) => JoinAction::Waiting("Launching & joining..."),
-            (true, false) => JoinAction::Waiting("Joining..."),
-            (false, _) => JoinAction::Disabled("Another join is under way"),
+        return if is_this {
+            JoinAction::Waiting("Joining...")
+        } else {
+            JoinAction::Disabled("Another join is under way")
         };
     }
     let slug = slug.to_string();
     let job = ctx.job.as_ref();
     match ctx.running.get(slug.as_str()) {
         Some(GameRun::Online) => JoinAction::Join { slug },
+        Some(GameRun::NotConnected) => JoinAction::Disabled("The game is not connected to GOG yet"),
         Some(GameRun::Closing) => JoinAction::Disabled("The game is closing"),
         Some(GameRun::Offline) => JoinAction::Disabled("Stop the current session to join online"),
         None if !ctx.running.is_empty() => JoinAction::Disabled("Another game is running"),
@@ -220,6 +221,9 @@ mod tests {
         ctx.running.insert("g1", GameRun::Online);
         let join = JoinAction::Join { slug: "g1".into() };
         assert_eq!(resolve("555", None, &ctx), join);
+        ctx.running.insert("g1", GameRun::NotConnected);
+        let too_early = JoinAction::Disabled("The game is not connected to GOG yet");
+        assert_eq!(resolve("555", None, &ctx), too_early);
         ctx.running.insert("g1", GameRun::Offline);
         let stop_first = JoinAction::Disabled("Stop the current session to join online");
         assert_eq!(resolve("555", None, &ctx), stop_first);
@@ -267,7 +271,6 @@ mod tests {
         ctx.active = Some(ActiveJoin {
             slug: "g2",
             user_id: "3",
-            waiting: true,
         });
         assert_eq!(resolve("777", Some("901"), &ctx), view);
         ctx.known.library = None;
@@ -279,11 +282,10 @@ mod tests {
         let known = Known::new();
         let mut ctx = known.context();
         ctx.running.insert("g1", GameRun::Online);
-        let mut with = |user_id, waiting| {
+        let mut with = |user_id| {
             ctx.active = Some(ActiveJoin {
                 slug: "g1",
                 user_id,
-                waiting,
             });
             (
                 resolve("555", None, &ctx),
@@ -291,15 +293,8 @@ mod tests {
             )
         };
         let other = || JoinAction::Disabled("Another join is under way");
-        assert_eq!(
-            with("2", true),
-            (JoinAction::Waiting("Launching & joining..."), other())
-        );
-        assert_eq!(
-            with("2", false),
-            (JoinAction::Waiting("Joining..."), other())
-        );
+        assert_eq!(with("2"), (JoinAction::Waiting("Joining..."), other()));
         // Someone else's session in the same game.
-        assert_eq!(with("3", false), (other(), other()));
+        assert_eq!(with("3"), (other(), other()));
     }
 }

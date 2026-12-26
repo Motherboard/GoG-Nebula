@@ -21,7 +21,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
-use super::joins::PendingJoin;
+use super::joins::{PendingJoin, Session};
 use super::{Change, SocialEvent};
 use crate::worker::events::InternalEvent;
 
@@ -443,7 +443,7 @@ impl SocialRuntime {
             .insert(slug, OwnedTask(spawn_bridge(comm, commands)));
     }
 
-    /// Call when a game ends or was told to. Also ends a join that waits for it.
+    /// Call when a game ends or was told to. Also ends a join in it.
     pub(in crate::worker) fn disconnect_game(&mut self, slug: &str) {
         self.bridges.remove(slug);
         if self.join.as_ref().is_some_and(|join| join.slug == slug) {
@@ -455,26 +455,13 @@ impl SocialRuntime {
         self.requests.next_number()
     }
 
-    /// Reports `event` after `delay`, unless the task is dropped before.
-    pub(super) fn send_after(&self, delay: Duration, event: SocialEvent) -> OwnedTask {
-        let requests = self.requests.clone();
-        OwnedTask(tokio::spawn(async move {
-            tokio::time::sleep(delay).await;
-            requests.send(event);
-        }))
-    }
-
     /// Tells the game behind `comm` to join, and reports whether it was told.
-    pub(super) fn deliver_join(&mut self, join: &PendingJoin, comm: CommHandle) {
-        let join_id = join.id;
-        let inviter_id = join.session.user_id.parse();
-        let client_id = join.session.client_id.clone();
-        let session = join.session.connection_string.clone();
+    pub(super) fn deliver_join(&mut self, join_id: u64, session: Session, comm: CommHandle) {
         self.spawn(move |requests| async move {
-            let delivered = match inviter_id {
+            let delivered = match session.user_id.parse() {
                 Ok(inviter_id) => {
-                    let sent =
-                        comm.send_game_join_request(&client_id, inviter_id, session.expose());
+                    let code = session.connection_string.expose();
+                    let sent = comm.send_game_join_request(&session.client_id, inviter_id, code);
                     sent.await > 0
                 }
                 Err(_) => false,

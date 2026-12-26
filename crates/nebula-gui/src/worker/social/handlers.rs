@@ -255,13 +255,12 @@ impl WorkerState {
                 runtime.inbox_missed = true;
             }
             SocialEvent::GameSignedIn { slug, client_id } => {
-                self.game_signed_in(&slug, &client_id);
+                // It can be told to join from now on.
+                debug!(slug, client_id, "a game signed in");
             }
-            SocialEvent::JoinSettled { join_id } => self.deliver_join(join_id),
             SocialEvent::JoinDelivered { join_id, delivered } => {
                 self.finish_join(join_id, delivered);
             }
-            SocialEvent::JoinTimedOut { join_id } => self.give_up_join(join_id),
             SocialEvent::Invited {
                 user_id,
                 username,

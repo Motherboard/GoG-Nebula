@@ -55,7 +55,7 @@ async fn test_debug_log_follows_an_invite_and_a_join_without_private_data() {
     for step in [
         "told the game that an overlay is ready",
         "connected a game to friends slug=\"g1\"",
-        "a game signed in; no join waits for it slug=\"g1\"",
+        "a game signed in slug=\"g1\"",
         "the game asks which friends to invite",
         "a game opened a lobby slug=\"g1\"",
         "switching to the Friends tab",

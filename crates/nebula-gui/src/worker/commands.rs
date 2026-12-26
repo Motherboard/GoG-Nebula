@@ -12,6 +12,7 @@ use nebula_core::http::configure_network;
 use nebula_core::launcher::{launch_game_with_hooks, LaunchHooks, LaunchOptions, LaunchPhase};
 use nebula_core::library::load_library_cache;
 use nebula_core::manifest::require_addable_gog_game;
+use nebula_core::redacted::RedactedString;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::info;
 
@@ -104,7 +105,12 @@ impl WorkerState {
     }
 
     /// Returns whether the launch began. Why it did not is on the banner.
-    pub(super) fn start_game_launch(&mut self, slug: &str, offline: bool) -> bool {
+    pub(super) fn start_game_launch(
+        &mut self,
+        slug: &str,
+        offline: bool,
+        join_session: Option<RedactedString>,
+    ) -> bool {
         let guards = self.session_guards_for_configured_slug(slug);
         let allowed = if offline {
             guards.can_play_offline
@@ -170,6 +176,7 @@ impl WorkerState {
             let opts = LaunchOptions {
                 offline,
                 expected_user_id,
+                join: join_session,
                 ..LaunchOptions::default()
             };
             let shutdown = async move {
@@ -436,7 +443,7 @@ impl WorkerState {
                 self.push_snapshot_and_maybe_cover();
             }
             UiCommand::LaunchGame { slug, offline } => {
-                self.start_game_launch(&slug, offline);
+                self.start_game_launch(&slug, offline, None);
             }
             UiCommand::StopGame { slug } => {
                 if let Some((tx, name)) = self.running_games.get_mut(&slug).and_then(|h| {

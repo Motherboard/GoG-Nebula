@@ -100,16 +100,9 @@ pub(super) enum SocialEvent {
         slug: String,
         client_id: String,
     },
-    /// A game that signed in has had time to get ready for a join.
-    JoinSettled {
-        join_id: u64,
-    },
     JoinDelivered {
         join_id: u64,
         delivered: bool,
-    },
-    JoinTimedOut {
-        join_id: u64,
     },
     /// GOG has answered to an invite of ours.
     Invited {

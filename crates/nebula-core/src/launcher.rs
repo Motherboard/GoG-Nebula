@@ -15,6 +15,7 @@ use crate::auth::AuthClient;
 use crate::comm::{CommEvent, CommHandle, CommServer, DEFAULT_COMM_ADDR};
 use crate::config::{AppConfig, GameConfig, GameOs, RunnerConfig};
 use crate::error::NebulaError;
+use crate::redacted::RedactedString;
 
 pub const CANCELLED_EXIT_CODE: i32 = 130;
 
@@ -124,6 +125,9 @@ pub struct LaunchOptions {
     /// Fail with `NotLoggedIn` unless this is the signed-in GOG account.
     /// Offline launches ignore it.
     pub expected_user_id: Option<String>,
+    /// The connection string of a friend's session for the game to join, from
+    /// an invite or their status.
+    pub join: Option<RedactedString>,
 }
 
 impl Default for LaunchOptions {
@@ -132,6 +136,7 @@ impl Default for LaunchOptions {
             offline: false,
             comm_addr: DEFAULT_COMM_ADDR.parse().expect("valid DEFAULT_COMM_ADDR"),
             expected_user_id: None,
+            join: None,
         }
     }
 }
@@ -356,6 +361,12 @@ async fn launch_game_inner<F: Future<Output = ()>>(
     }
 
     let mut cmd = build_launch_command(&config.runner, game);
+    if let Some(join) = &options.join {
+        // As GOG documents it for a game that does not run yet. Telling the
+        // game after its sign-in is too early while it still loads.
+        cmd.args(join.expose().split_whitespace());
+        debug!("passing a friend's session to the game");
+    }
     let pipe_runtime_output = progress_tx.is_some() && game.os == GameOs::Windows;
     if pipe_runtime_output {
         cmd.stdout(Stdio::piped());
@@ -1036,6 +1047,33 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(code, 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_session_to_join_follows_the_games_own_arguments() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_test_dir("launch_join");
+        let script = dir.join("start.sh");
+        std::fs::write(&script, "#!/bin/sh\nprintf '%s\\n' \"$@\" > args\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg = make_stub_config(script, dir.clone());
+        let game = cfg.games.get_mut("stub").unwrap();
+        (game.os, game.args) = (GameOs::Linux, vec!["-windowed".into()]);
+        let options = LaunchOptions {
+            offline: true,
+            join: Some("+connect 123;$HOME".to_string().into()),
+            ..LaunchOptions::default()
+        };
+        assert!(!format!("{options:?}").contains("123"));
+        let auth_client = AuthClient::new().unwrap();
+        let auth_path = dir.join("unused.json");
+        let never = std::future::pending();
+        launch_game(&cfg, "stub", &auth_client, &auth_path, options, never)
+            .await
+            .unwrap();
+        let args = std::fs::read_to_string(dir.join("args")).unwrap();
+        assert_eq!(args, "-windowed\n+connect\n123;$HOME\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -110,11 +110,11 @@ impl CommHandle {
         }
     }
 
-    /// Whether the game with `client_id` is connected and signed in.
-    pub fn is_signed_in(&self, client_id: &str) -> bool {
+    /// Whether a game is connected and signed in.
+    pub fn has_signed_in_game(&self) -> bool {
         let connections = self.registry.lock();
         let mut games = connections.by_id.values();
-        games.any(|c| c.client_id() == Some(client_id))
+        games.any(|c| c.client_id().is_some())
     }
 
     /// What the game with `client_id` has signed in with, while it is connected.
