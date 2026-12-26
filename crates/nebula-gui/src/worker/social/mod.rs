@@ -36,6 +36,8 @@ pub enum SocialCommand {
     JoinFriend(String),
     /// To the lobby of the running game.
     InviteFriend(String),
+    /// The friends shown over the game.
+    ClosePanel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

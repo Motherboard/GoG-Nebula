@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -47,6 +47,7 @@ pub(super) struct MockSink {
     shutting_down: Mutex<bool>,
     pub(super) quit_ready: Mutex<bool>,
     pub(super) search_cleared: Mutex<usize>,
+    pub(super) shows_friends_over_games: AtomicBool,
     notify: Notify,
 }
 
@@ -58,6 +59,9 @@ impl UiSink for MockSink {
     fn push_snapshot(&self, snapshot: UiSnapshot) {
         self.snapshots.lock().unwrap().push(snapshot);
         self.notify.notify_waiters();
+    }
+    fn shows_friends_over_games(&self) -> bool {
+        self.shows_friends_over_games.load(Ordering::Relaxed)
     }
     fn clear_search(&self) {
         *self.search_cleared.lock().unwrap() += 1;

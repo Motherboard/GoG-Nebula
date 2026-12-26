@@ -11,6 +11,9 @@ use nebula_core::social::models::{
 use crate::join_state::{resolve_join, ActionView, JoinContext, JoinTarget};
 use crate::state::AuthView;
 
+pub const WAITING_FOR_FRIENDS: &str = "Waiting for GOG...";
+pub const NO_FRIENDS: &str = "No friends yet.";
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LiveStatus {
     #[default]
@@ -49,8 +52,19 @@ pub struct SocialState {
     pub busy: HashSet<String>,
     /// Friends whose invite to our game is under way.
     pub inviting: HashSet<String>,
+    /// Friends who were invited to the lobby that is open now.
+    pub invited: HashSet<String>,
+    pub panel: Option<PanelState>,
     pub search: SearchState,
     pub live: LiveStatus,
+}
+
+/// The friends shown over the game, from a click on its invite button until the
+/// user closes them.
+#[derive(Default)]
+pub struct PanelState {
+    /// Why the last invite failed, if it did.
+    pub problem: String,
 }
 
 pub struct SocialProjectionContext<'a> {
@@ -59,8 +73,8 @@ pub struct SocialProjectionContext<'a> {
     /// Newest first.
     pub invites: &'a [ListedInvite],
     pub joins: JoinContext<'a>,
-    /// Whether friends can be invited to our game, or why not.
-    pub lobby: Result<(), &'static str>,
+    /// The title of our game if friends can be invited to it, or why not.
+    pub lobby: Result<&'a str, &'static str>,
 }
 
 /// Everything the window shows about friends. `user_id` fields are keys for
@@ -87,6 +101,29 @@ pub struct SocialSnapshot {
     pub outgoing: Vec<PersonRow>,
     pub detail: Option<FriendDetail>,
     pub search: SearchView,
+    /// The friends to show over the game, while the user can invite them.
+    pub panel: Option<PanelView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanelView {
+    /// The title of the game to invite friends to.
+    pub game: String,
+    /// Said in place of the friends, if there are none.
+    pub note: &'static str,
+    /// Why the last invite failed, if it did.
+    pub problem: String,
+    pub friends: Vec<PanelRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanelRow {
+    pub user_id: String,
+    pub username: String,
+    /// `None` until GOG has told us.
+    pub state: Option<PresenceState>,
+    pub subtitle: String,
+    pub invite: ActionView,
 }
 
 /// A game invite.
@@ -193,6 +230,7 @@ pub fn project_social(state: &SocialState, ctx: &SocialProjectionContext<'_>) ->
         outgoing: vec![],
         detail: None,
         search: SearchView::default(),
+        panel: None,
     };
     if !signed_in || ctx.auth.expired {
         return snapshot;
@@ -217,10 +255,11 @@ pub fn project_social(state: &SocialState, ctx: &SocialProjectionContext<'_>) ->
     snapshot.live = state.live == LiveStatus::Connected;
     snapshot.friend_count = state.friends.len();
     snapshot.incoming = people(&state.incoming);
-    snapshot.friends = friend_rows(state, ctx.joins.known);
+    snapshot.friends = friend_rows(state, ctx.joins.known, &state.filter);
     snapshot.outgoing = people(&state.outgoing);
     snapshot.detail = detail(state, ctx);
     snapshot.search = search(state, ctx.auth);
+    snapshot.panel = panel(state, ctx);
     snapshot
 }
 
@@ -262,8 +301,9 @@ fn pill(state: &SocialState, ctx: &SocialProjectionContext<'_>) -> String {
     }
 }
 
-fn friend_rows(state: &SocialState, known: KnownGames<'_>) -> Vec<FriendRow> {
-    let filter = state.filter.trim().to_lowercase();
+/// Those whose name contains `filter`, online first.
+fn friend_rows(state: &SocialState, known: KnownGames<'_>, filter: &str) -> Vec<FriendRow> {
+    let filter = filter.trim().to_lowercase();
     let mut rows: Vec<FriendRow> = state
         .friends
         .iter()
@@ -368,19 +408,55 @@ fn detail(state: &SocialState, ctx: &SocialProjectionContext<'_>) -> Option<Frie
             .to_string(),
         status_text: status_text(playing),
         join: target.map(|target| resolve_join(&target, &ctx.joins).view()),
-        invite: (relationship == Relationship::Friends).then(|| {
-            let inviting = state.inviting.contains(user_id);
-            ActionView {
-                label: if inviting {
-                    "Inviting..."
-                } else {
-                    "Invite to Game"
-                },
-                hint: ctx.lobby.err().unwrap_or_default(),
-                enabled: ctx.lobby.is_ok() && !inviting,
-            }
-        }),
+        invite: (relationship == Relationship::Friends)
+            .then(|| invite_action(state, ctx, user_id, "Invite to Game")),
         busy: state.busy.contains(user_id),
+    })
+}
+
+/// What the button that invites a friend says; `first` until they were invited.
+fn invite_action(
+    state: &SocialState,
+    ctx: &SocialProjectionContext<'_>,
+    user_id: &str,
+    first: &'static str,
+) -> ActionView {
+    let inviting = state.inviting.contains(user_id);
+    ActionView {
+        label: if inviting {
+            "Inviting..."
+        } else if ctx.lobby.is_ok() && state.invited.contains(user_id) {
+            // Whether they came is not known.
+            "Invite Again"
+        } else {
+            first
+        },
+        hint: ctx.lobby.err().unwrap_or_default(),
+        enabled: ctx.lobby.is_ok() && !inviting,
+    }
+}
+
+fn panel(state: &SocialState, ctx: &SocialProjectionContext<'_>) -> Option<PanelView> {
+    let (panel, game) = state.panel.as_ref().zip(ctx.lobby.ok())?;
+    let friends = friend_rows(state, ctx.joins.known, "").into_iter();
+    let friends: Vec<PanelRow> = friends
+        .map(|f| PanelRow {
+            invite: invite_action(state, ctx, &f.user_id, "Invite"),
+            user_id: f.user_id,
+            username: f.username,
+            state: f.state,
+            subtitle: f.subtitle,
+        })
+        .collect();
+    Some(PanelView {
+        game: one_line(game),
+        note: match (friends.is_empty(), state.loaded) {
+            (false, _) => "",
+            (true, false) => WAITING_FOR_FRIENDS,
+            (true, true) => NO_FRIENDS,
+        },
+        problem: one_line(&panel.problem),
+        friends,
     })
 }
 

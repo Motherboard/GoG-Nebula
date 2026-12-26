@@ -6,6 +6,7 @@ use nebula_core::redacted::RedactedString;
 use tracing::debug;
 
 use crate::join_state::GameRun;
+use crate::social_state::PanelState;
 use crate::worker::{RunningGameHandle, WorkerState};
 
 const NO_LOBBY: &str = "To invite friends, click invite in your game's multiplayer lobby.";
@@ -45,10 +46,18 @@ impl WorkerState {
         };
         let repeated = game.lobby.as_ref() == Some(&lobby);
         game.lobby = Some(lobby);
+        if !repeated {
+            self.social.invited.clear();
+        }
         let signed_in = self.social_runtime.is_some();
         let problem = self.open_lobby().err();
         debug!(slug, repeated, signed_in, problem, "a game opened a lobby");
         match self.open_lobby() {
+            Ok(_) if signed_in && self.sink.shows_friends_over_games() => {
+                debug!("showing friends over the game");
+                self.social.panel = Some(PanelState::default());
+                return self.push_social();
+            }
             // It comes with every click.
             Ok(_) if repeated => return,
             Ok((game, _)) if signed_in && self.config.social.desktop_notifications => {
@@ -76,7 +85,7 @@ impl WorkerState {
         let comm = game.comm.as_ref();
         let Some(credentials) = comm.and_then(|c| c.game_credentials(&lobby.client_id)) else {
             debug!("cannot invite: the game is not connected");
-            return self.banner_err(format!(
+            return self.invite_failed(format!(
                 "Could not invite {username}: {title} is no longer connected."
             ));
         };
@@ -88,6 +97,9 @@ impl WorkerState {
             return;
         }
         debug!("inviting a friend");
+        if let Some(panel) = &mut self.social.panel {
+            panel.problem.clear();
+        }
         runtime.invite(credentials, connection_string, user_id, username, title);
     }
 
@@ -102,8 +114,19 @@ impl WorkerState {
         let error = result.as_ref().err().map(tracing::field::display);
         debug!(ok = result.is_ok(), error, "GOG answered to our invite");
         match result {
-            Ok(()) => self.banner_ok(format!("Invited {username} to {title}.")),
-            Err(e) => self.banner_err(format!("Could not invite {username}: {e}")),
+            Ok(()) => {
+                self.social.invited.insert(user_id.to_string());
+                self.banner_ok(format!("Invited {username} to {title}."));
+            }
+            Err(e) => self.invite_failed(format!("Could not invite {username}: {e}")),
         }
+    }
+
+    /// Says so in the window and over the game.
+    fn invite_failed(&mut self, problem: String) {
+        if let Some(panel) = &mut self.social.panel {
+            panel.problem.clone_from(&problem);
+        }
+        self.banner_err(problem);
     }
 }

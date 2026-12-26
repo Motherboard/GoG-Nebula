@@ -1,5 +1,6 @@
 mod covers;
 mod join_state;
+mod panel;
 mod social_state;
 mod state;
 mod ui_model;
@@ -21,6 +22,7 @@ use slint::{
 use tracing_subscriber::EnvFilter;
 
 use crate::covers::DecodedCover;
+use crate::panel::PanelHandle;
 use crate::social_state::SocialSnapshot;
 use crate::state::{
     AddDetection, AddExistingDraft, BannerMessage, GameKey, JobView, LaunchOptionsDraft,
@@ -213,6 +215,8 @@ fn should_apply_picked_path(context: &PickContext, now: &PickState) -> bool {
 }
 
 struct SlintUiSink {
+    /// Missing on desktops that cannot show it.
+    panel: Option<PanelHandle>,
     weak: slint::Weak<MainWindow>,
     last_cover_gen: Arc<AtomicU64>,
     last_selected_key: Arc<Mutex<Option<String>>>,
@@ -228,8 +232,10 @@ impl SlintUiSink {
         add_detect_gen: Arc<AtomicU64>,
         add_session: Arc<AtomicU64>,
         add_auto_filled: Arc<Mutex<AddAutoFill>>,
+        panel: Option<PanelHandle>,
     ) -> Self {
         Self {
+            panel,
             weak,
             last_cover_gen: Arc::new(AtomicU64::new(0)),
             last_selected_key: Arc::new(Mutex::new(None)),
@@ -242,13 +248,21 @@ impl SlintUiSink {
 }
 
 impl UiSink for SlintUiSink {
-    fn push_social(&self, snapshot: SocialSnapshot) {
+    fn push_social(&self, mut snapshot: SocialSnapshot) {
+        let friends_over_game = snapshot.panel.take();
+        if let Some(panel) = &self.panel {
+            panel.show(friends_over_game);
+        }
         let weak = self.weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = weak.upgrade() {
                 ui_social::apply(&ui, &snapshot);
             }
         });
+    }
+
+    fn shows_friends_over_games(&self) -> bool {
+        self.panel.as_ref().is_some_and(PanelHandle::is_running)
     }
 
     fn clear_search(&self) {
@@ -694,13 +708,18 @@ fn main() {
     let add_detect_gen = Arc::new(AtomicU64::new(0));
     let add_auto_filled = Arc::new(Mutex::new(AddAutoFill::default()));
     let add_session = Arc::new(AtomicU64::new(0));
+    let (panel_handle, panel) = panel::connect().unzip();
     let sink: Arc<dyn UiSink> = Arc::new(SlintUiSink::new(
         ui.as_weak(),
         add_detect_gen.clone(),
         add_session.clone(),
         add_auto_filled.clone(),
+        panel_handle,
     ));
     let cmd_tx = spawn_worker(config_dir, cache_dir, sink);
+    if let Some(panel) = panel {
+        panel.start(cmd_tx.clone());
+    }
 
     // Wire UI callbacks -> worker commands
     ui_social::bind(&ui, cmd_tx.clone());

@@ -6,7 +6,7 @@ use slint::{ComponentHandle, SharedString};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::join_state::ActionView;
-use crate::social_state::{PersonRow, SocialSnapshot};
+use crate::social_state::{PersonRow, SocialSnapshot, NO_FRIENDS, WAITING_FOR_FRIENDS};
 use crate::state::title_monogram;
 use crate::ui_model::show_rows;
 use crate::worker::{SocialCommand, UiCommand};
@@ -32,7 +32,7 @@ fn closes_remove_dialog(opened_in: i32, user_id: &str, snapshot: &SocialSnapshot
     is_other_session(opened_in, snapshot.social_generation) || !still_friends
 }
 
-fn presence_kind(state: PresenceState) -> PresenceKind {
+pub fn presence_kind(state: PresenceState) -> PresenceKind {
     match state {
         PresenceState::Offline => PresenceKind::Offline,
         PresenceState::Online => PresenceKind::Online,
@@ -84,9 +84,9 @@ fn sidebar_rows(snapshot: &SocialSnapshot, filtered: bool) -> Vec<SlintSocialRow
     rows.push(text(SocialRowKind::Heading, friends_label(snapshot)));
     if snapshot.friends.is_empty() {
         let note = match (snapshot.loaded, filtered && snapshot.friend_count > 0) {
-            (false, _) => "Waiting for GOG...",
+            (false, _) => WAITING_FOR_FRIENDS,
             (true, true) => "No friend matches the filter.",
-            (true, false) => "No friends yet.",
+            (true, false) => NO_FRIENDS,
         };
         rows.push(text(SocialRowKind::Note, note.into()));
     }
@@ -109,7 +109,7 @@ fn sidebar_rows(snapshot: &SocialSnapshot, filtered: bool) -> Vec<SlintSocialRow
     rows
 }
 
-fn action(view: ActionView) -> SlintAction {
+pub fn action(view: ActionView) -> SlintAction {
     SlintAction {
         label: view.label.into(),
         hint: view.hint.into(),
@@ -272,6 +272,7 @@ mod tests {
                 busy: false,
             }),
             search: SearchView::default(),
+            panel: None,
         }
     }
 

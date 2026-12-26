@@ -61,7 +61,7 @@ impl WorkerState {
                 social_generation: self.social_generation,
                 invites: runtime.map_or(&[], |r| r.invites.invites()),
                 joins: self.join_context(),
-                lobby: self.open_lobby().map(|_| ()),
+                lobby: self.open_lobby().map(|(game, _)| game.name.as_str()),
             },
         );
         if self.last_social.as_ref() != Some(&snapshot) {
@@ -98,6 +98,7 @@ impl WorkerState {
             SocialCommand::DismissInvite(key) => self.dismiss_invite(key),
             SocialCommand::JoinFriend(user_id) => self.join_friend(user_id),
             SocialCommand::InviteFriend(user_id) => self.invite_friend(user_id),
+            SocialCommand::ClosePanel => self.social.panel = None,
         }
         self.push_social();
     }

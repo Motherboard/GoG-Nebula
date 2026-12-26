@@ -2928,6 +2928,7 @@ dependencies = [
  "rfd",
  "slint",
  "slint-build",
+ "smithay-client-toolkit 0.20.0",
  "tokio",
  "tracing",
  "tracing-subscriber",

@@ -117,6 +117,22 @@ component Monogram inherits Rectangle {
     }
 }
 
+export component PresenceDot inherits VerticalLayout {
+    in property <PresenceKind> presence;
+
+    alignment: center;
+    Rectangle {
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        border-width: root.presence == PresenceKind.offline ? 1px : 0px;
+        border-color: Theme.text-dim;
+        background: root.presence == PresenceKind.in-game ? Theme.accent
+            : root.presence == PresenceKind.online ? Theme.emerald
+            : transparent;
+    }
+}
+
 component SocialRow inherits Rectangle {
     in property <SlintSocialRow> entry;
 
@@ -162,19 +178,7 @@ component SocialRow inherits Rectangle {
         padding-right: 8px;
         spacing: 8px;
 
-        if root.entry.kind == SocialRowKind.friend: VerticalLayout {
-            alignment: center;
-            Rectangle {
-                width: 8px;
-                height: 8px;
-                border-radius: 4px;
-                border-width: root.entry.presence == PresenceKind.offline ? 1px : 0px;
-                border-color: Theme.text-dim;
-                background: root.entry.presence == PresenceKind.in-game ? Theme.accent
-                    : root.entry.presence == PresenceKind.online ? Theme.emerald
-                    : transparent;
-            }
-        }
+        if root.entry.kind == SocialRowKind.friend: PresenceDot { presence: root.entry.presence; }
 
         VerticalLayout {
             horizontal-stretch: 1;

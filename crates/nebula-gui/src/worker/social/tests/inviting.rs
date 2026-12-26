@@ -1,8 +1,11 @@
 //! Inviting friends to the game that runs.
 
+use std::sync::atomic::Ordering::Relaxed;
+
 use super::joins::Game;
 use super::*;
 use crate::join_state::ActionView;
+use crate::social_state::PanelView;
 use crate::worker::social::Lobby;
 
 const INVITE_BOB: &str = "POST /users/2/game_invitations";
@@ -82,6 +85,29 @@ impl Rig {
         self.state.handle_command(UiCommand::SetTab(tab)).await;
     }
 
+    /// The friends shown over the game.
+    fn panel(&self) -> Option<PanelView> {
+        self.view().panel
+    }
+
+    /// Each friend in the panel with the button's label.
+    fn panel_buttons(&self) -> Vec<(String, &'static str)> {
+        let friends = self.panel().unwrap().friends.into_iter();
+        friends.map(|f| (f.username, f.invite.label)).collect()
+    }
+
+    /// The desktop can show friends over a game.
+    async fn with_panel(tag: &str) -> (Self, Game) {
+        let mut rig = Self::with_bob(tag).await;
+        rig.sink.shows_friends_over_games.store(true, Relaxed);
+        rig.run();
+        let mut game = rig.sign_in().await;
+        rig.open_tab(TabKind::Installed).await;
+        game.click_invite("lobby").await;
+        rig.until("the panel", |r| r.panel().is_some()).await;
+        (rig, game)
+    }
+
     fn notified(&self) -> Vec<String> {
         self.shown.0.lock().unwrap().clone()
     }
@@ -123,10 +149,17 @@ async fn test_a_friend_is_invited_once_per_click() {
     assert_eq!(rig.site.count(INVITE_BOB), 1);
     let banner = banners(&rig.sink).pop().unwrap();
     assert_eq!(banner, (false, "Invited Bob to Game One.".to_string()));
-    assert_eq!(rig.invite_button(), ready());
+    let again = ActionView {
+        label: "Invite Again",
+        ..ready()
+    };
+    assert_eq!(rig.invite_button(), again);
     rig.invite_bob().await;
     rig.invited().await;
     assert_eq!(rig.site.count(INVITE_BOB), 2);
+
+    rig.lobby_opened("second").await;
+    assert_eq!(rig.invite_button(), ready(), "not to this one");
 }
 
 #[tokio::test]
@@ -271,4 +304,63 @@ async fn test_sign_in_lost_while_inviting() {
     assert!(rig.view().auth_expired);
     let errors = rig.errors();
     assert!(!errors.iter().any(|e| e.starts_with("Could not invite")));
+}
+
+#[tokio::test]
+async fn test_invite_click_shows_friends_over_the_game() {
+    let (mut rig, _game) = Rig::with_panel("panel_open").await;
+    let panel = rig.panel().unwrap();
+    assert_eq!(panel.game, "Game One");
+    assert_eq!((panel.note, panel.problem.as_str()), ("", ""));
+    // The user is in the game, so nothing else has to get their attention.
+    assert_eq!(rig.tab(), TabKind::Installed);
+    assert_eq!(rig.notified(), [""; 0]);
+
+    // What is typed in the window does not filter the panel.
+    rig.command(SocialCommand::SetFilter("nobody".into())).await;
+    let names = |r: &Rig| r.panel_buttons().into_iter().map(|b| b.0);
+    assert_eq!(names(&rig).collect::<Vec<_>>(), ["Bob", "Cleo"]);
+
+    rig.command(SocialCommand::ClosePanel).await;
+    assert_eq!(rig.panel(), None);
+    rig.lobby_opened("lobby").await;
+    assert!(rig.panel().is_some(), "every click opens it");
+}
+
+#[tokio::test]
+async fn test_panel_says_how_the_invite_went() {
+    let (mut rig, _game) = Rig::with_panel("panel_invite").await;
+    rig.site.answer(INVITE_BOB, "403 Forbidden", "{}");
+    rig.invite_bob().await;
+    assert_eq!(rig.panel_buttons()[0], ("Bob".into(), "Inviting..."));
+    rig.invited().await;
+    let problem = rig.panel().unwrap().problem;
+    assert_eq!(problem, rig.errors().pop().unwrap());
+    assert!(problem.starts_with("Could not invite Bob: "), "{problem}");
+    assert_eq!(rig.panel_buttons()[0], ("Bob".into(), "Invite"));
+
+    rig.site.answer(INVITE_BOB, "204 No Content", "");
+    rig.invite_bob().await;
+    assert_eq!(rig.panel().unwrap().problem, "");
+    rig.invited().await;
+    let buttons = [("Bob".into(), "Invite Again"), ("Cleo".into(), "Invite")];
+    assert_eq!(rig.panel_buttons(), buttons);
+}
+
+#[tokio::test]
+async fn test_panel_goes_with_the_lobby_and_the_session() {
+    let (mut rig, _game) = Rig::with_panel("panel_stop").await;
+    let slug = "g1".to_string();
+    rig.state.handle_command(UiCommand::StopGame { slug }).await;
+    assert_eq!(rig.panel(), None);
+    rig.exit("g1").await;
+    assert_eq!(rig.panel(), None);
+
+    let (mut rig, _game) = Rig::with_panel("panel_session").await;
+    rig.event(SocialEvent::SignInLost).await;
+    assert_eq!(rig.panel(), None);
+    // Nobody can be invited, and only the window can say why.
+    rig.lobby_opened("second").await;
+    assert_eq!(rig.panel(), None);
+    assert_eq!(rig.tab(), TabKind::Friends);
 }
