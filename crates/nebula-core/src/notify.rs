@@ -85,7 +85,10 @@ impl DesktopNotifier for NotifySendNotifier {
         tokio::spawn(async move {
             let _slot = slots.acquire_owned().await;
             match tokio::time::timeout(timeout, command.status()).await {
-                Ok(Ok(_)) => {}
+                Ok(Ok(status)) if status.success() => {
+                    debug!(title, "the desktop accepted a notification");
+                }
+                Ok(Ok(status)) => debug!(title, "cannot show a notification: {status}"),
                 Ok(Err(e)) => debug!("cannot show a notification: {e}"),
                 Err(_) => debug!("showing a notification timed out"),
             }

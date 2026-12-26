@@ -37,6 +37,7 @@ impl WorkerState {
             numbers: Default::default(),
         };
         let appear_online = self.config.social.appear_online;
+        debug!(appear_online, "starting friends and live events");
         let mut runtime = SocialRuntime::start(requests, self.pusher_url.clone(), appear_online);
         runtime.refresh();
         self.social_runtime = Some(runtime);
@@ -44,6 +45,7 @@ impl WorkerState {
 
     pub(in crate::worker) fn stop_social(&mut self) {
         if let Some(runtime) = self.social_runtime.take() {
+            debug!("stopping friends and live events");
             runtime.stop();
         }
         self.social = SocialState::default();
@@ -156,6 +158,7 @@ impl WorkerState {
         };
         // A second click while the first one is under way does nothing.
         if self.social.busy.insert(user_id.clone()) {
+            debug!(?change, "changing a friend");
             runtime.change(user_id, username, change);
         }
     }
@@ -163,6 +166,7 @@ impl WorkerState {
     /// Connects an online game whose comm server is up.
     pub(in crate::worker) async fn connect_game(&mut self, slug: String, comm: CommHandle) {
         if !self.auth_view.logged_in || comm.user_id() != self.auth_view.user_id {
+            debug!(slug, "a game of another account gets no friends");
             return;
         }
         if self.auth_view.expired {
@@ -172,6 +176,7 @@ impl WorkerState {
             game.comm = Some(comm.clone());
         }
         if let Some(runtime) = &mut self.social_runtime {
+            debug!(slug, "connected a game to friends");
             runtime.connect_game(slug, comm);
         }
     }
@@ -300,6 +305,8 @@ impl WorkerState {
             return;
         };
         let another_follows = runtime.end_refresh(result.is_ok());
+        let error = result.as_ref().err().map(tracing::field::display);
+        debug!(lists_fetched, error, "refreshed friends");
         // Not a banner: nobody asked for most refreshes, and it could cover
         // something more important.
         self.social.problem = match result {
@@ -329,6 +336,8 @@ impl WorkerState {
         let Some(runtime) = self.social_runtime.as_mut() else {
             return;
         };
+        let error = result.as_ref().err().map(tracing::field::display);
+        debug!(?change, error, "GOG answered to a friend change");
         match &result {
             // The row stays disabled until the lists show the change.
             Ok(_) => runtime.settling.push(user_id),

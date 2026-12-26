@@ -212,6 +212,7 @@ impl Pusher {
             let error = match self.connect(connection, refreshed.take()).await {
                 Ok(connection) => {
                     (was_connected, warned) = (true, false);
+                    debug!("connected to GOG live events");
                     self.emit(PusherEvent::Connected);
                     let error = self.serve(connection).await;
                     self.emit(PusherEvent::Disconnected);
@@ -370,6 +371,8 @@ impl Pusher {
         match message {
             ServerMessage::Topic { topic, content, id } => {
                 let parsed = parse_topic_event(&topic, &content);
+                let kind = parsed.as_ref().map(ParsedTopicEvent::kind);
+                debug!(topic, id, kind, "GOG live event");
                 self.emit(PusherEvent::TopicMessage {
                     topic,
                     content,

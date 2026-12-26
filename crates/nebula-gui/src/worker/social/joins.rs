@@ -11,6 +11,7 @@ use nebula_core::redacted::RedactedString;
 use nebula_core::social::games::KnownGames;
 use nebula_core::social::invites::{GameInvite, InviteKey, InviteSource};
 use nebula_core::social::models::FriendPresence;
+use tracing::debug;
 
 use super::runtime::OwnedTask;
 use super::{SocialEvent, SocialRuntime};
@@ -90,6 +91,7 @@ impl PendingJoin {
         // What the inbox has may be older than a friend's status.
         let newer = !self.session.from_status || source == InviteSource::Push;
         if newer && self.can_change_by(invite) {
+            debug!(slug = self.slug, "the join uses a newer invite");
             self.session = Session::from_invite(key, invite.clone());
         }
     }
@@ -140,7 +142,15 @@ impl WorkerState {
         };
         let now = current_unix_secs();
         for invite in invites {
-            let Some(new) = runtime.invites.observe(invite.clone(), source, now) else {
+            let new = runtime.invites.observe(invite.clone(), source, now);
+            debug!(
+                ?source,
+                client_id = invite.client_id,
+                from_us = invite.sender_id == self.auth_view.user_id,
+                new = new.is_some(),
+                "a game invite came"
+            );
+            let Some(new) = new else {
                 continue;
             };
             if let Some(join) = &mut runtime.join {
@@ -158,6 +168,7 @@ impl WorkerState {
         let listed = runtime.and_then(|r| r.invites.invites().iter().find(|l| l.key == key));
         // Gone or replaced since the click.
         let Some(invite) = listed.map(|l| l.invite.clone()) else {
+            debug!("cannot join: the invite is gone");
             return;
         };
         self.join_session(Session::from_invite(key, invite));
@@ -171,7 +182,11 @@ impl WorkerState {
             return;
         };
         if let Some(invite) = runtime.invites.remove(key) {
-            runtime.join.take_if(|join| join.can_change_by(&invite));
+            let cancelled = runtime.join.take_if(|join| join.can_change_by(&invite));
+            debug!(
+                cancelled_join = cancelled.is_some(),
+                "dismissed a game invite"
+            );
         }
     }
 
@@ -203,7 +218,10 @@ impl WorkerState {
             client_id: &session.client_id,
             game_id: session.game_id.as_deref(),
         };
-        match resolve_join(&target, &self.join_context()) {
+        let action = resolve_join(&target, &self.join_context());
+        let from_status = session.from_status;
+        debug!(?action, from_status, "clicked to join a friend");
+        match action {
             JoinAction::Join { slug } => self.begin_join(slug, session),
             JoinAction::LaunchAndJoin { slug } => {
                 if self.start_game_launch(&slug, false) {
@@ -223,6 +241,7 @@ impl WorkerState {
         let game = self.running_games.get(&slug);
         let comm = game.and_then(|game| game.comm.as_ref());
         let signed_in = comm.is_some_and(|comm| comm.is_signed_in(&session.client_id));
+        debug!(slug, signed_in, "starting a join");
         let id = runtime.next_join_id();
         let deadline = runtime.send_after(JOIN_DEADLINE, SocialEvent::JoinTimedOut { join_id: id });
         runtime.join = Some(PendingJoin {
@@ -251,8 +270,10 @@ impl WorkerState {
             .filter(|j| waits_for_it(j))
             .map(|j| j.id)
         else {
+            debug!(slug, client_id, "a game signed in; no join waits for it");
             return;
         };
+        debug!(slug, client_id, "a game signed in; its join comes next");
         let settled = runtime.send_after(SETTLE_DELAY, SocialEvent::JoinSettled { join_id });
         if let Some(join) = runtime.join_with_id(join_id) {
             join.stage = JoinStage::Settling(settled);
@@ -273,9 +294,12 @@ impl WorkerState {
                 let presence = self.social.presence.get(&join.session.user_id);
                 join.session.update(presence);
             }
+            debug!(slug = join.slug, "telling the game to join");
             join.stage = JoinStage::Delivering;
             runtime.deliver_join(&join, comm);
             runtime.join = Some(join);
+        } else {
+            debug!(slug = join.slug, "cannot join: the game is gone");
         }
     }
 
@@ -283,6 +307,7 @@ impl WorkerState {
         let Some(join) = self.take_join(join_id) else {
             return;
         };
+        debug!(slug = join.slug, delivered, "the join ended");
         if !delivered {
             let game = self.game_name(&join.slug);
             let friend = known_name(&join.session.username);
@@ -298,6 +323,7 @@ impl WorkerState {
 
     pub(super) fn give_up_join(&mut self, join_id: u64) {
         if let Some(join) = self.take_join(join_id) {
+            debug!(slug = join.slug, "gave up a join: the game never signed in");
             let game = self.game_name(&join.slug);
             let friend = known_name(&join.session.username);
             self.banner_err(format!(

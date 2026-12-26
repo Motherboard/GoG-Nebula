@@ -3,6 +3,7 @@
 use nebula_core::error::NebulaError;
 use nebula_core::notify::notify_lobby;
 use nebula_core::redacted::RedactedString;
+use tracing::debug;
 
 use crate::join_state::GameRun;
 use crate::worker::{RunningGameHandle, WorkerState};
@@ -45,6 +46,8 @@ impl WorkerState {
         let repeated = game.lobby.as_ref() == Some(&lobby);
         game.lobby = Some(lobby);
         let signed_in = self.social_runtime.is_some();
+        let problem = self.open_lobby().err();
+        debug!(slug, repeated, signed_in, problem, "a game opened a lobby");
         match self.open_lobby() {
             // It comes with every click.
             Ok(_) if repeated => return,
@@ -55,6 +58,7 @@ impl WorkerState {
             // The tab says that the user has to sign in.
             _ => {}
         }
+        debug!("switching to the Friends tab");
         self.friends_open = true;
         self.push_snapshot_and_maybe_cover();
     }
@@ -64,12 +68,14 @@ impl WorkerState {
         let friend = friends.iter().find(|f| f.user_id == user_id);
         // Gone since the click.
         let (Some(friend), Ok((game, lobby))) = (friend, self.open_lobby()) else {
+            debug!("cannot invite: the friend or the lobby is gone");
             return;
         };
         let (username, title) = (friend.username.clone(), game.name.clone());
         let connection_string = lobby.connection_string.clone();
         let comm = game.comm.as_ref();
         let Some(credentials) = comm.and_then(|c| c.game_credentials(&lobby.client_id)) else {
+            debug!("cannot invite: the game is not connected");
             return self.banner_err(format!(
                 "Could not invite {username}: {title} is no longer connected."
             ));
@@ -81,6 +87,7 @@ impl WorkerState {
         if !self.social.inviting.insert(user_id.clone()) {
             return;
         }
+        debug!("inviting a friend");
         runtime.invite(credentials, connection_string, user_id, username, title);
     }
 
@@ -92,6 +99,8 @@ impl WorkerState {
         result: Result<(), NebulaError>,
     ) {
         self.social.inviting.remove(user_id);
+        let error = result.as_ref().err().map(tracing::field::display);
+        debug!(ok = result.is_ok(), error, "GOG answered to our invite");
         match result {
             Ok(()) => self.banner_ok(format!("Invited {username} to {title}.")),
             Err(e) => self.banner_err(format!("Could not invite {username}: {e}")),

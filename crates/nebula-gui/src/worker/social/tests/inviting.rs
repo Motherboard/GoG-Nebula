@@ -39,7 +39,7 @@ impl Rig {
     }
 
     /// `g1` runs and is signed in, and the player clicked invite in it.
-    async fn with_lobby(tag: &str) -> (Self, Game) {
+    pub(super) async fn with_lobby(tag: &str) -> (Self, Game) {
         let mut rig = Self::with_bob(tag).await;
         rig.run();
         let mut game = rig.sign_in().await;
@@ -53,7 +53,7 @@ impl Rig {
         self.view().detail.unwrap().invite.unwrap()
     }
 
-    async fn invite_bob(&mut self) {
+    pub(super) async fn invite_bob(&mut self) {
         self.command(SocialCommand::InviteFriend("2".into())).await;
     }
 
@@ -69,7 +69,7 @@ impl Rig {
     }
 
     /// Until GOG has answered.
-    async fn invited(&mut self) {
+    pub(super) async fn invited(&mut self) {
         self.until("the answer", |r| r.state.social.inviting.is_empty())
             .await;
     }

@@ -10,7 +10,7 @@ use futures_util::future::join_all;
 use prost::Message;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::timeout;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::auth::GameCredentials;
 use crate::comm::framing::Frame;
@@ -96,6 +96,7 @@ impl CommHandle {
         if subscribers.is_empty() {
             return;
         }
+        debug!(topic, games = subscribers.len(), "passing a live event on");
         let frame = Arc::new(topic_message_frame(topic, content, id));
         for outbound in subscribers {
             // A closed queue is a game that has just disconnected.
@@ -153,7 +154,12 @@ impl CommHandle {
             })
         });
         let sent = join_all(sent).await;
-        sent.into_iter().filter(|sent| *sent == Ok(true)).count()
+        let written = sent.iter().filter(|sent| **sent == Ok(true)).count();
+        debug!(
+            connections = sent.len(),
+            written, "wrote a join to the game"
+        );
+        written
     }
 
     /// Makes games that sign in from now on ask us to invite friends, with

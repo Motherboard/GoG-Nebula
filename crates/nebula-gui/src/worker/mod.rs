@@ -29,7 +29,7 @@ use nebula_core::pusher::transport::PUSHER_URL;
 use nebula_core::social::SocialClient;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::covers::{load_or_fetch_cover, DecodedCover};
 use crate::join_state::GameRun;
@@ -677,7 +677,9 @@ impl WorkerState {
         }
     }
 
+    // The log does not repeat the text, because it may name friends.
     fn banner_ok(&self, text: impl Into<String>) {
+        debug!(is_error = false, "showing a banner");
         self.sink.push_banner(BannerMessage {
             is_error: false,
             text: text.into(),
@@ -685,6 +687,7 @@ impl WorkerState {
     }
 
     fn banner_err(&self, text: impl Into<String>) {
+        debug!(is_error = true, "showing a banner");
         self.sink.push_banner(BannerMessage {
             is_error: true,
             text: text.into(),

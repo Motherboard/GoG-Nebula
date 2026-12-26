@@ -28,7 +28,7 @@ fn invite_from_bob(age: u64) -> GameInvite {
     }
 }
 
-fn newer(age: u64, code: &str) -> GameInvite {
+pub(super) fn newer(age: u64, code: &str) -> GameInvite {
     GameInvite {
         connection_string: code.to_string().into(),
         ..invite_from_bob(age)
@@ -68,7 +68,7 @@ impl Game {
     }
 
     /// The invite code of the next join it is told about.
-    async fn next_join(&mut self) -> String {
+    pub(super) async fn next_join(&mut self) -> String {
         loop {
             let frame = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut self.stream));
             let frame = frame.await.expect("a join in time").unwrap().unwrap();
@@ -81,7 +81,7 @@ impl Game {
 }
 
 impl Rig {
-    async fn invite(&mut self, invite: GameInvite) -> InviteKey {
+    pub(super) async fn invite(&mut self, invite: GameInvite) -> InviteKey {
         self.live(ParsedTopicEvent::GameInviteReceived(Box::new(invite)))
             .await;
         self.shown_invite().expect("an invite").key
@@ -183,7 +183,7 @@ impl Rig {
             .await;
     }
 
-    fn joining(&self) -> bool {
+    pub(super) fn joining(&self) -> bool {
         self.state.social_runtime.as_ref().unwrap().join.is_some()
     }
 }

@@ -53,6 +53,7 @@ pub async fn dispatch_frame(
             let signed_in =
                 answer.header.r#type == comm_service::MessageType::AuthInfoResponse as u32;
             if signed_in && conn.registration.overlay_announced() {
+                debug!("told the game that an overlay is ready");
                 vec![overlay_ready_frame(), answer]
             } else {
                 vec![answer]
@@ -92,6 +93,7 @@ fn overlay_ready_frame() -> Frame {
 /// Games expect no answer to these.
 fn handle_overlay(frame: &Frame, state: &HandlerState, conn: &ConnectionState) {
     if frame.header.r#type != overlay::MessageType::ShowInvitationDialog as u32 {
+        debug!(msg_type = frame.header.r#type, "ignored an overlay message");
         return;
     }
     let request = overlay::ShowInvitationDialog::decode(frame.payload.as_slice());
@@ -99,6 +101,7 @@ fn handle_overlay(frame: &Frame, state: &HandlerState, conn: &ConnectionState) {
     let connection_string = connection_string.filter(|c| !c.is_empty());
     match (conn.registration.client_id(), connection_string) {
         (Some(client_id), Some(connection_string)) => {
+            debug!(client_id, "the game asks which friends to invite");
             let _ = state.events.send(CommEvent::InviteDialogRequested {
                 client_id,
                 connection_string: connection_string.into(),

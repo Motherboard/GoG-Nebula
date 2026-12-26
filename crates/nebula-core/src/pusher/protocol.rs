@@ -142,6 +142,18 @@ pub enum ParsedTopicEvent {
     GameInviteReceived(Box<GameInvite>),
 }
 
+impl ParsedTopicEvent {
+    /// For the log, which must not show whom an event is about.
+    pub(super) fn kind(&self) -> &'static str {
+        match self {
+            Self::FriendListChanged => "friend list changed",
+            Self::FriendRequestReceived { .. } => "friend request",
+            Self::PresenceUpdated { .. } => "presence",
+            Self::GameInviteReceived(_) => "game invite",
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Envelope {
     key: String,
