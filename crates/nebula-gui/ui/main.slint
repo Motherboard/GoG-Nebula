@@ -303,6 +303,7 @@ export component MainWindow inherits Window {
         || root.launch-modal-open
         || root.runner-modal-open
         || SocialBridge.remove-open
+        || SocialBridge.options-key != 0
         || root.overlay-above-modals;
 
     // Callbacks into Rust controller

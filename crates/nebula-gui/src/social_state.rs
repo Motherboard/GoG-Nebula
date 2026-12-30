@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+use nebula_core::launcher::join_arguments;
 use nebula_core::redacted::RedactedString;
 use nebula_core::social::games::KnownGames;
 use nebula_core::social::invites::{GameInvite, InviteKey, ListedInvite};
@@ -250,13 +251,11 @@ impl SocialState {
 
 impl HeldLaunchView {
     pub fn new(key: u64, username: &str, game: &str, code: &RedactedString) -> Self {
-        // The launcher splits it in the same way.
-        let options = code.expose().split_whitespace();
         Self {
             key,
             from: sender_name(username),
             game: one_line(game),
-            options: options
+            options: join_arguments(code)
                 .map(|option| LaunchOptionView {
                     text: show_hidden(option).into(),
                     has_path: option.contains(['/', '\\']),
@@ -266,13 +265,15 @@ impl HeldLaunchView {
     }
 }
 
-/// Spells out characters that cannot be seen or that change the order of others.
+/// Spells out everything but visible ASCII, since other characters can look like
+/// nothing or change the order of the text.
 fn show_hidden(text: &str) -> String {
     let mut shown = String::new();
     for c in text.chars() {
-        match c {
-            '\\' | '"' | '\'' => shown.push(c),
-            _ => shown.extend(c.escape_debug()),
+        if c.is_ascii_graphic() {
+            shown.push(c);
+        } else {
+            shown.extend(c.escape_unicode());
         }
     }
     shown

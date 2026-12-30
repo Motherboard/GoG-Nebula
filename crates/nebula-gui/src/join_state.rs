@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 
+use nebula_core::launcher::join_arguments;
+use nebula_core::redacted::RedactedString;
 use nebula_core::social::games::KnownGames;
 
 use crate::state::{job_matches_game, JobRef};
@@ -86,8 +88,11 @@ impl JoinAction {
 }
 
 pub fn resolve_join(target: &JoinTarget<'_>, ctx: &JoinContext<'_>) -> JoinAction {
-    let installed = ctx.known.installed(Some(target.client_id), target.game_id);
-    let Some((slug, game)) = installed else {
+    let copies = ctx.known.copies(Some(target.client_id), target.game_id);
+    let running = copies
+        .iter()
+        .find(|(slug, _)| ctx.running.contains_key(slug));
+    let Some(&(slug, game)) = running.or(copies.first()) else {
         return match target.game_id {
             Some(id) if ctx.known.owned(id).is_some() => {
                 let game_id = id.to_string();
@@ -118,7 +123,7 @@ pub fn resolve_join(target: &JoinTarget<'_>, ctx: &JoinContext<'_>) -> JoinActio
 ///
 /// GOG leaves the text to each game, and the launcher passes every word of it as
 /// an argument, so a friend could send any launch option.
-pub fn is_plain_code(code: &str) -> bool {
+pub fn is_plain_code(code: &RedactedString) -> bool {
     /// The one ID seen so far, from Baldur's Gate 3, has 18 digits.
     const LONG_NUMBER: usize = 16;
     let is_plain_word = |word: &str| {
@@ -126,7 +131,7 @@ pub fn is_plain_code(code: &str) -> bool {
         let digits = word.bytes().rev().take_while(u8::is_ascii_digit).count();
         word.chars().all(allowed) && digits >= LONG_NUMBER
     };
-    let words: Vec<&str> = code.split_whitespace().collect();
+    let words: Vec<&str> = join_arguments(code).collect();
     match words[..] {
         [word] => is_plain_word(word),
         ["+connect_lobby", id] => is_plain_word(id) && id.bytes().all(|b| b.is_ascii_digit()),
@@ -226,6 +231,23 @@ mod tests {
     }
 
     #[test]
+    fn test_of_two_copies_of_a_game_the_running_one_joins() {
+        let mut known = Known::new();
+        let copy = known.games["g1"].clone();
+        known.games.insert("g1-windows".into(), copy);
+        // Both are known by their client ID, then by their product ID only.
+        known.client_ids.insert("g1-windows".into(), "555".into());
+        for client_id in ["555", "777"] {
+            let mut ctx = known.context();
+            assert_eq!(resolve(client_id, Some("900"), &ctx), launch("g1"));
+            ctx.running.insert("g1-windows", GameRun::Online);
+            let slug = "g1-windows".into();
+            let join = JoinAction::Join { slug };
+            assert_eq!(resolve(client_id, Some("900"), &ctx), join);
+        }
+    }
+
+    #[test]
     fn test_launch_waits_for_other_games_and_jobs() {
         let known = Known::new();
         let mut ctx = known.context();
@@ -262,7 +284,7 @@ mod tests {
             "--JoinLobby=109775243012345678",
             "+connect_lobby 109775243012345678",
         ] {
-            assert!(is_plain_code(code), "{code}");
+            assert!(is_plain_code(&code.to_string().into()), "{code}");
         }
     }
 
@@ -282,6 +304,7 @@ mod tests {
             // Not at the end, or too short for an ID.
             "109775243012345678-batchmode",
             "-screen-width=100000",
+            "-seed=109775243012345",
             "+connect_lobby 7",
             "+connect_lobby -109775243012345678",
             "+connect_lobby 109775243012345678 -batchmode",
@@ -291,7 +314,7 @@ mod tests {
             "\u{661}09775243012345678\u{661}",
             "\u{451}109775243012345678",
         ] {
-            assert!(!is_plain_code(code), "{code}");
+            assert!(!is_plain_code(&code.to_string().into()), "{code}");
         }
     }
 

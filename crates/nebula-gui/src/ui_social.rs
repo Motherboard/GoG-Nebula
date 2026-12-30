@@ -405,7 +405,12 @@ mod tests {
             bind(&ui, commands);
             ui.show().unwrap();
             window.set_size(LogicalSize::new(1000.0, 700.0));
-            let options_open = || ui.global::<SocialBridge>().get_options_key() != 0;
+            let options_open = || {
+                let open = ui.global::<SocialBridge>().get_options_key() != 0;
+                // Nothing behind the options may take the keyboard.
+                assert_eq!(ui.get_any_modal_open(), open);
+                open
+            };
             let mut sent = || match sent.try_recv().ok()? {
                 UiCommand::Social(command) => Some(command),
                 other => panic!("{other:?}"),

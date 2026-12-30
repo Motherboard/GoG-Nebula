@@ -158,9 +158,7 @@ impl WorkerState {
         debug!(?action, "clicked to join a friend");
         match action {
             JoinAction::Join { slug } => self.tell_to_join(slug, session),
-            JoinAction::LaunchAndJoin { slug }
-                if is_plain_code(session.connection_string.expose()) =>
-            {
+            JoinAction::LaunchAndJoin { slug } if is_plain_code(&session.connection_string) => {
                 self.start_game_launch(&slug, false, Some(session.connection_string));
             }
             JoinAction::LaunchAndJoin { slug } => {

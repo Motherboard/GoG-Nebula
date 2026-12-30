@@ -808,7 +808,7 @@ async fn test_sign_out_ends_the_question() {
 async fn test_launch_options_hide_nothing_and_stay_out_of_debug_output() {
     let mut rig = Rig::new("held_text").await;
     rig.install();
-    let code = "a\u{202e}b\u{7}\u{200b}  -o=/tmp/x \"q\\";
+    let code = "a\u{202e}b\u{7}\u{200b}  -o=/tmp/x \"q\\ \u{2800}";
     let key = rig.invite(newer(1, code)).await;
     rig.command(SocialCommand::JoinInvite(key)).await;
     let held = rig.held().expect("a question");
@@ -816,6 +816,8 @@ async fn test_launch_options_hide_nothing_and_stay_out_of_debug_output() {
         (r"a\u{202e}b\u{7}\u{200b}", false),
         ("-o=/tmp/x", true),
         ("\"q\\", true),
+        // A blank that is no white space.
+        (r"\u{2800}", false),
     ];
     assert_eq!(options(&held), shown);
     let debug = format!("{:?}", rig.view());

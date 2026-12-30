@@ -16,24 +16,33 @@ pub struct KnownGames<'a> {
 }
 
 impl<'a> KnownGames<'a> {
-    /// The installed game, with its slug: by client ID if any game has it,
-    /// otherwise by product ID.
+    /// The installed game, with its slug. The first one if there are copies.
     pub fn installed(
         &self,
         client_id: Option<&str>,
         product_id: Option<&str>,
     ) -> Option<(&'a str, &'a GameConfig)> {
-        let games = || {
-            self.configured
-                .iter()
-                .map(|(slug, game)| (slug.as_str(), game))
-        };
+        self.copies(client_id, product_id).into_iter().next()
+    }
+
+    /// Every installed copy of the game, by slug: those with the client ID if
+    /// there are any, otherwise those with the product ID.
+    pub fn copies(
+        &self,
+        client_id: Option<&str>,
+        product_id: Option<&str>,
+    ) -> Vec<(&'a str, &'a GameConfig)> {
+        let games = || self.configured.iter().map(|(slug, g)| (slug.as_str(), g));
         let signs_in_as = |slug: &str| self.client_ids.get(slug).map(String::as_str);
+        let with_client_id: Vec<_> = games()
+            .filter(|(slug, _)| client_id.is_some() && signs_in_as(slug) == client_id)
+            .collect();
+        if !with_client_id.is_empty() {
+            return with_client_id;
+        }
         games()
-            .find(|(slug, _)| client_id.is_some() && signs_in_as(slug) == client_id)
-            .or_else(|| {
-                games().find(|(_, g)| product_id.is_some() && g.gog_id.as_deref() == product_id)
-            })
+            .filter(|(_, g)| product_id.is_some() && g.gog_id.as_deref() == product_id)
+            .collect()
     }
 
     /// The game in the library.
