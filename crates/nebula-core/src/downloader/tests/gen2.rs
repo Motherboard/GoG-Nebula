@@ -1453,7 +1453,7 @@ async fn test_install_game_preserves_concurrent_config_edits() {
                         prefix: dir_for_server.clone(),
                         install_dir: None,
                         working_dir: None,
-                        use_wayland: None,
+                        use_wayland: Some(false),
                         args: vec!["--skip-launcher".into()],
                         env,
                     },
@@ -1505,6 +1505,11 @@ async fn test_install_game_preserves_concurrent_config_edits() {
         installed.args,
         vec!["--skip-launcher"],
         "concurrent args edit on installing slug lost"
+    );
+    assert_eq!(
+        installed.use_wayland,
+        Some(false),
+        "concurrent use_wayland edit on installing slug lost"
     );
     assert_eq!(cfg.runner.proton_path, "GE-Proton-Custom");
 

@@ -1505,7 +1505,7 @@ mod tests {
                 prefix: old_pfx.clone(),
                 install_dir: Some(old_game.clone()),
                 working_dir: Some(old_bin.clone()),
-                use_wayland: None,
+                use_wayland: Some(false),
                 args: vec!["--windowed".into()],
                 env: BTreeMap::new(),
             },
@@ -1548,6 +1548,7 @@ mod tests {
         assert_eq!(moved.install_dir.as_deref(), Some(new_game.as_path()));
         assert_eq!(moved.working_dir.as_deref(), Some(new_bin.as_path()));
         assert_eq!(moved.args, vec!["--windowed"]);
+        assert_eq!(moved.use_wayland, Some(false));
         updated_cfg.add_game(slug.clone(), moved);
         updated_cfg.validate_game(&slug).unwrap();
 
