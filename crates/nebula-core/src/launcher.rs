@@ -767,6 +767,18 @@ mod tests {
             None
         );
 
+        // runner.env overrides the global setting
+        let mut runner_env_off = base_runner.clone();
+        runner_env_off
+            .env
+            .insert("PROTON_ENABLE_WAYLAND".into(), "0".into());
+        assert_eq!(
+            build_launch_env(&runner_env_off, &base_game, true)
+                .get("PROTON_ENABLE_WAYLAND")
+                .map(String::as_str),
+            Some("0")
+        );
+
         // Per-game XWayland overrides global Wayland and runner.env
         let mut runner_with_env = base_runner.clone();
         runner_with_env
