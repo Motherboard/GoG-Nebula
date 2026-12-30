@@ -38,6 +38,9 @@ pub enum SocialCommand {
     InviteFriend(String),
     /// The friends shown over the game.
     ClosePanel,
+    /// Starts the game with the launch options the user has seen.
+    LaunchHeld(u64),
+    CancelHeld(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

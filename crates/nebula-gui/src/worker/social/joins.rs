@@ -12,8 +12,9 @@ use nebula_core::social::invites::{GameInvite, InviteKey, InviteSource};
 use nebula_core::social::models::FriendPresence;
 use tracing::debug;
 
-use crate::join_state::{resolve_join, JoinAction, JoinContext, JoinTarget};
-use crate::social_state::invite_title;
+use super::SocialRuntime;
+use crate::join_state::{is_plain_code, resolve_join, JoinAction, JoinContext, JoinTarget};
+use crate::social_state::{invite_title, HeldLaunchView};
 use crate::state::{GameKey, GameTab};
 use crate::worker::jobs::ActiveJobHandle;
 use crate::worker::WorkerState;
@@ -26,6 +27,17 @@ pub(super) struct Session {
     pub(super) client_id: String,
     game_id: Option<String>,
     pub(super) connection_string: RedactedString,
+    /// None if their status showed it.
+    invite: Option<InviteKey>,
+}
+
+/// A game to start with a friend's session once the user has agreed to the
+/// launch options in it.
+pub(super) struct HeldLaunch {
+    /// Of the question to the user, so that a late click answers no other.
+    pub(super) key: u64,
+    pub(super) slug: String,
+    pub(super) session: Session,
 }
 
 impl WorkerState {
@@ -98,6 +110,7 @@ impl WorkerState {
             client_id: invite.client_id,
             game_id: invite.game_id,
             connection_string: invite.connection_string,
+            invite: Some(key),
         });
     }
 
@@ -125,26 +138,99 @@ impl WorkerState {
                 client_id: open.client_id.into(),
                 game_id: open.product_id.map(Into::into),
                 connection_string: open.connect.clone(),
+                invite: None,
                 user_id,
             };
             self.join_session(session);
         }
     }
 
-    fn join_session(&mut self, session: Session) {
+    fn resolve_session(&self, session: &Session) -> JoinAction {
         let target = JoinTarget {
             client_id: &session.client_id,
             game_id: session.game_id.as_deref(),
         };
-        let action = resolve_join(&target, &self.join_context());
+        resolve_join(&target, &self.join_context())
+    }
+
+    fn join_session(&mut self, session: Session) {
+        let action = self.resolve_session(&session);
         debug!(?action, "clicked to join a friend");
         match action {
             JoinAction::Join { slug } => self.tell_to_join(slug, session),
-            JoinAction::LaunchAndJoin { slug } => {
+            JoinAction::LaunchAndJoin { slug }
+                if is_plain_code(session.connection_string.expose()) =>
+            {
                 self.start_game_launch(&slug, false, Some(session.connection_string));
+            }
+            JoinAction::LaunchAndJoin { slug } => {
+                debug!(slug, "asking about unusual launch options");
+                if let Some(runtime) = self.social_runtime.as_mut() {
+                    runtime.hold_launch(slug, session);
+                }
             }
             JoinAction::ViewInLibrary { game_id } => self.show_in_library(game_id),
             JoinAction::Disabled(_) | JoinAction::NotOwned => {}
+        }
+    }
+
+    pub(super) fn held_launch_view(&self) -> Option<HeldLaunchView> {
+        let held = self.social_runtime.as_ref()?.held_launch.as_ref()?;
+        let game = self.config.games.get(&held.slug)?;
+        let session = &held.session;
+        let code = &session.connection_string;
+        Some(HeldLaunchView::new(
+            held.key,
+            &session.username,
+            &game.name,
+            code,
+        ))
+    }
+
+    /// Forgets the launch when its invite is gone or the game can no longer be
+    /// started with it.
+    pub(super) fn drop_old_held_launch(&mut self) {
+        let is_old = |runtime: &SocialRuntime, held: &HeldLaunch| {
+            let listed = |key| runtime.invites.invites().iter().any(|l| l.key == key);
+            let slug = held.slug.clone();
+            !held.session.invite.is_none_or(listed)
+                || self.resolve_session(&held.session) != JoinAction::LaunchAndJoin { slug }
+        };
+        let runtime = self.social_runtime.as_ref();
+        let held = runtime.and_then(|r| Some((r, r.held_launch.as_ref()?)));
+        if held.is_some_and(|(runtime, held)| is_old(runtime, held)) {
+            self.take_held_launch();
+        }
+    }
+
+    fn take_held_launch(&mut self) -> Option<HeldLaunch> {
+        self.social_runtime.as_mut()?.held_launch.take()
+    }
+
+    fn is_held(&self, key: u64) -> bool {
+        let held = self.social_runtime.as_ref().map(|r| &r.held_launch);
+        held.is_some_and(|held| held.as_ref().is_some_and(|h| h.key == key))
+    }
+
+    /// The user has seen the launch options and wants the game to start.
+    pub(super) fn launch_held(&mut self, key: u64) {
+        // Things may have changed since the click.
+        self.drop_old_held_launch();
+        if !self.is_held(key) {
+            debug!("cannot launch: the question is gone");
+            return;
+        }
+        if let Some(held) = self.take_held_launch() {
+            debug!(slug = held.slug, "the launch options were accepted");
+            let code = held.session.connection_string;
+            self.start_game_launch(&held.slug, false, Some(code));
+        }
+    }
+
+    pub(super) fn cancel_held(&mut self, key: u64) {
+        if self.is_held(key) {
+            debug!("the launch options were refused");
+            self.take_held_launch();
         }
     }
 

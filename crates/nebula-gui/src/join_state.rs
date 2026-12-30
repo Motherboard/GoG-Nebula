@@ -113,6 +113,27 @@ pub fn resolve_join(target: &JoinTarget<'_>, ctx: &JoinContext<'_>) -> JoinActio
     }
 }
 
+/// Whether a friend's `code` for a session looks like nothing but the ID of a
+/// lobby, so that a game can be started with it unseen.
+///
+/// GOG leaves the text to each game, and the launcher passes every word of it as
+/// an argument, so a friend could send any launch option.
+pub fn is_plain_code(code: &str) -> bool {
+    /// The one ID seen so far, from Baldur's Gate 3, has 18 digits.
+    const LONG_NUMBER: usize = 16;
+    let is_plain_word = |word: &str| {
+        let allowed = |c: char| c.is_ascii_alphanumeric() || "+-_=".contains(c);
+        let digits = word.bytes().rev().take_while(u8::is_ascii_digit).count();
+        word.chars().all(allowed) && digits >= LONG_NUMBER
+    };
+    let words: Vec<&str> = code.split_whitespace().collect();
+    match words[..] {
+        [word] => is_plain_word(word),
+        ["+connect_lobby", id] => is_plain_word(id) && id.bytes().all(|b| b.is_ascii_digit()),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -227,6 +248,51 @@ mod tests {
         ));
         ctx.job = job("g2");
         assert_eq!(resolve("555", None, &ctx), launch("g1"));
+    }
+
+    #[test]
+    fn test_codes_of_real_games_are_plain() {
+        for code in [
+            // Baldur's Gate 3.
+            "109775243012345678",
+            // The guide to GOG's SDK, and Stardew Valley.
+            "-connect-lobby-109775243012345678",
+            // GOG's demo for C++, and its tutorial for Unity.
+            "+connect_109775243012345678",
+            "--JoinLobby=109775243012345678",
+            "+connect_lobby 109775243012345678",
+        ] {
+            assert!(is_plain_code(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn test_other_launch_options_are_not_plain() {
+        for code in [
+            "",
+            " ",
+            "lobby",
+            "-batchmode",
+            "-logFile save.dat",
+            r"-logFile Z:\home\you\.bashrc",
+            "-logFile 109775243012345678",
+            "-logFile=/tmp/109775243012345678",
+            "-logFile=..109775243012345678",
+            r"-logFile=Z:\109775243012345678",
+            // Not at the end, or too short for an ID.
+            "109775243012345678-batchmode",
+            "-screen-width=100000",
+            "+connect_lobby 7",
+            "+connect_lobby -109775243012345678",
+            "+connect_lobby 109775243012345678 -batchmode",
+            "-batchmode +connect_lobby 109775243012345678",
+            "-batchmode 109775243012345678",
+            // Digits and letters of other scripts.
+            "\u{661}09775243012345678\u{661}",
+            "\u{451}109775243012345678",
+        ] {
+            assert!(!is_plain_code(code), "{code}");
+        }
     }
 
     #[test]

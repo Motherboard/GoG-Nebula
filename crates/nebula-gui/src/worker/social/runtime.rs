@@ -21,7 +21,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
-use super::joins::Session;
+use super::joins::{HeldLaunch, Session};
 use super::{Change, SocialEvent};
 use crate::worker::events::InternalEvent;
 
@@ -159,6 +159,8 @@ pub(in crate::worker) struct SocialRuntime {
     /// What passes live events on to the running games, by slug.
     bridges: HashMap<String, OwnedTask>,
     pub(super) invites: InviteTracker,
+    /// Waits until the user has seen its launch options.
+    pub(super) held_launch: Option<HeldLaunch>,
     /// Reading the inbox failed, so an invite may be missing.
     pub(super) inbox_missed: bool,
     /// The highest request number whose answer was used, for each list or user.
@@ -213,6 +215,7 @@ impl SocialRuntime {
             tasks,
             bridges: HashMap::new(),
             invites: InviteTracker::new(current_unix_secs()),
+            held_launch: None,
             inbox_missed: false,
             used: HashMap::new(),
             refreshing: false,
@@ -244,6 +247,14 @@ impl SocialRuntime {
             let changed = *current != appear_online;
             *current = appear_online;
             changed
+        });
+    }
+
+    pub(super) fn hold_launch(&mut self, slug: String, session: Session) {
+        self.held_launch = Some(HeldLaunch {
+            key: self.requests.next_number(),
+            slug,
+            session,
         });
     }
 

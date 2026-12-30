@@ -1,6 +1,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { NebulaButton, DarkInput, NebulaCheckBox, OsToggle, FormField, PathField, MultilineFormField } from "widgets.slint";
+import { SlintHeldLaunch } from "friends.slint";
+import { PillBadge, NebulaButton, DarkInput, NebulaCheckBox, OsToggle, FormField, PathField, MultilineFormField } from "widgets.slint";
 
 component ModalBackdrop inherits Rectangle {
     background: Theme.overlay;
@@ -685,6 +686,88 @@ export component ConfirmRemoveFriendModal inherits Rectangle {
         focus-active: root.focus-active;
         keep-clicked => { root.keep(); }
         confirm-clicked => { root.confirm(); }
+    }
+}
+
+// The launch options that came with a friend's session, one on each line.
+export component ReviewLaunchModal inherits Rectangle {
+    in property <SlintHeldLaunch> held;
+    in property <bool> focus-active: true;
+    callback cancel();
+    callback launch();
+
+    init => { modal-focus.focus(); }
+
+    modal-focus := FocusScope { enabled: root.focus-active; }
+
+    ModalShell {
+        width: 100%;
+        height: 100%;
+        max-card-width: 560px;
+        max-card-height: 340px;
+        card-padding: 20px;
+        card-spacing: 12px;
+
+        Text {
+            text: "Unusual Launch Options";
+            color: Theme.text;
+            font-size: 17px;
+            font-weight: 700;
+        }
+        Text {
+            text: "To join " + root.held.from + ", " + root.held.game + " would start with "
+                + (root.held.options.length == 1 ? "this option:" : "these " + root.held.options.length + " options:");
+            color: Theme.text-muted;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            background: Theme.bg;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Theme.border;
+
+            ModalScrollBody {
+                x: 10px;
+                y: 10px;
+                width: parent.width - 20px;
+                height: parent.height - 20px;
+
+                for option in root.held.options: HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: option.text;
+                        color: option.has-path ? Theme.amber : Theme.text;
+                        font-size: 13px;
+                        font-weight: 600;
+                        wrap: char-wrap;
+                    }
+                    if option.has-path: VerticalLayout {
+                        alignment: start;
+                        PillBadge {
+                            label: "Path";
+                            bg-color: Theme.amber-bg;
+                            fg-color: Theme.amber;
+                            stroke-color: Theme.amber;
+                        }
+                    }
+                }
+            }
+        }
+        Text {
+            text: "Launch options can make a game read or overwrite your files. If you do not know what these do, cancel.";
+            color: Theme.text-muted;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            NebulaButton { label: "Cancel"; primary: true; clicked => { root.cancel(); } }
+            NebulaButton { label: "Launch Once"; danger: true; clicked => { root.launch(); } }
+        }
     }
 }
 

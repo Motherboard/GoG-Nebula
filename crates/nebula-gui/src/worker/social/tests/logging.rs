@@ -17,6 +17,22 @@ impl std::io::Write for Log {
 }
 
 impl Log {
+    /// Everything that is logged on this thread until the second value is dropped.
+    fn capture() -> (Self, impl Sized) {
+        let log = Self::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        // With a single subscriber, tracing turns off a log line for good if a test
+        // on another thread, which has no subscriber, happens to reach it first.
+        let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        (log, (guard, second))
+    }
+
     fn text(&self) -> String {
         String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
     }
@@ -24,17 +40,7 @@ impl Log {
 
 #[tokio::test]
 async fn test_debug_log_follows_an_invite_and_a_join_without_private_data() {
-    let log = Log::default();
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::DEBUG)
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _log = tracing::subscriber::set_default(subscriber);
-    // With a single subscriber, tracing turns off a log line for good if a test
-    // on another thread, which has no subscriber, happens to reach it first.
-    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let (log, _capturing) = Log::capture();
 
     let (mut rig, mut game) = Rig::with_lobby("logging").await;
     game.click_invite("our-code").await;
@@ -74,6 +80,30 @@ async fn test_debug_log_follows_an_invite_and_a_join_without_private_data() {
         rest = &rest[at + step.len()..];
     }
     for private in ["Bob", "our-code", "their-code"] {
+        assert!(!text.contains(private), "{private} is in:\n{text}");
+    }
+}
+
+#[tokio::test]
+async fn test_debug_log_does_not_tell_unusual_launch_options() {
+    let (log, _capturing) = Log::capture();
+    let mut rig = Rig::new("logging_held").await;
+    rig.install_writing_args();
+    let key = rig.invite(newer(1, "-logFile /secret/file")).await;
+    rig.command(SocialCommand::JoinInvite(key)).await;
+    let held = rig.view().held_launch.expect("a question");
+    rig.command(SocialCommand::LaunchHeld(held.key)).await;
+    assert_eq!(rig.args().await, "-logFile\n/secret/file\n");
+
+    let text = log.text();
+    for step in [
+        "asking about unusual launch options slug=\"g1\"",
+        "the launch options were accepted slug=\"g1\"",
+        "passing a friend's session to the game",
+    ] {
+        assert!(text.contains(step), "no {step:?} in:\n{text}");
+    }
+    for private in ["Bob", "logFile", "secret"] {
         assert!(!text.contains(private), "{private} is in:\n{text}");
     }
 }

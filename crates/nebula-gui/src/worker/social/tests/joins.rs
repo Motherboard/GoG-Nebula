@@ -14,9 +14,14 @@ use tokio::sync::oneshot;
 
 use super::*;
 use crate::join_state::ActionView;
-use crate::social_state::InviteView;
+use crate::social_state::{HeldLaunchView, InviteView};
 use crate::state::{sample_game, JobKind};
 use crate::worker::jobs::JobOutcome;
+
+/// What Baldur's Gate 3 calls a lobby.
+const LOBBY: &str = "109775243012345678";
+/// What no game calls one.
+const UNUSUAL: &str = r"-logFile Z:\home\you\.bashrc";
 
 /// Bob's invite to the game `900`, sent `age` seconds ago.
 fn invite_from_bob(age: u64) -> GameInvite {
@@ -24,7 +29,7 @@ fn invite_from_bob(age: u64) -> GameInvite {
         sender_id: "2".into(),
         sender_username: "Bob".into(),
         client_id: "555".into(),
-        connection_string: "lobby".to_string().into(),
+        connection_string: LOBBY.to_string().into(),
         game_id: Some("900".into()),
         game_title: Some("Songs of Conquest".into()),
         published_at: Some(current_unix_secs() - age),
@@ -304,7 +309,7 @@ async fn test_join_a_running_game_once_it_has_signed_in() {
     rig.until("the sign-in", |r| r.button().2).await;
     for _ in 0..2 {
         rig.command(SocialCommand::JoinInvite(key)).await;
-        assert_eq!(game.next_join().await, "lobby");
+        assert_eq!(game.next_join().await, LOBBY);
         assert_eq!(rig.button(), ("Join Game".into(), "".into(), true));
     }
     rig.command(SocialCommand::DismissInvite(key)).await;
@@ -325,7 +330,7 @@ async fn test_launch_and_join_starts_the_game_with_the_session() {
     rig.until("the exit", |r| r.state.running_games.is_empty())
         .await;
     let args = std::fs::read_to_string(rig.dir.join("args")).unwrap();
-    assert_eq!(args, "lobby");
+    assert_eq!(args, LOBBY);
     assert_eq!(rig.button(), ("Launch & Join".into(), "".into(), true));
 }
 
@@ -579,7 +584,7 @@ async fn test_new_invite_is_shown_over_the_game() {
     assert!(rig.over_game().unwrap().join.enabled);
 
     rig.command(SocialCommand::JoinInvite(first)).await;
-    assert_eq!(game.next_join().await, "lobby");
+    assert_eq!(game.next_join().await, LOBBY);
     assert_eq!(rig.over_game(), None, "it is answered");
     assert!(rig.shown_invite().is_some());
 
@@ -663,4 +668,156 @@ async fn test_invites_of_two_friends_wait_for_each_other() {
     rig.command(SocialCommand::DismissInvite(bob)).await;
     let shown = rig.over_game().unwrap();
     assert_eq!((shown.from.as_str(), shown.more), ("Cleo", 0));
+}
+
+impl Rig {
+    fn held(&self) -> Option<HeldLaunchView> {
+        self.view().held_launch
+    }
+
+    fn launched(&self) -> bool {
+        !self.state.running_games.is_empty()
+    }
+
+    /// `g1` writes its arguments to a file, one on each line.
+    pub(super) fn install_writing_args(&mut self) {
+        self.install();
+        let exe = self.dir.join("game.sh");
+        std::fs::write(&exe, "#!/bin/sh\nprintf '%s\\n' \"$@\" > args\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// The arguments of the game that just started.
+    pub(super) async fn args(&mut self) -> String {
+        self.until("the exit", |r| !r.launched()).await;
+        std::fs::read_to_string(self.dir.join("args")).unwrap()
+    }
+}
+
+/// Text and whether it is marked as a path, of each launch option.
+fn options(held: &HeldLaunchView) -> Vec<(&str, bool)> {
+    let options = held.options.iter();
+    options.map(|o| (o.text.expose(), o.has_path)).collect()
+}
+
+#[tokio::test]
+async fn test_unusual_launch_options_wait_for_the_user() {
+    let mut rig = Rig::new("held_invite").await;
+    rig.install_writing_args();
+    let key = rig.invite(newer(1, UNUSUAL)).await;
+    assert_eq!(rig.held(), None, "nobody has clicked");
+    rig.command(SocialCommand::JoinInvite(key)).await;
+    assert!(!rig.launched());
+    let held = rig.held().expect("a question");
+    assert_eq!((&*held.from, &*held.game), ("Bob", "Game One"));
+    let shown = [("-logFile", false), (r"Z:\home\you\.bashrc", true)];
+    assert_eq!(options(&held), shown);
+
+    rig.command(SocialCommand::LaunchHeld(held.key)).await;
+    assert!(rig.launched());
+    assert_eq!(rig.held(), None);
+    assert_eq!(rig.args().await, "-logFile\nZ:\\home\\you\\.bashrc\n");
+
+    // The answer was for that one time.
+    rig.command(SocialCommand::JoinInvite(key)).await;
+    assert!(!rig.launched());
+    assert_ne!(rig.held().unwrap().key, held.key);
+    assert_eq!(rig.errors(), [""; 0]);
+}
+
+#[tokio::test]
+async fn test_unusual_launch_options_of_a_friends_status_wait_too() {
+    let mut rig = Rig::new("held_friend").await;
+    rig.install();
+    rig.bob_opens("-batchmode").await;
+    rig.command(SocialCommand::JoinFriend("2".into())).await;
+    assert!(!rig.launched());
+    let held = rig.held().expect("a question");
+    assert_eq!(held.from, "Bob");
+    assert_eq!(options(&held), [("-batchmode", false)]);
+    rig.command(SocialCommand::LaunchHeld(held.key)).await;
+    assert!(rig.launched());
+    rig.stop_real_launch();
+}
+
+#[tokio::test]
+async fn test_cancelled_launch_does_not_start_the_game() {
+    let mut rig = Rig::new("held_cancel").await;
+    rig.install();
+    let key = rig.invite(newer(1, UNUSUAL)).await;
+    rig.command(SocialCommand::JoinInvite(key)).await;
+    let first = rig.held().expect("a question").key;
+    rig.command(SocialCommand::CancelHeld(first)).await;
+    assert_eq!(rig.held(), None);
+    rig.command(SocialCommand::LaunchHeld(first)).await;
+    assert!(!rig.launched());
+    assert!(rig.shown_invite().is_some(), "it can be tried again");
+
+    // A late click is not an answer to the next question.
+    rig.command(SocialCommand::JoinInvite(key)).await;
+    rig.command(SocialCommand::LaunchHeld(first)).await;
+    rig.command(SocialCommand::CancelHeld(first)).await;
+    assert!(!rig.launched() && rig.held().is_some());
+}
+
+#[tokio::test]
+async fn test_question_ends_with_its_invite() {
+    let mut rig = Rig::new("held_invite_gone").await;
+    rig.install();
+    let old = rig.invite(newer(5, UNUSUAL)).await;
+    rig.command(SocialCommand::JoinInvite(old)).await;
+    assert!(rig.held().is_some());
+    let new = rig.invite(newer(1, "-batchmode")).await;
+    assert_eq!(rig.held(), None, "replaced");
+    rig.command(SocialCommand::JoinInvite(new)).await;
+    assert!(rig.held().is_some());
+    rig.command(SocialCommand::DismissInvite(new)).await;
+    assert_eq!(rig.held(), None, "dismissed");
+}
+
+#[tokio::test]
+async fn test_question_ends_when_the_game_starts_without_it() {
+    let mut rig = Rig::new("held_started").await;
+    rig.install();
+    let key = rig.invite(newer(1, UNUSUAL)).await;
+    rig.command(SocialCommand::JoinInvite(key)).await;
+    let held = rig.held().expect("a question").key;
+    rig.run();
+    // Before the window knows.
+    rig.command(SocialCommand::LaunchHeld(held)).await;
+    assert_eq!(rig.held(), None);
+    assert_eq!(rig.errors(), [""; 0]);
+    rig.exit("g1").await;
+    assert_eq!(rig.held(), None, "it does not come back");
+}
+
+#[tokio::test]
+async fn test_sign_out_ends_the_question() {
+    let mut rig = Rig::new("held_sign_out").await;
+    rig.install();
+    let key = rig.invite(newer(1, UNUSUAL)).await;
+    rig.command(SocialCommand::JoinInvite(key)).await;
+    assert!(rig.held().is_some());
+    rig.state.handle_command(sign_out("111")).await;
+    assert_eq!(rig.held(), None);
+    rig.state.complete_login(tokens_of("111", "alice"));
+    assert_eq!(rig.held(), None);
+}
+
+#[tokio::test]
+async fn test_launch_options_hide_nothing_and_stay_out_of_debug_output() {
+    let mut rig = Rig::new("held_text").await;
+    rig.install();
+    let code = "a\u{202e}b\u{7}\u{200b}  -o=/tmp/x \"q\\";
+    let key = rig.invite(newer(1, code)).await;
+    rig.command(SocialCommand::JoinInvite(key)).await;
+    let held = rig.held().expect("a question");
+    let shown = [
+        (r"a\u{202e}b\u{7}\u{200b}", false),
+        ("-o=/tmp/x", true),
+        ("\"q\\", true),
+    ];
+    assert_eq!(options(&held), shown);
+    let debug = format!("{:?}", rig.view());
+    assert!(debug.contains("held_launch") && !debug.contains("/tmp/x"));
 }
