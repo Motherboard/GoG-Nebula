@@ -349,6 +349,7 @@ impl UiSink for SlintUiSink {
                 ui.set_detail_is_launching(d.is_launching);
                 ui.set_detail_launch_phase(SharedString::from(d.launch_phase_label));
                 ui.set_detail_launch_fraction_milli(d.launch_progress_milli);
+                ui.set_detail_launch_percent(SharedString::from(d.launch_percent_label));
                 ui.set_detail_runner_label(SharedString::from(d.runner_label));
                 ui.set_detail_build_label(SharedString::from(d.build_label));
                 ui.set_detail_update_label(SharedString::from(d.update_label));

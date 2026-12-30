@@ -36,10 +36,10 @@ use crate::covers::{load_or_fetch_cover, DecodedCover};
 use crate::join_state::GameRun;
 use crate::social_state::{SocialSnapshot, SocialState};
 use crate::state::{
-    compute_action_guards, launch_phase_label, launch_phase_progress_milli, project_detail,
-    project_rows, ActionGuards, AddDetection, AddExistingDraft, AuthView, BannerMessage,
-    DetectSource, GameDetailView, GameKey, GameRowView, GameTab, JobView, LaunchOptionsDraft,
-    ProjectionContext, RunnerSettingsDraft, RunningGameStatus, TabKind, UpdateCheckRecord,
+    compute_action_guards, launch_percent_label, launch_phase_label, project_detail, project_rows,
+    ActionGuards, AddDetection, AddExistingDraft, AuthView, BannerMessage, DetectSource,
+    GameDetailView, GameKey, GameRowView, GameTab, JobView, LaunchOptionsDraft, ProjectionContext,
+    RunnerSettingsDraft, RunningGameStatus, TabKind, UpdateCheckRecord,
 };
 
 use self::events::InternalEvent;
@@ -499,7 +499,7 @@ impl WorkerState {
                     slug.clone(),
                     RunningGameStatus {
                         online: h.online,
-                        launch_phase: h.launch_phase,
+                        launch_phase: h.launch_phase.clone(),
                     },
                 )
             })
@@ -541,12 +541,14 @@ impl WorkerState {
         if running_count == 1 {
             if let Some((_, h)) = self.running_games.iter().next() {
                 if !h.launch_phase.is_running() {
-                    parts.push(format!(
-                        "Launching {}: {} ({}%)",
-                        h.name,
-                        launch_phase_label(h.launch_phase, &self.config.runner.proton_path),
-                        launch_phase_progress_milli(h.launch_phase) / 10
-                    ));
+                    let phase =
+                        launch_phase_label(&h.launch_phase, &self.config.runner.proton_path);
+                    let mut launching = format!("Launching {}: {phase}", h.name);
+                    let percent = launch_percent_label(&h.launch_phase);
+                    if !percent.is_empty() {
+                        launching.push_str(&format!(" ({percent})"));
+                    }
+                    parts.push(launching);
                 } else if h.online {
                     parts.push(format!("{DEFAULT_COMM_ADDR} active for {}", h.name));
                 } else {

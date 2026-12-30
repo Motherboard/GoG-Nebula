@@ -191,6 +191,7 @@ export component MainWindow inherits Window {
     in property <bool> detail-is-launching: false;
     in property <string> detail-launch-phase: "";
     in property <int> detail-launch-fraction-milli: 0;
+    in property <string> detail-launch-percent: "";
     in property <string> detail-runner-label: "";
     in property <string> detail-build-label: "";
     in property <string> detail-update-label: "";
@@ -815,6 +816,7 @@ export component MainWindow inherits Window {
                                     heading: "Launching " + root.detail-title;
                                     phase: root.detail-launch-phase;
                                     fraction-milli: root.detail-launch-fraction-milli;
+                                    percent: root.detail-launch-percent;
                                     stop-clicked => { root.stop-game(); }
                                 }
 

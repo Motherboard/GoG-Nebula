@@ -8,7 +8,7 @@ use nebula_core::config::{
 };
 use nebula_core::downloader::{DownloadPhase, DownloadProgress};
 use nebula_core::error::NebulaError;
-use nebula_core::launcher::LaunchPhase;
+use nebula_core::launcher::{LaunchPhase, RuntimeStep};
 use nebula_core::library::{LibraryCache, OwnedGame, UpdateCheckStatus, WorksOn};
 use nebula_core::manifest::{
     detect_wine_prefix, require_addable_gog_game, slugify_game_name, DetectedGogInstall,
@@ -131,6 +131,8 @@ pub struct GameDetailView {
     pub is_launching: bool,
     pub launch_phase_label: String,
     pub launch_progress_milli: i32,
+    /// Empty while nobody knows how much is done.
+    pub launch_percent_label: String,
     pub os: GameOs,
     pub supports_windows: bool,
     pub supports_linux: bool,
@@ -516,12 +518,12 @@ pub(crate) fn job_matches_game(job: &JobRef, slug: Option<&str>, gog_id: Option<
     false
 }
 
-pub fn launch_phase_progress_milli(phase: LaunchPhase) -> i32 {
+pub fn launch_phase_progress_milli(phase: &LaunchPhase) -> i32 {
     match phase {
         LaunchPhase::Validating => 100,
         LaunchPhase::Authenticating => 200,
         LaunchPhase::StartingGalaxyService => 300,
-        LaunchPhase::PreparingRuntime => 450,
+        LaunchPhase::PreparingRuntime(_) => 450,
         LaunchPhase::StartingProton => 600,
         LaunchPhase::LaunchingExecutable => 750,
         LaunchPhase::ConnectingGalaxy => 900,
@@ -529,12 +531,34 @@ pub fn launch_phase_progress_milli(phase: LaunchPhase) -> i32 {
     }
 }
 
-pub fn launch_phase_label(phase: LaunchPhase, proton_path: &str) -> String {
+/// Empty while nobody knows how much is done.
+pub fn launch_percent_label(phase: &LaunchPhase) -> String {
+    if phase.fetching().is_some() {
+        String::new()
+    } else {
+        format!("{}%", launch_phase_progress_milli(phase) / 10)
+    }
+}
+
+fn launching_status_label(phase: &LaunchPhase) -> String {
+    match launch_percent_label(phase).as_str() {
+        "" => "Starting...".to_string(),
+        percent => format!("Starting {percent}"),
+    }
+}
+
+pub fn launch_phase_label(phase: &LaunchPhase, proton_path: &str) -> String {
     match phase {
         LaunchPhase::Validating => "Validating game configuration...".to_string(),
         LaunchPhase::Authenticating => "Authenticating with GOG...".to_string(),
         LaunchPhase::StartingGalaxyService => "Starting Galaxy service...".to_string(),
-        LaunchPhase::PreparingRuntime => {
+        LaunchPhase::PreparingRuntime(RuntimeStep::Downloading(name)) => {
+            format!("Downloading {name}...")
+        }
+        LaunchPhase::PreparingRuntime(RuntimeStep::Installing(name)) => {
+            format!("Installing {name}...")
+        }
+        LaunchPhase::PreparingRuntime(RuntimeStep::Checking) => {
             if proton_path.is_empty() {
                 "Preparing Proton runtime...".to_string()
             } else {
@@ -664,10 +688,7 @@ pub fn project_rows(tab: GameTab, search: &str, ctx: &ProjectionContext<'_>) -> 
                     js
                 } else if let Some(rs) = run_state {
                     if !rs.launch_phase.is_running() {
-                        format!(
-                            "Starting {}%",
-                            launch_phase_progress_milli(rs.launch_phase) / 10
-                        )
+                        launching_status_label(&rs.launch_phase)
                     } else if rs.online {
                         "Running (Online)".to_string()
                     } else {
@@ -745,10 +766,7 @@ pub fn project_rows(tab: GameTab, search: &str, ctx: &ProjectionContext<'_>) -> 
                         js
                     } else if let Some(rs) = run_state {
                         if !rs.launch_phase.is_running() {
-                            format!(
-                                "Starting {}%",
-                                launch_phase_progress_milli(rs.launch_phase) / 10
-                            )
+                            launching_status_label(&rs.launch_phase)
                         } else {
                             "Running".to_string()
                         }
@@ -813,14 +831,16 @@ pub fn project_detail(
             let is_running = run_state.is_some();
             let running_online = run_state.is_some_and(|rs| rs.online);
             let active_launch = run_state.filter(|rs| !rs.launch_phase.is_running());
-            let (is_launching, launch_phase_label, launch_progress_milli) = match active_launch {
-                Some(rs) => (
-                    true,
-                    launch_phase_label(rs.launch_phase, &ctx.config.runner.proton_path),
-                    launch_phase_progress_milli(rs.launch_phase),
-                ),
-                None => (false, String::new(), 0),
-            };
+            let (is_launching, launch_phase_label, launch_progress_milli, launch_percent_label) =
+                match active_launch {
+                    Some(rs) => (
+                        true,
+                        launch_phase_label(&rs.launch_phase, &ctx.config.runner.proton_path),
+                        launch_phase_progress_milli(&rs.launch_phase),
+                        launch_percent_label(&rs.launch_phase),
+                    ),
+                    None => (false, String::new(), 0, String::new()),
+                };
             let guards = compute_action_guards(
                 Some(slug),
                 game.gog_id.as_deref(),
@@ -887,6 +907,7 @@ pub fn project_detail(
                 is_launching,
                 launch_phase_label,
                 launch_progress_milli,
+                launch_percent_label,
                 os: game.os,
                 supports_windows: owned.map(|o| o.works_on.windows).unwrap_or(true),
                 supports_linux: owned
@@ -941,6 +962,7 @@ pub fn project_detail(
                 is_launching: false,
                 launch_phase_label: String::new(),
                 launch_progress_milli: 0,
+                launch_percent_label: String::new(),
                 os: preferred_os,
                 supports_windows: owned.works_on.windows,
                 supports_linux: owned.works_on.linux,
@@ -1389,6 +1411,7 @@ mod tests {
         assert!(detail.is_running);
         assert!(detail.is_launching);
         assert_eq!(detail.launch_progress_milli, 600);
+        assert_eq!(detail.launch_percent_label, "60%");
         assert_eq!(detail.launch_phase_label, "Starting Proton environment...");
 
         // Once Running is reached, is_launching clears cleanly
@@ -1409,6 +1432,55 @@ mod tests {
         assert!(detail_live.is_running);
         assert!(!detail_live.is_launching);
         assert_eq!(detail_live.launch_progress_milli, 0);
+    }
+
+    #[test]
+    fn test_launch_names_the_download_and_shows_no_percentage() {
+        let mut cfg = AppConfig::default_for_host();
+        cfg.games.clear();
+        cfg.add_game(
+            "bg3".into(),
+            sample_game(
+                "Baldur's Gate 3",
+                Some("1456460669"),
+                GameOs::Windows,
+                PathBuf::from("/games/bg3.exe"),
+            ),
+        );
+        let updates = HashMap::new();
+        for (step, label) in [
+            (
+                RuntimeStep::Downloading("GE-Proton11-20".into()),
+                "Downloading GE-Proton11-20...",
+            ),
+            (
+                RuntimeStep::Installing("GE-Proton11-20".into()),
+                "Installing GE-Proton11-20...",
+            ),
+        ] {
+            let running = HashMap::from([(
+                "bg3".to_string(),
+                RunningGameStatus {
+                    online: true,
+                    launch_phase: LaunchPhase::PreparingRuntime(step),
+                },
+            )]);
+            let ctx = ProjectionContext {
+                config: &cfg,
+                cache: None,
+                updates: &updates,
+                running: &running,
+                active_job: None,
+                logged_in: true,
+            };
+            let detail =
+                project_detail(Some(&GameKey::Installed("bg3".into())), None, &ctx).unwrap();
+            assert!(detail.is_launching);
+            assert_eq!(detail.launch_phase_label, label);
+            assert_eq!(detail.launch_percent_label, "");
+            let rows = project_rows(GameTab::Installed, "", &ctx);
+            assert_eq!(rows[0].status_label, "Starting...");
+        }
     }
 
     #[test]

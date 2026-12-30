@@ -122,6 +122,10 @@ pub enum NebulaError {
     #[error("operation cancelled")]
     Cancelled,
 
+    /// The runner gave up while it fetched Proton or the Steam Runtime.
+    #[error("{name} could not be downloaded or installed. Check your internet connection and free disk space, then try again")]
+    RuntimeNotInstalled { name: String },
+
     #[error("download error: {0}")]
     Download(String),
 }

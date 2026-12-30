@@ -499,6 +499,7 @@ export component LaunchProgressCard inherits VerticalLayout {
     in property <string> heading;
     in property <string> phase;
     in property <int> fraction-milli: 0;
+    in property <string> percent;
     callback stop-clicked();
 
     ProgressCardShell {
@@ -520,7 +521,7 @@ export component LaunchProgressCard inherits VerticalLayout {
                 horizontal-stretch: 1;
             }
             Text {
-                text: Math.round(Math.clamp(root.fraction-milli, 0, 1000) / 10) + "%";
+                text: root.percent;
                 color: Theme.text;
                 font-size: 12px;
                 font-weight: 600;

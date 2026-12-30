@@ -673,6 +673,105 @@ async fn test_worker_launch_emits_launch_progress_and_transitions_to_running() {
     let _ = std::fs::remove_dir_all(&cfg_dir);
 }
 
+/// Launches a Windows game with a stand-in for umu and returns its sink, the
+/// commands of the window and the folder to delete.
+async fn launch_with_mock_umu(
+    name: &str,
+    umu_script: &str,
+) -> (Arc<MockSink>, mpsc::UnboundedSender<UiCommand>, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let cfg_dir = temp_dir(name);
+    let umu = cfg_dir.join("umu-run");
+    std::fs::write(&umu, umu_script).unwrap();
+    std::fs::set_permissions(&umu, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let exe = cfg_dir.join("game.exe");
+    std::fs::write(&exe, "").unwrap();
+
+    let mut cfg = AppConfig::default_for_host();
+    cfg.runner.umu_path = umu;
+    cfg.games.clear();
+    cfg.add_game(
+        "demo".into(),
+        GameConfig {
+            prefix: cfg_dir.clone(),
+            install_dir: Some(cfg_dir.clone()),
+            working_dir: Some(cfg_dir.clone()),
+            ..sample_game("Demo Game", None, GameOs::Windows, exe)
+        },
+    );
+    cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+
+    let sink = Arc::new(MockSink::default());
+    let tx = spawn_worker(cfg_dir.clone(), cfg_dir.join("cache"), sink.clone());
+    tx.send(UiCommand::Init).unwrap();
+    wait_until(&sink, || !sink.snapshots.lock().unwrap().is_empty()).await;
+    tx.send(UiCommand::LaunchGame {
+        slug: "demo".into(),
+        offline: true,
+    })
+    .unwrap();
+    (sink, tx, cfg_dir)
+}
+
+#[tokio::test]
+async fn test_worker_shows_the_proton_download_and_can_stop_it() {
+    let (sink, tx, cfg_dir) = launch_with_mock_umu(
+        "launch_proton_download",
+        "#!/bin/sh\n\
+         echo 'INFO: Downloading GE-Proton11-20.tar.gz...' >&2\n\
+         exec sleep 30\n",
+    )
+    .await;
+    wait_until(&sink, || {
+        sink.snapshots.lock().unwrap().last().is_some_and(|s| {
+            s.footer_status == "Launching Demo Game: Downloading GE-Proton11-20..."
+        })
+    })
+    .await;
+
+    tx.send(UiCommand::StopGame {
+        slug: "demo".into(),
+    })
+    .unwrap();
+    wait_until(&sink, || {
+        let banners = sink.banners.lock().unwrap();
+        banners.iter().any(|b| b.text == "Stopped Demo Game.")
+    })
+    .await;
+    assert!(!sink.banners.lock().unwrap().iter().any(|b| b.is_error));
+
+    tx.send(UiCommand::RequestQuit { force_stop: true })
+        .unwrap();
+    wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
+#[tokio::test]
+async fn test_worker_says_when_proton_could_not_be_downloaded() {
+    let (sink, tx, cfg_dir) = launch_with_mock_umu(
+        "launch_proton_download_failed",
+        "#!/bin/sh\n\
+         echo 'INFO: Downloading GE-Proton11-20.tar.gz...' >&2\n\
+         echo 'ERROR: Aborting Proton install due to network error' >&2\n",
+    )
+    .await;
+    wait_until(&sink, || {
+        sink.banners.lock().unwrap().iter().any(|b| {
+            b.is_error
+                && b.text.starts_with(
+                    "Game Demo Game failed: GE-Proton11-20 could not be downloaded or installed.",
+                )
+        })
+    })
+    .await;
+
+    tx.send(UiCommand::RequestQuit { force_stop: true })
+        .unwrap();
+    wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
 #[tokio::test]
 async fn test_update_scheduler_priority_promotion_concurrency_limit_and_express_slot() {
     let mut sched = UpdateScheduler::default();

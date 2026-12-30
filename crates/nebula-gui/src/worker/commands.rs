@@ -145,12 +145,12 @@ impl WorkerState {
 
         let (stop_tx, stop_rx) = oneshot::channel();
         let initial_phase = LaunchPhase::Validating;
-        let (prog_tx, mut prog_rx) = watch::channel(initial_phase);
+        let (prog_tx, mut prog_rx) = watch::channel(initial_phase.clone());
         let slug_for_prog = slug.to_string();
         let ev_tx_prog = self.ev_tx.clone();
         tokio::spawn(async move {
             while prog_rx.changed().await.is_ok() {
-                let phase = *prog_rx.borrow();
+                let phase = prog_rx.borrow().clone();
                 if ev_tx_prog
                     .send(InternalEvent::LaunchProgress {
                         slug: slug_for_prog.clone(),
