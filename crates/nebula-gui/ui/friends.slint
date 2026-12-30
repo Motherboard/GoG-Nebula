@@ -38,6 +38,20 @@ export struct SlintInvite {
     more: int,
 }
 
+export struct SlintLaunchOption {
+    text: string,
+    has-path: bool,
+}
+
+// A game that waits until the user has seen its launch options.
+export struct SlintHeldLaunch {
+    // A key for commands, never shown. Never 0.
+    key: int,
+    from: string,
+    game: string,
+    options: [SlintLaunchOption],
+}
+
 // Someone shown on the right-hand side.
 export struct SlintPerson {
     // A key for commands, never shown.
@@ -66,6 +80,8 @@ export global SocialBridge {
     in property <[SlintSocialRow]> rows;
     // The newest game invite, if there is one.
     in property <[SlintInvite]> invites;
+    // One at most.
+    in property <[SlintHeldLaunch]> held-launches;
     in property <bool> has-person;
     in property <SlintPerson> person;
     in property <bool> searching;
@@ -84,6 +100,9 @@ export global SocialBridge {
     in-out property <string> remove-user-id;
     in-out property <string> remove-username;
 
+    // The held launch whose options are on screen, or 0.
+    in-out property <int> options-key;
+
     callback refresh();
     callback filter-changed(string);
     // An empty ID shows the search for new friends.
@@ -97,6 +116,8 @@ export global SocialBridge {
     callback invite-friend(string);
     callback join-invite(int);
     callback dismiss-invite(int);
+    callback launch-held(int);
+    callback cancel-held(int);
 }
 
 component Monogram inherits Rectangle {
@@ -550,6 +571,48 @@ export component InviteBanner inherits Rectangle {
             invite: root.invite;
             join => { SocialBridge.join-invite(root.invite.key); }
             dismiss => { SocialBridge.dismiss-invite(root.invite.key); }
+        }
+    }
+}
+
+// Asks before a game starts with launch options that came from a friend. Only
+// the options themselves offer to start it.
+export component HeldLaunchBanner inherits Rectangle {
+    in property <SlintHeldLaunch> held;
+
+    background: Theme.amber-bg;
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 10px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 8px;
+
+        Text {
+            horizontal-stretch: 1;
+            text: "Joining " + root.held.from + " adds unusual launch options to " + root.held.game;
+            color: Theme.text;
+            font-size: 13px;
+            font-weight: 600;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            alignment: center;
+            NebulaButton {
+                label: "Show Options";
+                compact: true;
+                clicked => { SocialBridge.options-key = root.held.key; }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            NebulaButton {
+                label: "Cancel";
+                compact: true;
+                clicked => { SocialBridge.cancel-held(root.held.key); }
+            }
         }
     }
 }

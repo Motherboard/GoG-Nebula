@@ -3,6 +3,8 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+use nebula_core::launcher::join_arguments;
+use nebula_core::redacted::RedactedString;
 use nebula_core::social::games::KnownGames;
 use nebula_core::social::invites::{GameInvite, InviteKey, ListedInvite};
 use nebula_core::social::models::{
@@ -79,6 +81,7 @@ pub struct SocialProjectionContext<'a> {
     pub joins: JoinContext<'a>,
     /// The title of our game if friends can be invited to it, or why not.
     pub lobby: Result<&'a str, &'static str>,
+    pub held_launch: Option<HeldLaunchView>,
 }
 
 /// Everything the window shows about friends. `user_id` fields are keys for
@@ -106,6 +109,26 @@ pub struct SocialSnapshot {
     pub detail: Option<FriendDetail>,
     pub search: SearchView,
     pub over_game: OverGame,
+    pub held_launch: Option<HeldLaunchView>,
+}
+
+/// A game that is not started before the user has agreed to the launch options
+/// that came with a friend's session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldLaunchView {
+    pub key: u64,
+    /// The friend.
+    pub from: String,
+    /// The game's title.
+    pub game: String,
+    pub options: Vec<LaunchOptionView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchOptionView {
+    /// One argument, with nothing in it hidden.
+    pub text: RedactedString,
+    pub has_path: bool,
 }
 
 /// What is shown over the running game.
@@ -226,6 +249,36 @@ impl SocialState {
     }
 }
 
+impl HeldLaunchView {
+    pub fn new(key: u64, username: &str, game: &str, code: &RedactedString) -> Self {
+        Self {
+            key,
+            from: sender_name(username),
+            game: one_line(game),
+            options: join_arguments(code)
+                .map(|option| LaunchOptionView {
+                    text: show_hidden(option).into(),
+                    has_path: option.contains(['/', '\\']),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Spells out everything but visible ASCII, since other characters can look like
+/// nothing or change the order of the text.
+fn show_hidden(text: &str) -> String {
+    let mut shown = String::new();
+    for c in text.chars() {
+        if c.is_ascii_graphic() {
+            shown.push(c);
+        } else {
+            shown.extend(c.escape_unicode());
+        }
+    }
+    shown
+}
+
 pub fn project_social(state: &SocialState, ctx: &SocialProjectionContext<'_>) -> SocialSnapshot {
     let signed_in = ctx.auth.logged_in;
     let mut snapshot = SocialSnapshot {
@@ -245,6 +298,7 @@ pub fn project_social(state: &SocialState, ctx: &SocialProjectionContext<'_>) ->
         detail: None,
         search: SearchView::default(),
         over_game: OverGame::default(),
+        held_launch: None,
     };
     if !signed_in || ctx.auth.expired {
         return snapshot;
@@ -277,6 +331,7 @@ pub fn project_social(state: &SocialState, ctx: &SocialProjectionContext<'_>) ->
         friends: panel(state, ctx),
         invite: announced_invite(state, ctx),
     };
+    snapshot.held_launch = ctx.held_launch.clone();
     snapshot
 }
 
@@ -392,21 +447,18 @@ fn invite_view(
     ctx: &SocialProjectionContext<'_>,
 ) -> InviteView {
     let ListedInvite { key, invite, .. } = listed;
-    let or = |text: String, fallback: &str| {
-        if text.is_empty() {
-            fallback.into()
-        } else {
-            text
-        }
-    };
     let title = invite_title(invite, ctx.joins.known).unwrap_or_default();
     InviteView {
         key: *key,
-        from: or(one_line(&invite.sender_username), "a GOG friend"),
-        game: or(one_line(title), "Multiplayer Game"),
+        from: sender_name(&invite.sender_username),
+        game: one_line_or(title, "Multiplayer Game"),
         join: join.view(),
         more: 0,
     }
+}
+
+fn sender_name(username: &str) -> String {
+    one_line_or(username, "a GOG friend")
 }
 
 fn title<'a>(presence: Option<&FriendPresence>, known: KnownGames<'a>) -> Option<&'a str> {
@@ -541,6 +593,13 @@ fn search(state: &SocialState, auth: &AuthView) -> SearchView {
 }
 
 /// Text from GOG on one line, so that it cannot break the layout.
+fn one_line_or(text: &str, fallback: &str) -> String {
+    match one_line(text) {
+        empty if empty.is_empty() => fallback.into(),
+        text => text,
+    }
+}
+
 fn one_line(text: &str) -> String {
     let spaced = text.replace(char::is_control, " ");
     spaced.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -647,6 +706,7 @@ mod tests {
         project_social(
             state,
             &SocialProjectionContext {
+                held_launch: None,
                 lobby: Err("no lobby"),
                 auth: &auth,
                 social_generation: 3,
@@ -737,6 +797,7 @@ mod tests {
                 &state,
                 &SocialProjectionContext {
                     lobby: Err("no lobby"),
+                    held_launch: None,
                     auth,
                     social_generation: 0,
                     invites: &[],
@@ -766,6 +827,7 @@ mod tests {
                 &state_with(&[]),
                 &SocialProjectionContext {
                     lobby: Err("no lobby"),
+                    held_launch: None,
                     auth: &AuthView {
                         logged_in: true,
                         ..AuthView::default()

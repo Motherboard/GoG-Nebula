@@ -2,17 +2,19 @@
 
 use nebula_core::social::invites::InviteKey;
 use nebula_core::social::models::{PresenceState, Relationship};
-use slint::{ComponentHandle, SharedString};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::join_state::ActionView;
-use crate::social_state::{InviteView, PersonRow, SocialSnapshot, NO_FRIENDS, WAITING_FOR_FRIENDS};
+use crate::social_state::{
+    HeldLaunchView, InviteView, PersonRow, SocialSnapshot, NO_FRIENDS, WAITING_FOR_FRIENDS,
+};
 use crate::state::title_monogram;
 use crate::ui_model::show_rows;
 use crate::worker::{SocialCommand, UiCommand};
 use crate::{
-    MainWindow, PresenceKind, RelationKind, SlintAction, SlintInvite, SlintPerson, SlintSocialRow,
-    SocialBridge, SocialRowKind,
+    MainWindow, PresenceKind, RelationKind, SlintAction, SlintHeldLaunch, SlintInvite,
+    SlintLaunchOption, SlintPerson, SlintSocialRow, SocialBridge, SocialRowKind,
 };
 
 /// Whether something typed or opened in session `then` belongs to another
@@ -159,6 +161,15 @@ pub fn apply(ui: &MainWindow, snapshot: &SocialSnapshot) {
         |invites| bridge.set_invites(invites),
     );
 
+    // A new list only for a new question, so that a press on one cannot be
+    // released onto the next one, and the options stay scrolled.
+    let shown = bridge.get_held_launches().row_data(0).map(|held| held.key);
+    let held = snapshot.held_launch.as_ref().map(slint_held_launch);
+    if shown != held.as_ref().map(|held| held.key) {
+        bridge.set_options_key(0);
+        bridge.set_held_launches(ModelRc::new(VecModel::from_iter(held)));
+    }
+
     bridge.set_has_person(snapshot.detail.is_some());
     if let Some(d) = &snapshot.detail {
         bridge.set_person(SlintPerson {
@@ -206,6 +217,19 @@ pub fn slint_invite(invite: &InviteView) -> SlintInvite {
     }
 }
 
+fn slint_held_launch(held: &HeldLaunchView) -> SlintHeldLaunch {
+    let options = held.options.iter().map(|option| SlintLaunchOption {
+        text: option.text.expose().into(),
+        has_path: option.has_path,
+    });
+    SlintHeldLaunch {
+        key: held.key as i32,
+        from: held.from.as_str().into(),
+        game: held.game.as_str().into(),
+        options: ModelRc::new(VecModel::from_iter(options)),
+    }
+}
+
 pub fn bind(ui: &MainWindow, commands: UnboundedSender<UiCommand>) {
     let bridge = ui.global::<SocialBridge>();
     let send = |command: fn(String) -> SocialCommand| {
@@ -223,14 +247,16 @@ pub fn bind(ui: &MainWindow, commands: UnboundedSender<UiCommand>) {
     bridge.on_send_request(send(SocialCommand::SendRequest));
     bridge.on_join_friend(send(SocialCommand::JoinFriend));
     bridge.on_invite_friend(send(SocialCommand::InviteFriend));
-    let send_key = |command: fn(InviteKey) -> SocialCommand| {
+    let send_key = |command: fn(u64) -> SocialCommand| {
         let commands = commands.clone();
         move |key: i32| {
-            let _ = commands.send(UiCommand::Social(command(InviteKey(key as u64))));
+            let _ = commands.send(UiCommand::Social(command(key as u64)));
         }
     };
-    bridge.on_join_invite(send_key(SocialCommand::JoinInvite));
-    bridge.on_dismiss_invite(send_key(SocialCommand::DismissInvite));
+    bridge.on_join_invite(send_key(|key| SocialCommand::JoinInvite(InviteKey(key))));
+    bridge.on_dismiss_invite(send_key(|key| SocialCommand::DismissInvite(InviteKey(key))));
+    bridge.on_launch_held(send_key(SocialCommand::LaunchHeld));
+    bridge.on_cancel_held(send_key(SocialCommand::CancelHeld));
     bridge.on_refresh(move || {
         let _ = commands.send(UiCommand::Social(SocialCommand::Refresh));
     });
@@ -238,6 +264,13 @@ pub fn bind(ui: &MainWindow, commands: UnboundedSender<UiCommand>) {
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
+
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
+    use slint::{LogicalPosition, LogicalSize, PlatformError, Rgb8Pixel};
+    use tokio::sync::mpsc::unbounded_channel;
+
     use super::*;
     use crate::social_state::{FriendDetail, FriendRow, OverGame, SearchView};
 
@@ -276,6 +309,7 @@ mod tests {
             }),
             search: SearchView::default(),
             over_game: OverGame::default(),
+            held_launch: None,
         }
     }
 
@@ -313,6 +347,117 @@ mod tests {
         assert!(closes_remove_dialog(3, "1", &shown));
         shown.detail = None;
         assert!(closes_remove_dialog(3, "1", &shown));
+    }
+
+    /// Draws the window into memory.
+    struct InMemory(Rc<MinimalSoftwareWindow>);
+
+    impl Platform for InMemory {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn click(window: &MinimalSoftwareWindow, (x, y): (f32, f32)) {
+        let position = LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        for event in [
+            WindowEvent::PointerMoved { position },
+            WindowEvent::PointerPressed { position, button },
+            WindowEvent::PointerReleased { position, button },
+        ] {
+            window.window().dispatch_event(event);
+        }
+        draw(window);
+    }
+
+    /// Also lays the window out, so that the next click finds its buttons.
+    fn draw(window: &MinimalSoftwareWindow) -> Vec<Rgb8Pixel> {
+        window.request_redraw();
+        let size = window.size();
+        let mut pixels = vec![Rgb8Pixel::default(); (size.width * size.height) as usize];
+        window.draw_if_needed(|renderer| {
+            renderer.render(&mut pixels, size.width as usize);
+        });
+        pixels
+    }
+
+    fn held(key: u64) -> SocialSnapshot {
+        let code = r"-logFile Z:\home\you\.bashrc".to_string().into();
+        SocialSnapshot {
+            held_launch: Some(HeldLaunchView::new(key, "Bob", "Game One", &code)),
+            ..snapshot()
+        }
+    }
+
+    #[test]
+    fn test_held_launch_starts_only_from_its_options() {
+        const SHOW_OPTIONS: (f32, f32) = (870.0, 73.0);
+        const CANCEL: (f32, f32) = (959.0, 73.0);
+        const LAUNCH_ONCE: (f32, f32) = (704.0, 483.0);
+        const CANCEL_OPTIONS: (f32, f32) = (604.0, 483.0);
+        // Slint needs a thread of its own.
+        let test = || {
+            let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+            slint::platform::set_platform(Box::new(InMemory(window.clone()))).unwrap();
+            let ui = MainWindow::new().unwrap();
+            let (commands, mut sent) = unbounded_channel();
+            bind(&ui, commands);
+            ui.show().unwrap();
+            window.set_size(LogicalSize::new(1000.0, 700.0));
+            let options_open = || {
+                let open = ui.global::<SocialBridge>().get_options_key() != 0;
+                // Nothing behind the options may take the keyboard.
+                assert_eq!(ui.get_any_modal_open(), open);
+                open
+            };
+            let mut sent = || match sent.try_recv().ok()? {
+                UiCommand::Social(command) => Some(command),
+                other => panic!("{other:?}"),
+            };
+
+            apply(&ui, &held(7));
+            draw(&window);
+            click(&window, LAUNCH_ONCE);
+            assert_eq!(sent(), None, "the options were not seen");
+            click(&window, SHOW_OPTIONS);
+            assert!(options_open());
+            assert_eq!(sent(), None);
+            // Other news about friends change nothing.
+            apply(&ui, &held(7));
+            assert!(options_open());
+            click(&window, LAUNCH_ONCE);
+            assert_eq!(sent(), Some(SocialCommand::LaunchHeld(7)));
+            assert!(!options_open());
+
+            click(&window, SHOW_OPTIONS);
+            click(&window, CANCEL_OPTIONS);
+            assert_eq!(sent(), Some(SocialCommand::CancelHeld(7)));
+            assert!(!options_open());
+            click(&window, CANCEL);
+            assert_eq!(sent(), Some(SocialCommand::CancelHeld(7)));
+
+            click(&window, SHOW_OPTIONS);
+            apply(&ui, &held(8));
+            assert!(!options_open(), "those were of another question");
+            click(&window, SHOW_OPTIONS);
+            assert!(options_open());
+            apply(&ui, &snapshot());
+            assert!(!options_open());
+            draw(&window);
+            click(&window, SHOW_OPTIONS);
+            assert!(!options_open(), "nothing is held");
+
+            let mut long_names = held(9);
+            let launch = long_names.held_launch.as_mut().unwrap();
+            launch.from = "Longname".repeat(20);
+            launch.game = "Long title ".repeat(20);
+            apply(&ui, &long_names);
+            draw(&window);
+            click(&window, SHOW_OPTIONS);
+            assert!(options_open(), "the button is still there");
+        };
+        std::thread::spawn(test).join().unwrap();
     }
 
     #[test]

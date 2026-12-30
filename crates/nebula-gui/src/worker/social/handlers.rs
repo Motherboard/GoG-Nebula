@@ -53,6 +53,7 @@ impl WorkerState {
 
     /// Shows friends, if anything about them looks different now.
     pub(in crate::worker) fn push_social(&mut self) {
+        self.drop_old_held_launch();
         let runtime = self.social_runtime.as_ref();
         let snapshot = project_social(
             &self.social,
@@ -62,6 +63,7 @@ impl WorkerState {
                 invites: runtime.map_or(&[], |r| r.invites.invites()),
                 joins: self.join_context(),
                 lobby: self.open_lobby().map(|(game, _)| game.name.as_str()),
+                held_launch: self.held_launch_view(),
             },
         );
         if self.last_social.as_ref() != Some(&snapshot) {
@@ -99,6 +101,8 @@ impl WorkerState {
             SocialCommand::JoinFriend(user_id) => self.join_friend(user_id),
             SocialCommand::InviteFriend(user_id) => self.invite_friend(user_id),
             SocialCommand::ClosePanel => self.social.panel = None,
+            SocialCommand::LaunchHeld(key) => self.launch_held(key),
+            SocialCommand::CancelHeld(key) => self.cancel_held(key),
         }
         self.push_social();
     }

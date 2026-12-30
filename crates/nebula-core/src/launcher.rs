@@ -130,6 +130,12 @@ pub struct LaunchOptions {
     pub join: Option<RedactedString>,
 }
 
+/// The arguments a game gets for a friend's session. Anything that checks or
+/// shows them must take them from here.
+pub fn join_arguments(join: &RedactedString) -> impl Iterator<Item = &str> {
+    join.expose().split_whitespace()
+}
+
 impl Default for LaunchOptions {
     fn default() -> Self {
         Self {
@@ -383,7 +389,7 @@ async fn launch_game_inner<F: Future<Output = ()>>(
     if let Some(join) = &options.join {
         // As GOG documents it for a game that does not run yet. Telling the
         // game after its sign-in is too early while it still loads.
-        cmd.args(join.expose().split_whitespace());
+        cmd.args(join_arguments(join));
         debug!("passing a friend's session to the game");
     }
     let pipe_runtime_output = progress_tx.is_some() && game.os == GameOs::Windows;
