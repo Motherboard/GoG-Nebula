@@ -1210,26 +1210,26 @@ async fn test_settings_show_and_save_global_and_per_game_wayland() {
     let sink = Arc::new(MockSink::default());
     let mut state = test_state(&dir, sink.clone());
 
-    // Global default is Wayland enabled; toggling it off persists to config.toml.
+    // Wayland is off by default; turning it on persists to config.toml.
     state.handle_command(UiCommand::OpenRunnerSettings).await;
     let runner_shown = sink.runner_settings.lock().unwrap().last().unwrap().clone();
-    assert!(runner_shown.use_wayland);
+    assert!(!runner_shown.use_wayland);
 
     state
         .handle_command(UiCommand::SaveRunnerSettings(RunnerSettingsDraft {
-            use_wayland: false,
+            use_wayland: true,
             ..runner_shown
         }))
         .await;
-    assert!(!AppConfig::load_or_init(&path).unwrap().runner.use_wayland);
+    assert!(AppConfig::load_or_init(&path).unwrap().runner.use_wayland);
 
-    // Per-game Launch Options reflects global_use_wayland=false and starts on inherit (None).
+    // Per-game Launch Options reflects global_use_wayland=true and starts on inherit (None).
     state
         .handle_command(UiCommand::OpenLaunchOptions("g1".into()))
         .await;
     let launch_shown = sink.launch_options.lock().unwrap().last().unwrap().clone();
     assert_eq!(launch_shown.use_wayland, None);
-    assert!(!launch_shown.global_use_wayland);
+    assert!(launch_shown.global_use_wayland);
 
     // Save per-game override to Wayland (Some(true)).
     state

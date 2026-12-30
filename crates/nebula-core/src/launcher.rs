@@ -156,7 +156,17 @@ pub struct LaunchHooks {
     pub on_game_started: Option<Box<dyn FnOnce() + Send>>,
 }
 
-pub fn build_launch_env(runner: &RunnerConfig, game: &GameConfig) -> BTreeMap<String, String> {
+/// Whether this runs on a Wayland desktop, where Proton can use it.
+pub fn is_wayland_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty())
+}
+
+/// Outside a `wayland_session`, settings that ask for Wayland are ignored.
+pub fn build_launch_env(
+    runner: &RunnerConfig,
+    game: &GameConfig,
+    wayland_session: bool,
+) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     env.insert(
         "WINEPREFIX".to_string(),
@@ -170,15 +180,14 @@ pub fn build_launch_env(runner: &RunnerConfig, game: &GameConfig) -> BTreeMap<St
     env.insert("WINEFSYNC".to_string(), "1".to_string());
     env.insert("DXVK_ENABLE_NVAPI".to_string(), "1".to_string());
     env.insert("DXVK_NVAPIHACK".to_string(), "0".to_string());
-    env.insert(
-        "PROTON_ENABLE_WAYLAND".to_string(),
-        if runner.use_wayland { "1" } else { "0" }.to_string(),
-    );
+    if runner.use_wayland && wayland_session {
+        env.insert("PROTON_ENABLE_WAYLAND".to_string(), "1".to_string());
+    }
 
     for (k, v) in &runner.env {
         env.insert(k.clone(), v.clone());
     }
-    if let Some(use_wayland) = game.use_wayland {
+    if let Some(use_wayland) = game.use_wayland.filter(|on| wayland_session || !on) {
         env.insert(
             "PROTON_ENABLE_WAYLAND".to_string(),
             if use_wayland { "1" } else { "0" }.to_string(),
@@ -202,7 +211,7 @@ pub fn build_launch_command(runner: &RunnerConfig, game: &GameConfig) -> Command
             let mut c = Command::new(&runner.umu_path);
             c.arg(&resolved_exe);
             c.args(&game.args);
-            c.envs(build_launch_env(runner, game));
+            c.envs(build_launch_env(runner, game, is_wayland_session()));
             c
         }
         GameOs::Linux => {
@@ -644,7 +653,7 @@ mod tests {
                 umu_path: PathBuf::from("/bin/sh"),
                 proton_path: "GE-Proton".into(),
                 install_root: PathBuf::from("/tmp"),
-                use_wayland: crate::config::DEFAULT_USE_WAYLAND,
+                use_wayland: false,
                 env: BTreeMap::new(),
             },
             updates: crate::config::UpdateConfig::default(),
@@ -678,7 +687,7 @@ mod tests {
             umu_path: PathBuf::from("/usr/bin/umu-run"),
             proton_path: "GE-Proton".into(),
             install_root: PathBuf::from("/games"),
-            use_wayland: crate::config::DEFAULT_USE_WAYLAND,
+            use_wayland: false,
             env: runner_env,
         };
         let game = GameConfig {
@@ -694,7 +703,7 @@ mod tests {
             env: game_env,
         };
 
-        let env = build_launch_env(&runner, &game);
+        let env = build_launch_env(&runner, &game, true);
         assert_eq!(
             env.get("WINEPREFIX").map(String::as_str),
             Some("/games/bg3")
@@ -736,20 +745,20 @@ mod tests {
 
         // Inherit global Wayland enabled
         assert_eq!(
-            build_launch_env(&base_runner, &base_game)
+            build_launch_env(&base_runner, &base_game, true)
                 .get("PROTON_ENABLE_WAYLAND")
                 .map(String::as_str),
             Some("1")
         );
 
-        // Inherit global Wayland disabled
-        let mut runner_xwayland = base_runner.clone();
-        runner_xwayland.use_wayland = false;
+        // Off globally: Proton decides, and what the user exported still counts
+        let mut runner_default = base_runner.clone();
+        runner_default.use_wayland = false;
         assert_eq!(
-            build_launch_env(&runner_xwayland, &base_game)
+            build_launch_env(&runner_default, &base_game, true)
                 .get("PROTON_ENABLE_WAYLAND")
                 .map(String::as_str),
-            Some("0")
+            None
         );
 
         // Per-game XWayland overrides global Wayland and runner.env
@@ -760,25 +769,36 @@ mod tests {
         let mut game_xwayland = base_game.clone();
         game_xwayland.use_wayland = Some(false);
         assert_eq!(
-            build_launch_env(&runner_with_env, &game_xwayland)
+            build_launch_env(&runner_with_env, &game_xwayland, true)
                 .get("PROTON_ENABLE_WAYLAND")
                 .map(String::as_str),
             Some("0")
         );
 
-        // Per-game Wayland overrides global XWayland and runner.env
-        let mut runner_xwayland_with_env = runner_xwayland.clone();
-        runner_xwayland_with_env
+        // Per-game Wayland overrides the global default and runner.env
+        let mut runner_default_with_env = runner_default.clone();
+        runner_default_with_env
             .env
             .insert("PROTON_ENABLE_WAYLAND".into(), "0".into());
         let mut game_wayland = base_game.clone();
         game_wayland.use_wayland = Some(true);
         assert_eq!(
-            build_launch_env(&runner_xwayland_with_env, &game_wayland)
+            build_launch_env(&runner_default_with_env, &game_wayland, true)
                 .get("PROTON_ENABLE_WAYLAND")
                 .map(String::as_str),
             Some("1")
         );
+
+        // On X11 no setting asks for Wayland, but one for XWayland still counts
+        for (game, expected) in [
+            (&base_game, None),
+            (&game_wayland, None),
+            (&game_xwayland, Some("0")),
+        ] {
+            let env = build_launch_env(&base_runner, game, false);
+            let set = env.get("PROTON_ENABLE_WAYLAND").map(String::as_str);
+            assert_eq!(set, expected);
+        }
 
         // Explicit per-game env still wins over per-game toggle
         let mut game_explicit_env = game_xwayland.clone();
@@ -786,7 +806,7 @@ mod tests {
             .env
             .insert("PROTON_ENABLE_WAYLAND".into(), "1".into());
         assert_eq!(
-            build_launch_env(&base_runner, &game_explicit_env)
+            build_launch_env(&base_runner, &game_explicit_env, true)
                 .get("PROTON_ENABLE_WAYLAND")
                 .map(String::as_str),
             Some("1")
@@ -1126,7 +1146,7 @@ mod tests {
                 umu_path: PathBuf::from("/nonexistent/umu-run"),
                 proton_path: "GE-Proton".into(),
                 install_root: dir.clone(),
-                use_wayland: crate::config::DEFAULT_USE_WAYLAND,
+                use_wayland: false,
                 env: BTreeMap::new(),
             },
             updates: crate::config::UpdateConfig::default(),
@@ -1230,7 +1250,7 @@ mod tests {
             umu_path: PathBuf::from("/usr/bin/umu-run"),
             proton_path: "GE-Proton".into(),
             install_root: PathBuf::from("/games"),
-            use_wayland: crate::config::DEFAULT_USE_WAYLAND,
+            use_wayland: false,
             env: BTreeMap::new(),
         };
 
@@ -1493,11 +1513,11 @@ mod tests {
             umu_path: PathBuf::from("/usr/bin/umu-run"),
             proton_path: "GE-Proton".into(),
             install_root: PathBuf::from("/games"),
-            use_wayland: crate::config::DEFAULT_USE_WAYLAND,
+            use_wayland: false,
             env: BTreeMap::new(),
         };
 
-        let env = build_launch_env(&runner, &game);
+        let env = build_launch_env(&runner, &game, true);
         assert_eq!(env.get("PROTONPATH").map(String::as_str), Some("GE-Proton"));
         assert!(!env.contains_key("UMU_RUNTIME_UPDATE"));
     }

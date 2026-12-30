@@ -1685,9 +1685,9 @@ mod tests {
         assert_eq!(wayland_override_from_mode(99), None);
 
         let mut cfg = AppConfig::default_for_host();
-        assert!(RunnerSettingsDraft::from_config(&cfg).use_wayland);
-        cfg.runner.use_wayland = false;
         assert!(!RunnerSettingsDraft::from_config(&cfg).use_wayland);
+        cfg.runner.use_wayland = true;
+        assert!(RunnerSettingsDraft::from_config(&cfg).use_wayland);
 
         let existing = GameConfig {
             use_wayland: Some(false),
@@ -1700,7 +1700,7 @@ mod tests {
         };
         let mut draft = LaunchOptionsDraft::from_game("bg3", &existing, cfg.runner.use_wayland);
         assert_eq!(draft.use_wayland, Some(false));
-        assert!(!draft.global_use_wayland);
+        assert!(draft.global_use_wayland);
 
         draft.use_wayland = Some(true);
         let updated = draft.to_game_config(&existing).unwrap();

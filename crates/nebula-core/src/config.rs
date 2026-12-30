@@ -176,19 +176,14 @@ fn load_section<T: Default + DeserializeOwned>(path: &Path, name: &str) -> Resul
     }
 }
 
-pub const DEFAULT_USE_WAYLAND: bool = true;
-
-fn default_use_wayland() -> bool {
-    DEFAULT_USE_WAYLAND
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunnerConfig {
     pub umu_path: PathBuf,
     pub proton_path: String,
     #[serde(default = "default_install_root")]
     pub install_root: PathBuf,
-    #[serde(default = "default_use_wayland")]
+    /// Ask Proton for native Wayland. When off, Proton decides.
+    #[serde(default)]
     pub use_wayland: bool,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -209,6 +204,7 @@ pub struct GameConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Native Wayland or XWayland for this game, whatever the runner says.
     pub use_wayland: Option<bool>,
     #[serde(default)]
     pub args: Vec<String>,
@@ -346,7 +342,7 @@ impl AppConfig {
                 umu_path: home.join(".local/share/lutris/runtime/umu/umu-run"),
                 proton_path: "GE-Proton".to_string(),
                 install_root: default_install_root(),
-                use_wayland: DEFAULT_USE_WAYLAND,
+                use_wayland: false,
                 env: BTreeMap::new(),
             },
             updates: UpdateConfig::default(),
@@ -781,7 +777,7 @@ prefix = "{}"
         );
         let cfg: AppConfig = toml::from_str(&phase1_toml).unwrap();
         assert!(cfg.runner.install_root.ends_with("Games/gog"));
-        assert!(cfg.runner.use_wayland);
+        assert!(!cfg.runner.use_wayland);
         let bg3 = cfg.get_game("bg3").unwrap();
         assert_eq!(bg3.os, GameOs::Windows);
         assert_eq!(bg3.use_wayland, None);
@@ -800,11 +796,11 @@ prefix = "{}"
     #[test]
     fn test_wayland_config_defaults_and_per_game_override_roundtrip() {
         let defaults = AppConfig::default_for_host();
-        assert!(defaults.runner.use_wayland);
+        assert!(!defaults.runner.use_wayland);
         assert_eq!(defaults.get_game("bg3").unwrap().use_wayland, None);
 
         let serialized_default = toml::to_string_pretty(&defaults).unwrap();
-        assert!(serialized_default.contains("use_wayland = true"));
+        assert!(serialized_default.contains("use_wayland = false"));
         let games_section = serialized_default.split("[games.bg3]").nth(1).unwrap();
         assert!(!games_section.contains("use_wayland"));
 

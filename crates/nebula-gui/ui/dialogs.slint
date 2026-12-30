@@ -390,7 +390,9 @@ export component LaunchOptionsModal inherits Rectangle {
     in-out property <string> prefix;
     in-out property <string> working-dir;
     in-out property <int> wayland-mode: 0;
-    in property <bool> global-use-wayland: true;
+    in property <bool> global-use-wayland: false;
+    // Without it, there is no choice to offer.
+    in property <bool> wayland-session;
     in-out property <string> args;
     in-out property <string> env;
     in property <string> error-text: "";
@@ -428,7 +430,7 @@ export component LaunchOptionsModal inherits Rectangle {
                 OsToggle { is-linux <=> root.is-linux; }
             }
 
-            if !root.is-linux: HorizontalLayout {
+            if !root.is-linux && root.wayland-session: HorizontalLayout {
                 spacing: 10px;
                 alignment: start;
                 Text { text: "Proton Display:"; color: Theme.text-muted; font-size: 12px; vertical-alignment: center; }
@@ -513,7 +515,9 @@ export component RunnerSettingsModal inherits Rectangle {
     in-out property <string> umu-path;
     in-out property <string> proton-path;
     in-out property <string> install-root;
-    in-out property <bool> use-wayland: true;
+    in-out property <bool> use-wayland: false;
+    // Without it, there is no choice to offer.
+    in property <bool> wayland-session;
     in-out property <string> env;
     in-out property <bool> auto-check-updates: true;
     in-out property <string> max-parallel-update-checks: "4";
@@ -555,7 +559,7 @@ export component RunnerSettingsModal inherits Rectangle {
                 enabled: root.inputs-enabled;
             }
 
-            NebulaCheckBox {
+            if root.wayland-session: NebulaCheckBox {
                 label: "Use Wayland for Proton (PROTON_ENABLE_WAYLAND)";
                 checked <=> root.use-wayland;
             }

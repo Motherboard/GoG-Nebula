@@ -141,7 +141,7 @@ Configuration is stored in `$XDG_CONFIG_HOME/gog-nebula/config.toml` (default `~
 umu_path = "/home/user/.local/share/lutris/runtime/umu/umu-run"
 proton_path = "GE-Proton"
 install_root = "/home/user/Games/gog"
-use_wayland = true            # set PROTON_ENABLE_WAYLAND=1 (false uses XWayland); override per game with `use_wayland`
+use_wayland = false           # true sets PROTON_ENABLE_WAYLAND=1, false leaves it to Proton; a game can set its own `use_wayland`. Has no effect on X11
 
 [social]
 appear_online = true          # show you as online to GOG friends while the GUI, `play` or `daemon` runs

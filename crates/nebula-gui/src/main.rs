@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use clap::Parser;
 use nebula_core::auth::authorization_url;
 use nebula_core::config::{default_cache_dir, default_config_dir, GameOs};
+use nebula_core::launcher::is_wayland_session;
 use slint::{
     CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer,
     SharedString, VecModel,
@@ -707,6 +708,7 @@ fn main() {
 
     let ui = MainWindow::new().expect("failed to initialize Slint MainWindow");
     ui.set_auth_url(SharedString::from(authorization_url()));
+    ui.set_wayland_session(is_wayland_session());
 
     let add_detect_gen = Arc::new(AtomicU64::new(0));
     let add_auto_filled = Arc::new(Mutex::new(AddAutoFill::default()));

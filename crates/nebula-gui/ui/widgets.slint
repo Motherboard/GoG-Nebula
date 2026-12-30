@@ -261,7 +261,7 @@ export component OsToggle inherits Rectangle {
 
 export component WaylandOverrideToggle inherits Rectangle {
     in-out property <int> mode: 0;
-    in property <bool> global-use-wayland: true;
+    in property <bool> global-use-wayland: false;
     in property <bool> enabled: true;
 
     height: 30px;
@@ -272,7 +272,7 @@ export component WaylandOverrideToggle inherits Rectangle {
         alignment: start;
 
         NebulaButton {
-            label: root.global-use-wayland ? "Global (Wayland)" : "Global (XWayland)";
+            label: root.global-use-wayland ? "Global (Wayland)" : "Global (Proton default)";
             compact: true;
             enabled: root.enabled;
             primary: root.mode == 0;
