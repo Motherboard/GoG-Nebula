@@ -271,6 +271,8 @@ export component MainWindow inherits Window {
     in-out property <string> launch-exe: "";
     in-out property <string> launch-prefix: "";
     in-out property <string> launch-working-dir: "";
+    in-out property <int> launch-wayland-mode: 0;
+    in-out property <bool> launch-global-use-wayland: true;
     in-out property <string> launch-args: "";
     in-out property <string> launch-env: "";
     in-out property <string> launch-error-text: "";
@@ -279,6 +281,7 @@ export component MainWindow inherits Window {
     in-out property <string> runner-umu-path: "";
     in-out property <string> runner-proton-path: "";
     in-out property <string> runner-install-root: "";
+    in-out property <bool> runner-use-wayland: true;
     in-out property <string> runner-env: "";
     in-out property <bool> runner-auto-check-updates: true;
     in-out property <string> runner-max-parallel-update-checks: "4";
@@ -1050,6 +1053,8 @@ export component MainWindow inherits Window {
         exe <=> root.launch-exe;
         prefix <=> root.launch-prefix;
         working-dir <=> root.launch-working-dir;
+        wayland-mode <=> root.launch-wayland-mode;
+        global-use-wayland: root.launch-global-use-wayland;
         args <=> root.launch-args;
         env <=> root.launch-env;
         error-text: root.launch-error-text;
@@ -1077,6 +1082,7 @@ export component MainWindow inherits Window {
         umu-path <=> root.runner-umu-path;
         proton-path <=> root.runner-proton-path;
         install-root <=> root.runner-install-root;
+        use-wayland <=> root.runner-use-wayland;
         env <=> root.runner-env;
         auto-check-updates <=> root.runner-auto-check-updates;
         max-parallel-update-checks <=> root.runner-max-parallel-update-checks;

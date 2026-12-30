@@ -176,12 +176,20 @@ fn load_section<T: Default + DeserializeOwned>(path: &Path, name: &str) -> Resul
     }
 }
 
+pub const DEFAULT_USE_WAYLAND: bool = true;
+
+fn default_use_wayland() -> bool {
+    DEFAULT_USE_WAYLAND
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunnerConfig {
     pub umu_path: PathBuf,
     pub proton_path: String,
     #[serde(default = "default_install_root")]
     pub install_root: PathBuf,
+    #[serde(default = "default_use_wayland")]
+    pub use_wayland: bool,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
 }
@@ -200,6 +208,8 @@ pub struct GameConfig {
     pub install_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_wayland: Option<bool>,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
@@ -325,6 +335,7 @@ impl AppConfig {
                 prefix: bg3_prefix,
                 install_dir: None,
                 working_dir: Some(bg3_bin_dir),
+                use_wayland: None,
                 args: Vec::new(),
                 env: BTreeMap::new(),
             },
@@ -335,6 +346,7 @@ impl AppConfig {
                 umu_path: home.join(".local/share/lutris/runtime/umu/umu-run"),
                 proton_path: "GE-Proton".to_string(),
                 install_root: default_install_root(),
+                use_wayland: DEFAULT_USE_WAYLAND,
                 env: BTreeMap::new(),
             },
             updates: UpdateConfig::default(),
@@ -603,6 +615,7 @@ mod tests {
                 prefix: dir.clone(),
                 install_dir: None,
                 working_dir: None,
+                use_wayland: None,
                 args: vec!["--skip-launcher".into()],
                 env: BTreeMap::new(),
             },
@@ -639,6 +652,7 @@ mod tests {
                 prefix: dir.clone(),
                 install_dir: None,
                 working_dir: None,
+                use_wayland: None,
                 args: vec![],
                 env: BTreeMap::new(),
             },
@@ -660,6 +674,7 @@ mod tests {
                 prefix: fake_prefix,
                 install_dir: None,
                 working_dir: None,
+                use_wayland: None,
                 args: vec![],
                 env: BTreeMap::new(),
             },
@@ -682,6 +697,7 @@ mod tests {
                 prefix: dir.clone(),
                 install_dir: None,
                 working_dir: None,
+                use_wayland: None,
                 args: vec![],
                 env: BTreeMap::new(),
             },
@@ -699,6 +715,7 @@ mod tests {
                 prefix: dir.clone(),
                 install_dir: None,
                 working_dir: Some(dir.join("no_such_workdir")),
+                use_wayland: None,
                 args: vec![],
                 env: BTreeMap::new(),
             },
@@ -721,6 +738,7 @@ mod tests {
                 prefix: dir.clone(),
                 install_dir: None,
                 working_dir: Some(dir.join("game.exe")),
+                use_wayland: None,
                 args: vec![],
                 env: BTreeMap::new(),
             },
@@ -763,8 +781,10 @@ prefix = "{}"
         );
         let cfg: AppConfig = toml::from_str(&phase1_toml).unwrap();
         assert!(cfg.runner.install_root.ends_with("Games/gog"));
+        assert!(cfg.runner.use_wayland);
         let bg3 = cfg.get_game("bg3").unwrap();
         assert_eq!(bg3.os, GameOs::Windows);
+        assert_eq!(bg3.use_wayland, None);
         assert_eq!(bg3.resolve_install_dir(), Some(game_root));
         assert_eq!(
             cfg.resolve_install_container("witcher3", Some(Path::new("/mnt/ssd/w3"))),
@@ -775,6 +795,37 @@ prefix = "{}"
             cfg.runner.install_root.join("witcher3")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wayland_config_defaults_and_per_game_override_roundtrip() {
+        let defaults = AppConfig::default_for_host();
+        assert!(defaults.runner.use_wayland);
+        assert_eq!(defaults.get_game("bg3").unwrap().use_wayland, None);
+
+        let serialized_default = toml::to_string_pretty(&defaults).unwrap();
+        assert!(serialized_default.contains("use_wayland = true"));
+        let games_section = serialized_default.split("[games.bg3]").nth(1).unwrap();
+        assert!(!games_section.contains("use_wayland"));
+
+        let mut custom = defaults;
+        custom.runner.use_wayland = false;
+        custom.games.get_mut("bg3").unwrap().use_wayland = Some(true);
+        let serialized_custom = toml::to_string_pretty(&custom).unwrap();
+        let reloaded: AppConfig = toml::from_str(&serialized_custom).unwrap();
+        assert!(!reloaded.runner.use_wayland);
+        assert_eq!(reloaded.get_game("bg3").unwrap().use_wayland, Some(true));
+
+        let mut force_xwayland = reloaded;
+        force_xwayland.runner.use_wayland = true;
+        force_xwayland.games.get_mut("bg3").unwrap().use_wayland = Some(false);
+        let reloaded_xwayland: AppConfig =
+            toml::from_str(&toml::to_string_pretty(&force_xwayland).unwrap()).unwrap();
+        assert!(reloaded_xwayland.runner.use_wayland);
+        assert_eq!(
+            reloaded_xwayland.get_game("bg3").unwrap().use_wayland,
+            Some(false)
+        );
     }
 
     #[test]
@@ -789,6 +840,7 @@ prefix = "{}"
             prefix: dir.join("nonexistent_game"),
             install_dir: None,
             working_dir: None,
+            use_wayland: None,
             args: vec![],
             env: BTreeMap::new(),
         };
@@ -812,6 +864,7 @@ prefix = "{}"
             prefix: dir.clone(),
             install_dir: None,
             working_dir: None,
+            use_wayland: None,
             args: vec![],
             env: BTreeMap::new(),
         };
@@ -850,6 +903,7 @@ prefix = "{}"
             prefix: PathBuf::new(),
             install_dir: None,
             working_dir: None,
+            use_wayland: None,
             args: vec![],
             env: BTreeMap::new(),
         };
@@ -930,6 +984,7 @@ proton_path = "GE-Proton"
                         prefix: PathBuf::new(),
                         install_dir: None,
                         working_dir: None,
+                        use_wayland: None,
                         args: vec![],
                         env: BTreeMap::new(),
                     },
@@ -955,6 +1010,7 @@ proton_path = "GE-Proton"
                         prefix: PathBuf::new(),
                         install_dir: None,
                         working_dir: None,
+                        use_wayland: None,
                         args: vec![],
                         env: BTreeMap::new(),
                     },

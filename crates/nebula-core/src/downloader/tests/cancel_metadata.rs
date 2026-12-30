@@ -262,6 +262,7 @@ fn installed_config(dir: &Path, os: GameOs, source: InstallSource) -> AppConfig 
             prefix: game_dir.clone(),
             install_dir: Some(game_dir),
             working_dir: None,
+            use_wayland: None,
             args: vec![],
             env: BTreeMap::new(),
         },

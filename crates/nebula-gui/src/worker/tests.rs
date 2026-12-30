@@ -431,6 +431,7 @@ async fn test_worker_modal_errors_stay_inline_and_only_close_on_valid_save() {
         umu_path: "/usr/bin/true".into(),
         proton_path: "GE-Proton".into(),
         install_root: cfg_dir.to_string_lossy().into_owned(),
+        use_wayland: true,
         env: "BAD_LINE_WITHOUT_EQUALS".into(),
         auto_check_updates: true,
         max_parallel_update_checks: "4".into(),
@@ -459,6 +460,7 @@ async fn test_worker_modal_errors_stay_inline_and_only_close_on_valid_save() {
         umu_path: "/usr/bin/true".into(),
         proton_path: "GE-Proton".into(),
         install_root: cfg_dir.to_string_lossy().into_owned(),
+        use_wayland: true,
         env: "DXVK_HUD=fps".into(),
         auto_check_updates: false,
         max_parallel_update_checks: "6".into(),
@@ -1054,6 +1056,7 @@ async fn test_worker_corrupt_config_refuses_save_without_wiping_and_preserves_cl
         umu_path: "/usr/bin/true".into(),
         proton_path: "GE-Proton".into(),
         install_root: corrupt_dir.to_string_lossy().into_owned(),
+        use_wayland: true,
         env: String::new(),
         auto_check_updates: true,
         max_parallel_update_checks: "4".into(),
@@ -1112,6 +1115,7 @@ async fn test_worker_corrupt_config_refuses_save_without_wiping_and_preserves_cl
         umu_path: "/usr/bin/true".into(),
         proton_path: "GE-Proton-Custom".into(),
         install_root: cli_dir.to_string_lossy().into_owned(),
+        use_wayland: true,
         env: String::new(),
         auto_check_updates: false,
         max_parallel_update_checks: "6".into(),
@@ -1180,6 +1184,101 @@ async fn test_settings_show_and_save_the_network_section() {
     let saved = AppConfig::load_or_init(&path).unwrap().network;
     assert!(saved.prefer_ipv4);
     assert_eq!(saved.ipv4_timeout_ms, 300);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_settings_show_and_save_global_and_per_game_wayland() {
+    let dir = temp_dir("wayland_settings");
+    let path = config_file_path(&dir);
+    let exe = dir.join("game.exe");
+    std::fs::write(&exe, b"stub").unwrap();
+
+    let mut cfg = AppConfig::default_for_host();
+    cfg.games.clear();
+    cfg.updates.auto_check_updates = false;
+    cfg.add_game(
+        "g1".into(),
+        GameConfig {
+            prefix: dir.clone(),
+            install_dir: Some(dir.clone()),
+            ..sample_game("Game One", Some("1001"), GameOs::Windows, exe)
+        },
+    );
+    cfg.save_atomic(&path).unwrap();
+
+    let sink = Arc::new(MockSink::default());
+    let mut state = test_state(&dir, sink.clone());
+
+    // Global default is Wayland enabled; toggling it off persists to config.toml.
+    state.handle_command(UiCommand::OpenRunnerSettings).await;
+    let runner_shown = sink.runner_settings.lock().unwrap().last().unwrap().clone();
+    assert!(runner_shown.use_wayland);
+
+    state
+        .handle_command(UiCommand::SaveRunnerSettings(RunnerSettingsDraft {
+            use_wayland: false,
+            ..runner_shown
+        }))
+        .await;
+    assert!(!AppConfig::load_or_init(&path).unwrap().runner.use_wayland);
+
+    // Per-game Launch Options reflects global_use_wayland=false and starts on inherit (None).
+    state
+        .handle_command(UiCommand::OpenLaunchOptions("g1".into()))
+        .await;
+    let launch_shown = sink.launch_options.lock().unwrap().last().unwrap().clone();
+    assert_eq!(launch_shown.use_wayland, None);
+    assert!(!launch_shown.global_use_wayland);
+
+    // Save per-game override to Wayland (Some(true)).
+    state
+        .handle_command(UiCommand::SaveLaunchOptions(LaunchOptionsDraft {
+            use_wayland: Some(true),
+            ..launch_shown.clone()
+        }))
+        .await;
+    assert_eq!(
+        AppConfig::load_or_init(&path)
+            .unwrap()
+            .get_game("g1")
+            .unwrap()
+            .use_wayland,
+        Some(true)
+    );
+
+    // Save per-game override to XWayland (Some(false)).
+    state
+        .handle_command(UiCommand::SaveLaunchOptions(LaunchOptionsDraft {
+            use_wayland: Some(false),
+            ..launch_shown.clone()
+        }))
+        .await;
+    assert_eq!(
+        AppConfig::load_or_init(&path)
+            .unwrap()
+            .get_game("g1")
+            .unwrap()
+            .use_wayland,
+        Some(false)
+    );
+
+    // Reset per-game override back to Global (None).
+    state
+        .handle_command(UiCommand::SaveLaunchOptions(LaunchOptionsDraft {
+            use_wayland: None,
+            ..launch_shown
+        }))
+        .await;
+    assert_eq!(
+        AppConfig::load_or_init(&path)
+            .unwrap()
+            .get_game("g1")
+            .unwrap()
+            .use_wayland,
+        None
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1894,6 +1993,8 @@ async fn test_worker_save_launch_options_clears_stale_update_badge() {
             exe: exe.to_string_lossy().into_owned(),
             prefix: String::new(),
             working_dir: String::new(),
+            use_wayland: None,
+            global_use_wayland: true,
             args: String::new(),
             env: String::new(),
         }))
@@ -3238,7 +3339,7 @@ async fn test_worker_save_launch_options_preserves_unchanged_args_and_env_verbat
     };
 
     // Open form -> change ONLY display name, leave formatted args & env untouched
-    let mut draft = LaunchOptionsDraft::from_game("g1", cfg.get_game("g1").unwrap());
+    let mut draft = LaunchOptionsDraft::from_game("g1", cfg.get_game("g1").unwrap(), true);
     draft.name = "Renamed Game".into();
     state
         .handle_command(UiCommand::SaveLaunchOptions(draft))
@@ -3296,7 +3397,7 @@ async fn test_save_launch_options_keeps_the_stored_gog_id() {
 
     // The GOG ID isn't shown, so the form has none to send back: open the
     // form, change the args, save.
-    let mut draft = LaunchOptionsDraft::from_game("g1", cfg.get_game("g1").unwrap());
+    let mut draft = LaunchOptionsDraft::from_game("g1", cfg.get_game("g1").unwrap(), true);
     draft.args = "--windowed".into();
     state
         .handle_command(UiCommand::SaveLaunchOptions(draft))
@@ -3329,7 +3430,7 @@ async fn test_save_launch_options_of_a_removed_game_doesnt_re_add_it() {
     let sink = Arc::new(MockSink::default());
     let mut state = test_state(&cfg_dir, sink.clone());
     state.config = cfg.clone();
-    let draft = LaunchOptionsDraft::from_game("g1", cfg.get_game("g1").unwrap());
+    let draft = LaunchOptionsDraft::from_game("g1", cfg.get_game("g1").unwrap(), true);
 
     // The game is removed from config.toml (by hand, or another window)
     // while its Launch Options are open.

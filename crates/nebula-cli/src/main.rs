@@ -985,6 +985,7 @@ fn resolve_add_args(
         prefix: resolved_prefix,
         install_dir: resolved_install_dir,
         working_dir: resolved_working_dir,
+        use_wayland: existing.as_ref().and_then(|g| g.use_wayland),
         // Keep previously configured args unless new ones were passed
         args: if args.is_empty() {
             existing
@@ -1397,6 +1398,7 @@ mod tests {
                 prefix: PathBuf::new(),
                 install_dir: Some(game_a.clone()),
                 working_dir: None,
+                use_wayland: None,
                 args: vec!["--windowed".into()],
                 env: BTreeMap::new(),
             },
@@ -1503,6 +1505,7 @@ mod tests {
                 prefix: old_pfx.clone(),
                 install_dir: Some(old_game.clone()),
                 working_dir: Some(old_bin.clone()),
+                use_wayland: None,
                 args: vec!["--windowed".into()],
                 env: BTreeMap::new(),
             },

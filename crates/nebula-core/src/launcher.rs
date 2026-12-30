@@ -170,9 +170,19 @@ pub fn build_launch_env(runner: &RunnerConfig, game: &GameConfig) -> BTreeMap<St
     env.insert("WINEFSYNC".to_string(), "1".to_string());
     env.insert("DXVK_ENABLE_NVAPI".to_string(), "1".to_string());
     env.insert("DXVK_NVAPIHACK".to_string(), "0".to_string());
+    env.insert(
+        "PROTON_ENABLE_WAYLAND".to_string(),
+        if runner.use_wayland { "1" } else { "0" }.to_string(),
+    );
 
     for (k, v) in &runner.env {
         env.insert(k.clone(), v.clone());
+    }
+    if let Some(use_wayland) = game.use_wayland {
+        env.insert(
+            "PROTON_ENABLE_WAYLAND".to_string(),
+            if use_wayland { "1" } else { "0" }.to_string(),
+        );
     }
     for (k, v) in &game.env {
         env.insert(k.clone(), v.clone());
@@ -624,6 +634,7 @@ mod tests {
                 prefix: prefix.clone(),
                 install_dir: None,
                 working_dir: Some(prefix),
+                use_wayland: None,
                 args: Vec::new(),
                 env: BTreeMap::new(),
             },
@@ -633,6 +644,7 @@ mod tests {
                 umu_path: PathBuf::from("/bin/sh"),
                 proton_path: "GE-Proton".into(),
                 install_root: PathBuf::from("/tmp"),
+                use_wayland: crate::config::DEFAULT_USE_WAYLAND,
                 env: BTreeMap::new(),
             },
             updates: crate::config::UpdateConfig::default(),
@@ -666,6 +678,7 @@ mod tests {
             umu_path: PathBuf::from("/usr/bin/umu-run"),
             proton_path: "GE-Proton".into(),
             install_root: PathBuf::from("/games"),
+            use_wayland: crate::config::DEFAULT_USE_WAYLAND,
             env: runner_env,
         };
         let game = GameConfig {
@@ -676,6 +689,7 @@ mod tests {
             prefix: PathBuf::from("/games/bg3"),
             install_dir: None,
             working_dir: None,
+            use_wayland: None,
             args: vec![],
             env: game_env,
         };
@@ -696,6 +710,87 @@ mod tests {
         // Game env overrides runner env, which overrides defaults
         assert_eq!(env.get("DXVK_LOG_LEVEL").map(String::as_str), Some("debug"));
         assert_eq!(env.get("CUSTOM_GAME_VAR").map(String::as_str), Some("yes"));
+    }
+
+    #[test]
+    fn test_build_launch_env_sets_proton_wayland_from_global_and_per_game_overrides() {
+        let base_runner = RunnerConfig {
+            umu_path: PathBuf::from("/usr/bin/umu-run"),
+            proton_path: "GE-Proton".into(),
+            install_root: PathBuf::from("/games"),
+            use_wayland: true,
+            env: BTreeMap::new(),
+        };
+        let base_game = GameConfig {
+            name: "BG3".into(),
+            gog_id: Some("1456460669".into()),
+            os: GameOs::Windows,
+            exe: PathBuf::from("/games/bg3/bin/bg3_dx11.exe"),
+            prefix: PathBuf::from("/games/bg3"),
+            install_dir: None,
+            working_dir: None,
+            use_wayland: None,
+            args: vec![],
+            env: BTreeMap::new(),
+        };
+
+        // Inherit global Wayland enabled
+        assert_eq!(
+            build_launch_env(&base_runner, &base_game)
+                .get("PROTON_ENABLE_WAYLAND")
+                .map(String::as_str),
+            Some("1")
+        );
+
+        // Inherit global Wayland disabled
+        let mut runner_xwayland = base_runner.clone();
+        runner_xwayland.use_wayland = false;
+        assert_eq!(
+            build_launch_env(&runner_xwayland, &base_game)
+                .get("PROTON_ENABLE_WAYLAND")
+                .map(String::as_str),
+            Some("0")
+        );
+
+        // Per-game XWayland overrides global Wayland and runner.env
+        let mut runner_with_env = base_runner.clone();
+        runner_with_env
+            .env
+            .insert("PROTON_ENABLE_WAYLAND".into(), "1".into());
+        let mut game_xwayland = base_game.clone();
+        game_xwayland.use_wayland = Some(false);
+        assert_eq!(
+            build_launch_env(&runner_with_env, &game_xwayland)
+                .get("PROTON_ENABLE_WAYLAND")
+                .map(String::as_str),
+            Some("0")
+        );
+
+        // Per-game Wayland overrides global XWayland and runner.env
+        let mut runner_xwayland_with_env = runner_xwayland.clone();
+        runner_xwayland_with_env
+            .env
+            .insert("PROTON_ENABLE_WAYLAND".into(), "0".into());
+        let mut game_wayland = base_game.clone();
+        game_wayland.use_wayland = Some(true);
+        assert_eq!(
+            build_launch_env(&runner_xwayland_with_env, &game_wayland)
+                .get("PROTON_ENABLE_WAYLAND")
+                .map(String::as_str),
+            Some("1")
+        );
+
+        // Explicit per-game env still wins over per-game toggle
+        let mut game_explicit_env = game_xwayland.clone();
+        game_explicit_env
+            .env
+            .insert("PROTON_ENABLE_WAYLAND".into(), "1".into());
+        assert_eq!(
+            build_launch_env(&base_runner, &game_explicit_env)
+                .get("PROTON_ENABLE_WAYLAND")
+                .map(String::as_str),
+            Some("1")
+        );
     }
 
     #[tokio::test]
@@ -1021,6 +1116,7 @@ mod tests {
                 prefix: dir.join("nonexistent_prefix"),
                 install_dir: Some(dir.clone()),
                 working_dir: Some(dir.clone()),
+                use_wayland: None,
                 args: Vec::new(),
                 env: BTreeMap::new(),
             },
@@ -1030,6 +1126,7 @@ mod tests {
                 umu_path: PathBuf::from("/nonexistent/umu-run"),
                 proton_path: "GE-Proton".into(),
                 install_root: dir.clone(),
+                use_wayland: crate::config::DEFAULT_USE_WAYLAND,
                 env: BTreeMap::new(),
             },
             updates: crate::config::UpdateConfig::default(),
@@ -1133,6 +1230,7 @@ mod tests {
             umu_path: PathBuf::from("/usr/bin/umu-run"),
             proton_path: "GE-Proton".into(),
             install_root: PathBuf::from("/games"),
+            use_wayland: crate::config::DEFAULT_USE_WAYLAND,
             env: BTreeMap::new(),
         };
 
@@ -1144,6 +1242,7 @@ mod tests {
             prefix: PathBuf::from("/games/prefix"),
             install_dir: None,
             working_dir: None,
+            use_wayland: None,
             args: vec![],
             env: BTreeMap::new(),
         };
@@ -1165,6 +1264,7 @@ mod tests {
             prefix: PathBuf::new(),
             install_dir: None,
             working_dir: None,
+            use_wayland: None,
             args: vec![],
             env: BTreeMap::new(),
         };
@@ -1385,6 +1485,7 @@ mod tests {
             prefix: PathBuf::from("/games/pfx"),
             install_dir: None,
             working_dir: None,
+            use_wayland: None,
             args: vec![],
             env: BTreeMap::new(),
         };
@@ -1392,6 +1493,7 @@ mod tests {
             umu_path: PathBuf::from("/usr/bin/umu-run"),
             proton_path: "GE-Proton".into(),
             install_root: PathBuf::from("/games"),
+            use_wayland: crate::config::DEFAULT_USE_WAYLAND,
             env: BTreeMap::new(),
         };
 

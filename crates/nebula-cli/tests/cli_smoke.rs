@@ -422,6 +422,7 @@ fn test_cli_updates_returns_nonzero_when_update_check_fails() {
             prefix: dir.clone(),
             install_dir: Some(dir.clone()),
             working_dir: None,
+            use_wayland: None,
             args: vec![],
             env: std::collections::BTreeMap::new(),
         },

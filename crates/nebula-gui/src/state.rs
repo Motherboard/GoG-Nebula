@@ -268,6 +268,7 @@ impl AddExistingDraft {
                 install_dir,
                 working_dir: (!self.working_dir.trim().is_empty())
                     .then(|| PathBuf::from(self.working_dir.trim())),
+                use_wayland: None,
                 args: parse_args_lines(&self.args),
                 env: BTreeMap::new(),
             },
@@ -285,12 +286,30 @@ pub struct LaunchOptionsDraft {
     pub exe: String,
     pub prefix: String,
     pub working_dir: String,
+    pub use_wayland: Option<bool>,
+    pub global_use_wayland: bool,
     pub args: String,
     pub env: String,
 }
 
+pub fn wayland_mode_from_override(use_wayland: Option<bool>) -> i32 {
+    match use_wayland {
+        None => 0,
+        Some(true) => 1,
+        Some(false) => 2,
+    }
+}
+
+pub fn wayland_override_from_mode(mode: i32) -> Option<bool> {
+    match mode {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
 impl LaunchOptionsDraft {
-    pub fn from_game(slug: &str, game: &GameConfig) -> Self {
+    pub fn from_game(slug: &str, game: &GameConfig, global_use_wayland: bool) -> Self {
         Self {
             slug: slug.to_string(),
             name: game.name.clone(),
@@ -302,6 +321,8 @@ impl LaunchOptionsDraft {
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            use_wayland: game.use_wayland,
+            global_use_wayland,
             args: format_args_lines(&game.args),
             env: format_env_lines(&game.env),
         }
@@ -332,6 +353,7 @@ impl LaunchOptionsDraft {
             install_dir: existing.install_dir.clone(),
             working_dir: (!self.working_dir.trim().is_empty())
                 .then(|| PathBuf::from(self.working_dir.trim())),
+            use_wayland: self.use_wayland,
             args,
             env,
         })
@@ -343,6 +365,7 @@ pub struct RunnerSettingsDraft {
     pub umu_path: String,
     pub proton_path: String,
     pub install_root: String,
+    pub use_wayland: bool,
     pub env: String,
     pub auto_check_updates: bool,
     pub max_parallel_update_checks: String,
@@ -358,6 +381,7 @@ impl RunnerSettingsDraft {
             umu_path: cfg.runner.umu_path.to_string_lossy().into_owned(),
             proton_path: cfg.runner.proton_path.clone(),
             install_root: cfg.runner.install_root.to_string_lossy().into_owned(),
+            use_wayland: cfg.runner.use_wayland,
             env: format_env_lines(&cfg.runner.env),
             auto_check_updates: cfg.updates.auto_check_updates,
             max_parallel_update_checks: cfg.updates.effective_max_parallel_checks().to_string(),
@@ -1173,6 +1197,7 @@ pub(crate) fn sample_game(
         prefix: PathBuf::new(),
         install_dir: None,
         working_dir: None,
+        use_wayland: None,
         args: vec![],
         env: BTreeMap::new(),
     }
@@ -1618,7 +1643,7 @@ mod tests {
                 PathBuf::from("/games/bg3/start.sh"),
             )
         };
-        let mut edit = LaunchOptionsDraft::from_game("bg3", &existing);
+        let mut edit = LaunchOptionsDraft::from_game("bg3", &existing, true);
         edit.name = "Renamed".into();
         let mut moved_on_disk = existing.clone();
         moved_on_disk.install_dir = Some(PathBuf::from("/games/bg3-moved"));
@@ -1647,5 +1672,42 @@ mod tests {
             edit.to_game_config(&existing).unwrap_err(),
             "Game name cannot be empty."
         );
+    }
+
+    #[test]
+    fn test_wayland_draft_fields_and_mode_mapping() {
+        assert_eq!(wayland_mode_from_override(None), 0);
+        assert_eq!(wayland_mode_from_override(Some(true)), 1);
+        assert_eq!(wayland_mode_from_override(Some(false)), 2);
+        assert_eq!(wayland_override_from_mode(0), None);
+        assert_eq!(wayland_override_from_mode(1), Some(true));
+        assert_eq!(wayland_override_from_mode(2), Some(false));
+        assert_eq!(wayland_override_from_mode(99), None);
+
+        let mut cfg = AppConfig::default_for_host();
+        assert!(RunnerSettingsDraft::from_config(&cfg).use_wayland);
+        cfg.runner.use_wayland = false;
+        assert!(!RunnerSettingsDraft::from_config(&cfg).use_wayland);
+
+        let existing = GameConfig {
+            use_wayland: Some(false),
+            ..sample_game(
+                "BG3",
+                Some("1456460669"),
+                GameOs::Windows,
+                PathBuf::from("/games/bg3/bin/bg3_dx11.exe"),
+            )
+        };
+        let mut draft = LaunchOptionsDraft::from_game("bg3", &existing, cfg.runner.use_wayland);
+        assert_eq!(draft.use_wayland, Some(false));
+        assert!(!draft.global_use_wayland);
+
+        draft.use_wayland = Some(true);
+        let updated = draft.to_game_config(&existing).unwrap();
+        assert_eq!(updated.use_wayland, Some(true));
+
+        draft.use_wayland = None;
+        let cleared = draft.to_game_config(&existing).unwrap();
+        assert_eq!(cleared.use_wayland, None);
     }
 }

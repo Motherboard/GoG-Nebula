@@ -899,6 +899,7 @@ mod tests {
             prefix: dir.clone(),
             install_dir: Some(dir.clone()),
             working_dir: None,
+            use_wayland: None,
             args: vec![],
             env: BTreeMap::new(),
         };
@@ -1012,6 +1013,7 @@ mod tests {
             prefix: PathBuf::new(),
             install_dir: Some(dir.clone()),
             working_dir: None,
+            use_wayland: None,
             args: vec![],
             env: BTreeMap::new(),
         };
@@ -1167,6 +1169,7 @@ mod tests {
             prefix: std::path::PathBuf::new(),
             install_dir: None,
             working_dir: None,
+            use_wayland: None,
             args: vec![],
             env: BTreeMap::new(),
         };
@@ -1201,6 +1204,7 @@ mod tests {
             prefix: std::path::PathBuf::new(),
             install_dir: None,
             working_dir: None,
+            use_wayland: None,
             args: vec![],
             env: BTreeMap::new(),
         };

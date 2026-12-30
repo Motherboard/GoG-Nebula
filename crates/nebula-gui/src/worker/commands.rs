@@ -659,8 +659,11 @@ impl WorkerState {
                     return true;
                 }
                 if let Some(game) = self.config.games.get(&slug) {
-                    self.sink
-                        .push_launch_options(LaunchOptionsDraft::from_game(&slug, game));
+                    self.sink.push_launch_options(LaunchOptionsDraft::from_game(
+                        &slug,
+                        game,
+                        self.config.runner.use_wayland,
+                    ));
                 } else {
                     self.banner_err(format!("Game {slug} is no longer in config.toml."));
                 }
@@ -789,6 +792,7 @@ impl WorkerState {
                             candidate.runner.proton_path = draft.proton_path.trim().to_string();
                             candidate.runner.install_root =
                                 PathBuf::from(draft.install_root.trim());
+                            candidate.runner.use_wayland = draft.use_wayland;
                             candidate.runner.env = env;
                             candidate.updates.auto_check_updates = draft.auto_check_updates;
                             candidate.updates.max_parallel_checks = max_parallel;
