@@ -1,13 +1,13 @@
 //! How large an update is, from GOG's file lists and the sizes of the installed
 //! files, so that it can be said before anything is read or downloaded.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 use crate::error::NebulaError;
-use crate::manifest::{kept_info_file, DepotChunk, DepotManifestEnvelope, SmallFilesContainer};
+use crate::manifest::{kept_info_file, DepotChunk, DepotManifestEnvelope};
 
-use super::depot::{merge_depots, FileSpec};
+use super::depot::{merge_depots, small_files_container, FileSpec};
 use super::fs_safety::{available_space, growth_of};
 use super::mojosetup::downloaded_size;
 use super::staging::{chunk_name, Staging};
@@ -71,11 +71,10 @@ pub(super) fn update_size(
     gog_id: &str,
     old: &[(String, DepotManifestEnvelope)],
     new: &[(String, DepotManifestEnvelope)],
-    new_small_files: Option<&SmallFilesContainer>,
 ) -> Result<UpdateSize, NebulaError> {
     let kept = kept_info_file(install_dir, gog_id);
     let old = merge_depots(old)?.files;
-    let new = merge_depots(new)?.files;
+    let new_files = merge_depots(new)?.files;
 
     let mut size = UpdateSize {
         download: 0,
@@ -87,8 +86,8 @@ pub(super) fn update_size(
         true => chunk.compressed_size,
         false => 0,
     };
-    let mut small_files_changed = false;
-    for (path, file) in &new {
+    let mut small_files_changed = BTreeSet::new();
+    for (path, file) in &new_files {
         if kept.as_ref() == Some(path) {
             continue;
         }
@@ -99,7 +98,7 @@ pub(super) fn update_size(
             continue;
         }
         if file.sfc_ref.is_some() {
-            small_files_changed = true;
+            small_files_changed.insert(file.depot);
             continue;
         }
         let chunks_before: HashSet<_> = before.into_iter().flat_map(chunks_at).collect();
@@ -109,8 +108,8 @@ pub(super) fn update_size(
             }
         }
     }
-    if let Some(container) = new_small_files.filter(|_| small_files_changed) {
-        for chunk in &container.chunks {
+    for depot in small_files_changed {
+        for chunk in small_files_container(&new[depot].1)? {
             size.download = size.download.saturating_add(count(chunk));
         }
     }

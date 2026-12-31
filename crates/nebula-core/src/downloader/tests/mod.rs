@@ -5,4 +5,5 @@ mod game_state;
 mod gen2;
 mod mojosetup;
 mod size;
+mod small_files;
 mod staging;

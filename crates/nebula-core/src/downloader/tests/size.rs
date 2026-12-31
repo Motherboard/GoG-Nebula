@@ -130,6 +130,26 @@ async fn test_update_size_counts_the_later_of_two_depots() {
     assert_size("two depots", &old, &new, &[b"SEEN!"], 1).await;
 }
 
+/// Each depot has its own container, which is downloaded as a whole.
+#[tokio::test]
+async fn test_update_size_counts_the_containers_of_changed_small_files() {
+    let depots = |id, game: &'static [u8], dlc: &'static [u8]| Build {
+        id,
+        depots: vec![
+            (
+                GAME,
+                vec![Item::Small("s", game), Item::Small("t", b"same")],
+            ),
+            (DLC, vec![Item::Small("u", dlc), Item::Small("v", b"too")]),
+        ],
+    };
+    let old = depots("100", b"game", b"dlc");
+    let game_changed = depots("200", b"GAME", b"dlc");
+    assert_size("one", &old, &game_changed, &[b"GAMEsame"], 0).await;
+    let both_changed = depots("200", b"GAME", b"DLC");
+    assert_size("two", &old, &both_changed, &[b"GAMEsame", b"DLCtoo"], 0).await;
+}
+
 #[tokio::test]
 async fn test_update_size_leaves_out_dlcs_that_are_not_owned() {
     let with_dlc = |id, game: &[u8], dlc: &[u8]| Build {

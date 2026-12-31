@@ -250,6 +250,36 @@ async fn test_installing_ignores_cancel_and_reports_progress() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The new small files are as long as the old ones.
+#[tokio::test]
+async fn test_small_files_of_a_game_and_its_dlc_are_updated() {
+    let small = |id, game: &'static [u8], dlc: &'static [u8]| Build {
+        id,
+        depots: vec![
+            (GAME, vec![Item::Small("game.txt", game)]),
+            (DLC, vec![Item::Small("dlc.txt", dlc)]),
+        ],
+    };
+    let old = small("100", b"old game", b"old dlc");
+    let new = small("200", b"new game", b"new dlc");
+    for in_place in [false, true] {
+        let gog = FakeGog::start(&[old.clone(), new.clone()]).await;
+        let dir = unique_test_dir("staging_small");
+        install_on_disk(&dir, &old);
+        if in_place {
+            set_free_space(&dir, 0);
+        }
+
+        let result = update_with(&gog, &dir, in_place, None, std::future::pending()).await;
+
+        assert!(result.is_ok(), "in place: {in_place}: {result:?}");
+        assert_installed(&dir, &new);
+        assert!(gog.asked_for_link(GAME));
+        assert!(gog.asked_for_link(DLC));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
 #[tokio::test]
 async fn test_update_reports_how_much_it_has_checked() {
     let (old, new) = old_and_new();

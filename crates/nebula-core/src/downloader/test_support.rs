@@ -552,7 +552,6 @@ pub(super) async fn run_offline_plan(
     execute_delta_plan(
         dir,
         &plan,
-        None,
         &sl,
         &http,
         ConcurrencyMode::Fixed(1),

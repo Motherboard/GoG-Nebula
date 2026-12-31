@@ -25,6 +25,8 @@ use crate::manifest::{
 };
 
 pub(super) const GAME: &str = "7788";
+/// Owned, too.
+pub(super) const DLC: &str = "8899";
 pub(super) const SLUG: &str = "stub";
 pub(super) const TITLE: &str = "Stub Game";
 
@@ -32,7 +34,7 @@ pub(super) const TITLE: &str = "Stub Game";
 pub(super) enum Item {
     /// Made of these chunks.
     File(&'static str, Vec<Vec<u8>>),
-    /// Stored in the build's small-files container.
+    /// Stored in the small-files container of its depot.
     Small(&'static str, &'static [u8]),
     Link(&'static str, &'static str),
 }
@@ -51,10 +53,10 @@ pub(super) fn build(id: &'static str, items: Vec<Item>) -> Build {
     }
 }
 
-/// The chunk that holds a build's small files.
-fn small_files(build: &Build) -> Vec<u8> {
-    let items = build.depots.iter().flat_map(|(_, items)| items);
+/// The chunk that holds a depot's small files.
+fn small_files(items: &[Item]) -> Vec<u8> {
     items
+        .iter()
         .filter_map(|item| match item {
             Item::Small(_, data) => Some(*data),
             _ => None,
@@ -138,6 +140,12 @@ impl FakeGog {
         chunks.cloned().collect()
     }
 
+    /// Whether a link to download content of this product was asked for.
+    pub(super) fn asked_for_link(&self, product: &str) -> bool {
+        let link = format!("/products/{product}/secure_link");
+        self.requests.lock().unwrap().contains(&link)
+    }
+
     pub(super) fn requests_for_chunk(&self, raw: &[u8]) -> usize {
         let path = chunk_path(&make_chunk(raw).0);
         self.chunk_requests().iter().filter(|p| **p == path).count()
@@ -170,14 +178,16 @@ fn routes(base: &str, builds: &[Build]) -> HashMap<String, Vec<u8>> {
             .into_bytes(),
     );
     for build in builds {
-        let mut small_offset = 0;
         let mut depots = Vec::new();
         for (product, items) in &build.depots {
+            let mut small_offset = 0;
             let mut listed = Vec::new();
             for item in items {
                 listed.push(match item {
                     Item::File(path, chunks) => {
-                        let whole = md5_hex(&chunks.concat());
+                        // As in three games on 2027-01-01: only a file of several
+                        // chunks has a checksum of its own.
+                        let whole = (chunks.len() > 1).then(|| md5_hex(&chunks.concat()));
                         let chunks: Vec<_> = chunks.iter().map(|raw| make_chunk(raw)).collect();
                         for (chunk, packed) in &chunks {
                             routes.insert(chunk_path(chunk), packed.clone());
@@ -188,14 +198,22 @@ fn routes(base: &str, builds: &[Build]) -> HashMap<String, Vec<u8>> {
                     Item::Small(path, data) => {
                         let sfc_ref = json!({"offset": small_offset, "size": data.len()});
                         small_offset += data.len();
-                        json!({"type": "DepotFile", "path": path, "md5": md5_hex(data), "sfcRef": sfc_ref})
+                        let (chunk, _) = make_chunk(data);
+                        json!({"type": "DepotFile", "path": path, "chunks": [chunk], "sfcRef": sfc_ref})
                     }
                     Item::Link(path, target) => {
                         json!({"type": "DepotLink", "path": path, "target": target})
                     }
                 });
             }
-            let body = json!({"depot": {"items": listed}}).to_string();
+            let mut depot = json!({ "items": listed });
+            let small = small_files(items);
+            if !small.is_empty() {
+                let (chunk, packed) = make_chunk(&small);
+                routes.insert(chunk_path(&chunk), packed);
+                depot["smallFilesContainer"] = json!({"chunks": [chunk]});
+            }
+            let body = json!({ "depot": depot }).to_string();
             let hash = md5_hex(format!("{}{product}{body}", build.id).as_bytes());
             routes.insert(
                 format!(
@@ -207,15 +225,9 @@ fn routes(base: &str, builds: &[Build]) -> HashMap<String, Vec<u8>> {
             );
             depots.push(json!({"productId": product, "languages": ["*"], "manifest": hash}));
         }
-        let mut manifest = json!({
+        let manifest = json!({
             "version": 2, "baseProductId": GAME, "installDirectory": "Stub", "depots": depots,
         });
-        let small = small_files(build);
-        if !small.is_empty() {
-            let (chunk, packed) = make_chunk(&small);
-            routes.insert(chunk_path(&chunk), packed);
-            manifest["smallFilesContainer"] = json!({"chunks": [chunk]});
-        }
         routes.insert(
             format!("/meta/{}", build.id),
             zlib_compress(manifest.to_string().as_bytes()),
@@ -280,7 +292,7 @@ pub(super) fn config_with_game(dir: &Path, os: GameOs) -> AppConfig {
 }
 
 pub(super) fn owned() -> HashSet<u64> {
-    HashSet::from([GAME.parse().unwrap()])
+    HashSet::from([GAME, DLC].map(|id| id.parse().unwrap()))
 }
 
 pub(super) async fn update_with(

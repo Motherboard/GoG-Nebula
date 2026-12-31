@@ -27,7 +27,7 @@ use crate::manifest::{InstallRecord, LocalBuildInfo};
 pub use adaptive::AdaptiveConcurrency;
 pub use delta::{
     execute_delta_plan, plan_delta, plan_delta_cancellable, DeltaPlan, PlannedChunk, PlannedFile,
-    PlannedLink, PlannedSfcFile,
+    PlannedLink, PlannedSfcFile, PlannedSmallFiles,
 };
 pub use fs_safety::{available_space, check_available_space};
 pub use ops::{estimate_update_size, install_game, update_game, verify_game};

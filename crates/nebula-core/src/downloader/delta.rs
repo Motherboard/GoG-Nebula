@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom};
@@ -15,14 +15,12 @@ use tracing::{debug, warn};
 
 use crate::error::NebulaError;
 use crate::fs_util::sync_disk_of;
-use crate::manifest::{
-    hex_encode, md5_hex, DepotChunk, DepotManifestEnvelope, SfcRef, SmallFilesContainer,
-};
+use crate::manifest::{hex_encode, md5_hex, DepotChunk, DepotManifestEnvelope, SfcRef};
 use crate::update_marker::mark_update_unfinished;
 
 use super::adaptive::{AdaptiveConcurrency, ADAPTIVE_WINDOW_SECS};
 use super::blocking::run_blocking_cancellable;
-use super::depot::{merge_depots, unpack_chunk, FileSpec, MergedDepots};
+use super::depot::{merge_depots, small_files_container, unpack_chunk, FileSpec, MergedDepots};
 use super::fs_safety::{
     check_available_space, growth_of, hash_file_md5, open_to_write, prepare_contained_parent,
     validate_relative_symlink_target,
@@ -59,6 +57,14 @@ pub struct PlannedSfcFile {
     pub expected_md5: Option<String>,
 }
 
+/// Small files to write, and the container of their depot that holds them.
+#[derive(Debug, Clone)]
+pub struct PlannedSmallFiles {
+    pub product_id: String,
+    pub container: Vec<DepotChunk>,
+    pub files: Vec<PlannedSfcFile>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PlannedLink {
     pub rel_path: PathBuf,
@@ -71,7 +77,8 @@ pub struct DeltaPlan {
     pub files: Vec<PlannedFile>,
     pub links: Vec<PlannedLink>,
     pub chunks_to_download: Vec<PlannedChunk>,
-    pub sfc_files_needed: Vec<PlannedSfcFile>,
+    /// Only containers with files that are needed.
+    pub small_files: Vec<PlannedSmallFiles>,
     pub bytes_to_download: u64,
     pub bytes_reused: u64,
     pub total_installed_bytes: u64,
@@ -177,7 +184,7 @@ pub fn plan_delta_cancellable(
 
     let mut files = Vec::with_capacity(file_specs.len());
     let mut chunks_to_download = Vec::new();
-    let mut sfc_files_needed = Vec::new();
+    let mut small_files: BTreeMap<usize, Vec<PlannedSfcFile>> = BTreeMap::new();
     let mut bytes_to_download = 0u64;
     let mut bytes_reused = 0u64;
     let total_installed_bytes = file_specs.values().map(FileSpec::size).sum();
@@ -216,11 +223,14 @@ pub fn plan_delta_cancellable(
             if already_valid {
                 bytes_reused = bytes_reused.saturating_add(sfc_ref.size);
             } else {
-                sfc_files_needed.push(PlannedSfcFile {
-                    rel_path,
-                    sfc_ref,
-                    expected_md5: spec.md5,
-                });
+                small_files
+                    .entry(spec.depot)
+                    .or_default()
+                    .push(PlannedSfcFile {
+                        rel_path,
+                        sfc_ref,
+                        expected_md5: spec.md5,
+                    });
             }
             reports.file_done(expected_size);
             continue;
@@ -266,7 +276,7 @@ pub fn plan_delta_cancellable(
             } else {
                 bytes_to_download = bytes_to_download.saturating_add(chunk.compressed_size);
                 chunks_to_download.push(PlannedChunk {
-                    product_id: spec.product_id.clone(),
+                    product_id: depots[spec.depot].0.clone(),
                     rel_path: rel_path.clone(),
                     offset,
                     chunk,
@@ -284,12 +294,22 @@ pub fn plan_delta_cancellable(
     }
     tracked_relative_paths.sort();
 
+    let small_files = small_files.into_iter().map(|(depot, files)| {
+        let (product_id, depot) = &depots[depot];
+        Ok(PlannedSmallFiles {
+            product_id: product_id.clone(),
+            container: small_files_container(depot)?.to_vec(),
+            files,
+        })
+    });
+    let small_files = small_files.collect::<Result<_, NebulaError>>()?;
+
     Ok(DeltaPlan {
         directories: directories.into_iter().collect(),
         files,
         links,
         chunks_to_download,
-        sfc_files_needed,
+        small_files,
         bytes_to_download,
         bytes_reused,
         total_installed_bytes,
@@ -427,21 +447,13 @@ struct ConcurrencyBounds {
     adaptive: Option<(usize, usize, usize)>,
 }
 
-fn download_totals(plan: &DeltaPlan, sfc: Option<(&str, &SmallFilesContainer)>) -> (usize, u64) {
-    let sfc_chunk_count = if !plan.sfc_files_needed.is_empty() {
-        sfc.map(|(_, c)| c.chunks.len()).unwrap_or(0)
-    } else {
-        0
-    };
-    let sfc_bytes: u64 = if !plan.sfc_files_needed.is_empty() {
-        sfc.map(|(_, c)| c.chunks.iter().map(|ch| ch.compressed_size).sum())
-            .unwrap_or(0)
-    } else {
-        0
-    };
+fn download_totals(plan: &DeltaPlan) -> (usize, u64) {
+    let containers = || plan.small_files.iter().flat_map(|group| &group.container);
     (
-        plan.chunks_to_download.len() + sfc_chunk_count,
-        plan.bytes_to_download.saturating_add(sfc_bytes),
+        plan.chunks_to_download.len() + containers().count(),
+        containers().fold(plan.bytes_to_download, |sum, chunk| {
+            sum.saturating_add(chunk.compressed_size)
+        }),
     )
 }
 
@@ -788,7 +800,6 @@ pub(super) enum DeltaExecutionMode {
 pub async fn execute_delta_plan<F: Future<Output = ()>>(
     install_dir: &Path,
     plan: &DeltaPlan,
-    sfc: Option<(&str, &SmallFilesContainer)>,
     secure_links: &SecureLinkCache,
     http: &reqwest::Client,
     concurrency_mode: ConcurrencyMode,
@@ -798,7 +809,6 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
     execute_delta_plan_with_mode(
         install_dir,
         plan,
-        sfc,
         secure_links,
         http,
         concurrency_mode,
@@ -813,7 +823,6 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
 pub(super) async fn execute_delta_plan_with_mode<F: Future<Output = ()>>(
     install_dir: &Path,
     plan: &DeltaPlan,
-    sfc: Option<(&str, &SmallFilesContainer)>,
     secure_links: &SecureLinkCache,
     http: &reqwest::Client,
     concurrency_mode: ConcurrencyMode,
@@ -845,7 +854,7 @@ pub(super) async fn execute_delta_plan_with_mode<F: Future<Output = ()>>(
         .await?;
     }
 
-    let (total_chunks, total_bytes_to_download) = download_totals(plan, sfc);
+    let (total_chunks, total_bytes_to_download) = download_totals(plan);
     let bounds = concurrency_bounds(concurrency_mode);
 
     let active_concurrency = Arc::new(AtomicUsize::new(bounds.initial_target));
@@ -878,16 +887,17 @@ pub(super) async fn execute_delta_plan_with_mode<F: Future<Output = ()>>(
     )
     .await?;
 
-    download_and_extract_small_files(
-        install_dir,
-        &plan.sfc_files_needed,
-        sfc,
-        http,
-        secure_links,
-        &transfer,
-        &mut cancel,
-    )
-    .await?;
+    for group in &plan.small_files {
+        download_and_extract_small_files(
+            install_dir,
+            group,
+            http,
+            secure_links,
+            &transfer,
+            &mut cancel,
+        )
+        .await?;
+    }
 
     let (dir, finished) = (install_dir.to_path_buf(), plan.clone());
     let finish = move |flag: &AtomicBool| finish_files(&dir, &finished, flag);
@@ -917,7 +927,6 @@ pub(super) async fn execute_delta_plan_with_mode<F: Future<Output = ()>>(
 pub(super) struct StagedUpdate {
     staging: Staging,
     missing: Vec<PlannedChunk>,
-    small_files_chunks: Vec<DepotChunk>,
     chunks_total: usize,
     pub(super) size: UpdateSize,
     pub(super) room: Room,
@@ -927,17 +936,13 @@ pub(super) struct StagedUpdate {
 pub(super) async fn prepare_staged_update<F: Future<Output = ()> + Unpin>(
     install_dir: &Path,
     plan: &DeltaPlan,
-    sfc: Option<(&str, &SmallFilesContainer)>,
     cancel: &mut F,
 ) -> Result<StagedUpdate, NebulaError> {
     let staging = Staging::new(install_dir);
     let mut chunks = plan.chunks_to_download.clone();
-    let mut small_files_chunks = Vec::new();
-    if !plan.sfc_files_needed.is_empty() {
-        let (product_id, container) = sfc.ok_or_else(missing_small_files_container)?;
-        small_files_chunks.clone_from(&container.chunks);
-        chunks.extend(container.chunks.iter().map(|chunk| PlannedChunk {
-            product_id: product_id.to_string(),
+    for group in &plan.small_files {
+        chunks.extend(group.container.iter().map(|chunk| PlannedChunk {
+            product_id: group.product_id.clone(),
             rel_path: SMALL_FILES_CONTAINER.into(),
             offset: 0,
             chunk: chunk.clone(),
@@ -973,7 +978,6 @@ pub(super) async fn prepare_staged_update<F: Future<Output = ()> + Unpin>(
         Ok(StagedUpdate {
             staging,
             missing,
-            small_files_chunks,
             chunks_total,
             size,
             room,
@@ -998,7 +1002,6 @@ pub(super) async fn execute_staged_update<F: Future<Output = ()> + Unpin>(
     let StagedUpdate {
         staging,
         missing,
-        small_files_chunks,
         chunks_total,
         size:
             UpdateSize {
@@ -1045,14 +1048,7 @@ pub(super) async fn execute_staged_update<F: Future<Output = ()> + Unpin>(
         transfer.progress.clone(),
     );
     tokio::task::spawn_blocking(move || {
-        install_staged_update(
-            &dir,
-            &plan,
-            &small_files_chunks,
-            &staging,
-            growth,
-            &progress,
-        )
+        install_staged_update(&dir, &plan, &staging, growth, &progress)
     })
     .await
     .map_err(|e| NebulaError::Download(format!("update install task failed: {e}")))??;
@@ -1064,13 +1060,13 @@ pub(super) async fn execute_staged_update<F: Future<Output = ()> + Unpin>(
 fn install_staged_update(
     install_dir: &Path,
     plan: &DeltaPlan,
-    small_files_chunks: &[DepotChunk],
     staging: &Staging,
     growth: u64,
     progress: &ProgressReporter,
 ) -> Result<(), NebulaError> {
     let chunks = plan.chunks_to_download.iter().map(|c| &c.chunk);
-    let total = chunks.chain(small_files_chunks).map(|c| c.size).sum();
+    let containers = plan.small_files.iter().flat_map(|group| &group.container);
+    let total = chunks.chain(containers).map(|c| c.size).sum();
     let mut installed = 0;
     progress.installing(installed, total);
 
@@ -1086,11 +1082,13 @@ fn install_staged_update(
         installed += planned.chunk.size;
         progress.installing(installed, total);
     }
-    let mut small_files = SmallFilesWriter::new(install_dir, &plan.sfc_files_needed)?;
-    for chunk in small_files_chunks {
-        small_files.write_next(&staging.load(chunk)?)?;
-        installed += chunk.size;
-        progress.installing(installed, total);
+    for group in &plan.small_files {
+        let mut files = SmallFilesWriter::new(install_dir, &group.files)?;
+        for chunk in &group.container {
+            files.write_next(&staging.load(chunk)?)?;
+            installed += chunk.size;
+            progress.installing(installed, total);
+        }
     }
     finish_files(install_dir, plan, &not_cancelled)?;
     // Last, so that no file of this plan is ever written through one of them.
@@ -1121,7 +1119,10 @@ fn finish_files(
     cancel_flag: &AtomicBool,
 ) -> Result<(), NebulaError> {
     finalize_file_sizes_and_modes_cancellable(install_dir, &plan.files, cancel_flag)?;
-    verify_small_files_cancellable(install_dir, &plan.sfc_files_needed, cancel_flag)
+    for group in &plan.small_files {
+        verify_small_files_cancellable(install_dir, &group.files, cancel_flag)?;
+    }
+    Ok(())
 }
 
 /// Truncate modified regular files to exact target size and ensure executable permissions
@@ -1152,24 +1153,15 @@ fn finalize_file_sizes_and_modes_cancellable(
     Ok(())
 }
 
-/// Download and extract needed `smallFilesContainer` files without holding all FDs open (avoids EMFILE).
+/// Download and extract the needed files of one container without holding all FDs open (avoids EMFILE).
 async fn download_and_extract_small_files<F: Future<Output = ()> + Unpin>(
     install_dir: &Path,
-    sfc_files_needed: &[PlannedSfcFile],
-    sfc: Option<(&str, &SmallFilesContainer)>,
+    group: &PlannedSmallFiles,
     http: &reqwest::Client,
     secure_links: &SecureLinkCache,
     transfer: &DeltaTransfer,
     cancel: &mut F,
 ) -> Result<(), NebulaError> {
-    if sfc_files_needed.is_empty() {
-        return Ok(());
-    }
-
-    let Some((sfc_product_id, container)) = sfc else {
-        return Err(missing_small_files_container());
-    };
-
     transfer.progress.report(
         DownloadPhase::ExtractingSmallFiles,
         transfer.counters.downloaded_bytes.load(Ordering::Relaxed),
@@ -1178,20 +1170,20 @@ async fn download_and_extract_small_files<F: Future<Output = ()> + Unpin>(
     );
 
     let mut writer = {
-        let (dir, needed) = (install_dir.to_path_buf(), sfc_files_needed.to_vec());
+        let (dir, needed) = (install_dir.to_path_buf(), group.files.clone());
         tokio::task::spawn_blocking(move || SmallFilesWriter::new(&dir, &needed))
             .await
             .map_err(|e| NebulaError::Download(format!("SFC directory prep failed: {e}")))??
     };
 
-    for chunk in &container.chunks {
+    for chunk in &group.container {
         let (_, raw) = tokio::select! {
             biased;
             _ = &mut *cancel => return Err(NebulaError::Cancelled),
             res = download_chunk(
                 http,
                 secure_links,
-                sfc_product_id,
+                &group.product_id,
                 chunk,
                 Path::new(SMALL_FILES_CONTAINER),
                 None,
@@ -1220,10 +1212,6 @@ async fn download_and_extract_small_files<F: Future<Output = ()> + Unpin>(
     }
 
     Ok(())
-}
-
-fn missing_small_files_container() -> NebulaError {
-    NebulaError::Download("depot references smallFilesContainer but build manifest has none".into())
 }
 
 /// Cuts the needed files out of the container, chunk by chunk.
@@ -1412,7 +1400,10 @@ mod tests {
         fs::write(dir.join("large.bin"), [part(2, 20), part(9, 4)].concat()).unwrap();
         let depot = DepotManifestEnvelope {
             version: 2,
-            depot: DepotBody { items },
+            depot: DepotBody {
+                items,
+                ..DepotBody::default()
+            },
         };
 
         let mut reports = Vec::new();
@@ -1450,6 +1441,7 @@ mod tests {
                     sha256: None,
                     sfc_ref: None,
                 }],
+                ..DepotBody::default()
             },
         };
         let flag = std::sync::atomic::AtomicBool::new(true);
@@ -1487,6 +1479,7 @@ mod tests {
                     sha256: None,
                     sfc_ref,
                 }],
+                ..DepotBody::default()
             },
         };
         let flag = Arc::new(AtomicBool::new(false));
@@ -1563,10 +1556,11 @@ mod tests {
                         size: 10,
                     }),
                 }],
+                ..DepotBody::default()
             },
         };
         let plan = plan_delta(&dir, &[("100".into(), depot)]).unwrap();
-        assert!(plan.sfc_files_needed.is_empty());
+        assert!(plan.small_files.is_empty());
 
         finish_files(&dir, &plan, &AtomicBool::new(false)).unwrap();
 

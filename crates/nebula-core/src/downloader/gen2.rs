@@ -14,7 +14,7 @@ use crate::library::LibraryClient;
 use crate::manifest::{
     detect_primary_executable_for_os, kept_info_file, read_local_build_info, sanitize_depot_path,
     select_depots, BuildItem, BuildManifest, DepotManifestEnvelope, InstallRecord, InstallSource,
-    LocalBuildInfo, SmallFilesContainer,
+    LocalBuildInfo,
 };
 use crate::update_marker::{mark_update_unfinished_async, update_is_unfinished};
 
@@ -68,7 +68,7 @@ async fn fetch_selected_depots(
     include_dlcs: bool,
 ) -> Result<(Vec<(String, DepotManifestEnvelope)>, Vec<String>), NebulaError> {
     let selected = select_depots(build_manifest, owned_ids, language, include_dlcs);
-    let mut depots = Vec::with_capacity(selected.len() + 1);
+    let mut depots = Vec::with_capacity(selected.len());
     let mut installed_dlcs = BTreeSet::new();
 
     for some in selected.chunks(DEPOT_LISTS_AT_A_TIME) {
@@ -80,16 +80,6 @@ async fn fetch_selected_depots(
                 installed_dlcs.insert(dref.product_id.clone());
             }
             depots.push((dref.product_id.clone(), env));
-        }
-    }
-
-    if let Some(ref offline) = build_manifest.offline_depot {
-        let pid = offline
-            .product_id
-            .clone()
-            .unwrap_or_else(|| build_manifest.base_product_id.clone());
-        if let Ok(env) = library_client.fetch_depot_manifest(&offline.manifest).await {
-            depots.push((pid, env));
         }
     }
 
@@ -121,7 +111,7 @@ pub(super) async fn installed_depots(
     Ok(Some(depots))
 }
 
-/// Prevent `offlineDepot` from overwriting an existing customized `goggame-<id>.info`
+/// Keep an existing customized `goggame-<id>.info`
 /// (e.g., custom `playTasks` launching `bin/bg3_dx11.exe` directly) during update/verify,
 /// while keeping it in `tracked_relative_paths` so obsolete-file cleanup never removes it.
 fn preserve_existing_goggame_info(install_dir: &Path, gog_id: &str, plan: &mut DeltaPlan) {
@@ -138,14 +128,11 @@ fn preserve_existing_goggame_info(install_dir: &Path, gog_id: &str, plan: &mut D
         }
     });
     plan.bytes_to_download = plan.bytes_to_download.saturating_sub(skipped_comp_bytes);
-    plan.sfc_files_needed.retain(|sf| sf.rel_path != info_rel);
+    for group in &mut plan.small_files {
+        group.files.retain(|sf| sf.rel_path != info_rel);
+    }
+    plan.small_files.retain(|group| !group.files.is_empty());
     plan.files.retain(|f| f.rel_path != info_rel);
-}
-
-/// The build's small files, and the product they are downloaded from.
-fn small_files(build: &BuildManifest) -> Option<(&str, &SmallFilesContainer)> {
-    let container = build.small_files_container.as_ref()?;
-    Some((build.base_product_id.as_str(), container))
 }
 
 fn check_room_for(install_dir: &Path, plan: &DeltaPlan) -> Result<(), NebulaError> {
@@ -157,7 +144,6 @@ fn check_room_for(install_dir: &Path, plan: &DeltaPlan) -> Result<(), NebulaErro
 async fn run_delta_plan<F: Future<Output = ()> + Unpin>(
     install_dir: &Path,
     plan: &DeltaPlan,
-    build_manifest: &BuildManifest,
     library_client: &LibraryClient,
     tokens: &AuthTokens,
     auth_refresher: Option<(&AuthClient, Option<&Path>)>,
@@ -170,7 +156,6 @@ async fn run_delta_plan<F: Future<Output = ()> + Unpin>(
     execute_delta_plan_with_mode(
         install_dir,
         plan,
-        small_files(build_manifest),
         &secure_links,
         library_client.http_client(),
         concurrency,
@@ -240,7 +225,6 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     let final_prog = run_delta_plan(
         &install_dir,
         &plan,
-        &build_manifest,
         library_client,
         tokens,
         auth_refresher,
@@ -357,7 +341,7 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
 ) -> Result<UpdateOutcome, NebulaError> {
     // After an interrupted update the files are not as the list of that build says.
     let local = local.filter(|_| !update_is_unfinished(install_dir));
-    let ((build_manifest, depots, installed_dlcs), installed) = until_cancelled(cancel, async {
+    let ((_, depots, installed_dlcs), installed) = until_cancelled(cancel, async {
         let new = fetch_build_and_depots(
             library_client,
             &latest.link,
@@ -376,10 +360,8 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
 
     // Ask now if possible, as reading the installed files can take minutes.
     let (dir, id) = (install_dir.to_path_buf(), gog_id.to_string());
-    let container = build_manifest.small_files_container.clone();
     let (depots, estimate) = tokio::task::spawn_blocking(move || {
-        let size = installed
-            .and_then(|old| update_size(&dir, &id, &old, &depots, container.as_ref()).ok());
+        let size = installed.and_then(|old| update_size(&dir, &id, &old, &depots).ok());
         let estimate = size
             .map(|size| room_for_update(&dir, &size).map(|room| (size, room)))
             .transpose();
@@ -393,8 +375,7 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
 
     let mut plan = plan_delta_async(install_dir, depots, progress, cancel).await?;
     preserve_existing_goggame_info(install_dir, gog_id, &mut plan);
-    let small_files = small_files(&build_manifest);
-    let staged = prepare_staged_update(install_dir, &plan, small_files, cancel).await?;
+    let staged = prepare_staged_update(install_dir, &plan, cancel).await?;
     let in_place = must_update_in_place(staged.room, &staged.size, slug, may_update_in_place)?;
 
     let secure_links = make_secure_link_cache(library_client, tokens, auth_refresher);
@@ -406,7 +387,6 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
         execute_delta_plan_with_mode(
             install_dir,
             &plan,
-            small_files,
             &secure_links,
             http,
             concurrency,
@@ -499,7 +479,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
     let include_dlcs = local.include_dlcs.unwrap_or(true);
     let verify_ids = product_ids_for_local(gog_id, &local, owned_ids);
 
-    let (build_manifest, depots, _) = until_cancelled(
+    let (_, depots, _) = until_cancelled(
         cancel,
         fetch_build_and_depots(
             library_client,
@@ -513,7 +493,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
 
     let mut plan = plan_delta_async(install_dir, depots, progress, cancel).await?;
     preserve_existing_goggame_info(install_dir, gog_id, &mut plan);
-    if !plan.chunks_to_download.is_empty() || !plan.sfc_files_needed.is_empty() {
+    if !plan.chunks_to_download.is_empty() || !plan.small_files.is_empty() {
         ensure_product_owned(
             slug,
             gog_id,
@@ -525,7 +505,6 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
     let final_prog = run_delta_plan(
         install_dir,
         &plan,
-        &build_manifest,
         library_client,
         tokens,
         auth_refresher,

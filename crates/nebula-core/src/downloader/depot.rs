@@ -12,7 +12,8 @@ use crate::manifest::{
 };
 
 pub(super) struct FileSpec {
-    pub(super) product_id: String,
+    /// Its place in the list of depots.
+    pub(super) depot: usize,
     pub(super) chunks: Vec<DepotChunk>,
     pub(super) flags: Vec<String>,
     pub(super) md5: Option<String>,
@@ -42,7 +43,7 @@ pub(super) fn merge_depots(
     let mut directories = BTreeSet::new();
     let mut files = BTreeMap::new();
     let mut links = BTreeMap::new();
-    for (product_id, depot_env) in depots {
+    for (depot, (_, depot_env)) in depots.iter().enumerate() {
         for item in &depot_env.depot.items {
             match item {
                 DepotItem::DepotDirectory { path } => {
@@ -57,14 +58,20 @@ pub(super) fn merge_depots(
                     ..
                 } => {
                     let clean = sanitize_depot_path(path)?;
+                    // GOG gives a small file no checksum of its own, but lists its
+                    // whole content as one chunk.
+                    let whole = match &chunks[..] {
+                        [whole] if sfc_ref.is_some() => Some(&whole.md5),
+                        _ => None,
+                    };
                     links.remove(&clean);
                     files.insert(
                         clean,
                         FileSpec {
-                            product_id: product_id.clone(),
+                            depot,
                             chunks: chunks.clone(),
                             flags: flags.clone(),
-                            md5: md5.clone(),
+                            md5: md5.as_ref().or(whole).cloned(),
                             sfc_ref: sfc_ref.clone(),
                         },
                     );
@@ -82,6 +89,16 @@ pub(super) fn merge_depots(
         directories,
         files,
         links,
+    })
+}
+
+/// The chunks that hold a depot's small files.
+pub(super) fn small_files_container(
+    depot: &DepotManifestEnvelope,
+) -> Result<&[DepotChunk], NebulaError> {
+    let container = depot.depot.small_files_container.as_ref();
+    container.map(|c| &c.chunks[..]).ok_or_else(|| {
+        NebulaError::Download("a depot has small files, but no smallFilesContainer".into())
     })
 }
 

@@ -128,7 +128,7 @@ pub async fn estimate_update_size(
         }));
     };
 
-    let (installed, (new_build, new, _)) = tokio::try_join!(
+    let (installed, (_, new, _)) = tokio::try_join!(
         installed_depots(library_client, gog_id, &builds, &local, owned_ids),
         fetch_build_and_depots(library_client, &latest.link, owned_ids, lang, include_dlcs),
     )?;
@@ -137,8 +137,7 @@ pub async fn estimate_update_size(
     };
     let gog_id = gog_id.to_string();
     tokio::task::spawn_blocking(move || {
-        let container = new_build.small_files_container.as_ref();
-        update_size(&install_dir, &gog_id, &installed, &new, container).map(Some)
+        update_size(&install_dir, &gog_id, &installed, &new).map(Some)
     })
     .await
     .map_err(|e| NebulaError::Download(format!("update size task failed: {e}")))?
