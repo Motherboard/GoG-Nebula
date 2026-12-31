@@ -176,13 +176,11 @@ pub struct InPlaceQuestion {
 pub enum UiCommand {
     Init,
     /// Instead of `Init`, to start this game only.
-    #[cfg_attr(not(test), expect(dead_code, reason = "its window comes next"))]
     InitPlay {
         slug: String,
         /// How long the player waits for GOG at most.
         check_limit: Duration,
     },
-    #[cfg_attr(not(test), expect(dead_code, reason = "its window comes next"))]
     Play(PlayCommand),
     SetTab(TabKind),
     SetSearch(String),

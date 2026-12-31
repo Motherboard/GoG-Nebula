@@ -1,0 +1,138 @@
+import { Theme } from "theme.slint";
+import { NebulaButton, ProgressCard, LaunchProgressCard } from "widgets.slint";
+
+export enum SlintPlayCard { none, update, launch }
+
+export struct SlintPlayButton {
+    label: string,
+    primary: bool,
+    danger: bool,
+}
+
+export struct SlintPlayPage {
+    heading: string,
+    // Lines without text take no room.
+    version: string,
+    size: string,
+    text: string,
+    // Without a card, these are at the bottom.
+    close-label: string,
+    buttons: [SlintPlayButton],
+    // The button of a card is in the card.
+    card: SlintPlayCard,
+    card-action: string,
+    can-cancel: bool,
+    phase: string,
+    fraction-milli: int,
+    percent: string,
+    bytes-label: string,
+    speed-label: string,
+    eta-label: string,
+    concurrency-label: string,
+}
+
+// Starts one game, and asks about its update first.
+export component PlayWindow inherits Window {
+    in property <string> game;
+    in property <SlintPlayPage> page;
+    // The position of the button.
+    callback button-clicked(int);
+    callback card-clicked();
+    callback enter-pressed();
+    callback leave();
+
+    title: root.game;
+    background: Theme.bg;
+    preferred-width: 460px;
+    min-width: 460px;
+    min-height: Math.max(200px, content.min-height);
+    preferred-height: self.min-height;
+    forward-focus: keys;
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.leave();
+                return accept;
+            }
+            // Not a key that is still held from starting this window.
+            if (event.text == Key.Return && !event.repeat) {
+                root.enter-pressed();
+                return accept;
+            }
+            reject
+        }
+
+        content := VerticalLayout {
+            padding: 16px;
+            spacing: 8px;
+
+            if root.page.card == SlintPlayCard.none: Text {
+                text: root.page.heading;
+                color: Theme.text;
+                font-size: 17px;
+                font-weight: 700;
+                wrap: word-wrap;
+            }
+            if root.page.version != "": Text {
+                text: root.page.version;
+                color: Theme.text-muted;
+                font-size: 13px;
+                overflow: elide;
+            }
+            if root.page.size != "": Text {
+                text: root.page.size;
+                color: Theme.text;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+            if root.page.card == SlintPlayCard.update: ProgressCard {
+                vertical-stretch: 0;
+                heading: root.page.heading;
+                phase: root.page.phase;
+                fraction-milli: root.page.fraction-milli;
+                bytes-label: root.page.bytes-label;
+                speed-label: root.page.speed-label;
+                eta-label: root.page.eta-label;
+                concurrency-label: root.page.concurrency-label;
+                action-label: root.page.card-action;
+                can-cancel: root.page.can-cancel;
+                cancel-clicked => { root.card-clicked(); }
+            }
+            if root.page.card == SlintPlayCard.launch: LaunchProgressCard {
+                vertical-stretch: 0;
+                heading: root.page.heading;
+                phase: root.page.phase;
+                fraction-milli: root.page.fraction-milli;
+                percent: root.page.percent;
+                action-label: root.page.card-action;
+                stop-clicked => { root.card-clicked(); }
+            }
+            if root.page.text != "": Text {
+                text: root.page.text;
+                color: Theme.text-muted;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+            Rectangle {
+                vertical-stretch: 1;
+            }
+            if root.page.card == SlintPlayCard.none: HorizontalLayout {
+                spacing: 8px;
+                NebulaButton {
+                    label: root.page.close-label;
+                    clicked => { root.leave(); }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+                for button[i] in root.page.buttons: NebulaButton {
+                    label: button.label;
+                    primary: button.primary;
+                    danger: button.danger;
+                    clicked => { root.button-clicked(i); }
+                }
+            }
+        }
+    }
+}

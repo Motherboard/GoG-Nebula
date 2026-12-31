@@ -21,7 +21,6 @@ pub enum PlayAction {
 }
 
 /// What the player clicked in the window for one game.
-#[cfg_attr(not(test), expect(dead_code, reason = "its window comes next"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayCommand {
     /// Not to wait for GOG any longer.

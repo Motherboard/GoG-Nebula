@@ -3,7 +3,9 @@ mod in_place_question;
 mod join_state;
 mod panel;
 mod play_state;
+mod play_window;
 mod program;
+mod shortcut;
 mod social_state;
 mod state;
 mod ui_model;
@@ -17,7 +19,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use nebula_core::auth::authorization_url;
 use nebula_core::config::{default_cache_dir, default_config_dir, GameOs};
 use nebula_core::launcher::is_wayland_session;
@@ -52,8 +54,20 @@ slint::include_modules!();
 )]
 struct GuiCli {
     /// Override configuration directory (defaults to $XDG_CONFIG_HOME/gog-nebula)
-    #[arg(long)]
+    #[arg(long, global = true)]
     config_dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Option<GuiCommand>,
+}
+
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+enum GuiCommand {
+    /// Play one game in a small window, which offers an update first
+    Play {
+        /// The game's name in config.toml, as shown by `gog-nebula list`
+        slug: String,
+    },
 }
 
 fn reconcile_install_dir_override(
@@ -736,6 +750,9 @@ fn main() {
     init_tracing();
     let cli = GuiCli::parse();
     let config_dir = cli.config_dir.unwrap_or_else(default_config_dir);
+    if let Some(GuiCommand::Play { slug }) = cli.command {
+        return play_window::run(config_dir, slug);
+    }
     let cache_dir = default_cache_dir();
 
     let ui = MainWindow::new().expect("failed to initialize Slint MainWindow");
@@ -1277,14 +1294,43 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
     use nebula_core::config::GameOs;
 
     use super::{
         reconcile_add_draft, reconcile_install_dir_override, should_apply_add_draft,
-        should_apply_picked_path, should_open_base_modal, AddAutoFill, PickState,
+        should_apply_picked_path, should_open_base_modal, AddAutoFill, GuiCli, GuiCommand,
+        PickState,
     };
     use crate::state::{AddDetection, AddExistingDraft, DetectSource};
     use crate::worker::PickContext;
+
+    #[test]
+    fn test_play_command_line() {
+        let cases: &[(&[&str], Option<&str>, Option<&str>)] = &[
+            (&[], None, None),
+            (&["--config-dir", "/x"], Some("/x"), None),
+            (&["play", "bg3"], None, Some("bg3")),
+            (
+                &["--config-dir", "/x", "play", "bg3"],
+                Some("/x"),
+                Some("bg3"),
+            ),
+            (
+                &["play", "--config-dir", "/x", "bg3"],
+                Some("/x"),
+                Some("bg3"),
+            ),
+            (&["play", "--", "-odd"], None, Some("-odd")),
+        ];
+        for (args, config_dir, slug) in cases {
+            let cli = GuiCli::try_parse_from([&["gog-nebula-gui"], *args].concat());
+            let cli = cli.unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            assert_eq!(cli.config_dir, config_dir.map(Into::into), "{args:?}");
+            let slug = slug.map(|slug| GuiCommand::Play { slug: slug.into() });
+            assert_eq!(cli.command, slug, "{args:?}");
+        }
+    }
 
     #[test]
     fn test_reconcile_install_dir_override_updates_when_install_root_changes() {
