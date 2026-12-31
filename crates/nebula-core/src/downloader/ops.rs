@@ -59,7 +59,10 @@ async fn persist_install_metadata_async(
     tokio::task::spawn_blocking(move || {
         save_install_record_atomic(&install_dir, &record)?;
         if let Some(gog_id) = gen2_gog_id {
-            let _ = update_goggame_info_build_id(&install_dir, &gog_id, &record.build_id)?;
+            // Nebula reads the record first, so the game is complete without this.
+            if let Err(e) = update_goggame_info_build_id(&install_dir, &gog_id, &record.build_id) {
+                warn!("could not update the build in goggame-{gog_id}.info: {e}");
+            }
         }
         Ok(())
     })

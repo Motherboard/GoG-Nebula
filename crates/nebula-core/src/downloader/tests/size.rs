@@ -256,9 +256,11 @@ fn test_room_for_an_update() {
         // Deleting what is already downloaded makes room.
         (5, 1, in_place(1)),
         (1, 0, too_little(13, 0)),
+        // Nothing is left to download.
+        (12, 1, too_little(2, 1)),
     ];
     for (staged, available, expected) in cases {
-        let room = room_for(&size, staged, available);
+        let room = room_for(&size, staged, available, true);
         assert_eq!(room, expected, "{staged} staged, {available} free");
     }
 }

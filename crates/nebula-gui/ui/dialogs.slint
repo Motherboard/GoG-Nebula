@@ -660,7 +660,7 @@ export component ConfirmCloseModal inherits Rectangle {
         height: 100%;
         title: "Active Session Running";
         body-text: root.in-critical-phase
-            ? ("A critical installation or update step is finishing and cannot be cancelled safely. Please wait for it to finish before closing.\n\n" + root.status-summary)
+            ? ("An installation or update is running that can't be cancelled safely. Please wait until it is done before closing.\n\n" + root.status-summary)
             : ("Closing GoG-Nebula will stop active game sessions (including the local 127.0.0.1:9977 Galaxy service) and cancel any active download."
                 + "\n\n" + root.status-summary);
         keep-label: "Keep Open";

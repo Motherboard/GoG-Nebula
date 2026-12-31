@@ -1078,7 +1078,7 @@ fn spawn_progress_printer(
                 DownloadPhase::Completed => "Done.".to_string(),
             };
             let suffix = if p.in_critical_phase {
-                " (finishing critical step)"
+                " (can't be cancelled)"
             } else {
                 ""
             };

@@ -12,9 +12,9 @@ use crate::error::NebulaError;
 use crate::game_lock::GameLock;
 use crate::library::LibraryClient;
 use crate::manifest::{
-    detect_primary_executable_for_os, sanitize_depot_path, select_depots, update_is_unfinished,
-    BuildItem, BuildManifest, DepotManifestEnvelope, InstallRecord, InstallSource, LocalBuildInfo,
-    SmallFilesContainer,
+    detect_primary_executable_for_os, read_local_build_info, sanitize_depot_path, select_depots,
+    update_is_unfinished, BuildItem, BuildManifest, DepotManifestEnvelope, InstallRecord,
+    InstallSource, LocalBuildInfo, SmallFilesContainer,
 };
 
 use super::delta::{
@@ -205,6 +205,11 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     fs::create_dir_all(container).await?;
     fs::create_dir_all(&install_dir).await?;
     let lock = GameLock::acquire_async(install_dir.clone(), title.to_string()).await?;
+    // From here on the folder can hold files of two versions.
+    let installed = read_local_build_info(&install_dir, product_id);
+    if matches!(installed, Ok(Some(local)) if local.build_id != latest.build_id) {
+        mark_update_unfinished_async(&install_dir).await?;
+    }
     let final_prog = run_delta_plan(
         &install_dir,
         &plan,

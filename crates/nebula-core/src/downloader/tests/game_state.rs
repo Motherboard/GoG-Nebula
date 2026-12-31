@@ -15,26 +15,38 @@ use crate::downloader::{
 };
 use crate::error::NebulaError;
 use crate::game_lock::GameLock;
+use crate::library::LibraryClient;
 use crate::manifest::{
     mark_update_unfinished, save_install_record_atomic, update_is_unfinished, InstallRecord,
     InstallSource,
 };
 
-async fn install(gog: &FakeGog, container: &Path) -> Result<InstallSummary, NebulaError> {
+async fn install_from(
+    client: LibraryClient,
+    container: &Path,
+    os: GameOs,
+) -> Result<InstallSummary, NebulaError> {
     install_game(
-        &mut config_with_game(container, GameOs::Windows),
+        &mut config_with_game(container, os),
         &container.join("config.toml"),
-        &gog.client(),
-        &mock_owned_cache(7788, TITLE, SLUG, GameOs::Windows),
+        &client,
+        &mock_owned_cache(7788, TITLE, SLUG, os),
         &mock_tokens(),
         None,
         SLUG,
         Some(container),
-        DownloadOptions::default(),
+        DownloadOptions {
+            os,
+            ..DownloadOptions::default()
+        },
         None,
         std::future::pending(),
     )
     .await
+}
+
+async fn install(gog: &FakeGog, container: &Path) -> Result<InstallSummary, NebulaError> {
+    install_from(gog.client(), container, GameOs::Windows).await
 }
 
 async fn update_linux(server: &MockMojoServer, dir: &Path) -> Result<InstallSummary, NebulaError> {
@@ -127,6 +139,63 @@ async fn test_installing_again_finishes_an_unfinished_update() {
     assert!(!update_is_unfinished(&dir));
     assert!(!dir.join(".nebula-update").exists());
     let _ = std::fs::remove_dir_all(&container);
+}
+
+#[tokio::test]
+async fn test_failing_to_install_over_another_version_is_unfinished() {
+    let (old, new) = two_changed_files();
+    let gog = FakeGog::start(&[old.clone(), new.clone()]).await;
+    gog.answer_chunk(b"new b", RouteAction::NotFound);
+    // Installing the same version again changes no file that is intact.
+    for (installed, unfinished) in [(&old, true), (&new, false)] {
+        let container = unique_test_dir("install_over");
+        let dir = container.join("drive_c/Games/Stub");
+        install_on_disk(&dir, installed);
+        std::fs::write(dir.join("b.bin"), b"damaged").unwrap();
+
+        assert!(install(&gog, &container).await.is_err());
+
+        assert_eq!(update_is_unfinished(&dir), unfinished, "{}", installed.id);
+        let _ = std::fs::remove_dir_all(&container);
+    }
+}
+
+#[tokio::test]
+async fn test_failing_to_install_over_another_linux_version_is_unfinished() {
+    let sh = build_fake_mojosetup_sh(&[
+        ("data/noarch/start.sh", b"#!/bin/sh\n", 0o100755),
+        ("data/noarch/game.bin", b"new", 0o100644),
+    ]);
+    let server = spawn_mock_mojosetup_server(GAME, MockMojoOffer::new("2.0.0", sh)).await;
+    for (installed, unfinished) in [("1.0.0\n1000", true), ("2.0.0\n2000", false)] {
+        let dir = unique_test_dir("install_over_linux");
+        let gameinfo = format!("Stub Game\n{installed}\nen-US\n7788\n");
+        std::fs::write(dir.join("gameinfo"), gameinfo).unwrap();
+        std::fs::create_dir_all(dir.join("game.bin/in_the_way")).unwrap();
+
+        let result = install_from(server.lib_client(), &dir, GameOs::Linux).await;
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(update_is_unfinished(&dir), unfinished, "{installed}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The player edited `goggame-<id>.info`, and it is not valid JSON any more.
+#[tokio::test]
+async fn test_a_broken_info_file_does_not_keep_an_update_unfinished() {
+    let (old, new) = two_changed_files();
+    let gog = FakeGog::start(&[old.clone(), new]).await;
+    let dir = unique_test_dir("broken_info");
+    install_on_disk(&dir, &old);
+    let (info, broken) = (dir.join("goggame-7788.info"), r#"{"buildId": "100",}"#);
+    std::fs::write(&info, broken).unwrap();
+
+    assert_eq!(update(&gog, &dir).await.unwrap().build_id, "200");
+
+    assert!(!update_is_unfinished(&dir));
+    assert_eq!(std::fs::read_to_string(&info).unwrap(), broken);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Two files that change with the update.

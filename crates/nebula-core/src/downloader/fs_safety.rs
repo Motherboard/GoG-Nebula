@@ -1,8 +1,9 @@
 use std::collections::HashSet;
 use std::ffi::CString;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -47,6 +48,22 @@ pub fn available_space(target_dir: &Path) -> Result<u64, NebulaError> {
         return Err(NebulaError::Io(std::io::Error::last_os_error()));
     }
     Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
+/// Opens a file of the game to write it, also if it is read-only: a player can have
+/// protected it.
+pub(super) fn open_to_write(path: &Path, options: &OpenOptions) -> std::io::Result<File> {
+    options.open(path).or_else(|e| {
+        let read_only = fs::metadata(path)
+            .ok()
+            .filter(|_| e.kind() == std::io::ErrorKind::PermissionDenied);
+        let Some(meta) = read_only else {
+            return Err(e);
+        };
+        let mode = meta.permissions().mode() | 0o200;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        options.open(path)
+    })
 }
 
 pub fn check_available_space(target_dir: &Path, required_bytes: u64) -> Result<(), NebulaError> {

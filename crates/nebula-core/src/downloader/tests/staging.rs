@@ -468,10 +468,11 @@ async fn test_failed_update_in_place_is_marked() {
     assert!(update_is_unfinished(&dir));
     assert_eq!(fs::read(dir.join("added.bin")).unwrap(), b"added");
 
-    // `added.bin` took up space that the rest no longer needs.
-    set_free_space(&dir, size.growth - 5);
+    // `added.bin` is there, and there is room to download the rest first.
+    let added = make_chunk(b"added").0.compressed_size;
+    set_free_space(&dir, size.download - added + size.growth - 5);
     gog.answer_chunk(b"# new game\n", RouteAction::Serve);
-    update_in_place(&gog, &dir).await.unwrap();
+    update(&gog, &dir).await.unwrap();
     assert_installed(&dir, &new);
     assert!(!update_is_unfinished(&dir));
     let _ = fs::remove_dir_all(&dir);
@@ -519,7 +520,13 @@ async fn test_room_is_checked_again_before_the_game_is_changed() {
     );
     assert_installed(&dir, &old);
     assert!(!update_is_unfinished(&dir));
+    // Everything is downloaded, so updating in place would need no less room.
     let requests = gog.chunk_requests().len();
+    let result = update(&gog, &dir).await;
+    assert!(
+        matches!(result, Err(NebulaError::InsufficientSpace { required, .. }) if required == size.growth),
+        "{result:?}"
+    );
     set_free_space(&dir, size.growth);
     update(&gog, &dir).await.unwrap();
     assert_installed(&dir, &new);
@@ -561,5 +568,25 @@ async fn test_pieces_that_are_already_there_need_no_more_room() {
     set_free_space(&dir, size.download + size.growth - staged);
     update(&gog, &dir).await.unwrap();
     assert_installed(&dir, &new);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_read_only_files_are_updated() {
+    use std::os::unix::fs::PermissionsExt;
+    let (old, new) = old_and_new();
+    let gog = FakeGog::start(&[old.clone(), new.clone()]).await;
+    let dir = unique_test_dir("staging_read_only");
+    install_on_disk(&dir, &old);
+    let read_only = fs::Permissions::from_mode(0o444);
+    for file in ["game.bin", "small.txt", "lib.1"] {
+        fs::set_permissions(dir.join(file), read_only.clone()).unwrap();
+    }
+
+    update(&gog, &dir).await.unwrap();
+
+    assert_installed(&dir, &new);
+    let untouched = fs::metadata(dir.join("lib.1")).unwrap();
+    assert_eq!(untouched.permissions().mode() & 0o777, 0o444);
     let _ = fs::remove_dir_all(&dir);
 }

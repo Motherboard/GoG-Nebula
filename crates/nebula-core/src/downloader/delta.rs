@@ -24,7 +24,7 @@ use crate::manifest::{
 use super::adaptive::{AdaptiveConcurrency, ADAPTIVE_WINDOW_SECS};
 use super::blocking::run_blocking_cancellable;
 use super::fs_safety::{
-    check_available_space, hash_file_md5, prepare_contained_parent,
+    check_available_space, hash_file_md5, open_to_write, prepare_contained_parent,
     validate_relative_symlink_target,
 };
 use super::secure_link::SecureLinkCache;
@@ -642,11 +642,10 @@ impl ChunkTarget {
 }
 
 fn write_chunk(install_dir: &Path, planned: &PlannedChunk, raw: &[u8]) -> Result<(), NebulaError> {
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(install_dir.join(&planned.rel_path))?;
+    let file = open_to_write(
+        &install_dir.join(&planned.rel_path),
+        OpenOptions::new().write(true).create(true).truncate(false),
+    )?;
     file.write_all_at(raw, planned.offset)?;
     Ok(())
 }
@@ -994,7 +993,7 @@ pub(super) async fn execute_delta_plan_with_mode<F: Future<Output = ()>>(
     )
     .await?;
 
-    let extracted_sfc = download_and_extract_small_files(
+    download_and_extract_small_files(
         install_dir,
         &plan.sfc_files_needed,
         sfc,
@@ -1005,21 +1004,17 @@ pub(super) async fn execute_delta_plan_with_mode<F: Future<Output = ()>>(
     )
     .await?;
 
+    let (dir, finished) = (install_dir.to_path_buf(), plan.clone());
+    let finish = move |flag: &AtomicBool| finish_files(&dir, &finished, flag);
     if mode == DeltaExecutionMode::Verify {
-        finalize_file_sizes_and_modes(install_dir, &plan.files, &mut cancel).await?;
-        if let Some(needed) = extracted_sfc {
-            verify_small_files(install_dir, needed, &mut cancel).await?;
-        }
+        run_blocking_cancellable(&mut cancel, "file finishing", finish).await?;
     } else {
         // Critical finalization phase for Gen 2 installs: all network
         // downloads have succeeded; ignore cancel while truncating files,
         // verifying extracted small files, and creating symlinks.
         progress.enter_critical_phase(DownloadPhase::Finalizing);
         let mut never_cancel = std::future::pending::<()>();
-        finalize_file_sizes_and_modes(install_dir, &plan.files, &mut never_cancel).await?;
-        if let Some(needed) = extracted_sfc {
-            verify_small_files(install_dir, needed, &mut never_cancel).await?;
-        }
+        run_blocking_cancellable(&mut never_cancel, "file finishing", finish).await?;
     }
 
     // Create symlinks last, so no file of this plan is ever written through one of them
@@ -1209,8 +1204,7 @@ fn install_staged_update(
         installed += chunk.size;
         progress.installing(installed, total);
     }
-    finalize_file_sizes_and_modes_cancellable(install_dir, &plan.files, &not_cancelled)?;
-    verify_small_files_cancellable(install_dir, &plan.sfc_files_needed, &not_cancelled)?;
+    finish_files(install_dir, plan, &not_cancelled)?;
     // Last, so that no file of this plan is ever written through one of them.
     create_depot_links(install_dir, &plan.links)
 }
@@ -1232,21 +1226,18 @@ pub(super) async fn plan_delta_async<F: Future<Output = ()> + Unpin>(
     .await
 }
 
-/// Truncate modified regular files to exact target size and ensure executable permissions
-/// without touching intact read-only (0444) files or blocking Tokio async worker threads.
-async fn finalize_file_sizes_and_modes<F: Future<Output = ()> + Unpin>(
+/// What is left to do for the files once all their content is written.
+fn finish_files(
     install_dir: &Path,
-    files: &[PlannedFile],
-    cancel: &mut F,
+    plan: &DeltaPlan,
+    cancel_flag: &AtomicBool,
 ) -> Result<(), NebulaError> {
-    let install_dir_owned = install_dir.to_path_buf();
-    let files_owned = files.to_vec();
-    run_blocking_cancellable(cancel, "post-download finalize", move |flag| {
-        finalize_file_sizes_and_modes_cancellable(&install_dir_owned, &files_owned, flag)
-    })
-    .await
+    finalize_file_sizes_and_modes_cancellable(install_dir, &plan.files, cancel_flag)?;
+    verify_small_files_cancellable(install_dir, &plan.sfc_files_needed, cancel_flag)
 }
 
+/// Truncate modified regular files to exact target size and ensure executable permissions
+/// without touching intact read-only (0444) files.
 fn finalize_file_sizes_and_modes_cancellable(
     install_dir: &Path,
     files: &[PlannedFile],
@@ -1264,7 +1255,7 @@ fn finalize_file_sizes_and_modes_cancellable(
             continue;
         };
         if meta.len() != file.expected_size {
-            let f = OpenOptions::new().write(true).open(&abs)?;
+            let f = open_to_write(&abs, OpenOptions::new().write(true))?;
             f.set_len(file.expected_size)?;
         }
         if file.flags.iter().any(|fl| fl == "executable")
@@ -1285,9 +1276,9 @@ async fn download_and_extract_small_files<F: Future<Output = ()> + Unpin>(
     secure_links: &SecureLinkCache,
     transfer: &DeltaTransfer,
     cancel: &mut F,
-) -> Result<Option<Arc<Vec<PlannedSfcFile>>>, NebulaError> {
+) -> Result<(), NebulaError> {
     if sfc_files_needed.is_empty() {
-        return Ok(None);
+        return Ok(());
     }
 
     let Some((sfc_product_id, container)) = sfc else {
@@ -1343,7 +1334,7 @@ async fn download_and_extract_small_files<F: Future<Output = ()> + Unpin>(
             .report(DownloadPhase::ExtractingSmallFiles, dl, done, 1);
     }
 
-    Ok(Some(Arc::new(writer.needed)))
+    Ok(())
 }
 
 fn missing_small_files_container() -> NebulaError {
@@ -1355,7 +1346,6 @@ struct SmallFilesWriter {
     install_dir: PathBuf,
     /// In the order of the container.
     needed: Vec<PlannedSfcFile>,
-    created: Vec<bool>,
     /// Where in the container the next chunk begins.
     offset: u64,
 }
@@ -1370,12 +1360,14 @@ impl SmallFilesWriter {
                 fs::create_dir_all(parent)?;
             }
             if sf.sfc_ref.size == 0 {
-                File::create(&abs)?;
+                open_to_write(
+                    &abs,
+                    OpenOptions::new().write(true).create(true).truncate(true),
+                )?;
             }
         }
         Ok(Self {
             install_dir: install_dir.to_path_buf(),
-            created: vec![false; needed.len()],
             needed,
             offset: 0,
         })
@@ -1384,7 +1376,7 @@ impl SmallFilesWriter {
     fn write_next(&mut self, raw: &[u8]) -> Result<(), NebulaError> {
         let chunk_start = self.offset;
         let chunk_end = chunk_start.saturating_add(raw.len() as u64);
-        for (sf, created) in self.needed.iter().zip(&mut self.created) {
+        for sf in &self.needed {
             let file_start = sf.sfc_ref.offset;
             let file_end = file_start.saturating_add(sf.sfc_ref.size);
             if file_start >= chunk_end {
@@ -1397,30 +1389,17 @@ impl SmallFilesWriter {
                     (overlap_start - chunk_start) as usize..(overlap_end - chunk_start) as usize;
                 // Opened for each chunk: a build can have more small files than
                 // a program may keep open.
-                let first = !std::mem::replace(created, true);
-                let file = OpenOptions::new()
-                    .write(true)
-                    .create(first)
-                    .truncate(first)
-                    .open(self.install_dir.join(&sf.rel_path))?;
+                let first = overlap_start == file_start;
+                let file = open_to_write(
+                    &self.install_dir.join(&sf.rel_path),
+                    OpenOptions::new().write(true).create(first).truncate(first),
+                )?;
                 file.write_all_at(&raw[part], overlap_start - file_start)?;
             }
         }
         self.offset = chunk_end;
         Ok(())
     }
-}
-
-async fn verify_small_files<F: Future<Output = ()> + Unpin>(
-    install_dir: &Path,
-    needed: Arc<Vec<PlannedSfcFile>>,
-    cancel: &mut F,
-) -> Result<(), NebulaError> {
-    let install_dir_owned = install_dir.to_path_buf();
-    run_blocking_cancellable(cancel, "SFC verify", move |flag| {
-        verify_small_files_cancellable(&install_dir_owned, &needed, flag)
-    })
-    .await
 }
 
 fn verify_small_files_cancellable(
@@ -1600,6 +1579,14 @@ mod tests {
 
     const BIG: u64 = 2 * 1024 * 1024 * 1024;
 
+    fn cancel_after_200ms(flag: &Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+        let flag = flag.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            flag.store(true, Ordering::Relaxed);
+        })
+    }
+
     /// Plans one sparse file of `BIG` bytes (no real disk or RAM use) whose MD5
     /// does not match, and cancels after 200 ms. As it is the only file, the cancel
     /// must come from the hash itself, not from the next loop check.
@@ -1621,11 +1608,7 @@ mod tests {
             },
         };
         let flag = Arc::new(AtomicBool::new(false));
-        let setter_flag = flag.clone();
-        let setter = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
-            setter_flag.store(true, Ordering::Relaxed);
-        });
+        let setter = cancel_after_200ms(&flag);
         let start = std::time::Instant::now();
         let res = plan_delta_cancellable(&dir, &[("100".into(), depot)], &flag, &mut |_, _| {});
         let elapsed = start.elapsed();
@@ -1677,35 +1660,28 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
-    async fn test_verify_small_files_cancel_interrupts_hash() {
-        const SIZE: u64 = 2 * 1024 * 1024 * 1024;
+    #[test]
+    fn test_verify_small_files_cancel_interrupts_hash() {
         let dir = unique_test_dir("sfc_verify_cancel");
         File::create(dir.join("big_sfc.bin"))
             .unwrap()
-            .set_len(SIZE)
+            .set_len(BIG)
             .unwrap();
-        let needed = Arc::new(vec![PlannedSfcFile {
+        let needed = [PlannedSfcFile {
             rel_path: PathBuf::from("big_sfc.bin"),
             sfc_ref: crate::manifest::SfcRef {
                 offset: 0,
-                size: SIZE,
+                size: BIG,
             },
             flags: vec![],
             expected_md5: Some("00000000000000000000000000000000".into()),
-        }]);
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let _ = tx.send(());
-        });
-        let cancel = async move {
-            let _ = rx.await;
-        };
-        tokio::pin!(cancel);
+        }];
+        let flag = Arc::new(AtomicBool::new(false));
+        let setter = cancel_after_200ms(&flag);
         let start = std::time::Instant::now();
-        let res = verify_small_files(&dir, needed, &mut cancel).await;
+        let res = verify_small_files_cancellable(&dir, &needed, &flag);
         let elapsed = start.elapsed();
+        setter.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
         assert!(
             matches!(res, Err(NebulaError::Cancelled)),

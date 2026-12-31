@@ -508,8 +508,9 @@ pub(super) async fn download_mojosetup_parts<F: Future<Output = ()> + Unpin>(
     Ok((total_downloaded, total_reused, part_paths))
 }
 
-/// Extracts all completely downloaded `.part` installer files in a non-cancellable
-/// critical phase and removes each `.part` file once extracted.
+/// Extracts all completely downloaded `.part` installer files and removes each once
+/// it is extracted. This is a critical phase: it does not honor cancellation, so that
+/// files are never left half-overwritten.
 pub(super) async fn extract_mojosetup_parts(
     part_paths: &[PathBuf],
     install_dir: &Path,

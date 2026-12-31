@@ -41,13 +41,14 @@ pub enum Room {
     TooLittle { required: u64, available: u64 },
 }
 
-/// `staged`: bytes that are already downloaded.
-pub fn room_for(size: &UpdateSize, staged: u64, available: u64) -> Room {
+/// `staged`: bytes that are already downloaded. Once that is everything, updating in
+/// place needs no less room.
+pub fn room_for(size: &UpdateSize, staged: u64, available: u64, can_update_in_place: bool) -> Room {
     let download_first = size.download.saturating_add(size.growth);
     let without_staged = available.saturating_add(staged);
     if without_staged >= download_first {
         Room::Enough
-    } else if without_staged >= size.growth {
+    } else if can_update_in_place && staged < size.download && without_staged >= size.growth {
         Room::OnlyInPlace { available }
     } else {
         Room::TooLittle {
@@ -64,18 +65,8 @@ pub fn room_for_update(
     can_update_in_place: bool,
 ) -> Result<Room, NebulaError> {
     let staged = Staging::new(install_dir).size();
-    Ok(
-        match room_for(size, staged, available_space(install_dir)?) {
-            Room::OnlyInPlace { available } if !can_update_in_place => Room::TooLittle {
-                required: size
-                    .download
-                    .saturating_add(size.growth)
-                    .saturating_sub(staged),
-                available,
-            },
-            room => room,
-        },
-    )
+    let available = available_space(install_dir)?;
+    Ok(room_for(size, staged, available, can_update_in_place))
 }
 
 type Depots = Vec<(String, DepotManifestEnvelope)>;

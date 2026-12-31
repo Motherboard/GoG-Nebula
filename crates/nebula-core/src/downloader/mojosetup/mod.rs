@@ -16,8 +16,8 @@ use crate::library::{
     ProductInstaller,
 };
 use crate::manifest::{
-    detect_primary_executable_for_os, sanitize_depot_path, update_is_unfinished, InstallRecord,
-    InstallSource, LocalBuildInfo,
+    detect_primary_executable_for_os, read_local_build_info, sanitize_depot_path,
+    update_is_unfinished, InstallRecord, InstallSource, LocalBuildInfo,
 };
 
 use download::{download_mojosetup_parts, extract_mojosetup_parts};
@@ -272,36 +272,6 @@ async fn download_mojosetup_set<F: Future<Output = ()> + Unpin>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn install_mojosetup_set<F: Future<Output = ()> + Unpin>(
-    library_client: &LibraryClient,
-    base_installer: &ProductInstaller,
-    dlc_installers: &[(String, ProductInstaller)],
-    install_dir: &Path,
-    tokens: &mut AuthTokens,
-    auth_refresher: Option<(&AuthClient, Option<&Path>)>,
-    progress: &ProgressReporter,
-    cancel: &mut F,
-) -> Result<(u64, u64, MojoSetupExtractResult), NebulaError> {
-    let (bytes_downloaded, bytes_reused, part_paths) = download_mojosetup_set(
-        library_client,
-        base_installer,
-        dlc_installers,
-        install_dir,
-        tokens,
-        auth_refresher,
-        progress,
-        cancel,
-    )
-    .await?;
-
-    // Critical phase: all `.part` files are complete; extract them without
-    // honoring cancellation so files are never left half-overwritten.
-    let extracted = extract_mojosetup_parts(&part_paths, install_dir, progress).await?;
-
-    Ok((bytes_downloaded, bytes_reused, extracted))
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     library_client: &LibraryClient,
     product_id: &str,
@@ -331,7 +301,7 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
 
     tokio::fs::create_dir_all(&install_dir).await?;
     let lock = GameLock::acquire_async(install_dir.clone(), title.to_string()).await?;
-    let (bytes_downloaded, bytes_reused, extracted) = install_mojosetup_set(
+    let (bytes_downloaded, bytes_reused, part_paths) = download_mojosetup_set(
         library_client,
         &base_installer,
         &dlc_installers,
@@ -342,6 +312,15 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
         cancel,
     )
     .await?;
+
+    let (build_key, version_name) = installer_version_key(&base_installer);
+    let installed = read_local_build_info(&install_dir, product_id);
+    check_mojosetup_parts(&part_paths, &install_dir, cancel).await?;
+    // From here on the folder can hold files of two versions.
+    if matches!(installed, Ok(Some(local)) if !installer_matches_local(&local, &build_key)) {
+        mark_update_unfinished_async(&install_dir).await?;
+    }
+    let extracted = extract_mojosetup_parts(&part_paths, &install_dir, progress).await?;
 
     let rel_paths: Vec<PathBuf> = extracted.tracked_files.iter().map(PathBuf::from).collect();
     let empty_flags: Vec<String> = Vec::new();
@@ -362,7 +341,6 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
                 ))
             })?;
 
-    let (build_key, version_name) = installer_version_key(&base_installer);
     let record = InstallRecord {
         product_id: product_id.to_string(),
         build_id: build_key,
@@ -442,7 +420,7 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     )
     .await?;
 
-    check_mojosetup_parts(&part_paths, install_dir).await?;
+    check_mojosetup_parts(&part_paths, install_dir, cancel).await?;
     mark_update_unfinished_async(install_dir).await?;
     let extracted = extract_mojosetup_parts(&part_paths, install_dir, progress).await?;
 
@@ -554,7 +532,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
         )));
     }
 
-    let (bytes_downloaded, bytes_reused, extracted) = install_mojosetup_set(
+    let (bytes_downloaded, bytes_reused, part_paths) = download_mojosetup_set(
         library_client,
         &base_installer,
         &dlc_installers,
@@ -565,6 +543,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
         cancel,
     )
     .await?;
+    let extracted = extract_mojosetup_parts(&part_paths, install_dir, progress).await?;
 
     let record = InstallRecord {
         product_id: gog_id.to_string(),
