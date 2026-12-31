@@ -9,9 +9,13 @@ use nebula_core::config::AppConfig;
 use nebula_core::downloader::{install_game, ConcurrencyMode, DownloadOptions};
 use nebula_core::error::NebulaError;
 use nebula_core::http::configure_network;
-use nebula_core::launcher::{launch_game_with_hooks, LaunchHooks, LaunchOptions, LaunchPhase};
+use nebula_core::launcher::{
+    build_launch_env, is_wayland_session, launch_game_with_hooks, LaunchHooks, LaunchOptions,
+    LaunchPhase,
+};
 use nebula_core::library::load_library_cache;
 use nebula_core::manifest::require_addable_gog_game;
+use nebula_core::proton::newest_installed;
 use nebula_core::redacted::RedactedString;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::info;
@@ -131,8 +135,8 @@ impl WorkerState {
             }
             return;
         }
-        let game_name = match self.config.get_game(slug) {
-            Ok(g) => g.name.clone(),
+        let game = match self.config.get_game(slug) {
+            Ok(game) => game.clone(),
             Err(e) => {
                 self.banner_err(e.to_string());
                 return;
@@ -145,12 +149,12 @@ impl WorkerState {
 
         let (stop_tx, stop_rx) = oneshot::channel();
         let initial_phase = LaunchPhase::Validating;
-        let (prog_tx, mut prog_rx) = watch::channel(initial_phase);
+        let (prog_tx, mut prog_rx) = watch::channel(initial_phase.clone());
         let slug_for_prog = slug.to_string();
         let ev_tx_prog = self.ev_tx.clone();
         tokio::spawn(async move {
             while prog_rx.changed().await.is_ok() {
-                let phase = *prog_rx.borrow();
+                let phase = prog_rx.borrow().clone();
                 if ev_tx_prog
                     .send(InternalEvent::LaunchProgress {
                         slug: slug_for_prog.clone(),
@@ -173,12 +177,14 @@ impl WorkerState {
         let slug_clone = slug.to_string();
         let ev_tx = self.ev_tx.clone();
         let on_comm_ready = self.game_ready_hook(slug);
+        let launch_env = build_launch_env(&self.config.runner, &game, is_wayland_session());
         let join = tokio::spawn(async move {
             let opts = LaunchOptions {
                 offline,
                 expected_user_id,
                 join: join_session,
                 comm_addr,
+                proton: newest_installed(&launch_env).await,
             };
             let shutdown = async move {
                 let _ = stop_rx.await;
@@ -211,7 +217,7 @@ impl WorkerState {
                 user_id,
                 social_generation: self.social_generation,
                 online: !offline,
-                name: game_name,
+                name: game.name,
                 launch_phase: initial_phase,
                 comm: None,
                 lobby: None,
@@ -396,7 +402,11 @@ impl WorkerState {
             UiCommand::SyncLibrary => {
                 let _ = self.start_library_sync();
             }
+            UiCommand::DownloadProton => self.download_proton(),
+            UiCommand::CancelProton => self.cancel_proton(),
+            UiCommand::DismissProton => self.dismiss_proton().await,
             UiCommand::CheckUpdatesAll => {
+                self.check_for_newer_proton(true);
                 let any_gog = self.config.games.values().any(|g| g.gog_id.is_some());
                 let slugs: Vec<String> = self
                     .config

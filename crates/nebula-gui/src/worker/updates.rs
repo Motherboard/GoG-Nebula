@@ -237,6 +237,7 @@ impl WorkerState {
     }
 
     pub(super) fn enqueue_auto_update_checks(&mut self) {
+        self.check_for_newer_proton(false);
         let slugs: Vec<String> = self
             .config
             .games

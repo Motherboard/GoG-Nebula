@@ -555,7 +555,7 @@ export component RunnerSettingsModal inherits Rectangle {
             }
 
             FormField {
-                label: "Proton Path (PROTONPATH, e.g. GE-Proton)";
+                label: "Proton Path (PROTONPATH, e.g. GE-Proton or GE-Proton11-20-x86_64)";
                 text <=> root.proton-path;
                 enabled: root.inputs-enabled;
             }
@@ -583,7 +583,7 @@ export component RunnerSettingsModal inherits Rectangle {
             Rectangle { height: 1px; background: Theme.border; }
             Text { text: "Update Checks"; color: Theme.text; font-size: 13px; font-weight: 600; }
             NebulaCheckBox {
-                label: "Automatically check for game updates on startup and every hour";
+                label: "Automatically check for game and Proton updates on startup and every hour";
                 checked <=> root.auto-check-updates;
             }
             HorizontalLayout {

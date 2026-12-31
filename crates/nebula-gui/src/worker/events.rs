@@ -12,6 +12,7 @@ use crate::state::{
 };
 
 use super::jobs::JobOutcome;
+use super::proton::ProtonEvent;
 use super::social::{Lobby, SocialEvent};
 use super::{ModalKind, WorkerState};
 
@@ -32,6 +33,7 @@ pub(super) enum InternalEvent {
         slug: String,
         lobby: Lobby,
     },
+    Proton(ProtonEvent),
     LoginFinished(Result<AuthTokens, String>),
     /// The saved tokens of the account on screen were read, and refreshed if needed.
     TokensChecked {
@@ -99,6 +101,7 @@ impl WorkerState {
                 }
             }
             InternalEvent::LobbyOpened { slug, lobby } => self.lobby_opened(&slug, lobby),
+            InternalEvent::Proton(event) => self.handle_proton_event(event),
             InternalEvent::LoginFinished(Ok(tokens)) => {
                 self.login_in_flight = false;
                 self.sink.push_login_busy(false);
