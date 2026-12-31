@@ -53,8 +53,6 @@ pub struct BuildManifest {
     pub depots: Vec<DepotRef>,
     #[serde(default)]
     pub offline_depot: Option<OfflineDepotRef>,
-    #[serde(default)]
-    pub small_files_container: Option<SmallFilesContainer>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,15 +85,11 @@ pub struct OfflineDepotRef {
     pub product_id: Option<String>,
 }
 
+/// Holds the content of all files of a depot that have an `sfcRef`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct SmallFilesContainer {
     #[serde(default)]
     pub chunks: Vec<DepotChunk>,
-    #[serde(default)]
-    pub size: u64,
-    #[serde(default)]
-    pub compressed_size: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,10 +99,13 @@ pub struct DepotManifestEnvelope {
     pub depot: DepotBody,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DepotBody {
     #[serde(default)]
     pub items: Vec<DepotItem>,
+    #[serde(default)]
+    pub small_files_container: Option<SmallFilesContainer>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
