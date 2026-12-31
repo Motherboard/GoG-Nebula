@@ -125,7 +125,7 @@ async fn test_lost_connection_leaves_the_game_as_it_was() {
     let gog = FakeGog::start(&[old.clone(), new]).await;
     let dir = unique_test_dir("staging_offline");
     install_on_disk(&dir, &old);
-    gog.answer_chunk(b"# new game\n", RouteAction::NotFound);
+    gog.answer_chunk(b"# new game\n", RouteAction::Status("404 Not Found"));
 
     assert!(update(&gog, &dir).await.is_err());
 
@@ -195,7 +195,7 @@ async fn test_chunks_of_another_build_are_deleted() {
 
     let newer = build("300", vec![Item::File("game.bin", vec![b"newer".to_vec()])]);
     let gog = FakeGog::start(&[old, newer]).await;
-    gog.answer_chunk(b"newer", RouteAction::NotFound);
+    gog.answer_chunk(b"newer", RouteAction::Status("404 Not Found"));
     assert!(update(&gog, &dir).await.is_err());
 
     assert!(!staged.exists());
@@ -499,7 +499,7 @@ async fn test_failed_update_in_place_is_marked() {
     install_on_disk(&dir, &old);
     let size = estimated(&gog, &dir).await;
     set_free_space(&dir, size.growth);
-    gog.answer_chunk(b"# new game\n", RouteAction::NotFound);
+    gog.answer_chunk(b"# new game\n", RouteAction::Status("404 Not Found"));
 
     let result = update_in_place(&gog, &dir).await;
     assert!(result.is_err(), "{result:?}");

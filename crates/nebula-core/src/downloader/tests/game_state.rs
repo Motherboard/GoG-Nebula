@@ -163,7 +163,7 @@ async fn test_installing_again_finishes_an_unfinished_update() {
 async fn test_failing_to_install_over_another_version_is_unfinished() {
     let (old, new) = two_changed_files();
     let gog = FakeGog::start(&[old.clone(), new.clone()]).await;
-    gog.answer_chunk(b"new b", RouteAction::NotFound);
+    gog.answer_chunk(b"new b", RouteAction::Status("404 Not Found"));
     // Installing the same version again changes no file that is intact.
     for (installed, unfinished) in [(&old, true), (&new, false)] {
         let container = unique_test_dir("install_over");

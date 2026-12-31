@@ -137,15 +137,16 @@ pub(super) async fn spawn_mock_cdn(
 pub(super) enum RouteAction {
     Serve,
     Stall,
-    NotFound,
+    /// Answer with this status and an empty body.
+    Status(&'static str),
 }
 
 /// Starts a mock HTTP route server. `routes_fn` receives the bound base URL
 /// (`http://127.0.0.1:<port>`) and returns a path -> body map (matched by exact
 /// path, path without query, or `"/secure_link"` fallback for `.../secure_link`).
 /// `on_request` runs synchronously on the request line before responding: return
-/// `RouteAction::Serve` to send the matched route (or 404), `RouteAction::NotFound`
-/// to answer 404 in any case, or `RouteAction::Stall` to hold the connection open
+/// `RouteAction::Serve` to send the matched route (or 404), `RouteAction::Status`
+/// to answer with another status in any case, or `RouteAction::Stall` to hold the connection open
 /// without answering.
 pub(super) async fn spawn_route_server<R, H>(routes_fn: R, on_request: H) -> String
 where
@@ -171,12 +172,12 @@ where
                 let line = req.lines().next().unwrap_or("");
                 match on_request(line) {
                     RouteAction::Serve => {}
-                    RouteAction::NotFound => {
-                        write_http(&mut stream, "404 Not Found", b"").await;
-                        return;
-                    }
                     RouteAction::Stall => {
                         tokio::time::sleep(Duration::from_secs(120)).await;
+                        return;
+                    }
+                    RouteAction::Status(status) => {
+                        write_http(&mut stream, status, b"").await;
                         return;
                     }
                 }

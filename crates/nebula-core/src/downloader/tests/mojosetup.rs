@@ -1,10 +1,11 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -12,11 +13,12 @@ use crate::config::{AppConfig, GameConfig, GameOs};
 use crate::downloader::mojosetup::{installer_part_name, MAX_INSTALLER_TRANSIENT_RETRIES};
 use crate::downloader::test_support::{
     build_fake_mojosetup_sh, install_mock_linux_game, linux_install_opts, mock_owned_cache,
-    mock_tokens, mojo_v, spawn_mock_mojosetup_server, unique_test_dir, MockInstallerFault,
-    MockMojoOffer,
+    mock_tokens, mojo_v, spawn_mock_mojosetup_server, spawn_route_server, unique_test_dir,
+    MockInstallerFault, MockMojoOffer, RouteAction,
 };
 use crate::downloader::{
-    install_game, update_game, verify_game, ConcurrencyMode, DownloadOptions, UpdateOptions,
+    estimate_update_size, install_game, update_game, verify_game, ConcurrencyMode, DownloadOptions,
+    UpdateOptions,
 };
 use crate::error::NebulaError;
 use crate::library::LibraryClient;
@@ -959,5 +961,128 @@ async fn test_mojosetup_fails_after_exhausting_failed_installer_request_retries(
         MAX_INSTALLER_TRANSIENT_RETRIES + 1,
         "expected exactly MAX_INSTALLER_TRANSIENT_RETRIES + 1 attempts"
     );
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A Linux game (9001) at `version` with a DLC (9002) of one file each.
+async fn game_with_dlc(version: &str, dlc_status: &'static str) -> LibraryClient {
+    let version = version.to_string();
+    let base = spawn_route_server(
+        move |base| {
+            let mut routes = HashMap::new();
+            for (id, file, dlcs) in [
+                (
+                    "9001",
+                    "data/noarch/start.sh",
+                    json!({"products": [{"id": 9002}]}),
+                ),
+                ("9002", "data/noarch/dlc.dat", json!([])),
+            ] {
+                let sh = build_fake_mojosetup_sh(&[(file, version.as_bytes(), 0o100755)]);
+                let product = json!({
+                    "downloads": {"installers": [{
+                        "id": "installer_linux_en", "name": id, "os": "linux", "language": "en",
+                        "version": version, "total_size": sh.len(),
+                        "files": [{
+                            "id": "en3installer0", "size": sh.len(),
+                            "downlink": format!("{base}/downlink/{id}"),
+                        }],
+                    }]},
+                    "dlcs": dlcs,
+                });
+                let link = json!({
+                    "downlink": format!("{base}/cdn/{id}.sh"),
+                    "checksum": format!("{base}/cdn/{id}.xml"),
+                });
+                let sum = format!(
+                    r#"<file name="{id}.sh" available="1" md5="{}" total_size="{}"></file>"#,
+                    md5_hex(&sh),
+                    sh.len()
+                );
+                routes.insert(format!("/products/{id}"), product.to_string().into_bytes());
+                routes.insert(format!("/downlink/{id}"), link.to_string().into_bytes());
+                routes.insert(format!("/cdn/{id}.xml"), sum.into_bytes());
+                routes.insert(format!("/cdn/{id}.sh"), sh);
+            }
+            routes
+        },
+        move |line| {
+            if line.contains("/products/9002") && dlc_status != "200" {
+                RouteAction::Status(dlc_status)
+            } else {
+                RouteAction::Serve
+            }
+        },
+    )
+    .await;
+    LibraryClient::with_base_urls(base.clone(), base.clone(), base.clone())
+        .unwrap()
+        .with_api_base_url(base)
+}
+
+#[tokio::test]
+async fn test_failed_request_for_a_dlc_never_removes_it() {
+    let root = unique_test_dir("mojo_dlc");
+    let install_dir = root.join("game");
+    let mut cfg = AppConfig::default_for_host();
+    cfg.games.clear();
+    let mut cache = mock_owned_cache(9001, "Linux Quest", "linux_quest", GameOs::Linux);
+    cache.owned_ids.push(9002);
+    let owned = cache.owned_id_set();
+    install_game(
+        &mut cfg,
+        &root.join("config.toml"),
+        &game_with_dlc("1", "200").await,
+        &cache,
+        &mock_tokens(),
+        None,
+        "9001",
+        Some(&install_dir),
+        DownloadOptions {
+            include_dlcs: true,
+            ..linux_install_opts()
+        },
+        None,
+        std::future::pending(),
+    )
+    .await
+    .unwrap();
+    let update = async |client: LibraryClient| {
+        update_game(
+            &cfg,
+            "linux_quest",
+            &client,
+            &owned,
+            &mock_tokens(),
+            None,
+            UpdateOptions::default(),
+            None,
+            std::future::pending(),
+        )
+        .await
+    };
+    let read = |name: &str| fs::read_to_string(install_dir.join(name)).ok();
+
+    assert_eq!(read("dlc.dat").as_deref(), Some("1"), "installed");
+    // With and without a new version of the game.
+    for (version, status) in [("1", "503 Service Unavailable"), ("2", "403 Forbidden")] {
+        let client = game_with_dlc(version, status).await;
+        let tokens = mock_tokens();
+        let size = estimate_update_size(&cfg, "linux_quest", &client, &owned, Some(&tokens), None);
+        assert!(size.await.is_err(), "size of version {version}");
+        let result = update(client).await;
+        assert_eq!(read("dlc.dat").as_deref(), Some("1"), "version {version}");
+        assert_eq!(read("start.sh").as_deref(), Some("1"), "version {version}");
+        assert!(result.is_err(), "version {version}");
+    }
+
+    update(game_with_dlc("2", "200").await).await.unwrap();
+    assert_eq!(read("dlc.dat").as_deref(), Some("2"));
+
+    // GOG lists some DLCs that it does not offer any more. The game still updates.
+    update(game_with_dlc("3", "404 Not Found").await)
+        .await
+        .unwrap();
+    assert_eq!(read("start.sh").as_deref(), Some("3"));
     let _ = fs::remove_dir_all(&root);
 }

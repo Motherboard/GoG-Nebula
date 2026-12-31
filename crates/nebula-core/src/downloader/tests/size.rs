@@ -204,7 +204,7 @@ async fn test_no_update_size_when_gog_does_not_say() {
 
     let gog = FakeGog::start(&[old, new]).await;
     assert!(estimate(&gog, &dir).await.unwrap().is_some());
-    gog.answer_path("/meta/100", RouteAction::NotFound);
+    gog.answer_path("/meta/100", RouteAction::Status("404 Not Found"));
     assert!(estimate(&gog, &dir).await.is_err());
 
     let not_owned = estimate_for(&gog, &dir, &Default::default()).await;
