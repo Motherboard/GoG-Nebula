@@ -23,7 +23,15 @@ async fn assert_size(what: &str, old: &Build, new: &Build, chunks: &[&[u8]], gro
 
     let size = estimate(&gog, &dir).await.unwrap();
     let download = packed_size(chunks);
-    assert_eq!(size, Some(UpdateSize { download, growth }), "{what}");
+    assert_eq!(
+        size,
+        Some(UpdateSize {
+            download,
+            growth,
+            can_update_in_place: true
+        }),
+        "{what}"
+    );
 
     let updated = update(&gog, &dir).await.unwrap();
     assert_eq!(updated.bytes_downloaded, download, "updater: {what}");
@@ -214,7 +222,9 @@ async fn test_update_size_of_a_linux_installer() {
         size,
         Some(UpdateSize {
             download: expected,
-            growth: 0
+            // Room for the unpacked files, which are at least as large.
+            growth: expected,
+            can_update_in_place: false,
         })
     );
     assert_eq!(estimate(None).await, None);
@@ -240,6 +250,7 @@ fn test_room_for_an_update() {
     let size = UpdateSize {
         download: 12,
         growth: 2,
+        can_update_in_place: true,
     };
     let in_place = |available| Room::OnlyInPlace { available };
     let too_little = |required, available| Room::TooLittle {
@@ -260,7 +271,7 @@ fn test_room_for_an_update() {
         (12, 1, too_little(2, 1)),
     ];
     for (staged, available, expected) in cases {
-        let room = room_for(&size, staged, available, true);
+        let room = room_for(&size, staged, available);
         assert_eq!(room, expected, "{staged} staged, {available} free");
     }
 }
@@ -271,9 +282,16 @@ fn test_room_for_an_update_on_disk() {
     let size = UpdateSize {
         download: 12,
         growth: 2,
+        can_update_in_place: true,
     };
     set_free_space(&dir, 9);
-    let room = |in_place| room_for_update(&dir, &size, in_place).unwrap();
+    let room = |can_update_in_place| {
+        let size = UpdateSize {
+            can_update_in_place,
+            ..size
+        };
+        room_for_update(&dir, &size).unwrap()
+    };
     assert_eq!(room(true), Room::OnlyInPlace { available: 9 });
     let too_little = Room::TooLittle {
         required: 14,

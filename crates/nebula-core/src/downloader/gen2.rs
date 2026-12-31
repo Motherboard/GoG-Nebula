@@ -381,7 +381,7 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
         let size = installed
             .and_then(|old| update_size(&dir, &id, &old, &depots, container.as_ref()).ok());
         let estimate = size
-            .map(|size| room_for_update(&dir, &size, true).map(|room| (size, room)))
+            .map(|size| room_for_update(&dir, &size).map(|room| (size, room)))
             .transpose();
         (depots, estimate)
     })

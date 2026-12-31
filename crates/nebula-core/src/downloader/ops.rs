@@ -123,7 +123,8 @@ pub async fn estimate_update_size(
         .await?;
         return Ok(download.map(|download| UpdateSize {
             download,
-            growth: 0,
+            growth: download,
+            can_update_in_place: false,
         }));
     };
 

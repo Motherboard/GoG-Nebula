@@ -967,8 +967,9 @@ pub(super) async fn prepare_staged_update<F: Future<Output = ()> + Unpin>(
                 .iter()
                 .map(|file| growth_of(&dir.join(&file.rel_path), file.expected_size))
                 .fold(0, u64::saturating_add),
+            can_update_in_place: true,
         };
-        let room = room_for_update(&dir, &size, true)?;
+        let room = room_for_update(&dir, &size)?;
         Ok(StagedUpdate {
             staging,
             missing,
@@ -999,10 +1000,12 @@ pub(super) async fn execute_staged_update<F: Future<Output = ()> + Unpin>(
         missing,
         small_files_chunks,
         chunks_total,
-        size: UpdateSize {
-            download: bytes_total,
-            growth,
-        },
+        size:
+            UpdateSize {
+                download: bytes_total,
+                growth,
+                ..
+            },
         ..
     } = update;
     let bytes_missing = missing.iter().map(|c| c.chunk.compressed_size).sum::<u64>();

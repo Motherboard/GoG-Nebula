@@ -11,13 +11,16 @@ use super::depot::{merge_depots, FileSpec};
 use super::fs_safety::{available_space, growth_of};
 use super::staging::{chunk_name, Staging};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UpdateSize {
     /// Compressed, as it is downloaded.
     pub download: u64,
     /// How much larger the installed files get. Files that shrink do not count.
-    /// 0 for Linux installers, where it is not known.
+    /// For Linux installers it is the room to unpack them, which takes at least
+    /// their own size.
     pub growth: u64,
+    /// Linux installers must be downloaded first.
+    pub can_update_in_place: bool,
 }
 
 /// Which ways to update a game the free disk space allows.
@@ -33,12 +36,12 @@ pub enum Room {
 
 /// `staged`: bytes that are already downloaded. Once that is everything, updating in
 /// place is not offered, because it would download it all again.
-pub fn room_for(size: &UpdateSize, staged: u64, available: u64, can_update_in_place: bool) -> Room {
+pub fn room_for(size: &UpdateSize, staged: u64, available: u64) -> Room {
     let download_first = size.download.saturating_add(size.growth);
     let without_staged = available.saturating_add(staged);
     if without_staged >= download_first {
         Room::Enough
-    } else if can_update_in_place && staged < size.download && without_staged >= size.growth {
+    } else if size.can_update_in_place && staged < size.download && without_staged >= size.growth {
         Room::OnlyInPlace { available }
     } else {
         Room::TooLittle {
@@ -48,15 +51,11 @@ pub fn room_for(size: &UpdateSize, staged: u64, available: u64, can_update_in_pl
     }
 }
 
-/// The same for a game on disk. Linux installers cannot be updated in place.
-pub fn room_for_update(
-    install_dir: &Path,
-    size: &UpdateSize,
-    can_update_in_place: bool,
-) -> Result<Room, NebulaError> {
+/// The same for a game on disk.
+pub fn room_for_update(install_dir: &Path, size: &UpdateSize) -> Result<Room, NebulaError> {
     let staged = Staging::new(install_dir).size();
     let available = available_space(install_dir)?;
-    Ok(room_for(size, staged, available, can_update_in_place))
+    Ok(room_for(size, staged, available))
 }
 
 /// Counts what the updater downloads if the files are as `old` says: a chunk is
@@ -72,7 +71,11 @@ pub(super) fn update_size(
     let old = merge_depots(old)?.files;
     let new = merge_depots(new)?.files;
 
-    let mut size = UpdateSize::default();
+    let mut size = UpdateSize {
+        download: 0,
+        growth: 0,
+        can_update_in_place: true,
+    };
     let mut counted = HashSet::new();
     let mut count = |chunk: &DepotChunk| match counted.insert(chunk_name(chunk)) {
         true => chunk.compressed_size,
