@@ -69,6 +69,9 @@ pub struct DownloadProgress {
     pub bytes_downloaded: u64,
     pub bytes_to_download: u64,
     pub bytes_reused: u64,
+    /// How far [`DownloadPhase::PlanningDelta`] is.
+    pub bytes_checked: u64,
+    pub bytes_to_check: u64,
     /// How far [`DownloadPhase::Installing`] is, in unpacked bytes.
     pub bytes_installed: u64,
     pub bytes_to_install: u64,
@@ -89,6 +92,8 @@ impl Default for DownloadProgress {
             bytes_downloaded: 0,
             bytes_to_download: 0,
             bytes_reused: 0,
+            bytes_checked: 0,
+            bytes_to_check: 0,
             bytes_installed: 0,
             bytes_to_install: 0,
             chunks_completed: 0,
@@ -224,6 +229,15 @@ impl ProgressReporter {
         }
     }
 
+    pub(super) fn checking(&self, bytes_checked: u64, bytes_to_check: u64) {
+        if let Some(ref tx) = self.tx {
+            tx.send_modify(|p| {
+                p.bytes_checked = bytes_checked;
+                p.bytes_to_check = bytes_to_check;
+            });
+        }
+    }
+
     /// The step that writes a downloaded update into the game. It cannot be
     /// cancelled.
     pub(super) fn installing(&self, bytes_installed: u64, bytes_to_install: u64) {
@@ -254,6 +268,8 @@ impl ProgressReporter {
             bytes_downloaded,
             bytes_to_download: self.bytes_to_download,
             bytes_reused: self.bytes_reused,
+            bytes_checked: now.bytes_checked,
+            bytes_to_check: now.bytes_to_check,
             bytes_installed: now.bytes_installed,
             bytes_to_install: now.bytes_to_install,
             chunks_completed,

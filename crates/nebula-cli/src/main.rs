@@ -1036,7 +1036,11 @@ fn spawn_progress_printer(
             let p = rx.borrow().clone();
             let label = match p.phase {
                 DownloadPhase::FetchingManifest => "Fetching manifests...".to_string(),
-                DownloadPhase::PlanningDelta => "Planning delta...".to_string(),
+                DownloadPhase::PlanningDelta => format!(
+                    "Checking installed files: {}/{}",
+                    format_bytes(p.bytes_checked),
+                    format_bytes(p.bytes_to_check)
+                ),
                 DownloadPhase::Downloading => format!(
                     "Downloading: {}/{} ({}/{} chunks, {} workers, reused {})",
                     format_bytes(p.bytes_downloaded),

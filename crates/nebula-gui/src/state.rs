@@ -170,11 +170,14 @@ impl JobView {
         prog: &DownloadProgress,
         speed_bps: u64,
     ) -> Self {
-        let installing = prog.phase == DownloadPhase::Installing;
-        let (done, total) = if installing {
-            (prog.bytes_installed, prog.bytes_to_install)
-        } else {
-            (prog.bytes_downloaded, prog.bytes_to_download)
+        let (done, total, reused) = match prog.phase {
+            DownloadPhase::PlanningDelta => (prog.bytes_checked, prog.bytes_to_check, 0),
+            DownloadPhase::Installing => (prog.bytes_installed, prog.bytes_to_install, 0),
+            _ => (
+                prog.bytes_downloaded,
+                prog.bytes_to_download,
+                prog.bytes_reused,
+            ),
         };
         let fraction = if total > 0 {
             ((done.min(total) as f64 / total as f64) * 1000.0).round() as i32
@@ -186,8 +189,8 @@ impl JobView {
         let remaining = prog.bytes_to_download.saturating_sub(prog.bytes_downloaded);
         let bytes_label = if total > 0 {
             let progress = format!("{} / {}", format_bytes(done), format_bytes(total));
-            if prog.bytes_reused > 0 && !installing {
-                format!("{progress} (reused {})", format_bytes(prog.bytes_reused))
+            if reused > 0 {
+                format!("{progress} (reused {})", format_bytes(reused))
             } else {
                 progress
             }
@@ -1083,7 +1086,7 @@ pub fn format_eta(remaining_bytes: u64, bps: u64) -> String {
 pub fn phase_label(phase: DownloadPhase) -> &'static str {
     match phase {
         DownloadPhase::FetchingManifest => "Fetching manifest",
-        DownloadPhase::PlanningDelta => "Planning delta",
+        DownloadPhase::PlanningDelta => "Checking installed files",
         DownloadPhase::Downloading => "Downloading",
         DownloadPhase::ExtractingSmallFiles => "Extracting files",
         DownloadPhase::Installing => "Installing update",
@@ -1636,6 +1639,28 @@ mod tests {
         let args = parse_args_lines("--skip-launcher\n  -vulkan  \n\n");
         assert_eq!(args, vec!["--skip-launcher", "-vulkan"]);
         assert_eq!(format_args_lines(&args), "--skip-launcher\n-vulkan");
+    }
+
+    #[test]
+    fn test_job_view_shows_checked_bytes() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let view = JobView::from_progress(
+            "bg3".into(),
+            None,
+            "Baldur's Gate 3".into(),
+            JobKind::Update,
+            &DownloadProgress {
+                phase: DownloadPhase::PlanningDelta,
+                bytes_checked: 25 * GIB,
+                bytes_to_check: 100 * GIB,
+                ..DownloadProgress::default()
+            },
+            0,
+        );
+        assert_eq!(view.phase_label, "Checking installed files");
+        assert_eq!(view.progress_fraction_milli, 250);
+        assert_eq!(view.bytes_label, "25.00 GiB / 100.00 GiB");
+        assert!(view.can_cancel);
     }
 
     #[test]

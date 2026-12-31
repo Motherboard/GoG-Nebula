@@ -86,11 +86,21 @@ struct FileSpec {
     sfc_ref: Option<SfcRef>,
 }
 
+impl FileSpec {
+    fn size(&self) -> u64 {
+        match &self.sfc_ref {
+            Some(small) => small.size,
+            None => self.chunks.iter().map(|chunk| chunk.size).sum(),
+        }
+    }
+}
+
 fn streaming_range_md5(
     file: &mut File,
     offset: u64,
     len: u64,
     cancel_flag: &AtomicBool,
+    on_read: &mut dyn FnMut(u64),
 ) -> Result<String, NebulaError> {
     if cancel_flag.load(Ordering::Relaxed) {
         return Err(NebulaError::Cancelled);
@@ -107,6 +117,7 @@ fn streaming_range_md5(
         file.read_exact(&mut buf[..to_read])?;
         hasher.update(&buf[..to_read]);
         remaining -= to_read as u64;
+        on_read(len - remaining);
     }
     Ok(hex_encode(&hasher.finalize()))
 }
@@ -116,12 +127,43 @@ pub fn plan_delta(
     depots: &[(String, DepotManifestEnvelope)],
 ) -> Result<DeltaPlan, NebulaError> {
     let never_cancel = AtomicBool::new(false);
-    plan_delta_cancellable(install_dir, depots, &never_cancel)
+    plan_delta_cancellable(install_dir, depots, &never_cancel, &mut |_, _| {})
 }
 
 /// Whether the whole-file MD5 of `path` equals `expected`. A read error counts
 /// as "no match"; a cancel during the hash (which can take a long time for a
 /// multi-GB file) returns `Cancelled`.
+const CHECK_REPORT_STEP: u64 = 16 * 1024 * 1024;
+
+/// Reports how many of the game's bytes have been checked.
+struct CheckReports<'a> {
+    total: u64,
+    /// The end of the last file that was checked.
+    files_end: u64,
+    reported: u64,
+    report: &'a mut dyn FnMut(u64, u64),
+}
+
+impl CheckReports<'_> {
+    /// `position` counts from the beginning of the current file.
+    fn reading(&mut self, position: u64) {
+        let checked = self.files_end + position;
+        if checked - self.reported >= CHECK_REPORT_STEP {
+            self.send(checked);
+        }
+    }
+
+    fn file_done(&mut self, size: u64) {
+        self.files_end += size;
+        self.send(self.files_end);
+    }
+
+    fn send(&mut self, checked: u64) {
+        self.reported = checked;
+        (self.report)(checked, self.total);
+    }
+}
+
 fn file_md5_matches(
     path: &Path,
     expected: &str,
@@ -138,6 +180,7 @@ pub fn plan_delta_cancellable(
     install_dir: &Path,
     depots: &[(String, DepotManifestEnvelope)],
     cancel_flag: &AtomicBool,
+    report: &mut dyn FnMut(u64, u64),
 ) -> Result<DeltaPlan, NebulaError> {
     let mut directories = BTreeSet::new();
     let mut file_specs: BTreeMap<PathBuf, FileSpec> = BTreeMap::new();
@@ -190,7 +233,13 @@ pub fn plan_delta_cancellable(
     let mut sfc_files_needed = Vec::new();
     let mut bytes_to_download = 0u64;
     let mut bytes_reused = 0u64;
-    let mut total_installed_bytes = 0u64;
+    let total_installed_bytes = file_specs.values().map(FileSpec::size).sum();
+    let mut reports = CheckReports {
+        total: total_installed_bytes,
+        files_end: 0,
+        reported: 0,
+        report,
+    };
     let mut tracked_relative_paths = Vec::with_capacity(file_specs.len());
 
     for (rel_path, spec) in file_specs {
@@ -199,9 +248,9 @@ pub fn plan_delta_cancellable(
         }
         tracked_relative_paths.push(rel_path.to_string_lossy().into_owned());
         let abs_path = install_dir.join(&rel_path);
+        let expected_size = spec.size();
 
         if let Some(sfc_ref) = spec.sfc_ref {
-            total_installed_bytes = total_installed_bytes.saturating_add(sfc_ref.size);
             files.push(PlannedFile {
                 rel_path: rel_path.clone(),
                 expected_size: sfc_ref.size,
@@ -227,11 +276,10 @@ pub fn plan_delta_cancellable(
                     flags: spec.flags,
                 });
             }
+            reports.file_done(expected_size);
             continue;
         }
 
-        let expected_size: u64 = spec.chunks.iter().map(|c| c.size).sum();
-        total_installed_bytes = total_installed_bytes.saturating_add(expected_size);
         files.push(PlannedFile {
             rel_path: rel_path.clone(),
             expected_size,
@@ -240,17 +288,6 @@ pub fn plan_delta_cancellable(
         });
 
         let existing_meta = fs::symlink_metadata(&abs_path).ok().filter(|m| m.is_file());
-        if let Some(ref meta) = existing_meta {
-            if meta.len() == expected_size {
-                if let Some(ref expected_md5) = spec.md5 {
-                    if file_md5_matches(&abs_path, expected_md5, cancel_flag)? {
-                        bytes_reused = bytes_reused.saturating_add(expected_size);
-                        continue;
-                    }
-                }
-            }
-        }
-
         let mut existing_file = existing_meta
             .as_ref()
             .and_then(|_| File::open(&abs_path).ok());
@@ -264,7 +301,9 @@ pub fn plan_delta_cancellable(
             let chunk_end = offset.saturating_add(chunk.size);
             let reused = if let Some(ref mut f) = existing_file {
                 if chunk_end <= existing_len {
-                    match streaming_range_md5(f, offset, chunk.size, cancel_flag) {
+                    match streaming_range_md5(f, offset, chunk.size, cancel_flag, &mut |read| {
+                        reports.reading(offset + read)
+                    }) {
                         Ok(actual) => actual.eq_ignore_ascii_case(&chunk.md5),
                         Err(NebulaError::Cancelled) => return Err(NebulaError::Cancelled),
                         Err(_) => false,
@@ -289,6 +328,7 @@ pub fn plan_delta_cancellable(
             }
             offset = chunk_end;
         }
+        reports.file_done(expected_size);
     }
 
     let mut links = Vec::with_capacity(link_specs.len());
@@ -1139,11 +1179,16 @@ fn install_staged_update(
 pub(super) async fn plan_delta_async<F: Future<Output = ()> + Unpin>(
     install_dir: &Path,
     depots: Vec<(String, DepotManifestEnvelope)>,
+    progress: &ProgressReporter,
     cancel: &mut F,
 ) -> Result<DeltaPlan, NebulaError> {
     let dir_owned = install_dir.to_path_buf();
+    let progress = progress.clone();
+    progress.phase(DownloadPhase::PlanningDelta);
     run_blocking_cancellable(cancel, "delta planning", move |flag| {
-        plan_delta_cancellable(&dir_owned, &depots, flag)
+        plan_delta_cancellable(&dir_owned, &depots, flag, &mut |checked, total| {
+            progress.checking(checked, total)
+        })
     })
     .await
 }
@@ -1449,6 +1494,57 @@ mod tests {
     }
 
     #[test]
+    fn test_plan_delta_reports_checked_bytes() {
+        const MIB: usize = 1024 * 1024;
+        let dir = unique_test_dir("plan_reports");
+        let part = |fill: u8, mib: usize| vec![fill; mib * MIB];
+        let chunk = |raw: &[u8]| DepotChunk {
+            md5: md5_hex(raw),
+            size: raw.len() as u64,
+            compressed_md5: md5_hex(raw),
+            compressed_size: raw.len() as u64,
+        };
+        let file = |path: &str, parts: &[Vec<u8>]| DepotItem::DepotFile {
+            path: path.into(),
+            chunks: parts.iter().map(|raw| chunk(raw)).collect(),
+            flags: vec![],
+            md5: Some(md5_hex(&parts.concat())),
+            sha256: None,
+            sfc_ref: None,
+        };
+        let changed = [part(2, 20), part(3, 4)];
+        let items = vec![
+            file("intact.bin", &[part(1, 10)]),
+            file("large.bin", &changed),
+            file("missing.bin", &[part(4, 6)]),
+        ];
+        fs::write(dir.join("intact.bin"), part(1, 10)).unwrap();
+        fs::write(dir.join("large.bin"), [part(2, 20), part(9, 4)].concat()).unwrap();
+        let depot = DepotManifestEnvelope {
+            version: 2,
+            depot: DepotBody { items },
+        };
+
+        let mut reports = Vec::new();
+        let not_cancelled = AtomicBool::new(false);
+        let plan = plan_delta_cancellable(
+            &dir,
+            &[("100".into(), depot)],
+            &not_cancelled,
+            &mut |checked, total| reports.push((checked / MIB as u64, total / MIB as u64)),
+        )
+        .unwrap();
+
+        // After 16 MiB, after 32 MiB, and after each file. The changed file is
+        // read once, chunk by chunk.
+        assert_eq!(reports, [(10, 40), (26, 40), (34, 40), (40, 40)]);
+        let needed: Vec<_> = plan.chunks_to_download.iter().map(|c| c.offset).collect();
+        assert_eq!(needed, [20 * MIB as u64, 0]);
+        assert_eq!(plan.bytes_reused, 30 * MIB as u64);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_plan_delta_cancellable_stops_when_flag_set() {
         let raw = b"cancel-me";
         let (chunk, _) = make_chunk(raw);
@@ -1467,17 +1563,17 @@ mod tests {
             },
         };
         let flag = std::sync::atomic::AtomicBool::new(true);
-        let err = plan_delta_cancellable(&dir, &[("100".into(), depot)], &flag).unwrap_err();
+        let err = plan_delta_cancellable(&dir, &[("100".into(), depot)], &flag, &mut |_, _| {})
+            .unwrap_err();
         assert!(matches!(err, NebulaError::Cancelled));
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Plans one 2 GiB sparse file (no real disk or RAM use) whose MD5 doesn't
-    /// match, sets the cancel flag from a plain thread after 200 ms, and returns
+    /// Plans one 2 GiB sparse small file (no real disk or RAM use) whose MD5
+    /// doesn't match, sets the cancel flag from a plain thread after 200 ms, and returns
     /// the result and how long planning took.
     fn plan_big_file_cancelled_after_200ms(
         tag: &str,
-        sfc: bool,
     ) -> (Result<DeltaPlan, NebulaError>, Duration) {
         const SIZE: u64 = 2 * 1024 * 1024 * 1024;
         let dir = unique_test_dir(tag);
@@ -1485,36 +1581,19 @@ mod tests {
             .unwrap()
             .set_len(SIZE)
             .unwrap();
-        let zero = "00000000000000000000000000000000".to_string();
-        let (chunks, sfc_ref) = if sfc {
-            (
-                vec![],
-                Some(crate::manifest::SfcRef {
-                    offset: 0,
-                    size: SIZE,
-                }),
-            )
-        } else {
-            (
-                vec![DepotChunk {
-                    md5: zero.clone(),
-                    size: SIZE,
-                    compressed_md5: zero.clone(),
-                    compressed_size: 1,
-                }],
-                None,
-            )
-        };
         let depot = DepotManifestEnvelope {
             version: 2,
             depot: DepotBody {
                 items: vec![DepotItem::DepotFile {
                     path: "big.bin".into(),
-                    chunks,
+                    chunks: vec![],
                     flags: vec![],
-                    md5: Some(zero),
+                    md5: Some("0".repeat(32)),
                     sha256: None,
-                    sfc_ref,
+                    sfc_ref: Some(SfcRef {
+                        offset: 0,
+                        size: SIZE,
+                    }),
                 }],
             },
         };
@@ -1525,7 +1604,7 @@ mod tests {
             setter_flag.store(true, Ordering::Relaxed);
         });
         let start = std::time::Instant::now();
-        let res = plan_delta_cancellable(&dir, &[("100".into(), depot)], &flag);
+        let res = plan_delta_cancellable(&dir, &[("100".into(), depot)], &flag, &mut |_, _| {});
         let elapsed = start.elapsed();
         setter.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
@@ -1533,21 +1612,10 @@ mod tests {
     }
 
     #[test]
-    fn test_plan_delta_cancel_interrupts_whole_file_hash() {
-        let (res, elapsed) = plan_big_file_cancelled_after_200ms("plan_cancel_bigfile", false);
-        assert!(
-            matches!(res, Err(NebulaError::Cancelled)),
-            "{:?}",
-            res.err()
-        );
-        assert!(elapsed < Duration::from_secs(1), "cancel took {elapsed:?}");
-    }
-
-    #[test]
     fn test_plan_delta_cancel_interrupts_small_file_hash() {
         // Small files (SFC) are hashed whole too; this one is also the last file,
         // so the cancel must come from the hash itself, not the next loop check.
-        let (res, elapsed) = plan_big_file_cancelled_after_200ms("plan_cancel_sfc", true);
+        let (res, elapsed) = plan_big_file_cancelled_after_200ms("plan_cancel_sfc");
         assert!(
             matches!(res, Err(NebulaError::Cancelled)),
             "{:?}",
@@ -1592,7 +1660,7 @@ mod tests {
             setter_flag.store(true, Ordering::Relaxed);
         });
         let start = std::time::Instant::now();
-        let res = plan_delta_cancellable(&dir, &[("100".into(), depot)], &flag);
+        let res = plan_delta_cancellable(&dir, &[("100".into(), depot)], &flag, &mut |_, _| {});
         let elapsed = start.elapsed();
         setter.join().unwrap();
         let _ = fs::remove_dir_all(&dir);

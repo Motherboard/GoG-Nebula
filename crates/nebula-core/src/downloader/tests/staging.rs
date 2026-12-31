@@ -278,6 +278,24 @@ async fn test_installing_ignores_cancel_and_reports_progress() {
 }
 
 #[tokio::test]
+async fn test_update_reports_how_much_it_has_checked() {
+    let (old, new) = old_and_new();
+    let gog = FakeGog::start(&[old.clone(), new]).await;
+    let dir = unique_test_dir("staging_checked");
+    install_on_disk(&dir, &old);
+    let (tx, rx) = watch::channel(DownloadProgress::default());
+
+    update_until(&gog, &dir, Some(tx), std::future::pending())
+        .await
+        .unwrap();
+
+    let last = rx.borrow().clone();
+    assert!(last.bytes_to_check > 0);
+    assert_eq!(last.bytes_checked, last.bytes_to_check);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn test_failure_while_installing_is_unfinished_and_keeps_the_download() {
     let (old, new) = old_and_new();
     let gog = FakeGog::start(&[old.clone(), new.clone()]).await;
