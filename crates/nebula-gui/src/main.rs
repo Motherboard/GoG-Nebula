@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use clap::Parser;
 use nebula_core::auth::authorization_url;
 use nebula_core::config::{default_cache_dir, default_config_dir, GameOs};
+use nebula_core::launcher::is_wayland_session;
 use slint::{
     CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer,
     SharedString, VecModel,
@@ -25,8 +26,8 @@ use crate::covers::DecodedCover;
 use crate::panel::PanelHandle;
 use crate::social_state::SocialSnapshot;
 use crate::state::{
-    AddDetection, AddExistingDraft, BannerMessage, GameKey, JobView, LaunchOptionsDraft,
-    RunnerSettingsDraft, TabKind,
+    wayland_mode_from_override, wayland_override_from_mode, AddDetection, AddExistingDraft,
+    BannerMessage, GameKey, JobView, LaunchOptionsDraft, RunnerSettingsDraft, TabKind,
 };
 use crate::ui_model::sync_vec_model;
 use crate::worker::{
@@ -536,6 +537,8 @@ impl UiSink for SlintUiSink {
             ui.set_launch_exe(SharedString::from(draft.exe));
             ui.set_launch_prefix(SharedString::from(draft.prefix));
             ui.set_launch_working_dir(SharedString::from(draft.working_dir));
+            ui.set_launch_wayland_mode(wayland_mode_from_override(draft.use_wayland));
+            ui.set_launch_global_use_wayland(draft.global_use_wayland);
             ui.set_launch_args(SharedString::from(draft.args));
             ui.set_launch_env(SharedString::from(draft.env));
             ui.set_launch_error_text(SharedString::new());
@@ -555,6 +558,7 @@ impl UiSink for SlintUiSink {
             ui.set_runner_umu_path(SharedString::from(draft.umu_path));
             ui.set_runner_proton_path(SharedString::from(draft.proton_path));
             ui.set_runner_install_root(SharedString::from(draft.install_root));
+            ui.set_runner_use_wayland(draft.use_wayland);
             ui.set_runner_env(SharedString::from(draft.env));
             ui.set_runner_auto_check_updates(draft.auto_check_updates);
             ui.set_runner_max_parallel_update_checks(SharedString::from(
@@ -704,6 +708,7 @@ fn main() {
 
     let ui = MainWindow::new().expect("failed to initialize Slint MainWindow");
     ui.set_auth_url(SharedString::from(authorization_url()));
+    ui.set_wayland_session(is_wayland_session());
 
     let add_detect_gen = Arc::new(AtomicU64::new(0));
     let add_auto_filled = Arc::new(Mutex::new(AddAutoFill::default()));
@@ -1093,6 +1098,8 @@ fn main() {
                     exe: u.get_launch_exe().to_string(),
                     prefix: u.get_launch_prefix().to_string(),
                     working_dir: u.get_launch_working_dir().to_string(),
+                    use_wayland: wayland_override_from_mode(u.get_launch_wayland_mode()),
+                    global_use_wayland: u.get_launch_global_use_wayland(),
                     args: u.get_launch_args().to_string(),
                     env: u.get_launch_env().to_string(),
                 };
@@ -1151,6 +1158,7 @@ fn main() {
                     umu_path: u.get_runner_umu_path().to_string(),
                     proton_path: u.get_runner_proton_path().to_string(),
                     install_root: u.get_runner_install_root().to_string(),
+                    use_wayland: u.get_runner_use_wayland(),
                     env: u.get_runner_env().to_string(),
                     auto_check_updates: u.get_runner_auto_check_updates(),
                     max_parallel_update_checks: u

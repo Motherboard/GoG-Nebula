@@ -259,6 +259,42 @@ export component OsToggle inherits Rectangle {
     }
 }
 
+export component WaylandOverrideToggle inherits Rectangle {
+    in-out property <int> mode: 0;
+    in property <bool> global-use-wayland: false;
+    in property <bool> enabled: true;
+
+    height: 30px;
+    background: transparent;
+
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+
+        NebulaButton {
+            label: root.global-use-wayland ? "Global (Wayland)" : "Global (Proton default)";
+            compact: true;
+            enabled: root.enabled;
+            primary: root.mode == 0;
+            clicked => { root.mode = 0; }
+        }
+        NebulaButton {
+            label: "Wayland";
+            compact: true;
+            enabled: root.enabled;
+            primary: root.mode == 1;
+            clicked => { root.mode = 1; }
+        }
+        NebulaButton {
+            label: "XWayland";
+            compact: true;
+            enabled: root.enabled;
+            primary: root.mode == 2;
+            clicked => { root.mode = 2; }
+        }
+    }
+}
+
 export component FormField inherits VerticalLayout {
     in property <string> label;
     in-out property <string> text;

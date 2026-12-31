@@ -19,13 +19,14 @@ use super::{
     UpdateOutcome,
 };
 
-/// Launch customizations of an existing config entry to carry over on (re)install: `env` is
-/// always kept, `args` only when the entry already belongs to the same GOG product.
+/// Launch customizations of an existing config entry to carry over on (re)install: `env` and
+/// `use_wayland` are always kept, `args` only when the entry already belongs to the same GOG
+/// product.
 fn existing_launch_overrides(
     config: &AppConfig,
     slug: &str,
     product_id: &str,
-) -> (BTreeMap<String, String>, Vec<String>) {
+) -> (BTreeMap<String, String>, Vec<String>, Option<bool>) {
     match config.games.get(slug) {
         Some(g) => {
             let same_product = g.gog_id.as_deref() == Some(product_id);
@@ -36,9 +37,10 @@ fn existing_launch_overrides(
                 } else {
                     Vec::new()
                 },
+                g.use_wayland,
             )
         }
-        None => (BTreeMap::new(), Vec::new()),
+        None => (BTreeMap::new(), Vec::new(), None),
     }
 }
 
@@ -185,6 +187,7 @@ pub async fn install_game<F: Future<Output = ()>>(
         prefix,
         install_dir: Some(outcome.install_dir.clone()),
         working_dir: outcome.working_dir,
+        use_wayland: None,
         args: Vec::new(),
         env: BTreeMap::new(),
     };
@@ -195,10 +198,11 @@ pub async fn install_game<F: Future<Output = ()>>(
     let (fresh_config, ()) = tokio::task::spawn_blocking(move || {
         AppConfig::update_locked_with_fallback(&cfg_path_owned, fallback_cfg, |fresh_config| {
             let pid = new_game.gog_id.as_deref().unwrap_or_default();
-            let (existing_env, existing_args) =
+            let (existing_env, existing_args, existing_use_wayland) =
                 existing_launch_overrides(fresh_config, &slug_owned, pid);
             new_game.args = existing_args;
             new_game.env = existing_env;
+            new_game.use_wayland = existing_use_wayland;
             fresh_config.add_game(slug_owned, new_game);
             Ok(())
         })

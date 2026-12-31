@@ -449,6 +449,7 @@ async fn test_update_preserves_custom_exe_playtasks_and_untracked_files_while_cl
             prefix: dir.clone(),
             install_dir: Some(dir.clone()),
             working_dir: Some(dir.join("bin")),
+            use_wayland: None,
             args: vec!["--custom".into()],
             env: custom_env,
         },
@@ -619,6 +620,7 @@ async fn test_verify_checks_installed_build_and_fails_cleanly_when_build_removed
             prefix: dir.clone(),
             install_dir: Some(dir.clone()),
             working_dir: None,
+            use_wayland: None,
             args: vec![],
             env: BTreeMap::new(),
         },
@@ -798,6 +800,7 @@ async fn test_update_preserves_prior_language_and_no_dlcs_and_rejects_missing_di
             prefix: dir.clone(),
             install_dir: Some(dir.clone()),
             working_dir: None,
+            use_wayland: None,
             args: vec![],
             env: BTreeMap::new(),
         },
@@ -812,6 +815,7 @@ async fn test_update_preserves_prior_language_and_no_dlcs_and_rejects_missing_di
             prefix: dir.join("does_not_exist"),
             install_dir: Some(dir.join("does_not_exist")),
             working_dir: None,
+            use_wayland: None,
             args: vec![],
             env: BTreeMap::new(),
         },
@@ -997,6 +1001,7 @@ async fn test_ownership_check_blocks_unowned_update_and_repair_while_allowing_in
             prefix: dir.clone(),
             install_dir: Some(dir.clone()),
             working_dir: None,
+            use_wayland: None,
             args: vec![],
             env: BTreeMap::new(),
         },
@@ -1274,6 +1279,7 @@ async fn test_gen2_update_cleans_obsolete_dangling_symlink_and_replaces_symlink_
             prefix: PathBuf::new(),
             install_dir: Some(dir.clone()),
             working_dir: None,
+            use_wayland: None,
             args: vec![],
             env: BTreeMap::new(),
         },
@@ -1430,6 +1436,7 @@ async fn test_install_game_preserves_concurrent_config_edits() {
                         prefix: dir_for_server.clone(),
                         install_dir: Some(dir_for_server.clone()),
                         working_dir: None,
+                        use_wayland: None,
                         args: vec![],
                         env: BTreeMap::new(),
                     },
@@ -1446,6 +1453,7 @@ async fn test_install_game_preserves_concurrent_config_edits() {
                         prefix: dir_for_server.clone(),
                         install_dir: None,
                         working_dir: None,
+                        use_wayland: Some(false),
                         args: vec!["--skip-launcher".into()],
                         env,
                     },
@@ -1497,6 +1505,11 @@ async fn test_install_game_preserves_concurrent_config_edits() {
         installed.args,
         vec!["--skip-launcher"],
         "concurrent args edit on installing slug lost"
+    );
+    assert_eq!(
+        installed.use_wayland,
+        Some(false),
+        "concurrent use_wayland edit on installing slug lost"
     );
     assert_eq!(cfg.runner.proton_path, "GE-Proton-Custom");
 
@@ -1650,6 +1663,7 @@ async fn test_gen2_update_marks_cancel_leaves_unplayable_and_ignores_cancel_in_f
             prefix: dir.clone(),
             install_dir: Some(dir.clone()),
             working_dir: None,
+            use_wayland: None,
             args: vec![],
             env: BTreeMap::new(),
         },

@@ -422,6 +422,7 @@ fn test_cli_updates_returns_nonzero_when_update_check_fails() {
             prefix: dir.clone(),
             install_dir: Some(dir.clone()),
             working_dir: None,
+            use_wayland: None,
             args: vec![],
             env: std::collections::BTreeMap::new(),
         },
@@ -1190,5 +1191,60 @@ fn test_closing_the_terminal_stops_a_running_daemon() {
     let sent = Command::new("kill").args(["-HUP", &pid]).status();
     assert!(sent.unwrap().success());
     assert_eq!(ends_soon(child), Some(0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A game is asked to use Wayland only when Nebula runs on a Wayland desktop.
+#[cfg(unix)]
+#[test]
+fn test_play_asks_proton_for_wayland_only_on_a_wayland_desktop() {
+    let dir = unique_test_dir("play_wayland");
+    let seen = dir.join("seen");
+    let script = dir.join("stub.sh");
+    let write_what_it_got = format!(
+        "echo \"${{PROTON_ENABLE_WAYLAND-unset}}\" > '{}'\n",
+        seen.display()
+    );
+    std::fs::write(&script, write_what_it_got).unwrap();
+    let config = format!(
+        r#"
+        [runner]
+        umu_path = "/bin/sh"
+        proton_path = "GE-Proton"
+        use_wayland = true
+        [games.stub]
+        name = "Stub"
+        gog_id = "1"
+        os = "windows"
+        exe = "{}"
+        prefix = "{}"
+    "#,
+        script.display(),
+        dir.display()
+    );
+    std::fs::write(dir.join("config.toml"), config).unwrap();
+
+    for (display, expected) in [
+        (Some("wayland-0"), "1"),
+        (Some(""), "unset"),
+        (None, "unset"),
+    ] {
+        let mut command = cli();
+        command
+            .env_remove("PROTON_ENABLE_WAYLAND")
+            .env_remove("WAYLAND_DISPLAY");
+        if let Some(display) = display {
+            command.env("WAYLAND_DISPLAY", display);
+        }
+        let out = command
+            .args(["--config-dir", dir.to_str().unwrap()])
+            .args(["play", "stub", "--offline"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{display:?}: {stderr}");
+        let got = std::fs::read_to_string(&seen).unwrap();
+        assert_eq!(got.trim(), expected, "{display:?}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
