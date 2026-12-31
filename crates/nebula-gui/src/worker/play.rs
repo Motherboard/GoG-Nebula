@@ -18,15 +18,15 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use crate::play_state::{
-    exit_problem, settings_problem, start_problem, update_problem, PlayAction, PlayStateView,
-    PlayView, Problem, NEBULA,
+    exit_problem, settings_problem, start_problem, update_problem, PlayAction, PlayCommand,
+    PlayStateView, PlayView, Problem, NEBULA,
 };
 use crate::state::{launch_percent_label, launch_phase_label, launch_phase_progress_milli};
 
 use super::events::InternalEvent;
 use super::jobs::{ExistingJobKind, JobOutcome};
 use super::updates::UpdatePriority;
-use super::{PlayCommand, WorkerState};
+use super::WorkerState;
 
 pub(super) enum PlayEvent {
     /// The player has waited long enough for GOG.
@@ -125,66 +125,42 @@ impl WorkerState {
     }
 
     pub(super) async fn handle_play_command(&mut self, command: PlayCommand) {
-        let Some(flow) = &self.play else {
-            return;
-        };
-        let can_play = !flow.unfinished;
-        match (command, &flow.step) {
-            (PlayCommand::Skip, Step::Checking(_)) if can_play => self.play_now(false),
-            (PlayCommand::Skip, Step::Checking(_)) => self.stop_waiting(None),
-            (
-                PlayCommand::Update,
-                Step::Asking {
-                    room: None | Some(Room::Enough),
-                    ..
-                },
-            ) => self.begin_update(false),
-            (
-                PlayCommand::UpdateInPlace,
-                Step::Asking {
-                    room: Some(Room::OnlyInPlace { .. }),
-                    ..
-                },
-            ) => self.begin_update(true),
-            (PlayCommand::Action(PlayAction::PlayWithoutUpdate), Step::Asking { .. })
-                if can_play =>
-            {
+        let view = self.play.as_ref().and_then(|flow| self.play_view(flow));
+        if !view.is_some_and(|view| view.commands().contains(&command)) {
+            // A click on what was on screen a moment ago.
+            return debug!(?command, "does not fit what the window shows");
+        }
+        let flow = self.flow();
+        match command {
+            PlayCommand::Skip if flow.unfinished => self.stop_waiting(None),
+            PlayCommand::Skip => self.play_now(false),
+            PlayCommand::Update => self.begin_update(false),
+            PlayCommand::UpdateInPlace => self.begin_update(true),
+            PlayCommand::CancelAndPlay if matches!(flow.step, Step::Syncing { .. }) => {
                 self.play_now(false);
             }
-            (
-                PlayCommand::Action(PlayAction::TryAgain),
-                Step::Asking {
-                    room: Some(Room::TooLittle { .. }),
-                    ..
-                },
-            ) => {
-                self.wait_for_gog();
-                self.measure_update();
-            }
-            (PlayCommand::CancelAndPlay, Step::Syncing { .. }) if can_play => self.play_now(false),
             // The game starts when the job has ended, whether or not it still
             // could be cancelled.
-            (PlayCommand::CancelAndPlay, Step::Updating { .. }) if can_play => {
+            PlayCommand::CancelAndPlay => {
                 self.cancel_active_job();
             }
-            (PlayCommand::Action(action), Step::Problem { problem, retry })
-                if problem.actions.contains(&action) =>
-            {
-                let retry = *retry;
-                match (action, retry) {
-                    (PlayAction::TryAgain, Retry::Launch { offline }) => {
-                        self.play_again(offline).await;
-                    }
-                    (PlayAction::TryAgain, Retry::Update { in_place }) => {
-                        self.begin_update(in_place);
-                    }
-                    (PlayAction::PlayOffline, _) => self.play_now(true),
-                    (PlayAction::PlayWithoutUpdate, _) => self.play_now(false),
-                    (PlayAction::OpenNebula, _) => self.open_main_window().await,
+            PlayCommand::Action(PlayAction::PlayOffline) => self.play_now(true),
+            PlayCommand::Action(PlayAction::PlayWithoutUpdate) => self.play_now(false),
+            PlayCommand::Action(PlayAction::OpenNebula) => self.open_main_window().await,
+            PlayCommand::Action(PlayAction::TryAgain) => match flow.step {
+                Step::Problem {
+                    retry: Retry::Launch { offline },
+                    ..
+                } => self.play_again(offline).await,
+                Step::Problem {
+                    retry: Retry::Update { in_place },
+                    ..
+                } => self.begin_update(in_place),
+                _ => {
+                    self.wait_for_gog();
+                    self.measure_update();
                 }
-            }
-            // A click on what was on screen a moment ago.
-            _ => debug!(?command, "does not fit what the window shows"),
+            },
         }
     }
 

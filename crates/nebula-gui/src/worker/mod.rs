@@ -37,7 +37,7 @@ use tracing::{debug, info, warn};
 
 use crate::covers::{load_or_fetch_cover, DecodedCover};
 use crate::join_state::GameRun;
-use crate::play_state::{PlayAction, PlayView};
+use crate::play_state::{PlayCommand, PlayView};
 use crate::program::own_program;
 use crate::social_state::{SocialSnapshot, SocialState};
 use crate::state::{
@@ -170,20 +170,6 @@ pub struct InPlaceQuestion {
     /// Bytes, as it is downloaded.
     pub download: u64,
     pub available: u64,
-}
-
-/// What the player clicked in the window for one game.
-#[cfg_attr(not(test), expect(dead_code, reason = "its window comes next"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlayCommand {
-    /// Not to wait for GOG any longer.
-    Skip,
-    Update,
-    /// Update by changing the game's files directly.
-    UpdateInPlace,
-    /// Stop the update and start the installed version.
-    CancelAndPlay,
-    Action(PlayAction),
 }
 
 #[derive(Debug, Clone)]
@@ -793,7 +779,8 @@ impl WorkerState {
         // in-flight refresh to persist its rotated token. An update in place
         // still downloads in its critical phase, so it may need one.
         let job = self.active_job.as_ref();
-        if !job.is_some_and(ActiveJobHandle::is_in_critical_phase) {
+        let job_was_critical = job.is_some_and(ActiveJobHandle::is_in_critical_phase);
+        if !job_was_critical {
             self.auth_client.begin_shutdown();
         }
         if let Some(h) = self.cover_task.take() {
@@ -815,11 +802,10 @@ impl WorkerState {
         // Handle active job separately so critical-phase extraction / Gen 2
         // finalization is never cancelled and never cut short by the quit
         // timeout (which would exit the process mid-write).
-        let (mut remaining_job_join, job_progress_rx, job_was_critical, _held_cancel_tx) =
+        let (mut remaining_job_join, job_progress_rx, _held_cancel_tx) =
             if let Some(mut job) = self.active_job.take() {
                 job.progress_task.abort();
-                let was_critical = job.is_in_critical_phase();
-                let held_cancel_tx = if was_critical {
+                let held_cancel_tx = if job_was_critical {
                     // Keep `cancel_tx` alive (unsent) until `job.join` finishes
                     // so `cancel_rx` does not resolve via sender drop.
                     job.cancel_tx.take()
@@ -829,14 +815,9 @@ impl WorkerState {
                     }
                     None
                 };
-                (
-                    Some(job.join),
-                    job.progress_rx,
-                    was_critical,
-                    held_cancel_tx,
-                )
+                (Some(job.join), job.progress_rx, held_cancel_tx)
             } else {
-                (None, None, false, None)
+                (None, None, None)
             };
 
         let social = self.social_runtime.take();

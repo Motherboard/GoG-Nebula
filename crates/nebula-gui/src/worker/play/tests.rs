@@ -14,17 +14,15 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use crate::play_state::PlayAction::{OpenNebula, PlayOffline, PlayWithoutUpdate, TryAgain};
-use crate::play_state::{PlayAction, PlayStateView, PlayView, Problem};
+use crate::play_state::PlayCommand::{Action, CancelAndPlay, Skip, Update, UpdateInPlace};
+use crate::play_state::{PlayAction, PlayCommand, PlayStateView, PlayView, Problem};
 use crate::state::{sample_game, JobKind, JobView};
 use crate::worker::events::InternalEvent;
 use crate::worker::jobs::{ActiveJobHandle, JobOutcome};
 use crate::worker::tests::{
     cache_of, save_user, spawn_worker_with, temp_dir, test_state, tokens_of, wait_until, MockSink,
 };
-use crate::worker::PlayCommand::{Action, CancelAndPlay, Skip, Update, UpdateInPlace};
-use crate::worker::{
-    run_worker_loop_with_shutdown, PlayCommand, UiCommand, WorkerServices, WorkerState,
-};
+use crate::worker::{run_worker_loop_with_shutdown, UiCommand, WorkerServices, WorkerState};
 
 use super::{PlayEvent, Retry, Step};
 

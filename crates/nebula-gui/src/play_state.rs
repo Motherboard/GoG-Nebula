@@ -20,6 +20,20 @@ pub enum PlayAction {
     OpenNebula,
 }
 
+/// What the player clicked in the window for one game.
+#[cfg_attr(not(test), expect(dead_code, reason = "its window comes next"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayCommand {
+    /// Not to wait for GOG any longer.
+    Skip,
+    Update,
+    /// Update by changing the game's files directly.
+    UpdateInPlace,
+    /// Stop the update and start the installed version.
+    CancelAndPlay,
+    Action(PlayAction),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlayStateView {
     Checking,
@@ -52,6 +66,27 @@ pub enum PlayStateView {
         text: String,
         actions: Vec<PlayAction>,
     },
+}
+
+impl PlayStateView {
+    /// What the player can click, the main one last. All else is for a state that
+    /// is over.
+    pub fn commands(&self) -> Vec<PlayCommand> {
+        use PlayCommand::{Action, CancelAndPlay, Skip, Update, UpdateInPlace};
+        let update = |room: &Option<Room>| match room {
+            None | Some(Room::Enough) => Update,
+            Some(Room::OnlyInPlace { .. }) => UpdateInPlace,
+            Some(Room::TooLittle { .. }) => Action(TryAgain),
+        };
+        match self {
+            Self::Checking => vec![Skip],
+            Self::Asking { room, .. } => vec![Action(PlayWithoutUpdate), update(room)],
+            Self::Unfinished { room, .. } => vec![update(room)],
+            Self::Updating { can_play: true, .. } => vec![CancelAndPlay],
+            Self::Updating { .. } | Self::Starting { .. } | Self::Running => Vec::new(),
+            Self::Problem { actions, .. } => actions.iter().rev().copied().map(Action).collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,6 +242,59 @@ mod tests {
         assert_eq!(problem.actions, actions, "{what}");
         assert!(!problem.text.contains(SLUG), "{what}");
         assert!(!problem.text.contains('`'), "{what}");
+    }
+
+    #[test]
+    fn test_each_state_has_its_commands() {
+        use PlayCommand::{Action, CancelAndPlay, Skip, Update, UpdateInPlace};
+        let only_in_place = Some(Room::OnlyInPlace { available: 1 });
+        let too_little = Some(Room::TooLittle {
+            required: 2,
+            available: 1,
+        });
+        let asking = |room| PlayStateView::Asking {
+            version: "v2".into(),
+            size: None,
+            room,
+        };
+        let unfinished = |room| PlayStateView::Unfinished { size: None, room };
+        let updating = |can_play| PlayStateView::Updating {
+            job: None,
+            can_play,
+        };
+        let starting = PlayStateView::Starting {
+            phase: String::new(),
+            fraction_milli: 0,
+            percent: String::new(),
+        };
+        let problem = |actions: &[PlayAction]| PlayStateView::Problem {
+            text: String::new(),
+            actions: actions.to_vec(),
+        };
+        let without = Action(PlayWithoutUpdate);
+        let cases: &[(PlayStateView, &[PlayCommand])] = &[
+            (PlayStateView::Checking, &[Skip]),
+            (asking(None), &[without, Update]),
+            (asking(Some(Room::Enough)), &[without, Update]),
+            (asking(only_in_place), &[without, UpdateInPlace]),
+            (asking(too_little), &[without, Action(TryAgain)]),
+            (unfinished(None), &[Update]),
+            (unfinished(Some(Room::Enough)), &[Update]),
+            (unfinished(only_in_place), &[UpdateInPlace]),
+            (unfinished(too_little), &[Action(TryAgain)]),
+            (updating(true), &[CancelAndPlay]),
+            (updating(false), &[]),
+            (starting, &[]),
+            (PlayStateView::Running, &[]),
+            (problem(&[]), &[]),
+            (
+                problem(&[TryAgain, PlayOffline]),
+                &[Action(PlayOffline), Action(TryAgain)],
+            ),
+        ];
+        for (state, commands) in cases {
+            assert_eq!(state.commands(), *commands, "{state:?}");
+        }
     }
 
     #[tokio::test]
