@@ -49,10 +49,10 @@ pub struct BuildManifest {
     pub client_id: Option<String>,
     #[serde(default)]
     pub products: Vec<ManifestProduct>,
+    /// Without the build's `offlineDepot`: in the 188 Windows builds we looked at, it
+    /// only held a project file, and GOG returned 404 for each one we tried.
     #[serde(default)]
     pub depots: Vec<DepotRef>,
-    #[serde(default)]
-    pub offline_depot: Option<OfflineDepotRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,14 +75,6 @@ pub struct DepotRef {
     pub languages: Vec<String>,
     #[serde(default)]
     pub os_bitness: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OfflineDepotRef {
-    pub manifest: String,
-    #[serde(default)]
-    pub product_id: Option<String>,
 }
 
 /// Holds the content of all files of a depot that have an `sfcRef`.

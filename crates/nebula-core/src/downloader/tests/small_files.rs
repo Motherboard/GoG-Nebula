@@ -58,11 +58,12 @@ fn add_depot(
             })
         })
         .collect();
-    let depot = json!({
-        "version": 2,
-        "depot": {"items": items, "smallFilesContainer": {"chunks": chunks}},
-    })
-    .to_string();
+    let depot = json!({"items": items, "smallFilesContainer": {"chunks": chunks}});
+    add_depot_list(routes, product, depot)
+}
+
+fn add_depot_list(routes: &mut Routes, product: &str, depot: Value) -> Value {
+    let depot = json!({"version": 2, "depot": depot}).to_string();
     let hash = md5_hex(depot.as_bytes());
     routes.insert(
         format!(
@@ -76,8 +77,13 @@ fn add_depot(
 }
 
 fn add_build(routes: &mut Routes, id: &str, depots: Vec<Value>) {
+    // GOG lists the publisher's project file here, but does not serve it.
+    let (project, _) = make_chunk(b"{}");
+    let item = json!({"type": "DepotFile", "path": "project.json", "chunks": [project]});
+    let offline = add_depot_list(routes, GAME, json!({"items": [item]}));
     let build = json!({
         "version": 2, "baseProductId": GAME, "installDirectory": "Stub", "depots": depots,
+        "offlineDepot": offline,
     });
     routes.insert(
         format!("/meta/{id}"),
