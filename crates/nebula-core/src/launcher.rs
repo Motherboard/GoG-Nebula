@@ -471,14 +471,14 @@ async fn launch_game_inner<F: Future<Output = ()>>(
 
     let wait_res = tokio::select! {
         res = child.wait() => {
-            match failed_start(progress_rx.as_ref(), &mut output_readers).await {
+            match failed_start(&config.runner.umu_path, progress_rx.as_ref(), &mut output_readers).await {
                 Some(failure) => Err(failure),
                 None => res.map(|status| status.code().unwrap_or(1)).map_err(NebulaError::Io),
             }
         }
-        Some(too_old) = too_old_umu(&mut output_readers) => {
+        Some(too_old) = too_old_umu(&config.runner.umu_path, &mut output_readers) => {
             terminate_child_gracefully(&mut child).await;
-            Err(too_old.into())
+            Err(too_old)
         }
         _ = &mut shutdown => {
             info!("received shutdown signal; stopping child process and Galaxy comm server");
@@ -494,10 +494,14 @@ async fn launch_game_inner<F: Future<Output = ()>>(
 
 /// Reads the runner's output to its end, or until umu gives its version and it
 /// is too old.
-async fn too_old_umu(output_readers: &mut JoinSet<Result<(), UmuTooOld>>) -> Option<UmuTooOld> {
+async fn too_old_umu(
+    umu_path: &Path,
+    output_readers: &mut JoinSet<Result<(), UmuTooOld>>,
+) -> Option<NebulaError> {
     while let Some(reader) = output_readers.join_next().await {
-        if let Ok(Err(too_old)) = reader {
-            return Some(too_old);
+        if let Ok(Err(UmuTooOld(version))) = reader {
+            let path = umu_path.to_path_buf();
+            return Some(NebulaError::UmuTooOld { path, version });
         }
     }
     None
@@ -506,6 +510,7 @@ async fn too_old_umu(output_readers: &mut JoinSet<Result<(), UmuTooOld>>) -> Opt
 /// Why the runner exited without starting the game. umu exits with 0 then, so
 /// only its output tells.
 async fn failed_start(
+    umu_path: &Path,
     progress_rx: Option<&watch::Receiver<LaunchPhase>>,
     output_readers: &mut JoinSet<Result<(), UmuTooOld>>,
 ) -> Option<NebulaError> {
@@ -513,9 +518,12 @@ async fn failed_start(
     if matches!(*progress_rx.borrow(), LaunchPhase::PreparingRuntime(_)) {
         // Its last lines may not have been read yet. The limit is for processes
         // it left behind, which keep the output open.
-        let rest = tokio::time::timeout(Duration::from_millis(500), too_old_umu(output_readers));
+        let rest = tokio::time::timeout(
+            Duration::from_millis(500),
+            too_old_umu(umu_path, output_readers),
+        );
         if let Ok(Some(too_old)) = rest.await {
-            return Some(too_old.into());
+            return Some(too_old);
         }
     }
     let phase = progress_rx.borrow();
@@ -1783,7 +1791,7 @@ mod tests {
             let message = result.expect_err("the game must not start").to_string();
             assert_eq!(
                 message,
-                "umu-run 1.3.0 is too old. Nebula needs version 1.4 or newer"
+                "/bin/sh is version 1.3.0, which is too old. Nebula needs umu-run 1.4 or newer"
             );
             assert!(started.elapsed() < Duration::from_secs(10), "{name}");
             assert!(!seen.contains(&LaunchPhase::Running), "{seen:?}");

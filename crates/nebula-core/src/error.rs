@@ -131,8 +131,8 @@ pub enum NebulaError {
     #[error("umu-run stopped before the game started. If Proton or the Steam Runtime is not installed yet, connect to the internet and try again. Otherwise check the Proton version in the settings")]
     RunnerGaveUp,
 
-    #[error("umu-run {version} is too old. Nebula needs version 1.4 or newer")]
-    UmuTooOld { version: String },
+    #[error("{} is version {version}, which is too old. Nebula needs umu-run 1.4 or newer", path.display())]
+    UmuTooOld { path: PathBuf, version: String },
 
     #[error("The download is damaged. Try again")]
     DamagedDownload,

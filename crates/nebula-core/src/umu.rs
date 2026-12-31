@@ -1,6 +1,5 @@
 //! What the output of `umu-run` says about a launch.
 
-use crate::error::NebulaError;
 use crate::launcher::{LaunchPhase, RuntimeStep};
 use crate::proton::proton_name;
 
@@ -68,13 +67,7 @@ fn is_too_old(version: &str) -> bool {
 
 /// This umu, of the given version, cannot be used.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct UmuTooOld(String);
-
-impl From<UmuTooOld> for NebulaError {
-    fn from(UmuTooOld(version): UmuTooOld) -> Self {
-        NebulaError::UmuTooOld { version }
-    }
-}
+pub(crate) struct UmuTooOld(pub(crate) String);
 
 /// Follows the output of the runner, which can be umu or any other program.
 #[derive(Default)]

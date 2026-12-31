@@ -597,6 +597,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// `global` is in the settings, `own` in the game's launch options.
+    fn set_proton(dir: &Path, global: &str, own: &str) {
+        edit_config(dir, |config| {
+            config.runner.proton_path = global.into();
+            let game = config.games.get_mut("demo").unwrap();
+            game.env.insert("PROTONPATH".into(), own.into());
+        });
+    }
+
+    #[tokio::test]
+    async fn test_a_game_can_have_its_own_proton() {
+        let dir = setup("proton_own", &["GE-Proton11-16", "GE-Proton11-19"]);
+        let github = Github::new(&dir, Download::Works).await;
+        set_proton(&dir, "GE-Proton", "GE-Proton11-16");
+        let window = Window::open(&dir, &github.url);
+        assert_eq!(window.play().await, "GE-Proton11-16");
+        assert_eq!(window.proton(), None);
+        window.quit().await;
+        assert_eq!(github.checks.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_a_single_game_can_use_the_newest_proton() {
+        let dir = setup("proton_own_newest", &["GE-Proton11-16", "GE-Proton11-19"]);
+        let github = Github::new(&dir, Download::Works).await;
+        set_proton(&dir, "GE-Proton11-16", "GE-Proton");
+        let window = Window::open(&dir, &github.url);
+        window.wait_for(OFFER).await;
+        let used = window.play().await;
+        assert_eq!(used, folder(&dir, "GE-Proton11-19").display().to_string());
+        window.quit().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_the_offer_goes_away_once_umu_has_installed_it() {
+        let dir = setup("proton_by_umu", &[]);
+        let github = Github::new(&dir, Download::Works).await;
+        let window = Window::open(&dir, &github.url);
+        window.wait_for(OFFER).await;
+        std::fs::create_dir_all(folder(&dir, NEWEST)).unwrap();
+        std::fs::write(folder(&dir, NEWEST).join("toolmanifest.vdf"), "").unwrap();
+        window.play().await;
+        wait_until(&window.sink, || window.proton().is_none()).await;
+        window.quit().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn test_no_proton_is_looked_for_if_the_settings_say_so() {
         let dir = setup("proton_settings", &["GE-Proton11-16"]);

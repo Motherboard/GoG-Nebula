@@ -83,7 +83,7 @@ pub struct UpdateConfig {
     pub auto_check_updates: bool,
     #[serde(default = "default_max_parallel_update_checks")]
     pub max_parallel_checks: usize,
-    /// The newest Proton that the user does not want to hear about.
+    /// The Proton release that the user dismissed. Later ones are offered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dismissed_proton: Option<String>,
 }

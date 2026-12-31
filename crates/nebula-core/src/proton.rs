@@ -18,7 +18,7 @@ use tokio::sync::watch;
 use tracing::debug;
 
 use crate::downloader::blocking::run_blocking_cancellable;
-use crate::downloader::check_available_space;
+use crate::downloader::{check_available_space, until_cancelled};
 use crate::error::NebulaError;
 
 const GITHUB_API: &str = "https://api.github.com";
@@ -166,7 +166,7 @@ impl ProtonClient {
         let done = tokio::fs::metadata(&part).await.map_or(0, |m| m.len());
         check_available_space(&compat_dir, space_needed(release.size, done))?;
 
-        self.download(release, &part, progress, &mut cancel).await?;
+        until_cancelled(&mut cancel, self.download(release, &part, progress)).await?;
         progress.send_replace(InstallProgress::Verifying);
         if sha256(&part, &mut cancel).await? != release.sha256 {
             tokio::fs::remove_file(&part).await?;
@@ -179,12 +179,11 @@ impl ProtonClient {
     }
 
     /// Goes on after a broken connection, as long as each one brings something.
-    async fn download<F: Future<Output = ()> + Unpin>(
+    async fn download(
         &self,
         release: &ProtonRelease,
         part: &Path,
         progress: &watch::Sender<InstallProgress>,
-        cancel: &mut F,
     ) -> Result<(), NebulaError> {
         let mut failures = 0;
         loop {
@@ -192,9 +191,7 @@ impl ProtonClient {
             if start == release.size {
                 return Ok(());
             }
-            let result = self
-                .download_from(start, release, part, progress, cancel)
-                .await;
+            let result = self.download_from(start, release, part, progress).await;
             let len = tokio::fs::metadata(part).await.map_or(0, |m| m.len());
             let failure = match result {
                 Ok(()) if len == release.size => return Ok(()),
@@ -211,31 +208,23 @@ impl ProtonClient {
                 return Err(failure);
             }
             debug!(len, "the Proton download broke off: {failure}");
-            tokio::select! {
-                _ = &mut *cancel => return Err(NebulaError::Cancelled),
-                _ = tokio::time::sleep(Duration::from_secs(failures)) => {}
-            }
+            tokio::time::sleep(Duration::from_secs(failures)).await;
         }
     }
 
     /// One request, for everything after the first `start` bytes.
-    async fn download_from<F: Future<Output = ()> + Unpin>(
+    async fn download_from(
         &self,
         start: u64,
         release: &ProtonRelease,
         part: &Path,
         progress: &watch::Sender<InstallProgress>,
-        cancel: &mut F,
     ) -> Result<(), NebulaError> {
         let mut request = self.download.get(&release.url);
         if start > 0 {
             request = request.header("Range", format!("bytes={start}-"));
         }
-        let response = tokio::select! {
-            _ = &mut *cancel => return Err(NebulaError::Cancelled),
-            response = request.send() => response?,
-        };
-        let mut response = response.error_for_status()?;
+        let mut response = request.send().await?.error_for_status()?;
         let goes_on = response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
         let mut len = if goes_on { start } else { 0 };
         let mut file = tokio::fs::OpenOptions::new()
@@ -245,24 +234,15 @@ impl ProtonClient {
             .open(part)
             .await?;
         file.seek(SeekFrom::Start(len)).await?;
-        let result = loop {
+        progress.send_replace(InstallProgress::Downloading(len));
+        while let Some(chunk) = response.chunk().await? {
+            file.write_all(&chunk).await?;
+            // A cancelled download must not lose what was reported.
+            file.flush().await?;
+            len += chunk.len() as u64;
             progress.send_replace(InstallProgress::Downloading(len));
-            let chunk = tokio::select! {
-                biased;
-                _ = &mut *cancel => break Err(NebulaError::Cancelled),
-                chunk = response.chunk() => chunk,
-            };
-            match chunk {
-                Ok(Some(chunk)) => {
-                    file.write_all(&chunk).await?;
-                    len += chunk.len() as u64;
-                }
-                Ok(None) => break Ok(()),
-                Err(e) => break Err(e.into()),
-            }
-        };
-        file.flush().await?;
-        result
+        }
+        Ok(())
     }
 }
 
@@ -277,13 +257,23 @@ fn space_needed(archive: u64, done: u64) -> u64 {
     unpacked.saturating_add(archive.saturating_sub(done))
 }
 
+struct UmuLock(File);
+
+impl Drop for UmuLock {
+    fn drop(&mut self) {
+        // Closing the file is not enough: a process that is just being started
+        // has a copy of it.
+        let _ = self.0.unlock();
+    }
+}
+
 /// umu's lock for the same folder. umu waits for it before it downloads Proton,
 /// and then uses what it finds there. It must never be deleted.
-fn lock(data_dir: &Path) -> Result<File, NebulaError> {
+fn lock(data_dir: &Path) -> Result<UmuLock, NebulaError> {
     std::fs::create_dir_all(data_dir.join("umu"))?;
     let lock = File::create(data_dir.join("umu/compatibilitytools.d.lock"))?;
     match lock.try_lock() {
-        Ok(()) => Ok(lock),
+        Ok(()) => Ok(UmuLock(lock)),
         Err(TryLockError::WouldBlock) => Err(NebulaError::ProtonLocked),
         Err(TryLockError::Error(e)) => Err(e.into()),
     }
@@ -366,11 +356,15 @@ async fn unpack<F: Future<Output = ()> + Unpin>(
         },
     };
     let result = match result {
-        // umu may have installed it in the meantime.
+        // Another program may have installed it in the meantime.
         Ok(()) if is_complete(&target) => Ok(()),
-        Ok(()) => tokio::fs::rename(unpacked.join(folder), &target)
-            .await
-            .map_err(NebulaError::Io),
+        Ok(()) => {
+            // An incomplete one, which umu cannot start.
+            let _ = tokio::fs::remove_dir_all(&target).await;
+            tokio::fs::rename(unpacked.join(folder), &target)
+                .await
+                .map_err(NebulaError::Io)
+        }
         Err(e) => Err(e),
     };
     let _ = tokio::fs::remove_dir_all(&unpacked).await;
@@ -836,6 +830,31 @@ mod tests {
             .await;
         assert!(matches!(result, Err(NebulaError::Cancelled)), "{result:?}");
         of_umu.try_lock().unwrap();
+    }
+
+    /// A process that is being started has a copy of every open file for a moment.
+    #[test]
+    fn test_the_lock_is_free_as_soon_as_the_installation_ends() {
+        let umu = Umu::new("proton_unlock", &[]);
+        let held = lock(&umu.dir).unwrap();
+        let _copy = held.0.try_clone().unwrap();
+        assert!(lock(&umu.dir).is_err());
+        drop(held);
+        assert!(lock(&umu.dir).is_ok());
+    }
+
+    /// umu leaves such a folder when it is stopped while it copies.
+    #[tokio::test]
+    async fn test_install_replaces_an_incomplete_folder() {
+        let umu = Umu::new("proton_incomplete", &[]);
+        std::fs::create_dir(umu.folder(FOLDER)).unwrap();
+        std::fs::write(umu.folder(FOLDER).join("half"), "").unwrap();
+        let archive = proton_archive(&umu.dir);
+        let server = FileServer::new(archive.clone(), None).await;
+        let update = update_from(&umu, &server.url, &archive);
+        install(&umu, &update).await.unwrap();
+        assert!(update.is_installed());
+        assert!(!umu.folder(FOLDER).join("half").exists());
     }
 
     #[tokio::test]
