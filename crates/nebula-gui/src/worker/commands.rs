@@ -539,6 +539,7 @@ impl WorkerState {
                         .await
                     },
                 );
+                self.install_first_proton(os).await;
             }
             UiCommand::UpdateGame { slug } => {
                 self.start_existing_game_job(slug, ExistingJobKind::Update);
@@ -624,6 +625,7 @@ impl WorkerState {
                 }
 
                 let name = game_cfg.name.clone();
+                let os = game_cfg.os;
                 let slug_for_update = slug.clone();
                 if self
                     .commit_config_edit(ModalKind::AddExisting, None, move |candidate| {
@@ -646,6 +648,7 @@ impl WorkerState {
                 self.friends_open = false;
                 self.selected_key = Some(GameKey::Installed(slug.clone()));
                 self.banner_ok(format!("Added {name} ({slug}) to GoG-Nebula."));
+                self.install_first_proton(os).await;
                 self.push_snapshot_and_maybe_cover();
             }
             UiCommand::OpenLaunchOptions(slug) => {

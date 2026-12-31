@@ -219,7 +219,7 @@ async fn run_worker_loop_with_clients(
 
 /// A `WorkerState` with default config and no tasks, for driving
 /// `handle_command` / `handle_internal` directly.
-fn test_state(cfg_dir: &Path, sink: Arc<MockSink>) -> WorkerState {
+pub(super) fn test_state(cfg_dir: &Path, sink: Arc<MockSink>) -> WorkerState {
     let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
     WorkerState::new(
         cfg_dir.to_path_buf(),
@@ -3736,7 +3736,7 @@ fn detection_draft(detection: AddDetection) -> AddExistingDraft {
 
 /// Signs the config in `dir` in (offline: expired tokens) with a library
 /// cache of the same account owning `owned`.
-fn sign_in_owning(dir: &Path, owned: &[u64]) {
+pub(super) fn sign_in_owning(dir: &Path, owned: &[u64]) {
     std::fs::write(
         auth_file_path(dir),
         r#"{"user_id":"111","username":"u","access_token":"a","refresh_token":"r","expires_at":0}"#,

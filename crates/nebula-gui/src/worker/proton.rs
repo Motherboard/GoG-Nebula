@@ -1,4 +1,5 @@
-//! Offers a newer GE-Proton in a banner, and installs it.
+//! Offers a newer GE-Proton in a banner, and installs it. The first one is
+//! installed without asking, because a Windows game needs one.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -6,12 +7,14 @@ use std::time::Duration;
 use nebula_core::config::{AppConfig, GameOs};
 use nebula_core::error::NebulaError;
 use nebula_core::launcher::build_launch_env;
-use nebula_core::proton::{wants_newest, InstallProgress, ProtonClient, ProtonUpdate};
+use nebula_core::proton::{
+    newest_installed, wants_newest, InstallProgress, ProtonClient, ProtonUpdate,
+};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use crate::state::{megabytes, ProtonBannerView};
+use crate::state::{megabytes, JobKind, ProtonBannerView};
 
 use super::events::InternalEvent;
 use super::{TaskSlot, WorkerState};
@@ -30,6 +33,9 @@ pub(super) enum ProtonEvent {
 pub(super) struct ProtonState {
     client: ProtonClient,
     check: TaskSlot,
+    /// Install what the check finds. It may be another check than the one that
+    /// was started for this.
+    is_needed: bool,
     offer: Option<ProtonUpdate>,
     /// Of the offered one.
     install: Option<Install>,
@@ -48,6 +54,7 @@ impl ProtonState {
         Self {
             client,
             check: TaskSlot::default(),
+            is_needed: false,
             offer: None,
             install: None,
             banner: None,
@@ -101,9 +108,35 @@ impl WorkerState {
     }
 
     pub(super) fn check_for_newer_proton(&mut self, manual: bool) {
-        let Some(env) = self.newest_proton_env() else {
+        if let Some(env) = self.newest_proton_env() {
+            self.start_proton_check(env, manual);
+        }
+    }
+
+    /// The environment of a new game, if it is played with the newest GE-Proton.
+    fn new_game_env(&self) -> Option<BTreeMap<String, String>> {
+        let runner = &self.config.runner;
+        let mut env = BTreeMap::from([("PROTONPATH".to_string(), runner.proton_path.clone())]);
+        env.extend(runner.env.clone());
+        wants_newest(&env).then_some(env)
+    }
+
+    /// For a game that is being added or installed. Play would leave the
+    /// download to umu, which waits for this one if it is still running.
+    pub(super) async fn install_first_proton(&mut self, os: GameOs) {
+        if os != GameOs::Windows {
+            return;
+        }
+        let Some(env) = self.new_game_env() else {
             return;
         };
+        if newest_installed(&env).await.is_none() {
+            self.proton.is_needed = true;
+            self.start_proton_check(env, false);
+        }
+    }
+
+    fn start_proton_check(&mut self, env: BTreeMap<String, String>, manual: bool) {
         let client = self.proton.client.clone();
         let ev_tx = self.ev_tx.clone();
         self.proton.check.start(|generation| {
@@ -129,12 +162,18 @@ impl WorkerState {
                 {
                     return;
                 }
+                let is_needed = std::mem::take(&mut self.proton.is_needed);
                 match result {
                     Ok(Some(update))
                         if !manual
                             && self.config.updates.dismissed_proton.as_deref()
                                 == Some(update.release.name()) => {}
-                    Ok(update) => self.proton.offer = update,
+                    Ok(update) => {
+                        self.proton.offer = update;
+                        if is_needed {
+                            self.download_proton();
+                        }
+                    }
                     Err(e) => info!("could not look for a newer GE-Proton: {e}"),
                 }
             }
@@ -145,6 +184,8 @@ impl WorkerState {
             }
             ProtonEvent::InstallFinished(result) => {
                 self.proton.install = None;
+                // Cancel also holds if a game was added during the download.
+                self.proton.is_needed = false;
                 let Some(offer) = &self.proton.offer else {
                     return;
                 };
@@ -238,11 +279,16 @@ impl WorkerState {
 
     pub(super) fn push_proton(&mut self) {
         // umu may have installed it, or the settings may ask for another one now.
-        let is_wanted =
-            self.proton.install.is_some()
-                || self.proton.offer.as_ref().is_some_and(|offer| {
-                    !offer.is_installed() && self.newest_proton_env().is_some()
-                });
+        let is_offered = self
+            .proton
+            .offer
+            .as_ref()
+            .is_some_and(|o| !o.is_installed());
+        // A game that is being installed is not in the settings yet.
+        let is_installing = matches!(&self.active_job, Some(job) if job.kind == JobKind::Install);
+        let has_game =
+            self.newest_proton_env().is_some() || (is_installing && self.new_game_env().is_some());
+        let is_wanted = self.proton.install.is_some() || (is_offered && has_game);
         let banner = self.proton.view().filter(|_| is_wanted);
         if banner != self.proton.banner {
             self.proton.banner = banner.clone();
@@ -258,17 +304,18 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    use nebula_core::config::{config_file_path, AppConfig};
+    use nebula_core::config::{config_file_path, library_cache_path, AppConfig};
+    use nebula_core::library::{save_library_cache_atomic, LibraryCache, OwnedGame, WorksOn};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::mpsc;
 
     use super::super::tests::{
-        config_with_mock_umu, launch_demo, services_nowhere, spawn_worker_with, wait_until,
-        write_http, MockSink,
+        config_with_mock_umu, launch_demo, services_nowhere, sign_in_owning, spawn_worker_with,
+        test_state, wait_until, write_http, MockSink,
     };
     use super::super::{UiCommand, WorkerServices};
     use super::*;
-    use crate::state::ProtonBannerView;
+    use crate::state::{AddExistingDraft, ProtonBannerView};
 
     const NEWEST: &str = "GE-Proton11-20-x86_64";
     const OFFER: &str = "GE-Proton11-20 is available (3 MB)";
@@ -410,6 +457,13 @@ mod tests {
                 banners.iter().any(|b| b.text == text)
             })
             .await;
+        }
+
+        /// Until GitHub was asked `count` times, and the answer had its effect.
+        async fn wait_for_checks(&self, github: &Github, count: usize) {
+            let asked = || github.checks.load(Ordering::SeqCst) == count;
+            wait_until(&self.sink, asked).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
         }
 
         /// The Proton that the stand-in for umu gets for the game.
@@ -668,6 +722,192 @@ mod tests {
         assert_eq!(window.proton(), None);
         window.quit().await;
         assert_eq!(github.checks.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Like `setup`, but for a new user: there is no game yet, only one to add
+    /// or install. Nebula looks for updates only if the user asks.
+    fn setup_without_games(name: &str, installed: &[&str]) -> PathBuf {
+        let dir = setup(name, installed);
+        edit_config(&dir, |config| {
+            config.games.clear();
+            config.updates.auto_check_updates = false;
+        });
+        sign_in_owning(&dir, &[7]);
+        let library = LibraryCache {
+            synced_at: 1,
+            user_id: Some("111".into()),
+            games: vec![OwnedGame {
+                id: 7,
+                title: "New Game".into(),
+                slug: "new".into(),
+                image: None,
+                works_on: WorksOn::default(),
+                dlc_count: 0,
+            }],
+            owned_ids: vec![7],
+        };
+        save_library_cache_atomic(&library_cache_path(&dir), &library).unwrap();
+        std::fs::create_dir_all(dir.join("new")).unwrap();
+        std::fs::write(dir.join("new/new.exe"), "").unwrap();
+        std::fs::write(
+            dir.join("new/goggame-7.info"),
+            r#"{"gameId":"7","rootGameId":"7","name":"New Game"}"#,
+        )
+        .unwrap();
+        dir
+    }
+
+    fn add_new_game(dir: &Path, os: GameOs) -> UiCommand {
+        UiCommand::SaveAddedGame(AddExistingDraft {
+            slug: "new".into(),
+            name: "New Game".into(),
+            os,
+            dir: dir.join("new").display().to_string(),
+            exe: dir.join("new/new.exe").display().to_string(),
+            prefix: dir.display().to_string(),
+            ..AddExistingDraft::default()
+        })
+    }
+
+    fn install_new_game(os: GameOs) -> UiCommand {
+        UiCommand::InstallGame {
+            id_or_slug: "7".into(),
+            os,
+            lang: "en-US".into(),
+            include_dlcs: false,
+            dir_override: None,
+        }
+    }
+
+    const INSTALLED: &str = "GE-Proton11-20 is installed. Games use it from their next start.";
+
+    #[tokio::test]
+    async fn test_the_first_windows_game_brings_proton_with_it() {
+        for installs in [false, true] {
+            let dir = setup_without_games("proton_first", &[]);
+            let github = Github::new(&dir, Download::Works).await;
+            let window = Window::open(&dir, &github.url);
+            window.send(if installs {
+                install_new_game(GameOs::Windows)
+            } else {
+                add_new_game(&dir, GameOs::Windows)
+            });
+            window.wait_for_message(INSTALLED).await;
+            assert!(folder(&dir, NEWEST).is_dir());
+            window.quit().await;
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_check_for_updates_does_not_stop_the_first_proton() {
+        let dir = setup_without_games("proton_first_check", &[]);
+        let github = Github::new(&dir, Download::Works).await;
+        let window = Window::open(&dir, &github.url);
+        window.send(add_new_game(&dir, GameOs::Windows));
+        window.send(UiCommand::CheckUpdatesAll);
+        window.wait_for_message(INSTALLED).await;
+        window.quit().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_a_new_game_that_needs_no_new_proton_downloads_none() {
+        for (os, proton, installed, looks) in [
+            (GameOs::Windows, "GE-Proton", vec![], true),
+            (GameOs::Linux, "GE-Proton", vec![], false),
+            (GameOs::Windows, "GE-Proton11-16", vec![], false),
+            (GameOs::Windows, "GE-Proton", vec!["GE-Proton11-16"], false),
+        ] {
+            for installs in [false, true] {
+                let dir = setup_without_games("proton_not_needed", &installed);
+                edit_config(&dir, |config| config.runner.proton_path = proton.into());
+                let sink = Arc::new(MockSink::default());
+                let mut state = test_state(&dir, sink.clone());
+                state.handle_command(UiCommand::Init).await;
+                let command = if installs {
+                    install_new_game(os)
+                } else {
+                    add_new_game(&dir, os)
+                };
+                state.handle_command(command).await;
+                let started = if installs {
+                    state.active_job.is_some()
+                } else {
+                    state.config.games.contains_key("new")
+                };
+                assert!(started, "{:?}", sink.banners.lock().unwrap());
+                let case = format!("{os:?} {proton} {installed:?} installs: {installs}");
+                assert_eq!(state.proton.check.is_running(), looks, "{case}");
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cancel_holds_until_another_game_is_added() {
+        let dir = setup_without_games("proton_first_twice", &[]);
+        let github = Github::new(&dir, Download::Stalls).await;
+        let window = Window::open(&dir, &github.url);
+        let add_again = || {
+            window.send(UiCommand::RemoveGame { slug: "new".into() });
+            window.send(add_new_game(&dir, GameOs::Windows));
+        };
+        window.send(add_new_game(&dir, GameOs::Windows));
+        window.wait_for_the_stalled_download().await;
+        add_again();
+        window.wait_for_checks(&github, 2).await;
+        window.send(UiCommand::CancelProton);
+        window.wait_for(OFFER).await;
+
+        window.send(UiCommand::CheckUpdatesAll);
+        window.wait_for_checks(&github, 3).await;
+        assert_eq!(window.proton().unwrap().text, OFFER);
+        assert!(!folder(&dir, NEWEST).exists());
+
+        add_again();
+        window.wait_for_message(INSTALLED).await;
+        window.quit().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_a_dismissed_proton_is_not_installed_for_the_first_game() {
+        let dir = setup_without_games("proton_first_dismissed", &[]);
+        edit_config(&dir, |config| {
+            config.updates.dismissed_proton = Some("GE-Proton11-20".into());
+        });
+        let github = Github::new(&dir, Download::Works).await;
+        let window = Window::open(&dir, &github.url);
+        window.send(add_new_game(&dir, GameOs::Windows));
+        window.wait_for_checks(&github, 1).await;
+        assert_eq!(window.proton(), None);
+        assert!(!folder(&dir, NEWEST).exists());
+        window.quit().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_a_cancelled_proton_is_offered_while_the_first_game_is_installing() {
+        let dir = setup_without_games("proton_first_offer", &[]);
+        let github = Github::new(&dir, Download::Works).await;
+        let sink = Arc::new(MockSink::default());
+        let mut state = test_state(&dir, sink.clone());
+        state.handle_command(UiCommand::Init).await;
+        state
+            .handle_command(install_new_game(GameOs::Windows))
+            .await;
+        let client = ProtonClient::with_api_url(&github.url).unwrap();
+        let env = state.new_game_env().unwrap();
+        state.proton.offer = client.find_update(&env).await.unwrap();
+        state.push_proton();
+        let banner = sink.proton.lock().unwrap().last().cloned().flatten();
+        assert_eq!(banner.map(|b| b.text).as_deref(), Some(OFFER));
+
+        state.config.runner.proton_path = "GE-Proton11-16".into();
+        state.push_proton();
+        assert_eq!(sink.proton.lock().unwrap().last(), Some(&None));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
