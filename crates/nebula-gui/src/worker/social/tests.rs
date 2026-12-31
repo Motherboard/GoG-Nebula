@@ -583,7 +583,8 @@ async fn test_presence_push_refetches_only_marked_users() {
         [row("Cleo", "In Game"), row("Bob", "Offline")]
     );
     let mut requests = rig.site.requests.lock().unwrap()[before..].to_vec();
-    requests.retain(|r| !r.ends_with("/status"));
+    // The inbox is read on its own, so its first request can still come in here.
+    requests.retain(|r| !r.ends_with("/status") && !r.starts_with(INBOX));
     assert_eq!(requests.len(), 1, "{requests:?}");
     assert!(["2,3", "3,2"].iter().any(|ids| requests[0].ends_with(ids)));
 }
