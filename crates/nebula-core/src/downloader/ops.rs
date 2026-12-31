@@ -7,6 +7,7 @@ use tokio::sync::watch;
 use crate::auth::{AuthClient, AuthTokens};
 use crate::config::{AppConfig, GameConfig, GameOs};
 use crate::error::NebulaError;
+use crate::game_lock::GameLock;
 use crate::library::{LibraryCache, LibraryClient};
 use crate::manifest::{
     load_install_record, read_local_build_info, save_install_record_atomic,
@@ -153,6 +154,7 @@ pub async fn install_game<F: Future<Output = ()>>(
             library_client,
             &product_id,
             &owned.slug,
+            &owned.title,
             latest,
             &owned_ids,
             tokens,
@@ -259,6 +261,7 @@ pub async fn update_game<F: Future<Output = ()>>(
         });
     }
     ensure_product_owned(slug, gog_id, owned_ids, "cannot update")?;
+    let _lock = GameLock::acquire_async(install_dir.clone(), game.name.clone()).await?;
 
     let prior_record = load_install_record(&install_dir)?;
     let local_info = read_local_build_info(&install_dir, gog_id)?;
@@ -390,6 +393,8 @@ pub async fn verify_game<F: Future<Output = ()>>(
             path: install_dir,
         });
     }
+
+    let _lock = GameLock::acquire_async(install_dir.clone(), game.name.clone()).await?;
 
     let prior_record = load_install_record(&install_dir)?;
     let local = read_local_build_info(&install_dir, gog_id)?.ok_or_else(|| {

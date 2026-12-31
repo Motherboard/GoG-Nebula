@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::auth::{refresh_and_persist, AuthClient, AuthTokens};
 use crate::config::GameOs;
 use crate::error::NebulaError;
+use crate::game_lock::GameLock;
 use crate::library::{
     installer_matches_local, installer_version_key, select_linux_installer, LibraryClient,
     ProductInstaller,
@@ -273,6 +274,8 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     )
     .await?;
 
+    tokio::fs::create_dir_all(&install_dir).await?;
+    let lock = GameLock::acquire_async(install_dir.clone(), title.to_string()).await?;
     let (bytes_downloaded, bytes_reused, extracted) = install_mojosetup_set(
         library_client,
         &base_installer,
@@ -326,6 +329,7 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
         working_dir,
         bytes_downloaded,
         bytes_reused,
+        _lock: Some(lock),
     })
 }
 

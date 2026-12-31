@@ -4,6 +4,7 @@ pub mod config;
 pub mod downloader;
 pub mod error;
 pub mod fs_util;
+mod game_lock;
 pub mod gogpb;
 pub mod http;
 mod ip_order;

@@ -67,6 +67,10 @@ pub enum NebulaError {
     #[error("invalid path for {field}: {}", path.display())]
     InvalidPath { field: &'static str, path: PathBuf },
 
+    /// Another program, or another part of this one, works on the game.
+    #[error("{name} is running or being updated")]
+    GameBusy { name: String },
+
     #[error("address {0} is already in use (is GOG Galaxy running?)")]
     PortInUse(SocketAddr),
 

@@ -1,0 +1,263 @@
+//! A GOG with several builds of one game, and the game installed from one of them.
+
+// Later tests use the rest.
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use serde_json::json;
+
+use crate::config::{AppConfig, GameConfig, GameOs};
+use crate::downloader::test_support::{make_chunk, spawn_route_server, zlib_compress, RouteAction};
+use crate::library::LibraryClient;
+use crate::manifest::{
+    md5_hex, save_install_record_atomic, DepotChunk, InstallRecord, InstallSource,
+};
+
+pub(super) const GAME: &str = "7788";
+pub(super) const SLUG: &str = "stub";
+pub(super) const TITLE: &str = "Stub Game";
+
+#[derive(Clone)]
+pub(super) enum Item {
+    /// Made of these chunks.
+    File(&'static str, Vec<Vec<u8>>),
+    /// Stored in the build's small-files container.
+    Small(&'static str, &'static [u8]),
+    Link(&'static str, &'static str),
+}
+
+#[derive(Clone)]
+pub(super) struct Build {
+    pub(super) id: &'static str,
+    /// The product a depot belongs to, and its content.
+    pub(super) depots: Vec<(&'static str, Vec<Item>)>,
+}
+
+pub(super) fn build(id: &'static str, items: Vec<Item>) -> Build {
+    Build {
+        id,
+        depots: vec![(GAME, items)],
+    }
+}
+
+/// The chunk that holds a build's small files.
+fn small_files(build: &Build) -> Vec<u8> {
+    let items = build.depots.iter().flat_map(|(_, items)| items);
+    items
+        .filter_map(|item| match item {
+            Item::Small(_, data) => Some(*data),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect()
+}
+
+pub(super) struct FakeGog {
+    base: String,
+    requests: Arc<Mutex<Vec<String>>>,
+    actions: Arc<Mutex<HashMap<String, RouteAction>>>,
+}
+
+fn chunk_path(chunk: &DepotChunk) -> String {
+    let md5 = &chunk.compressed_md5;
+    format!("/cdn/chunks/{}/{}/{md5}", &md5[0..2], &md5[2..4])
+}
+
+impl FakeGog {
+    /// The last build is the newest one.
+    pub(super) async fn start(builds: &[Build]) -> Self {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let actions = Arc::new(Mutex::new(HashMap::new()));
+        let (seen, answers) = (requests.clone(), actions.clone());
+        let builds = builds.to_vec();
+        let base = spawn_route_server(
+            move |base| routes(base, &builds),
+            move |line| {
+                let path = line.split_whitespace().nth(1).unwrap_or_default();
+                let path = path.split('?').next().unwrap_or_default().to_string();
+                let action = answers.lock().unwrap().get(&path).copied();
+                seen.lock().unwrap().push(path);
+                action.unwrap_or(RouteAction::Serve)
+            },
+        )
+        .await;
+        Self {
+            base,
+            requests,
+            actions,
+        }
+    }
+
+    pub(super) fn client(&self) -> LibraryClient {
+        let url = || self.base.clone();
+        LibraryClient::with_base_urls(url(), url(), url())
+            .unwrap()
+            .with_api_base_url(url())
+    }
+
+    /// Answers requests for this chunk differently from now on.
+    pub(super) fn answer_chunk(&self, raw: &[u8], action: RouteAction) {
+        let path = chunk_path(&make_chunk(raw).0);
+        self.actions.lock().unwrap().insert(path, action);
+    }
+
+    pub(super) fn answer_path(&self, path: &str, action: RouteAction) {
+        self.actions.lock().unwrap().insert(path.into(), action);
+    }
+
+    pub(super) fn chunk_requests(&self) -> Vec<String> {
+        let requests = self.requests.lock().unwrap();
+        let chunks = requests.iter().filter(|p| p.starts_with("/cdn/chunks/"));
+        chunks.cloned().collect()
+    }
+
+    pub(super) fn requests_for_chunk(&self, raw: &[u8]) -> usize {
+        let path = chunk_path(&make_chunk(raw).0);
+        self.chunk_requests().iter().filter(|p| **p == path).count()
+    }
+}
+
+fn routes(base: &str, builds: &[Build]) -> HashMap<String, Vec<u8>> {
+    let mut routes = HashMap::new();
+    let listed: Vec<_> = builds
+        .iter()
+        .enumerate()
+        .map(|(i, build)| {
+            json!({
+                "build_id": build.id, "product_id": GAME, "version_name": format!("v{}", build.id),
+                "os": "windows", "public": true, "generation": 2,
+                "date_published": format!("2026-01-{:02}T00:00:00+0000", i + 1),
+                "link": format!("{base}/meta/{}", build.id),
+            })
+        })
+        .rev()
+        .collect();
+    routes.insert(
+        format!("/products/{GAME}/os/windows/builds"),
+        json!({ "items": listed }).to_string().into_bytes(),
+    );
+    routes.insert(
+        "/secure_link".into(),
+        json!({"urls": [{"url_format": format!("{base}/cdn/{{path}}"), "parameters": {"path": "chunks"}}]})
+            .to_string()
+            .into_bytes(),
+    );
+    for build in builds {
+        let mut small_offset = 0;
+        let mut depots = Vec::new();
+        for (product, items) in &build.depots {
+            let mut listed = Vec::new();
+            for item in items {
+                listed.push(match item {
+                    Item::File(path, chunks) => {
+                        let whole = md5_hex(&chunks.concat());
+                        let chunks: Vec<_> = chunks.iter().map(|raw| make_chunk(raw)).collect();
+                        for (chunk, packed) in &chunks {
+                            routes.insert(chunk_path(chunk), packed.clone());
+                        }
+                        let chunks: Vec<_> = chunks.into_iter().map(|(chunk, _)| chunk).collect();
+                        json!({"type": "DepotFile", "path": path, "md5": whole, "chunks": chunks})
+                    }
+                    Item::Small(path, data) => {
+                        let sfc_ref = json!({"offset": small_offset, "size": data.len()});
+                        small_offset += data.len();
+                        json!({"type": "DepotFile", "path": path, "md5": md5_hex(data), "sfcRef": sfc_ref})
+                    }
+                    Item::Link(path, target) => {
+                        json!({"type": "DepotLink", "path": path, "target": target})
+                    }
+                });
+            }
+            let body = json!({"depot": {"items": listed}}).to_string();
+            let hash = md5_hex(format!("{}{product}{body}", build.id).as_bytes());
+            routes.insert(
+                format!(
+                    "/content-system/v2/meta/{}/{}/{hash}",
+                    &hash[0..2],
+                    &hash[2..4]
+                ),
+                zlib_compress(body.as_bytes()),
+            );
+            depots.push(json!({"productId": product, "languages": ["*"], "manifest": hash}));
+        }
+        let mut manifest = json!({
+            "version": 2, "baseProductId": GAME, "installDirectory": "Stub", "depots": depots,
+        });
+        let small = small_files(build);
+        if !small.is_empty() {
+            let (chunk, packed) = make_chunk(&small);
+            routes.insert(chunk_path(&chunk), packed);
+            manifest["smallFilesContainer"] = json!({"chunks": [chunk]});
+        }
+        routes.insert(
+            format!("/meta/{}", build.id),
+            zlib_compress(manifest.to_string().as_bytes()),
+        );
+    }
+    routes
+}
+
+/// Puts the build's files into `dir`, as Nebula would have installed them.
+pub(super) fn install_on_disk(dir: &Path, build: &Build) {
+    let mut files = Vec::new();
+    for item in build.depots.iter().flat_map(|(_, items)| items) {
+        let (Item::File(path, _) | Item::Small(path, _) | Item::Link(path, _)) = item;
+        let target = dir.join(path);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        match item {
+            Item::File(_, chunks) => fs::write(target, chunks.concat()).unwrap(),
+            Item::Small(_, data) => fs::write(target, data).unwrap(),
+            Item::Link(_, to) => symlink(to, target).unwrap(),
+        }
+        files.push(path.to_string());
+    }
+    let products = build.depots.iter().map(|(product, _)| *product);
+    let record = InstallRecord {
+        product_id: GAME.into(),
+        build_id: build.id.into(),
+        version_name: format!("v{}", build.id),
+        os: GameOs::Windows,
+        language: "en-US".into(),
+        source: InstallSource::Gen2,
+        installer_id: None,
+        include_dlcs: true,
+        installed_dlcs: products
+            .filter(|p| *p != GAME)
+            .map(str::to_string)
+            .collect(),
+        files,
+        file_md5s: BTreeMap::new(),
+    };
+    save_install_record_atomic(dir, &record).unwrap();
+}
+
+pub(super) fn config_with_game(dir: &Path, os: GameOs) -> AppConfig {
+    let mut config = AppConfig::default_for_host();
+    config.games.clear();
+    config.add_game(
+        SLUG.into(),
+        GameConfig {
+            name: TITLE.into(),
+            gog_id: Some(GAME.into()),
+            os,
+            exe: dir.join("game.bin"),
+            prefix: dir.to_path_buf(),
+            install_dir: Some(dir.to_path_buf()),
+            working_dir: None,
+            use_wayland: None,
+            args: vec![],
+            env: BTreeMap::new(),
+        },
+    );
+    config
+}
+
+pub(super) fn owned() -> HashSet<u64> {
+    HashSet::from([GAME.parse().unwrap()])
+}

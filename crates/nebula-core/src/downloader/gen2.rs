@@ -7,6 +7,7 @@ use tokio::fs;
 use crate::auth::{AuthClient, AuthTokens};
 use crate::config::GameOs;
 use crate::error::NebulaError;
+use crate::game_lock::GameLock;
 use crate::library::LibraryClient;
 use crate::manifest::{
     detect_primary_executable_for_os, sanitize_depot_path, select_depots, BuildItem, BuildManifest,
@@ -102,10 +103,16 @@ fn preserve_existing_goggame_info(install_dir: &Path, gog_id: &str, plan: &mut D
     plan.files.retain(|f| f.rel_path != info_rel);
 }
 
+/// A game that is being installed. Updates and repairs hold its lock already.
+struct NewGame<'a> {
+    title: &'a str,
+    container: &'a Path,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_delta_plan<F: Future<Output = ()> + Unpin>(
     install_dir: &Path,
-    prepare_dir: Option<&Path>,
+    new_game: Option<NewGame<'_>>,
     plan: &DeltaPlan,
     build_manifest: &BuildManifest,
     library_client: &LibraryClient,
@@ -115,12 +122,19 @@ async fn run_delta_plan<F: Future<Output = ()> + Unpin>(
     progress: &ProgressReporter,
     mode: DeltaExecutionMode,
     cancel: &mut F,
-) -> Result<DownloadProgress, NebulaError> {
+) -> Result<(DownloadProgress, Option<GameLock>), NebulaError> {
     let space_needed = plan.total_installed_bytes.saturating_sub(plan.bytes_reused);
     check_available_space(install_dir, space_needed)?;
-    if let Some(dir) = prepare_dir {
-        fs::create_dir_all(dir).await?;
-    }
+    let lock = match new_game {
+        // Only now is it known that there is room, so that a refused installation
+        // leaves no folder behind.
+        Some(NewGame { title, container }) => {
+            fs::create_dir_all(container).await?;
+            fs::create_dir_all(install_dir).await?;
+            Some(GameLock::acquire_async(install_dir.to_path_buf(), title.to_string()).await?)
+        }
+        None => None,
+    };
 
     let secure_links = make_secure_link_cache(library_client, tokens, auth_refresher);
     let sfc_arg = build_manifest
@@ -128,7 +142,7 @@ async fn run_delta_plan<F: Future<Output = ()> + Unpin>(
         .as_ref()
         .map(|s| (build_manifest.base_product_id.as_str(), s));
 
-    execute_delta_plan_with_mode(
+    let progress = execute_delta_plan_with_mode(
         install_dir,
         plan,
         sfc_arg,
@@ -139,7 +153,8 @@ async fn run_delta_plan<F: Future<Output = ()> + Unpin>(
         mode,
         &mut *cancel,
     )
-    .await
+    .await?;
+    Ok((progress, lock))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -147,6 +162,7 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     library_client: &LibraryClient,
     product_id: &str,
     slug: &str,
+    title: &str,
     latest: &BuildItem,
     owned_ids: &HashSet<u64>,
     tokens: &AuthTokens,
@@ -179,10 +195,9 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
 
     progress.phase(DownloadPhase::PlanningDelta);
     let plan = plan_delta_async(&install_dir, depots, cancel).await?;
-    let prepare_dir = (options.os == GameOs::Windows).then_some(container);
-    let final_prog = run_delta_plan(
+    let (final_prog, lock) = run_delta_plan(
         &install_dir,
-        prepare_dir,
+        Some(NewGame { title, container }),
         &plan,
         &build_manifest,
         library_client,
@@ -235,6 +250,7 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
         working_dir,
         bytes_downloaded: final_prog.bytes_downloaded,
         bytes_reused: final_prog.bytes_reused,
+        _lock: lock,
     })
 }
 
@@ -270,7 +286,7 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     progress.phase(DownloadPhase::PlanningDelta);
     let mut plan = plan_delta_async(install_dir, depots, cancel).await?;
     preserve_existing_goggame_info(install_dir, gog_id, &mut plan);
-    let final_prog = run_delta_plan(
+    let (final_prog, _) = run_delta_plan(
         install_dir,
         None,
         &plan,
@@ -378,7 +394,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
             "local verification found missing/corrupt files that cannot be repaired without ownership",
         )?;
     }
-    let final_prog = run_delta_plan(
+    let (final_prog, _) = run_delta_plan(
         install_dir,
         None,
         &plan,

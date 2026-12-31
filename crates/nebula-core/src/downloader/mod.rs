@@ -18,6 +18,7 @@ use tokio::sync::watch;
 
 use crate::config::GameOs;
 use crate::error::NebulaError;
+use crate::game_lock::GameLock;
 use crate::manifest::{InstallRecord, LocalBuildInfo};
 
 pub use adaptive::AdaptiveConcurrency;
@@ -141,6 +142,8 @@ pub(super) struct InstallOutcome {
     pub(super) working_dir: Option<PathBuf>,
     pub(super) bytes_downloaded: u64,
     pub(super) bytes_reused: u64,
+    /// Held until the installation is recorded.
+    pub(super) _lock: Option<GameLock>,
 }
 
 pub(super) enum UpdateOutcome {
