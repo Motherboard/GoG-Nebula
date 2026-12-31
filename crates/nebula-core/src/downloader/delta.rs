@@ -78,21 +78,78 @@ pub struct DeltaPlan {
     pub tracked_relative_paths: Vec<String>,
 }
 
-struct FileSpec {
-    product_id: String,
-    chunks: Vec<DepotChunk>,
-    flags: Vec<String>,
-    md5: Option<String>,
-    sfc_ref: Option<SfcRef>,
+pub(super) struct FileSpec {
+    pub(super) product_id: String,
+    pub(super) chunks: Vec<DepotChunk>,
+    pub(super) flags: Vec<String>,
+    pub(super) md5: Option<String>,
+    pub(super) sfc_ref: Option<SfcRef>,
 }
 
 impl FileSpec {
-    fn size(&self) -> u64 {
+    pub(super) fn size(&self) -> u64 {
         match &self.sfc_ref {
             Some(small) => small.size,
             None => self.chunks.iter().map(|chunk| chunk.size).sum(),
         }
     }
+}
+
+/// What a build consists of.
+pub(super) struct MergedDepots {
+    pub(super) directories: BTreeSet<PathBuf>,
+    pub(super) files: BTreeMap<PathBuf, FileSpec>,
+    pub(super) links: BTreeMap<PathBuf, String>,
+}
+
+/// A later depot's entry for the same path wins, whatever its type.
+pub(super) fn merge_depots(
+    depots: &[(String, DepotManifestEnvelope)],
+) -> Result<MergedDepots, NebulaError> {
+    let mut directories = BTreeSet::new();
+    let mut files = BTreeMap::new();
+    let mut links = BTreeMap::new();
+    for (product_id, depot_env) in depots {
+        for item in &depot_env.depot.items {
+            match item {
+                DepotItem::DepotDirectory { path } => {
+                    directories.insert(sanitize_depot_path(path)?);
+                }
+                DepotItem::DepotFile {
+                    path,
+                    chunks,
+                    flags,
+                    md5,
+                    sfc_ref,
+                    ..
+                } => {
+                    let clean = sanitize_depot_path(path)?;
+                    links.remove(&clean);
+                    files.insert(
+                        clean,
+                        FileSpec {
+                            product_id: product_id.clone(),
+                            chunks: chunks.clone(),
+                            flags: flags.clone(),
+                            md5: md5.clone(),
+                            sfc_ref: sfc_ref.clone(),
+                        },
+                    );
+                }
+                DepotItem::DepotLink { path, target } => {
+                    let clean = sanitize_depot_path(path)?;
+                    files.remove(&clean);
+                    links.insert(clean, target.clone());
+                }
+                DepotItem::Other => {}
+            }
+        }
+    }
+    Ok(MergedDepots {
+        directories,
+        files,
+        links,
+    })
 }
 
 fn streaming_range_md5(
@@ -182,51 +239,14 @@ pub fn plan_delta_cancellable(
     cancel_flag: &AtomicBool,
     report: &mut dyn FnMut(u64, u64),
 ) -> Result<DeltaPlan, NebulaError> {
-    let mut directories = BTreeSet::new();
-    let mut file_specs: BTreeMap<PathBuf, FileSpec> = BTreeMap::new();
-    let mut link_specs: BTreeMap<PathBuf, String> = BTreeMap::new();
-
-    for (product_id, depot_env) in depots {
-        if cancel_flag.load(Ordering::Relaxed) {
-            return Err(NebulaError::Cancelled);
-        }
-        for item in &depot_env.depot.items {
-            match item {
-                DepotItem::DepotDirectory { path } => {
-                    let clean = sanitize_depot_path(path)?;
-                    directories.insert(clean);
-                }
-                DepotItem::DepotFile {
-                    path,
-                    chunks,
-                    flags,
-                    md5,
-                    sfc_ref,
-                    ..
-                } => {
-                    let clean = sanitize_depot_path(path)?;
-                    // A later depot's entry for the same path wins, whatever its type
-                    link_specs.remove(&clean);
-                    file_specs.insert(
-                        clean,
-                        FileSpec {
-                            product_id: product_id.clone(),
-                            chunks: chunks.clone(),
-                            flags: flags.clone(),
-                            md5: md5.clone(),
-                            sfc_ref: sfc_ref.clone(),
-                        },
-                    );
-                }
-                DepotItem::DepotLink { path, target } => {
-                    let clean = sanitize_depot_path(path)?;
-                    file_specs.remove(&clean);
-                    link_specs.insert(clean, target.clone());
-                }
-                DepotItem::Other => {}
-            }
-        }
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(NebulaError::Cancelled);
     }
+    let MergedDepots {
+        directories,
+        files: file_specs,
+        links: link_specs,
+    } = merge_depots(depots)?;
 
     let mut files = Vec::with_capacity(file_specs.len());
     let mut chunks_to_download = Vec::new();

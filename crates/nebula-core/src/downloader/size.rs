@@ -1,0 +1,175 @@
+//! How large an update is, from GOG's file lists alone, so that it can be said
+//! before anything is read or downloaded.
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use crate::auth::{AuthClient, AuthTokens};
+use crate::config::{AppConfig, GameOs};
+use crate::error::NebulaError;
+use crate::library::LibraryClient;
+use crate::manifest::{
+    read_local_build_info, BuildItem, DepotChunk, DepotManifestEnvelope, LocalBuildInfo,
+    SmallFilesContainer,
+};
+
+use super::delta::{merge_depots, FileSpec};
+use super::gen2::{fetch_build_and_depots, kept_info_file};
+use super::ops::fetch_builds;
+use super::staging::chunk_name;
+use super::{mojosetup, product_ids_for_local};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UpdateSize {
+    /// Compressed, as it is downloaded.
+    pub download: u64,
+    /// How much larger the installed files get. Files that shrink do not count.
+    /// 0 for Linux installers, where it is not known.
+    pub growth: u64,
+}
+
+type Depots = Vec<(String, DepotManifestEnvelope)>;
+
+/// About how large an update is: files that were changed since the installation
+/// add to it. `None` if GOG does not say.
+pub async fn estimate_update_size(
+    config: &AppConfig,
+    slug: &str,
+    library_client: &LibraryClient,
+    owned_ids: &HashSet<u64>,
+    tokens: Option<&AuthTokens>,
+    auth_refresher: Option<(&AuthClient, Option<&Path>)>,
+) -> Result<Option<UpdateSize>, NebulaError> {
+    let game = config.get_game(slug)?;
+    let (Some(gog_id), Some(install_dir)) = (game.gog_id.as_deref(), game.resolve_install_dir())
+    else {
+        return Ok(None);
+    };
+    let is_owned = gog_id.parse().is_ok_and(|id| owned_ids.contains(&id));
+    let Some(local) = read_local_build_info(&install_dir, gog_id)?.filter(|_| is_owned) else {
+        return Ok(None);
+    };
+    let lang = local.language.as_deref().unwrap_or("en-US");
+    let include_dlcs = local.include_dlcs.unwrap_or(true);
+
+    let builds = fetch_builds(library_client, gog_id, game.os).await?;
+    let Some(latest) = LibraryClient::select_latest_public_build(&builds) else {
+        let Some(tokens) = tokens.filter(|_| game.os == GameOs::Linux) else {
+            return Ok(None);
+        };
+        let download = mojosetup::download_size(
+            library_client,
+            gog_id,
+            owned_ids,
+            lang,
+            include_dlcs,
+            tokens,
+            auth_refresher,
+        )
+        .await?;
+        return Ok(download.map(|download| UpdateSize {
+            download,
+            growth: 0,
+        }));
+    };
+
+    let (installed, (new_build, new, _)) = tokio::try_join!(
+        installed_depots(library_client, gog_id, &builds, &local, owned_ids),
+        fetch_build_and_depots(library_client, &latest.link, owned_ids, lang, include_dlcs),
+    )?;
+    let Some(installed) = installed else {
+        return Ok(None);
+    };
+    let kept = kept_info_file(&install_dir, gog_id);
+    let small_files = new_build.small_files_container.as_ref();
+    update_size(&installed, &new, small_files, kept.as_deref()).map(Some)
+}
+
+/// What the installed build consists of. `None` if GOG no longer lists it.
+pub(super) async fn installed_depots(
+    library_client: &LibraryClient,
+    gog_id: &str,
+    builds: &[BuildItem],
+    local: &LocalBuildInfo,
+    owned_ids: &HashSet<u64>,
+) -> Result<Option<Depots>, NebulaError> {
+    let Some(build) = builds
+        .iter()
+        .find(|b| b.build_id == local.build_id && b.generation == 2)
+    else {
+        return Ok(None);
+    };
+    let (_, depots, _) = fetch_build_and_depots(
+        library_client,
+        &build.link,
+        &product_ids_for_local(gog_id, local, owned_ids),
+        local.language.as_deref().unwrap_or("en-US"),
+        local.include_dlcs.unwrap_or(true),
+    )
+    .await?;
+    Ok(Some(depots))
+}
+
+/// Counts what the updater downloads if the files are as `old` says: a chunk is
+/// reused only at its own place in its own file. `kept` is not updated.
+pub(super) fn update_size(
+    old: &[(String, DepotManifestEnvelope)],
+    new: &[(String, DepotManifestEnvelope)],
+    new_small_files: Option<&SmallFilesContainer>,
+    kept: Option<&Path>,
+) -> Result<UpdateSize, NebulaError> {
+    let old = merge_depots(old)?.files;
+    let new = merge_depots(new)?.files;
+
+    let mut size = UpdateSize::default();
+    let mut counted = HashSet::new();
+    let mut count = |chunk: &DepotChunk| match counted.insert(chunk_name(chunk)) {
+        true => chunk.compressed_size,
+        false => 0,
+    };
+    let mut small_files_changed = false;
+    for (path, file) in &new {
+        if kept == Some(path.as_path()) {
+            continue;
+        }
+        let before = old.get(path);
+        let size_before = before.map_or(0, FileSpec::size);
+        let growth = file.size().saturating_sub(size_before);
+        size.growth = size.growth.saturating_add(growth);
+        if before.is_some_and(|before| same_content(before, file)) {
+            continue;
+        }
+        if file.sfc_ref.is_some() {
+            small_files_changed = true;
+            continue;
+        }
+        let chunks_before: HashSet<_> = before.into_iter().flat_map(chunks_at).collect();
+        for (place, chunk) in chunks_at(file).zip(&file.chunks) {
+            if !chunks_before.contains(&place) {
+                size.download = size.download.saturating_add(count(chunk));
+            }
+        }
+    }
+    if let Some(container) = new_small_files.filter(|_| small_files_changed) {
+        for chunk in &container.chunks {
+            size.download = size.download.saturating_add(count(chunk));
+        }
+    }
+    Ok(size)
+}
+
+fn same_content(old: &FileSpec, new: &FileSpec) -> bool {
+    match (&old.md5, &new.md5) {
+        (Some(old), Some(new)) => old.eq_ignore_ascii_case(new),
+        _ => false,
+    }
+}
+
+/// Each chunk's offset, size and MD5.
+fn chunks_at(file: &FileSpec) -> impl Iterator<Item = (u64, u64, String)> + '_ {
+    file.chunks.iter().scan(0, |offset, chunk| {
+        let at = *offset;
+        *offset += chunk.size;
+        Some((at, chunk.size, chunk.md5.to_ascii_lowercase()))
+    })
+}

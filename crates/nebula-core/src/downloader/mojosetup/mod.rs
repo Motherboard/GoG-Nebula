@@ -126,6 +126,34 @@ async fn collect_mojosetup_installers(
     Ok((base_installer, dlc_installers, installed_dlcs))
 }
 
+/// How much an update downloads: all installers, whole. `None` if GOG gives no size.
+pub(super) async fn download_size(
+    library_client: &LibraryClient,
+    gog_id: &str,
+    owned_ids: &HashSet<u64>,
+    lang: &str,
+    include_dlcs: bool,
+    tokens: &AuthTokens,
+    auth_refresher: Option<(&AuthClient, Option<&Path>)>,
+) -> Result<Option<u64>, NebulaError> {
+    let (game, dlcs, _) = collect_mojosetup_installers(
+        library_client,
+        gog_id,
+        owned_ids,
+        lang,
+        include_dlcs,
+        &mut tokens.clone(),
+        auth_refresher,
+    )
+    .await?;
+    let mut sizes = std::iter::once(&game)
+        .chain(dlcs.iter().map(|(_, dlc)| dlc))
+        .map(|installer| installer.total_size);
+    Ok(sizes.try_fold(0u64, |sum, size| {
+        (size > 0).then(|| sum.saturating_add(size))
+    }))
+}
+
 fn verify_mojosetup_files_cancellable(
     install_dir: &Path,
     record: &InstallRecord,

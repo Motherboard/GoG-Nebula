@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use tokio::fs;
 
+use futures_util::future::try_join_all;
+
 use crate::auth::{AuthClient, AuthTokens};
 use crate::config::GameOs;
 use crate::error::NebulaError;
@@ -23,7 +25,9 @@ use super::{
     VerifyOutcome,
 };
 
-async fn fetch_build_and_depots(
+const DEPOT_LISTS_AT_A_TIME: usize = 8;
+
+pub(super) async fn fetch_build_and_depots(
     library_client: &LibraryClient,
     build_link: &str,
     owned_ids: &HashSet<u64>,
@@ -60,12 +64,16 @@ async fn fetch_selected_depots(
     let mut depots = Vec::with_capacity(selected.len() + 1);
     let mut installed_dlcs = BTreeSet::new();
 
-    for dref in selected {
-        if dref.product_id != build_manifest.base_product_id {
-            installed_dlcs.insert(dref.product_id.clone());
+    for some in selected.chunks(DEPOT_LISTS_AT_A_TIME) {
+        let lists = some
+            .iter()
+            .map(|dref| library_client.fetch_depot_manifest(&dref.manifest));
+        for (dref, env) in some.iter().zip(try_join_all(lists).await?) {
+            if dref.product_id != build_manifest.base_product_id {
+                installed_dlcs.insert(dref.product_id.clone());
+            }
+            depots.push((dref.product_id.clone(), env));
         }
-        let env = library_client.fetch_depot_manifest(&dref.manifest).await?;
-        depots.push((dref.product_id.clone(), env));
     }
 
     if let Some(ref offline) = build_manifest.offline_depot {
@@ -81,14 +89,19 @@ async fn fetch_selected_depots(
     Ok((depots, installed_dlcs.into_iter().collect()))
 }
 
+/// The `goggame-<id>.info` that updates leave as it is, if there is one.
+pub(super) fn kept_info_file(install_dir: &Path, gog_id: &str) -> Option<PathBuf> {
+    let info = PathBuf::from(format!("goggame-{gog_id}.info"));
+    install_dir.join(&info).is_file().then_some(info)
+}
+
 /// Prevent `offlineDepot` from overwriting an existing customized `goggame-<id>.info`
 /// (e.g., custom `playTasks` launching `bin/bg3_dx11.exe` directly) during update/verify,
 /// while keeping it in `tracked_relative_paths` so obsolete-file cleanup never removes it.
 fn preserve_existing_goggame_info(install_dir: &Path, gog_id: &str, plan: &mut DeltaPlan) {
-    let info_rel = PathBuf::from(format!("goggame-{gog_id}.info"));
-    if !install_dir.join(&info_rel).is_file() {
+    let Some(info_rel) = kept_info_file(install_dir, gog_id) else {
         return;
-    }
+    };
     let mut skipped_comp_bytes = 0u64;
     plan.chunks_to_download.retain(|c| {
         if c.rel_path == info_rel {

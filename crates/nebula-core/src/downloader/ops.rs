@@ -13,8 +13,8 @@ use crate::game_lock::GameLock;
 use crate::library::{LibraryCache, LibraryClient};
 use crate::manifest::{
     clear_update_unfinished, load_install_record, read_local_build_info,
-    save_install_record_atomic, update_goggame_info_build_id, update_is_unfinished, InstallRecord,
-    InstallSource,
+    save_install_record_atomic, update_goggame_info_build_id, update_is_unfinished, BuildItem,
+    InstallRecord, InstallSource,
 };
 
 use super::staging::Staging;
@@ -65,6 +65,18 @@ async fn persist_install_metadata_async(
     })
     .await
     .map_err(|e| NebulaError::Download(format!("metadata persistence task failed: {e}")))?
+}
+
+/// Without builds, a Linux game is updated with its installer.
+pub(super) async fn fetch_builds(
+    library_client: &LibraryClient,
+    gog_id: &str,
+    os: GameOs,
+) -> Result<Vec<BuildItem>, NebulaError> {
+    match library_client.fetch_builds(gog_id, os).await {
+        Err(_) if os == GameOs::Linux => Ok(Vec::new()),
+        builds => builds,
+    }
 }
 
 /// Call this once the files and the install record belong to one version.
@@ -299,13 +311,7 @@ pub async fn update_game<F: Future<Output = ()>>(
     let progress = ProgressReporter::new(progress_tx);
     progress.phase(DownloadPhase::FetchingManifest);
     let builds =
-        match until_cancelled(&mut cancel, library_client.fetch_builds(gog_id, game.os)).await {
-            Ok(b) => b,
-            // Checked before the Linux fallback, which would otherwise swallow it.
-            Err(NebulaError::Cancelled) => return Err(NebulaError::Cancelled),
-            Err(_) if game.os == GameOs::Linux => Vec::new(),
-            Err(e) => return Err(e),
-        };
+        until_cancelled(&mut cancel, fetch_builds(library_client, gog_id, game.os)).await?;
     let latest_opt = LibraryClient::select_latest_public_build(&builds);
 
     let outcome = if latest_opt.is_none() && game.os == GameOs::Linux {

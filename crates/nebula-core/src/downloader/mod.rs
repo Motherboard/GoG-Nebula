@@ -6,6 +6,7 @@ mod gen2;
 mod mojosetup;
 mod ops;
 mod secure_link;
+mod size;
 mod staging;
 #[cfg(test)]
 mod test_support;
@@ -30,6 +31,7 @@ pub use delta::{
 pub use fs_safety::check_available_space;
 pub use ops::{install_game, update_game, verify_game};
 pub use secure_link::SecureLinkCache;
+pub use size::{estimate_update_size, UpdateSize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloadPhase {
