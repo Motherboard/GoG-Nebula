@@ -2,7 +2,9 @@ name: Dependabot auto-merge
 
 # Turns on auto-merge for Dependabot's patch and minor update PRs. GitHub then
 # merges a PR only once the required checks on main ("fmt, clippy, test") pass;
-# if they fail, the PR stays open. Major updates are left for manual review.
+# if they fail, the PR stays open. Breaking updates are left for manual review:
+# major ones, and those of crates like 0.20 to 0.21, which Dependabot calls minor
+# here but leaves out of the groups in dependabot.yml.
 #
 # Needs, in the repo settings: "Allow auto-merge", and a ruleset on main that
 # requires the "fmt, clippy, test" check (without it, a PR would merge at once).
@@ -29,10 +31,11 @@ jobs:
 
       # update-type is the largest bump in the PR, so a grouped PR qualifies
       # only if every update in it is a patch or minor one.
-      - name: Enable auto-merge for patch and minor updates
+      - name: Enable auto-merge for grouped patch and minor updates
         if: >-
-          steps.meta.outputs.update-type == 'version-update:semver-patch' ||
-          steps.meta.outputs.update-type == 'version-update:semver-minor'
+          steps.meta.outputs.dependency-group != '' &&
+          (steps.meta.outputs.update-type == 'version-update:semver-patch' ||
+          steps.meta.outputs.update-type == 'version-update:semver-minor')
         run: gh pr merge --auto --squash "$PR_URL"
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
