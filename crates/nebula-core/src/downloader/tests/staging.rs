@@ -250,12 +250,13 @@ async fn test_installing_ignores_cancel_and_reports_progress() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+type ItemOf = fn(&'static str, &'static [u8]) -> Item;
+
 /// The new files are as long as the old ones.
 #[tokio::test]
 async fn test_files_of_a_game_and_its_dlc_are_updated() {
     let normal = |path, data: &'static [u8]| Item::File(path, vec![data.to_vec()]);
-    let kinds: [(&str, fn(&'static str, &'static [u8]) -> Item); 2] =
-        [("small", Item::Small), ("normal", normal)];
+    let kinds: [(&str, ItemOf); 2] = [("small", Item::Small), ("normal", normal)];
     for (kind, file) in kinds {
         let both = |id, game, dlc| Build {
             id,
