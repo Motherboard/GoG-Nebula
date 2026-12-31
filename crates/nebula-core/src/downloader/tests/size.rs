@@ -5,11 +5,14 @@ use std::sync::Arc;
 
 use super::fake_gog::*;
 use crate::config::GameOs;
+use crate::downloader::fs_safety::set_free_space;
 use crate::downloader::test_support::{
     make_chunk, mock_tokens, mojo_v, spawn_mock_mojosetup_server, unique_test_dir, MockMojoOffer,
     RouteAction,
 };
-use crate::downloader::{estimate_update_size, update_game, UpdateOptions, UpdateSize};
+use crate::downloader::{
+    estimate_update_size, room_for, room_for_update, update_game, Room, UpdateOptions, UpdateSize,
+};
 use crate::error::NebulaError;
 
 async fn estimate(gog: &FakeGog, dir: &Path) -> Result<Option<UpdateSize>, NebulaError> {
@@ -276,5 +279,56 @@ async fn test_update_size_of_a_linux_installer() {
     assert_eq!(estimate(None).await, None);
     server.offer.lock().unwrap().hide_size = true;
     assert_eq!(estimate(Some(&tokens)).await, None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_room_for_an_update() {
+    let size = UpdateSize {
+        download: 12,
+        growth: 2,
+    };
+    let in_place = |available| Room::OnlyInPlace { available };
+    let too_little = |required, available| Room::TooLittle {
+        required,
+        available,
+    };
+    let cases = [
+        (0, 14, Room::Enough),
+        (0, 13, in_place(13)),
+        (0, 2, in_place(2)),
+        (0, 1, too_little(14, 1)),
+        (5, 9, Room::Enough),
+        (5, 8, in_place(8)),
+        // Deleting what is already downloaded makes room.
+        (5, 1, in_place(1)),
+        (1, 0, too_little(13, 0)),
+    ];
+    for (staged, available, expected) in cases {
+        let room = room_for(&size, staged, available);
+        assert_eq!(room, expected, "{staged} staged, {available} free");
+    }
+}
+
+#[test]
+fn test_room_for_an_update_on_disk() {
+    let dir = unique_test_dir("update_room");
+    let size = UpdateSize {
+        download: 12,
+        growth: 2,
+    };
+    set_free_space(&dir, 9);
+    let room = |in_place| room_for_update(&dir, &size, in_place).unwrap();
+    assert_eq!(room(true), Room::OnlyInPlace { available: 9 });
+    let too_little = Room::TooLittle {
+        required: 14,
+        available: 9,
+    };
+    assert_eq!(room(false), too_little);
+
+    let staged = dir.join(".nebula-update");
+    std::fs::create_dir(&staged).unwrap();
+    std::fs::write(staged.join("piece"), b"12345").unwrap();
+    assert_eq!(room(true), Room::Enough);
     let _ = std::fs::remove_dir_all(&dir);
 }

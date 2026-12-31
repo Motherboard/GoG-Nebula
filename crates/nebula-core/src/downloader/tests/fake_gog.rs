@@ -1,8 +1,5 @@
 //! A GOG with several builds of one game, and the game installed from one of them.
 
-// Later tests use the rest.
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -58,10 +55,13 @@ fn small_files(build: &Build) -> Vec<u8> {
         .collect()
 }
 
+type OnChunk = Box<dyn Fn() + Send>;
+
 pub(super) struct FakeGog {
     base: String,
     requests: Arc<Mutex<Vec<String>>>,
     actions: Arc<Mutex<HashMap<String, RouteAction>>>,
+    on_chunk: Arc<Mutex<Option<OnChunk>>>,
 }
 
 fn chunk_path(chunk: &DepotChunk) -> String {
@@ -74,7 +74,8 @@ impl FakeGog {
     pub(super) async fn start(builds: &[Build]) -> Self {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let actions = Arc::new(Mutex::new(HashMap::new()));
-        let (seen, answers) = (requests.clone(), actions.clone());
+        let on_chunk = Arc::new(Mutex::new(None::<OnChunk>));
+        let (seen, answers, called) = (requests.clone(), actions.clone(), on_chunk.clone());
         let builds = builds.to_vec();
         let base = spawn_route_server(
             move |base| routes(base, &builds),
@@ -82,6 +83,11 @@ impl FakeGog {
                 let path = line.split_whitespace().nth(1).unwrap_or_default();
                 let path = path.split('?').next().unwrap_or_default().to_string();
                 let action = answers.lock().unwrap().get(&path).copied();
+                if let Some(call) = called.lock().unwrap().as_ref() {
+                    if path.starts_with("/cdn/chunks/") {
+                        call();
+                    }
+                }
                 seen.lock().unwrap().push(path);
                 action.unwrap_or(RouteAction::Serve)
             },
@@ -91,6 +97,7 @@ impl FakeGog {
             base,
             requests,
             actions,
+            on_chunk,
         }
     }
 
@@ -105,6 +112,11 @@ impl FakeGog {
     pub(super) fn answer_chunk(&self, raw: &[u8], action: RouteAction) {
         let path = chunk_path(&make_chunk(raw).0);
         self.actions.lock().unwrap().insert(path, action);
+    }
+
+    /// Calls this for each requested chunk, before it is sent.
+    pub(super) fn on_chunk(&self, call: impl Fn() + Send + 'static) {
+        *self.on_chunk.lock().unwrap() = Some(Box::new(call));
     }
 
     pub(super) fn answer_path(&self, path: &str, action: RouteAction) {

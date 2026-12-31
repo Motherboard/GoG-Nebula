@@ -672,6 +672,28 @@ export component ConfirmCloseModal inherits Rectangle {
     }
 }
 
+export component ConfirmInPlaceModal inherits Rectangle {
+    in property <string> game;
+    in property <string> size;
+    in property <string> free;
+    in property <bool> focus-active: true;
+    callback keep();
+    callback confirm();
+
+    ConfirmDialogShell {
+        width: 100%;
+        height: 100%;
+        title: "Update Directly?";
+        body-text: "There is not enough free disk space to download this update first. It is about " + root.size + ", and " + root.free + " are free."
+            + "\n\n" + root.game + " can still be updated by changing its files directly. This can't be cancelled, and the game can't be played until the update is finished.";
+        keep-label: "Not Now";
+        confirm-label: "Update Directly";
+        focus-active: root.focus-active;
+        keep-clicked => { root.keep(); }
+        confirm-clicked => { root.confirm(); }
+    }
+}
+
 export component ConfirmRemoveFriendModal inherits Rectangle {
     in property <string> username;
     in property <bool> focus-active: true;

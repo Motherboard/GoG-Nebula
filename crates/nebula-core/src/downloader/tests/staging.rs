@@ -3,15 +3,18 @@
 use std::fs;
 use std::future::Future;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::watch;
 
 use super::fake_gog::*;
 use crate::auth::AuthClient;
 use crate::config::GameOs;
+use crate::downloader::fs_safety::set_free_space;
 use crate::downloader::test_support::{make_chunk, mock_tokens, unique_test_dir, RouteAction};
 use crate::downloader::{
-    update_game, verify_game, ConcurrencyMode, DownloadProgress, InstallSummary, UpdateOptions,
+    estimate_update_size, update_game, verify_game, ConcurrencyMode, DownloadPhase,
+    DownloadProgress, InstallSummary, UpdateOptions, UpdateSize,
 };
 use crate::error::NebulaError;
 use crate::launcher::{launch_game_with_hooks, LaunchHooks, LaunchOptions};
@@ -25,6 +28,16 @@ async fn update_until(
     progress: Option<watch::Sender<DownloadProgress>>,
     cancel: impl Future<Output = ()>,
 ) -> Result<InstallSummary, NebulaError> {
+    update_with(gog, dir, false, progress, cancel).await
+}
+
+async fn update_with(
+    gog: &FakeGog,
+    dir: &Path,
+    in_place: bool,
+    progress: Option<watch::Sender<DownloadProgress>>,
+    cancel: impl Future<Output = ()>,
+) -> Result<InstallSummary, NebulaError> {
     update_game(
         &config_with_game(dir, GameOs::Windows),
         SLUG,
@@ -34,6 +47,7 @@ async fn update_until(
         None,
         UpdateOptions {
             concurrency: ConcurrencyMode::Fixed(1),
+            in_place,
             ..UpdateOptions::default()
         },
         progress,
@@ -342,5 +356,203 @@ async fn test_verify_deletes_a_partly_downloaded_update() {
     .unwrap();
 
     assert!(!dir.join(STAGED).exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+async fn estimated(gog: &FakeGog, dir: &Path) -> UpdateSize {
+    let config = config_with_game(dir, GameOs::Windows);
+    estimate_update_size(&config, SLUG, &gog.client(), &owned(), None, None)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn update_in_place(gog: &FakeGog, dir: &Path) -> Result<InstallSummary, NebulaError> {
+    update_with(gog, dir, true, None, std::future::pending()).await
+}
+
+/// What the game's folder and the progress looked like at each chunk request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Seen {
+    staged: bool,
+    marked: bool,
+    critical: bool,
+}
+
+fn watch_chunks(
+    gog: &FakeGog,
+    dir: &Path,
+    progress: watch::Receiver<DownloadProgress>,
+) -> Arc<Mutex<Vec<Seen>>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (list, dir) = (seen.clone(), dir.to_path_buf());
+    gog.on_chunk(move || {
+        list.lock().unwrap().push(Seen {
+            staged: dir.join(STAGED).exists(),
+            marked: update_is_unfinished(&dir),
+            critical: progress.borrow().in_critical_phase,
+        });
+    });
+    seen
+}
+
+#[tokio::test]
+async fn test_update_asks_before_it_reads_or_changes_anything() {
+    let (old, new) = old_and_new();
+    let gog = FakeGog::start(&[old.clone(), new]).await;
+    let dir = unique_test_dir("staging_no_room");
+    install_on_disk(&dir, &old);
+    let size = estimated(&gog, &dir).await;
+    let free = size.download + size.growth - 1;
+    set_free_space(&dir, free);
+
+    let (tx, rx) = watch::channel(DownloadProgress::default());
+    let result = update_until(&gog, &dir, Some(tx), std::future::pending()).await;
+
+    let Err(NebulaError::NoRoomToDownloadFirst {
+        slug,
+        download,
+        available,
+    }) = result
+    else {
+        panic!("{result:?}");
+    };
+    assert_eq!(
+        (slug.as_str(), download, available),
+        (SLUG, size.download, free)
+    );
+    assert_eq!(rx.borrow().phase, DownloadPhase::FetchingManifest);
+    assert_eq!(gog.chunk_requests(), Vec::<String>::new());
+    assert_installed(&dir, &old);
+    assert!(!update_is_unfinished(&dir));
+
+    set_free_space(&dir, size.growth - 1);
+    let result = update_in_place(&gog, &dir).await;
+    let Err(NebulaError::InsufficientSpace {
+        required,
+        available,
+    }) = result
+    else {
+        panic!("{result:?}");
+    };
+    assert_eq!(required, size.download + size.growth);
+    assert_eq!(available, size.growth - 1);
+    assert_installed(&dir, &old);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Without the installed build in GOG's list there is no estimate.
+#[tokio::test]
+async fn test_exact_numbers_are_checked_too() {
+    let (old, new) = old_and_new();
+    let dir = unique_test_dir("staging_no_room_exact");
+    install_on_disk(&dir, &old);
+    let size = estimated(&FakeGog::start(&[old.clone(), new.clone()]).await, &dir).await;
+    let gog = FakeGog::start(std::slice::from_ref(&new)).await;
+    set_free_space(&dir, size.growth);
+
+    let (tx, rx) = watch::channel(DownloadProgress::default());
+    let result = update_until(&gog, &dir, Some(tx), std::future::pending()).await;
+    let Err(NebulaError::NoRoomToDownloadFirst { download, .. }) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(download, size.download);
+    assert_eq!(rx.borrow().phase, DownloadPhase::PlanningDelta);
+    assert_eq!(gog.chunk_requests(), Vec::<String>::new());
+    assert_installed(&dir, &old);
+
+    set_free_space(&dir, size.growth - 1);
+    let result = update_in_place(&gog, &dir).await;
+    assert!(
+        matches!(result, Err(NebulaError::InsufficientSpace { .. })),
+        "{result:?}"
+    );
+    assert_installed(&dir, &old);
+
+    set_free_space(&dir, size.growth);
+    update_in_place(&gog, &dir).await.unwrap();
+    assert_installed(&dir, &new);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_update_in_place() {
+    let (old, new) = old_and_new();
+    let gog = FakeGog::start(&[old.clone(), new.clone()]).await;
+    let dir = unique_test_dir("staging_in_place");
+    install_on_disk(&dir, &old);
+    let size = estimated(&gog, &dir).await;
+    update_cancelled_when(&gog, &dir, |p| p.chunks_completed == 1)
+        .await
+        .unwrap_err();
+    assert!(dir.join(STAGED).exists());
+    set_free_space(&dir, size.growth);
+
+    let (tx, rx) = watch::channel(DownloadProgress::default());
+    let seen = watch_chunks(&gog, &dir, rx.clone());
+    let mut cancel_rx = rx.clone();
+    let cancel = async move {
+        let _ = cancel_rx.wait_for(|p| p.in_critical_phase).await;
+    };
+    let result = update_with(&gog, &dir, true, Some(tx), cancel).await;
+
+    assert_eq!(result.unwrap().build_id, "200");
+    assert_installed(&dir, &new);
+    assert!(!dir.join("dropped.bin").exists());
+    assert!(!update_is_unfinished(&dir));
+    assert!(!rx.borrow().in_critical_phase);
+    let changing = Seen {
+        staged: false,
+        marked: true,
+        critical: true,
+    };
+    // Three chunks and the small files.
+    assert_eq!(*seen.lock().unwrap(), [changing; 4]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_failed_update_in_place_is_marked() {
+    let (old, new) = old_and_new();
+    let gog = FakeGog::start(&[old.clone(), new.clone()]).await;
+    let dir = unique_test_dir("staging_in_place_fails");
+    install_on_disk(&dir, &old);
+    let size = estimated(&gog, &dir).await;
+    set_free_space(&dir, size.growth);
+    gog.answer_chunk(b"# new game\n", RouteAction::NotFound);
+
+    let result = update_in_place(&gog, &dir).await;
+    assert!(result.is_err(), "{result:?}");
+    assert!(update_is_unfinished(&dir));
+    assert_eq!(fs::read(dir.join("added.bin")).unwrap(), b"added");
+
+    // `added.bin` took up space that the rest no longer needs.
+    set_free_space(&dir, size.growth - 5);
+    gog.answer_chunk(b"# new game\n", RouteAction::Serve);
+    update_in_place(&gog, &dir).await.unwrap();
+    assert_installed(&dir, &new);
+    assert!(!update_is_unfinished(&dir));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_in_place_is_not_used_when_there_is_room() {
+    let (old, new) = old_and_new();
+    let gog = FakeGog::start(&[old.clone(), new.clone()]).await;
+    let dir = unique_test_dir("staging_in_place_room");
+    install_on_disk(&dir, &old);
+    let size = estimated(&gog, &dir).await;
+    set_free_space(&dir, size.download + size.growth);
+
+    let (tx, rx) = watch::channel(DownloadProgress::default());
+    let seen = watch_chunks(&gog, &dir, rx);
+    update_with(&gog, &dir, true, Some(tx), std::future::pending())
+        .await
+        .unwrap();
+
+    assert_installed(&dir, &new);
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty());
+    assert!(seen.iter().all(|s| !s.marked && !s.critical), "{seen:?}");
     let _ = fs::remove_dir_all(&dir);
 }

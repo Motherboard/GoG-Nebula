@@ -28,10 +28,10 @@ pub use delta::{
     execute_delta_plan, plan_delta, plan_delta_cancellable, DeltaPlan, PlannedChunk, PlannedFile,
     PlannedLink, PlannedSfcFile,
 };
-pub use fs_safety::check_available_space;
+pub use fs_safety::{available_space, check_available_space};
 pub use ops::{install_game, update_game, verify_game};
 pub use secure_link::SecureLinkCache;
-pub use size::{estimate_update_size, UpdateSize};
+pub use size::{estimate_update_size, room_for, room_for_update, Room, UpdateSize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloadPhase {
@@ -131,6 +131,9 @@ pub struct UpdateOptions {
     pub lang: Option<String>,
     pub include_dlcs: Option<bool>,
     pub concurrency: ConcurrencyMode,
+    /// The user agreed to change the game's files directly if there is no room to
+    /// download the update first. This cannot be cancelled.
+    pub in_place: bool,
 }
 
 #[derive(Debug, Clone)]

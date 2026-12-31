@@ -24,10 +24,10 @@ use crate::manifest::{
 use super::adaptive::{AdaptiveConcurrency, ADAPTIVE_WINDOW_SECS};
 use super::blocking::run_blocking_cancellable;
 use super::fs_safety::{
-    check_available_space, hash_file_md5, prepare_contained_parent,
-    validate_relative_symlink_target,
+    available_space, hash_file_md5, prepare_contained_parent, validate_relative_symlink_target,
 };
 use super::secure_link::SecureLinkCache;
+use super::size::{room_for, Room, UpdateSize};
 use super::staging::{chunk_name, Staging};
 use super::{ConcurrencyMode, DownloadPhase, DownloadProgress, ProgressReporter};
 
@@ -892,18 +892,15 @@ async fn await_workers<F: Future<Output = ()> + Unpin>(
     }
     Ok(())
 }
-
-/// Free space an update needs: the bytes it still has to download, and how much
-/// the files grow, given their present and new sizes.
-fn space_to_update(to_download: u64, sizes: impl IntoIterator<Item = (u64, u64)>) -> u64 {
+/// How much larger files get, each given as its size now and then.
+fn growth(sizes: impl IntoIterator<Item = (u64, u64)>) -> u64 {
     let grows = sizes.into_iter().map(|(now, new)| new.saturating_sub(now));
-    grows.fold(to_download, u64::saturating_add)
+    grows.fold(0, u64::saturating_add)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DeltaExecutionMode {
     Install,
-    Update,
     Verify,
 }
 
@@ -944,19 +941,6 @@ pub(super) async fn execute_delta_plan_with_mode<F: Future<Output = ()>>(
     mode: DeltaExecutionMode,
     cancel: F,
 ) -> Result<DownloadProgress, NebulaError> {
-    if mode == DeltaExecutionMode::Update {
-        return execute_staged_update(
-            install_dir,
-            plan,
-            sfc,
-            secure_links,
-            http,
-            concurrency_mode,
-            progress_tx,
-            cancel,
-        )
-        .await;
-    }
     tokio::pin!(cancel);
 
     // Check if cancellation is already signalled before doing any I/O
@@ -1053,23 +1037,24 @@ pub(super) async fn execute_delta_plan_with_mode<F: Future<Output = ()>>(
 
     Ok(transfer.completed())
 }
+/// An update whose chunks can be downloaded now.
+pub(super) struct StagedUpdate {
+    staging: Staging,
+    missing: Vec<PlannedChunk>,
+    small_files_chunks: Vec<DepotChunk>,
+    chunks_total: usize,
+    pub(super) size: UpdateSize,
+    pub(super) room: Room,
+}
 
-/// Downloads everything before it changes the game. Until then the update can be
-/// cancelled or fail, and the game is as before.
-#[allow(clippy::too_many_arguments)]
-async fn execute_staged_update<F: Future<Output = ()>>(
+/// Finds out what is still to download, and whether there is room for it.
+pub(super) async fn prepare_staged_update<F: Future<Output = ()> + Unpin>(
     install_dir: &Path,
     plan: &DeltaPlan,
     sfc: Option<(&str, &SmallFilesContainer)>,
-    secure_links: &SecureLinkCache,
-    http: &reqwest::Client,
-    concurrency_mode: ConcurrencyMode,
-    progress_tx: Option<watch::Sender<DownloadProgress>>,
-    cancel: F,
-) -> Result<DownloadProgress, NebulaError> {
-    tokio::pin!(cancel);
+    cancel: &mut F,
+) -> Result<StagedUpdate, NebulaError> {
     let staging = Staging::new(install_dir);
-
     let mut chunks = plan.chunks_to_download.clone();
     let mut small_files_chunks = Vec::new();
     if !plan.sfc_files_needed.is_empty() {
@@ -1084,38 +1069,70 @@ async fn execute_staged_update<F: Future<Output = ()>>(
     }
     let mut names = HashSet::new();
     chunks.retain(|planned| names.insert(chunk_name(&planned.chunk)));
-    let chunks_total = chunks.len();
-    let bytes_total = chunks.iter().map(|c| c.chunk.compressed_size).sum::<u64>();
 
-    let missing = {
-        let (staging, dir, files) = (
-            staging.clone(),
-            install_dir.to_path_buf(),
-            plan.files.clone(),
-        );
-        run_blocking_cancellable(&mut cancel, "staged update check", move |flag| {
-            staging.keep_only(&names)?;
-            let mut missing = Vec::new();
-            for planned in chunks {
-                if flag.load(Ordering::Relaxed) {
-                    return Err(NebulaError::Cancelled);
-                }
-                if !staging.has(&planned.chunk) {
-                    missing.push(planned);
-                }
+    let (dir, files) = (install_dir.to_path_buf(), plan.files.clone());
+    run_blocking_cancellable(cancel, "staged update check", move |flag| {
+        staging.keep_only(&names)?;
+        let chunks_total = chunks.len();
+        let (mut download, mut staged) = (0u64, 0u64);
+        let mut missing = Vec::new();
+        for planned in chunks {
+            if flag.load(Ordering::Relaxed) {
+                return Err(NebulaError::Cancelled);
             }
-            let to_download = missing.iter().map(|c| c.chunk.compressed_size).sum();
-            let sizes = files.iter().map(|file| {
+            let bytes = planned.chunk.compressed_size;
+            download = download.saturating_add(bytes);
+            if staging.has(&planned.chunk) {
+                staged = staged.saturating_add(bytes);
+            } else {
+                missing.push(planned);
+            }
+        }
+        let size = UpdateSize {
+            download,
+            growth: growth(files.iter().map(|file| {
                 let now = fs::symlink_metadata(dir.join(&file.rel_path));
                 let now = now.ok().filter(|meta| meta.is_file());
                 (now.map_or(0, |meta| meta.len()), file.expected_size)
-            });
-            check_available_space(&dir, space_to_update(to_download, sizes))?;
-            Ok(missing)
+            })),
+        };
+        let room = room_for(&size, staged, available_space(&dir)?);
+        Ok(StagedUpdate {
+            staging,
+            missing,
+            small_files_chunks,
+            chunks_total,
+            size,
+            room,
         })
-        .await?
-    };
+    })
+    .await
+}
 
+/// Downloads everything before it changes the game. Until then the update can be
+/// cancelled or fail, and the game is as before.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_staged_update<F: Future<Output = ()> + Unpin>(
+    install_dir: &Path,
+    plan: &DeltaPlan,
+    update: StagedUpdate,
+    secure_links: &SecureLinkCache,
+    http: &reqwest::Client,
+    concurrency_mode: ConcurrencyMode,
+    progress_tx: Option<watch::Sender<DownloadProgress>>,
+    cancel: &mut F,
+) -> Result<DownloadProgress, NebulaError> {
+    let StagedUpdate {
+        staging,
+        missing,
+        small_files_chunks,
+        chunks_total,
+        size: UpdateSize {
+            download: bytes_total,
+            ..
+        },
+        ..
+    } = update;
     let bytes_missing = missing.iter().map(|c| c.chunk.compressed_size).sum::<u64>();
     let bounds = concurrency_bounds(concurrency_mode);
     let transfer = DeltaTransfer {
@@ -1143,7 +1160,7 @@ async fn execute_staged_update<F: Future<Output = ()>>(
         http,
         secure_links,
         &transfer,
-        &mut cancel,
+        &mut *cancel,
     )
     .await?;
 
@@ -1504,13 +1521,13 @@ mod tests {
     use crate::manifest::{DepotBody, DepotItem};
 
     #[test]
-    fn test_space_for_the_download_is_counted() {
+    fn test_growth_ignores_files_that_shrink() {
         let grows = (100, 150);
         let is_new = (0, 30);
         // Its space is free only after everything else was written.
         let shrinks = (80, 10);
-        assert_eq!(space_to_update(1000, [grows, is_new, shrinks]), 1080);
-        assert_eq!(space_to_update(1000, []), 1000);
+        assert_eq!(growth([grows, is_new, shrinks]), 80);
+        assert_eq!(growth([]), 0);
     }
 
     #[test]

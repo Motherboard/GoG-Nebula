@@ -14,9 +14,10 @@ use crate::manifest::{
 };
 
 use super::delta::{merge_depots, FileSpec};
+use super::fs_safety::available_space;
 use super::gen2::{fetch_build_and_depots, kept_info_file};
 use super::ops::fetch_builds;
-use super::staging::chunk_name;
+use super::staging::{chunk_name, Staging};
 use super::{mojosetup, product_ids_for_local};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -26,6 +27,54 @@ pub struct UpdateSize {
     /// How much larger the installed files get. Files that shrink do not count.
     /// 0 for Linux installers, where it is not known.
     pub growth: u64,
+}
+
+/// Which ways to update a game the free disk space allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Room {
+    /// The update can be downloaded first, and cancelled until then.
+    Enough,
+    /// The game's files can only be changed directly.
+    OnlyInPlace { available: u64 },
+    /// `required` is what downloading first needs.
+    TooLittle { required: u64, available: u64 },
+}
+
+/// `staged`: bytes that are already downloaded.
+pub fn room_for(size: &UpdateSize, staged: u64, available: u64) -> Room {
+    let download_first = size.download.saturating_add(size.growth);
+    let without_staged = available.saturating_add(staged);
+    if without_staged >= download_first {
+        Room::Enough
+    } else if without_staged >= size.growth {
+        Room::OnlyInPlace { available }
+    } else {
+        Room::TooLittle {
+            required: download_first - staged,
+            available,
+        }
+    }
+}
+
+/// The same for a game on disk. Linux installers cannot be updated in place.
+pub fn room_for_update(
+    install_dir: &Path,
+    size: &UpdateSize,
+    can_update_in_place: bool,
+) -> Result<Room, NebulaError> {
+    let staged = Staging::new(install_dir).size();
+    Ok(
+        match room_for(size, staged, available_space(install_dir)?) {
+            Room::OnlyInPlace { available } if !can_update_in_place => Room::TooLittle {
+                required: size
+                    .download
+                    .saturating_add(size.growth)
+                    .saturating_sub(staged),
+                available,
+            },
+            room => room,
+        },
+    )
 }
 
 type Depots = Vec<(String, DepotManifestEnvelope)>;

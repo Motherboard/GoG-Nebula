@@ -93,6 +93,15 @@ pub enum NebulaError {
     #[error("insufficient disk space: need {required} bytes, only {available} bytes available")]
     InsufficientSpace { required: u64, available: u64 },
 
+    /// `download` and `available` in bytes. The game's files can still be changed
+    /// directly, if the user agrees.
+    #[error("There is not enough free disk space to download this update first")]
+    NoRoomToDownloadFirst {
+        slug: String,
+        download: u64,
+        available: u64,
+    },
+
     #[error("build not found: {0}")]
     BuildNotFound(String),
 

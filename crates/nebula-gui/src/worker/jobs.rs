@@ -27,14 +27,14 @@ pub(super) struct JobSpec {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ExistingJobKind {
-    Update,
+    Update { in_place: bool },
     Verify,
 }
 
 impl ExistingJobKind {
     fn as_job_kind(self) -> JobKind {
         match self {
-            ExistingJobKind::Update => JobKind::Update,
+            ExistingJobKind::Update { .. } => JobKind::Update,
             ExistingJobKind::Verify => JobKind::Verify,
         }
     }
@@ -76,6 +76,11 @@ impl ActiveJobHandle {
 pub(super) enum JobOutcome {
     Done(InstallSummary),
     Cancelled,
+    /// Only changing the game's files directly is possible.
+    NoRoomToDownloadFirst {
+        download: u64,
+        available: u64,
+    },
     Failed(String),
 }
 
@@ -84,6 +89,14 @@ impl From<Result<InstallSummary, NebulaError>> for JobOutcome {
         match res {
             Ok(summary) => JobOutcome::Done(summary),
             Err(NebulaError::Cancelled) => JobOutcome::Cancelled,
+            Err(NebulaError::NoRoomToDownloadFirst {
+                download,
+                available,
+                ..
+            }) => JobOutcome::NoRoomToDownloadFirst {
+                download,
+                available,
+            },
             Err(e) => JobOutcome::Failed(e.to_string()),
         }
     }
@@ -182,7 +195,7 @@ impl WorkerState {
         let kind = existing_kind.as_job_kind();
         let guards = self.session_guards_for_configured_slug(&slug);
         let allowed = match existing_kind {
-            ExistingJobKind::Update => guards.can_update,
+            ExistingJobKind::Update { .. } => guards.can_update,
             ExistingJobKind::Verify => guards.can_verify,
         };
         if !allowed {
@@ -227,7 +240,7 @@ impl WorkerState {
                     let _ = cancel_rx.await;
                 };
                 match existing_kind {
-                    ExistingJobKind::Update => {
+                    ExistingJobKind::Update { in_place } => {
                         update_game(
                             &cfg_clone,
                             &slug_clone,
@@ -235,7 +248,10 @@ impl WorkerState {
                             &owned_ids,
                             &tokens,
                             Some((&auth_client, Some(auth_path.as_path()))),
-                            UpdateOptions::default(),
+                            UpdateOptions {
+                                in_place,
+                                ..UpdateOptions::default()
+                            },
                             Some(prog_tx),
                             cancel,
                         )

@@ -15,6 +15,7 @@ use crate::state::{
 use super::jobs::JobOutcome;
 use super::proton::ProtonEvent;
 use super::social::{Lobby, SocialEvent};
+use super::InPlaceQuestion;
 use super::{ModalKind, WorkerState};
 
 pub(super) enum InternalEvent {
@@ -357,6 +358,18 @@ impl WorkerState {
                             }
                             None => self.banner_ok(format!("{} {slug} cancelled.", kind.verb())),
                         }
+                    }
+                    JobOutcome::NoRoomToDownloadFirst {
+                        download,
+                        available,
+                    } => {
+                        let game = self.config.games.get(&slug);
+                        self.sink.push_in_place_question(InPlaceQuestion {
+                            title: game.map_or_else(|| slug.clone(), |game| game.name.clone()),
+                            slug,
+                            download,
+                            available,
+                        });
                     }
                     JobOutcome::Failed(msg) => {
                         self.banner_err(format!("{} {slug} failed: {msg}", kind.verb()));

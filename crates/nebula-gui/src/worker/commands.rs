@@ -540,8 +540,8 @@ impl WorkerState {
                     },
                 );
             }
-            UiCommand::UpdateGame { slug } => {
-                self.start_existing_game_job(slug, ExistingJobKind::Update);
+            UiCommand::UpdateGame { slug, in_place } => {
+                self.start_existing_game_job(slug, ExistingJobKind::Update { in_place });
             }
             UiCommand::VerifyGame { slug } => {
                 self.start_existing_game_job(slug, ExistingJobKind::Verify);

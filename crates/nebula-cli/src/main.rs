@@ -188,6 +188,10 @@ enum Commands {
         /// Fixed concurrent chunk worker count (defaults to adaptive 2..=16 auto-scaling)
         #[arg(long)]
         concurrency: Option<usize>,
+        /// If there is no room to download the update first, change the game's files directly.
+        /// This can't be cancelled, and the game can't be played until the update is finished
+        #[arg(long)]
+        in_place: bool,
     },
     /// Verify and repair an installed game against its currently installed build_id
     Verify {
@@ -512,6 +516,7 @@ async fn run(cli: Cli, writes_files: &Cell<bool>) -> Result<i32, NebulaError> {
             no_dlcs,
             with_dlcs,
             concurrency,
+            in_place,
         } => {
             let ctx =
                 download_context(&cfg_path, &auth_path, &cache_path, shutdown.as_mut()).await?;
@@ -528,6 +533,7 @@ async fn run(cli: Cli, writes_files: &Cell<bool>) -> Result<i32, NebulaError> {
                 lang,
                 include_dlcs,
                 concurrency: concurrency_mode(concurrency),
+                in_place,
             };
 
             let res = update_game(
@@ -819,6 +825,15 @@ fn cli_error_hint(e: &NebulaError) -> Option<String> {
         NebulaError::UpdateUnfinished { slug, .. } => {
             format!(" — run `gog-nebula update {slug}`")
         }
+        NebulaError::NoRoomToDownloadFirst {
+            slug,
+            download,
+            available,
+        } => format!(
+            ". It is about {}, and {} are free. Run `gog-nebula update {slug} --in-place` to change the game's files directly. This can't be cancelled, and the game can't be played until the update is finished.",
+            format_bytes(*download),
+            format_bytes(*available)
+        ),
         _ => return None,
     })
 }
@@ -1250,6 +1265,30 @@ mod tests {
             let cli = Cli::try_parse_from(args).unwrap();
             assert_eq!(uses_social(&cli.command), social, "{line}");
         }
+    }
+
+    #[test]
+    fn test_no_room_names_the_in_place_option() {
+        let no_room = NebulaError::NoRoomToDownloadFirst {
+            slug: "bg3".into(),
+            download: 3 << 30,
+            available: 1 << 30,
+        };
+        assert_eq!(
+            format!("{no_room}{}", cli_error_hint(&no_room).unwrap_or_default()),
+            "There is not enough free disk space to download this update first. \
+             It is about 3.00 GiB, and 1.00 GiB are free. \
+             Run `gog-nebula update bg3 --in-place` to change the game's files directly. \
+             This can't be cancelled, and the game can't be played until the update is finished."
+        );
+        let Commands::Update { in_place, .. } =
+            Cli::try_parse_from(["gog-nebula", "update", "bg3", "--in-place"])
+                .unwrap()
+                .command
+        else {
+            panic!("another command");
+        };
+        assert!(in_place);
     }
 
     #[tokio::test]

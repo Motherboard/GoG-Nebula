@@ -1299,6 +1299,7 @@ async fn test_gen2_update_cleans_obsolete_dangling_symlink_and_replaces_symlink_
             lang: None,
             include_dlcs: None,
             concurrency: ConcurrencyMode::Fixed(1),
+            ..UpdateOptions::default()
         },
         None,
         std::future::pending(),

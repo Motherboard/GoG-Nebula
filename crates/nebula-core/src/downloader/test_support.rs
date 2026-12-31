@@ -137,7 +137,6 @@ pub(super) async fn spawn_mock_cdn(
 pub(super) enum RouteAction {
     Serve,
     Stall,
-    #[allow(dead_code)]
     NotFound,
 }
 

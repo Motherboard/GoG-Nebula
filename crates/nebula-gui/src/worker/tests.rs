@@ -44,6 +44,7 @@ pub(super) struct MockSink {
     covers: Mutex<Vec<(u64, bool)>>,
     modal_errors: Mutex<Vec<(ModalKind, String)>>,
     modals_closed: Mutex<Vec<ModalKind>>,
+    in_place_questions: Mutex<Vec<InPlaceQuestion>>,
     confirm_close_count: Mutex<usize>,
     shutting_down: Mutex<bool>,
     pub(super) quit_ready: Mutex<bool>,
@@ -113,6 +114,10 @@ impl UiSink for MockSink {
         self.notify.notify_waiters();
     }
     fn push_login_busy(&self, _busy: bool) {
+        self.notify.notify_waiters();
+    }
+    fn push_in_place_question(&self, question: InPlaceQuestion) {
+        self.in_place_questions.lock().unwrap().push(question);
         self.notify.notify_waiters();
     }
     fn push_confirm_close(&self) {
@@ -1506,6 +1511,50 @@ async fn test_job_failure_mentioning_cancelled_shows_error_banner() {
     let last = sink.banners.lock().unwrap().last().cloned().unwrap();
     assert!(!last.is_error, "{last:?}");
     assert_eq!(last.text, "Verifying bg3 cancelled.");
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
+#[tokio::test]
+async fn test_no_room_asks_before_updating_in_place() {
+    let cfg_dir = temp_dir("in_place_question");
+    let sink = Arc::new(MockSink::default());
+    let mut state = test_state(&cfg_dir, sink.clone());
+    let mut config = AppConfig::default_for_host();
+    config.games.clear();
+    config.add_game(
+        "bg3".into(),
+        sample_game(
+            "Baldur's Gate 3",
+            Some("1456460669"),
+            GameOs::Windows,
+            cfg_dir.join("bg3.exe"),
+        ),
+    );
+    state.set_config(config);
+
+    let no_room = NebulaError::NoRoomToDownloadFirst {
+        slug: "bg3".into(),
+        download: 30,
+        available: 20,
+    };
+    state
+        .handle_internal(InternalEvent::JobFinished {
+            job_id: 1,
+            kind: JobKind::Update,
+            slug: "bg3".into(),
+            outcome: JobOutcome::from(Err(no_room)),
+        })
+        .await;
+
+    let question = InPlaceQuestion {
+        slug: "bg3".into(),
+        title: "Baldur's Gate 3".into(),
+        download: 30,
+        available: 20,
+    };
+    assert_eq!(*sink.in_place_questions.lock().unwrap(), [question]);
+    assert!(sink.banners.lock().unwrap().is_empty());
+    assert!(state.active_job.is_none(), "nothing starts without a yes");
     let _ = std::fs::remove_dir_all(&cfg_dir);
 }
 
@@ -3960,7 +4009,13 @@ async fn test_update_and_verify_refuse_without_library_cache() {
     wait_until(&sink, || !sink.snapshots.lock().unwrap().is_empty()).await;
 
     for (cmd, verb) in [
-        (UiCommand::UpdateGame { slug: "bg3".into() }, "updating"),
+        (
+            UiCommand::UpdateGame {
+                slug: "bg3".into(),
+                in_place: false,
+            },
+            "updating",
+        ),
         (UiCommand::VerifyGame { slug: "bg3".into() }, "verifying"),
     ] {
         sink.banners.lock().unwrap().clear();
@@ -4028,7 +4083,10 @@ async fn test_worker_save_added_game_stores_detected_install_dir_when_dir_empty(
 
 #[tokio::test]
 async fn test_worker_update_or_verify_cancels_inflight_update_check_for_same_game() {
-    for kind in [jobs::ExistingJobKind::Update, jobs::ExistingJobKind::Verify] {
+    for kind in [
+        jobs::ExistingJobKind::Update { in_place: false },
+        jobs::ExistingJobKind::Verify,
+    ] {
         let cfg_dir = temp_dir("job_cancels_update_check");
         let exe = cfg_dir.join("start.sh");
         std::fs::write(&exe, "#!/bin/sh\n").unwrap();

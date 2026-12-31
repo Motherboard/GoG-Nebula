@@ -149,9 +149,21 @@ pub trait UiSink: Send + Sync + 'static {
     fn push_modal_error(&self, modal: ModalKind, message: String);
     fn push_modal_closed(&self, modal: ModalKind);
     fn push_login_busy(&self, busy: bool);
+    /// An update found too little room to be downloaded first.
+    fn push_in_place_question(&self, question: InPlaceQuestion);
     fn push_confirm_close(&self);
     fn push_shutting_down(&self);
     fn push_quit_ready(&self);
+}
+
+/// Whether to update a game by changing its files directly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InPlaceQuestion {
+    pub slug: String,
+    pub title: String,
+    /// Bytes, as it is downloaded.
+    pub download: u64,
+    pub available: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -191,6 +203,8 @@ pub enum UiCommand {
     },
     UpdateGame {
         slug: String,
+        /// The user agreed to change the files directly if there is too little room.
+        in_place: bool,
     },
     VerifyGame {
         slug: String,

@@ -11,7 +11,22 @@ use md5::{Digest, Md5};
 use crate::error::NebulaError;
 use crate::manifest::{hex_encode, mark_update_unfinished, sanitize_depot_path};
 
-pub fn check_available_space(target_dir: &Path, required_bytes: u64) -> Result<(), NebulaError> {
+/// What [`available_space`] says about a folder in a test.
+#[cfg(test)]
+static FREE_SPACE: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+pub(super) fn set_free_space(dir: &Path, bytes: u64) {
+    FREE_SPACE.lock().unwrap().insert(dir.to_path_buf(), bytes);
+}
+
+/// Free bytes on the disk of this folder, which need not exist yet.
+pub fn available_space(target_dir: &Path) -> Result<u64, NebulaError> {
+    #[cfg(test)]
+    if let Some(bytes) = FREE_SPACE.lock().unwrap().get(target_dir) {
+        return Ok(*bytes);
+    }
     let abs_target = std::path::absolute(target_dir)?;
     let mut probe = abs_target.as_path();
     while !probe.exists() {
@@ -31,7 +46,11 @@ pub fn check_available_space(target_dir: &Path, required_bytes: u64) -> Result<(
     if rc != 0 {
         return Err(NebulaError::Io(std::io::Error::last_os_error()));
     }
-    let available = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
+    Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
+pub fn check_available_space(target_dir: &Path, required_bytes: u64) -> Result<(), NebulaError> {
+    let available = available_space(target_dir)?;
     if available < required_bytes {
         return Err(NebulaError::InsufficientSpace {
             required: required_bytes,

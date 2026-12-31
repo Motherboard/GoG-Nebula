@@ -75,6 +75,15 @@ impl Staging {
         Ok(())
     }
 
+    /// Bytes on disk, needed or not.
+    pub(super) fn size(&self) -> u64 {
+        let entries = fs::read_dir(&self.dir).into_iter().flatten().flatten();
+        entries
+            .filter_map(|entry| entry.metadata().ok())
+            .map(|meta| meta.len())
+            .sum()
+    }
+
     pub(super) fn clear(&self) -> Result<(), NebulaError> {
         match fs::remove_dir_all(&self.dir) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),

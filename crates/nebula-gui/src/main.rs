@@ -1,10 +1,13 @@
 mod covers;
+mod in_place_question;
 mod join_state;
 mod panel;
 mod social_state;
 mod state;
 mod ui_model;
 mod ui_social;
+#[cfg(test)]
+mod ui_test;
 mod worker;
 
 use std::path::PathBuf;
@@ -32,7 +35,8 @@ use crate::state::{
 };
 use crate::ui_model::sync_vec_model;
 use crate::worker::{
-    spawn_worker, ModalKind, PickContext, PickerTarget, UiCommand, UiSink, UiSnapshot,
+    spawn_worker, InPlaceQuestion, ModalKind, PickContext, PickerTarget, UiCommand, UiSink,
+    UiSnapshot,
 };
 
 slint::include_modules!();
@@ -678,6 +682,15 @@ impl UiSink for SlintUiSink {
         });
     }
 
+    fn push_in_place_question(&self, question: InPlaceQuestion) {
+        let weak = self.weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                in_place_question::show(&ui, &question);
+            }
+        });
+    }
+
     fn push_confirm_close(&self) {
         let weak = self.weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
@@ -857,7 +870,10 @@ fn main() {
             if let Some(u) = weak.upgrade() {
                 let slug = u.get_detail_slug().to_string();
                 if !slug.is_empty() {
-                    let _ = tx.send(UiCommand::UpdateGame { slug });
+                    let _ = tx.send(UiCommand::UpdateGame {
+                        slug,
+                        in_place: false,
+                    });
                 }
             }
         });
@@ -1204,6 +1220,7 @@ fn main() {
             }
         });
     }
+    in_place_question::bind(&ui, cmd_tx.clone());
     {
         let tx = cmd_tx.clone();
         let weak = ui.as_weak();

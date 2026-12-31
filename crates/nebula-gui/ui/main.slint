@@ -1,7 +1,7 @@
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme, SlintGameRow } from "theme.slint";
 import { PillBadge, NebulaButton, DarkInput, NebulaCheckBox, OsToggle, FormField, PathField, ProgressCard, LaunchProgressCard, ProtonBanner, SlintProtonBanner } from "widgets.slint";
-import { LoginModal, AccountModal, SignOutModal, AddExistingModal, LaunchOptionsModal, RunnerSettingsModal, ConfirmCloseModal, ReviewLaunchModal, ConfirmRemoveFriendModal, ShuttingDownOverlay } from "dialogs.slint";
+import { LoginModal, AccountModal, SignOutModal, AddExistingModal, LaunchOptionsModal, RunnerSettingsModal, ConfirmCloseModal, ReviewLaunchModal, ConfirmRemoveFriendModal, ConfirmInPlaceModal, ShuttingDownOverlay } from "dialogs.slint";
 import { FriendsTab, InviteBanner, HeldLaunchBanner, SocialBridge } from "friends.slint";
 
 import { InviteNotice, InvitePanel } from "panel.slint";
@@ -295,9 +295,18 @@ export component MainWindow inherits Window {
 
     in-out property <bool> confirm-close-open: false;
 
+    // An update that has no room to be downloaded first.
+    in-out property <bool> in-place-open: false;
+    in property <string> in-place-slug;
+    in property <string> in-place-title;
+    in property <string> in-place-size;
+    in property <string> in-place-free;
+
     // Layer visibility for modal Tab-focus trapping (keeps keyboard focus inside the topmost modal).
     property <bool> confirm-close-visible: root.confirm-close-open && !root.shutting-down;
-    property <bool> overlay-above-modals: root.confirm-close-visible || root.shutting-down;
+    property <bool> overlay-above-in-place: root.confirm-close-visible || root.shutting-down;
+    // The question can come while another modal is open.
+    property <bool> overlay-above-modals: root.in-place-open || root.overlay-above-in-place;
     out property <bool> any-modal-open:
         root.login-modal-open
         || root.account-modal-open
@@ -325,6 +334,7 @@ export component MainWindow inherits Window {
     callback play-game(bool);
     callback stop-game();
     callback update-game();
+    callback update-in-place();
     callback verify-game();
     callback install-game();
     callback cancel-job();
@@ -1138,6 +1148,20 @@ export component MainWindow inherits Window {
         launch => {
             SocialBridge.options-key = 0;
             SocialBridge.launch-held(self.held.key);
+        }
+    }
+
+    if root.in-place-open: ConfirmInPlaceModal {
+        width: 100%;
+        height: 100%;
+        game: root.in-place-title;
+        size: root.in-place-size;
+        free: root.in-place-free;
+        focus-active: !root.overlay-above-in-place;
+        keep => { root.in-place-open = false; }
+        confirm => {
+            root.in-place-open = false;
+            root.update-in-place();
         }
     }
 
