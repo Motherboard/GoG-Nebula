@@ -275,7 +275,8 @@ async fn test_inbox_is_read_when_everything_else_fails() {
     let body = in_inbox("3", "2099-01-01T00:00:00+00:00");
     rig.site.answer(INBOX, "200 OK", &body);
     rig.command(SocialCommand::Refresh).await;
-    rig.loaded().await;
+    rig.until("the invite", |r| r.shown_invite().is_some())
+        .await;
     assert_eq!(rig.shown_invite().unwrap().from, "Cleo");
 }
 
