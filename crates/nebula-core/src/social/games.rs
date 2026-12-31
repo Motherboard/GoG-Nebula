@@ -63,15 +63,14 @@ impl<'a> KnownGames<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AppConfig;
+    use crate::test_support::sample_game;
 
     #[test]
     fn test_games_are_found_by_client_id_and_then_by_product_id() {
-        let any_game = AppConfig::default_for_host().games.into_values().next();
         let game = |name: &str, id: Option<&str>| GameConfig {
             name: name.into(),
             gog_id: id.map(Into::into),
-            ..any_game.clone().unwrap()
+            ..sample_game()
         };
         let configured = BTreeMap::from([
             ("a".into(), game("Product 9", Some("9"))),

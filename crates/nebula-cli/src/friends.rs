@@ -444,14 +444,14 @@ mod tests {
 
         // One unreadable file does not lose the titles of the other.
         std::fs::write(library_cache_path(&dir), "not json").unwrap();
-        let config = AppConfig::default_for_host();
-        AppConfig::update_locked(&config_file_path(&dir), |c| {
-            *c = config.clone();
-            Ok(())
-        })
+        std::fs::write(
+            config_file_path(&dir),
+            "[runner]\numu_path = 'u'\nproton_path = 'p'\ninstall_root = '/tmp'\n\
+             [games.stub]\nname = 'Stub'\nexe = 'stub.exe'\n",
+        )
         .unwrap();
         let (games, library) = load_games(&dir);
-        assert!(games.keys().eq(config.games.keys()) && library.is_none());
+        assert!(games.keys().eq(["stub"]) && library.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
