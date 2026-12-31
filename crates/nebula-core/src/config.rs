@@ -320,27 +320,6 @@ fn home_dir() -> PathBuf {
 impl AppConfig {
     pub fn default_for_host() -> Self {
         let home = home_dir();
-        let bg3_prefix = home.join("Games/gog/baldurs-gate-3");
-        let bg3_bin_dir =
-            bg3_prefix.join("drive_c/Program Files (x86)/GOG Galaxy/Games/Baldurs Gate 3/bin");
-
-        let mut games = BTreeMap::new();
-        games.insert(
-            "bg3".to_string(),
-            GameConfig {
-                name: "Baldur's Gate 3".to_string(),
-                gog_id: Some("1456460669".to_string()),
-                os: GameOs::Windows,
-                exe: bg3_bin_dir.join("bg3_dx11.exe"),
-                prefix: bg3_prefix,
-                install_dir: None,
-                working_dir: Some(bg3_bin_dir),
-                use_wayland: None,
-                args: Vec::new(),
-                env: BTreeMap::new(),
-            },
-        );
-
         Self {
             runner: RunnerConfig {
                 umu_path: home.join(".local/share/lutris/runtime/umu/umu-run"),
@@ -352,7 +331,7 @@ impl AppConfig {
             updates: UpdateConfig::default(),
             social: SocialConfig::default(),
             network: NetworkConfig::default(),
-            games,
+            games: BTreeMap::new(),
         }
     }
 
@@ -477,22 +456,20 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::unique_test_dir;
+    use crate::test_support::{sample_game, unique_test_dir};
 
     #[test]
-    fn test_load_or_init_creates_default_bg3_config_and_roundtrips() {
+    fn test_load_or_init_creates_a_config_without_games_and_roundtrips() {
         let dir = unique_test_dir("cfg_init");
         let path = config_file_path(&dir);
         let cfg = AppConfig::load_or_init(&path).unwrap();
         assert!(path.is_file());
         assert_eq!(cfg.runner.proton_path, "GE-Proton");
-        let bg3 = cfg.get_game("bg3").unwrap();
-        assert_eq!(bg3.name, "Baldur's Gate 3");
-        assert_eq!(bg3.gog_id.as_deref(), Some("1456460669"));
-        assert!(bg3.exe.ends_with("bin/bg3_dx11.exe"));
+        assert!(cfg.games.is_empty());
 
         let reloaded = AppConfig::load_or_init(&path).unwrap();
-        assert_eq!(reloaded.games.len(), cfg.games.len());
+        assert_eq!(reloaded.runner.proton_path, "GE-Proton");
+        assert!(reloaded.games.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -604,6 +581,10 @@ mod tests {
     fn test_add_game_preserves_existing_games_on_save() {
         let dir = unique_test_dir("cfg_add");
         let path = config_file_path(&dir);
+        let mut cfg = AppConfig::load_or_init(&path).unwrap();
+        cfg.add_game("bg3".into(), sample_game());
+        cfg.save_atomic(&path).unwrap();
+
         let mut cfg = AppConfig::load_or_init(&path).unwrap();
         cfg.add_game(
             "witcher3".into(),
@@ -799,8 +780,9 @@ prefix = "{}"
 
     #[test]
     fn test_wayland_config_defaults_and_per_game_override_roundtrip() {
-        let defaults = AppConfig::default_for_host();
+        let mut defaults = AppConfig::default_for_host();
         assert!(!defaults.runner.use_wayland);
+        defaults.add_game("bg3".into(), sample_game());
         assert_eq!(defaults.get_game("bg3").unwrap().use_wayland, None);
 
         let serialized_default = toml::to_string_pretty(&defaults).unwrap();
@@ -918,6 +900,7 @@ prefix = "{}"
         assert_eq!(covers_cache_dir(&dir), dir.join("covers"));
 
         let mut cfg = AppConfig::default_for_host();
+        cfg.add_game("bg3".into(), sample_game());
         let removed = cfg.remove_game("bg3");
         assert!(removed.is_some());
         assert!(cfg.remove_game("bg3").is_none());

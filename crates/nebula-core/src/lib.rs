@@ -315,6 +315,11 @@ pub(crate) mod test_support {
             body: String::from_utf8_lossy(&raw[body_start..]).into_owned(),
         })
     }
+
+    /// A Windows game that is not installed.
+    pub(crate) fn sample_game() -> crate::config::GameConfig {
+        toml::from_str("name = 'Sample'\nexe = '/nowhere/sample.exe'").unwrap()
+    }
 }
 
 #[cfg(test)]
