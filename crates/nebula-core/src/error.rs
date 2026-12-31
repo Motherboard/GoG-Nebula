@@ -137,6 +137,10 @@ pub enum NebulaError {
     #[error("The download is damaged. Try again")]
     DamagedDownload,
 
+    /// By umu or another Nebula.
+    #[error("Proton is already being installed")]
+    ProtonLocked,
+
     #[error("download error: {0}")]
     Download(String),
 }

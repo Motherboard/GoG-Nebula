@@ -511,6 +511,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_quitting_stops_a_proton_download_and_keeps_the_file() {
+        let dir = setup("proton_quit", &[]);
+        let github = Github::new(&dir, Download::Stalls).await;
+        let window = Window::open(&dir, &github.url);
+        window.wait_for(OFFER).await;
+        window.send(UiCommand::DownloadProton);
+        window
+            .wait_for("Downloading GE-Proton11-20: 1 of 3 MB")
+            .await;
+        let asked = std::time::Instant::now();
+        window.quit().await;
+        // Quitting gives up waiting after 5 s.
+        assert!(asked.elapsed() < Duration::from_secs(3));
+        let part = dir.join(format!("cache/proton/{NEWEST}.tar.gz.part"));
+        assert_eq!(std::fs::metadata(part).unwrap().len(), 1_000_000);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn test_a_failed_proton_download_is_reported_and_offered_again() {
         let dir = setup("proton_failed", &[]);
         let github = Github::new(&dir, Download::Damaged).await;
@@ -544,6 +563,36 @@ mod tests {
         window.send(UiCommand::CheckUpdatesAll);
         window.wait_for(OFFER).await;
         assert!(github.checks.load(Ordering::SeqCst) == 3);
+        window.quit().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_the_release_after_a_dismissed_one_is_offered() {
+        let dir = setup("proton_next", &["GE-Proton11-18"]);
+        let github = Github::new(&dir, Download::Works).await;
+        edit_config(&dir, |config| {
+            config.updates.dismissed_proton = Some("GE-Proton11-19".into());
+        });
+        let window = Window::open(&dir, &github.url);
+        window.wait_for(OFFER).await;
+        window.quit().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_the_offer_goes_away_if_the_settings_name_a_certain_proton() {
+        let dir = setup("proton_pinned", &["GE-Proton11-19"]);
+        let github = Github::new(&dir, Download::Works).await;
+        let window = Window::open(&dir, &github.url);
+        window.wait_for(OFFER).await;
+        window.send(UiCommand::OpenRunnerSettings);
+        let drafts = &window.sink.runner_settings;
+        wait_until(&window.sink, || !drafts.lock().unwrap().is_empty()).await;
+        let mut draft = drafts.lock().unwrap().remove(0);
+        draft.proton_path = "GE-Proton11-19".into();
+        window.send(UiCommand::SaveRunnerSettings(draft));
+        wait_until(&window.sink, || window.proton().is_none()).await;
         window.quit().await;
         let _ = std::fs::remove_dir_all(dir);
     }

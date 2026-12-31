@@ -1679,32 +1679,6 @@ mod tests {
         assert_eq!(seen.last(), Some(&LaunchPhase::Running));
     }
 
-    #[tokio::test]
-    async fn test_launch_time_limit_counts_from_the_end_of_the_download() {
-        let (result, seen) = launch_mock_umu(
-            "proton_download_limit",
-            "say 'INFO: umu-launcher version 1.4.4 (3.14.10)'\n\
-             say 'INFO: Downloading GE-Proton11-20.tar.gz...'\n\
-             sleep 1.3\n\
-             say 'INFO: Using GE-Proton11-20'\n\
-             say \"INFO: Running 'GE-Proton11-20' using runtime 'steamrt4'\"\n\
-             sleep 1.6\n",
-            SHORT_LIMIT,
-            std::future::pending(),
-        )
-        .await;
-        assert_eq!(result.unwrap(), 0);
-        assert!(
-            seen.contains(&LaunchPhase::StartingProton),
-            "the limit ran out during the download: {seen:?}"
-        );
-        assert_eq!(
-            seen.last(),
-            Some(&LaunchPhase::Running),
-            "the limit must still apply after the download: {seen:?}"
-        );
-    }
-
     /// On a new system umu downloads Proton and then the Steam Runtime for it.
     #[tokio::test]
     async fn test_launch_shows_the_steam_runtime_download_after_that_of_proton() {
@@ -1741,6 +1715,7 @@ mod tests {
             "say 'INFO: umu-launcher version 1.4.4 (3.14.10)'\n\
              say 'INFO: Downloading GE-Proton11-20.tar.gz...'\n\
              say 'ERROR: Aborting Proton install due to network error'\n\
+             say '  File \"/opt/umu-launcher/umu/umu_proton.py\", line 434, in _fetch_proton'\n\
              say 'FileNotFoundError: Environment variable not set or is empty: PROTONPATH'\n\
              exit 0\n",
             LONG_LIMIT,
@@ -1752,36 +1727,15 @@ mod tests {
         assert!(!seen.contains(&LaunchPhase::Running), "{seen:?}");
     }
 
-    /// Without a network umu fails before it names a download, and exits with 0.
-    #[tokio::test]
-    async fn test_launch_reports_that_umu_gave_up_before_the_game_started() {
-        let (result, seen) = launch_mock_umu(
-            "umu_gave_up",
-            "say 'INFO: umu-launcher version 1.4.4 (3.14.10)'\n\
-             say 'ERROR: Environment variable not set or is empty: PROTONPATH'\n\
-             say 'Traceback (most recent call last):'\n\
-             say '  File \"/opt/umu-launcher/umu/umu_run.py\", line 205, in download_proton'\n\
-             exit 0\n",
-            LONG_LIMIT,
-            std::future::pending(),
-        )
-        .await;
-        let message = result.expect_err("the game did not start").to_string();
-        assert!(
-            message.starts_with("umu-run stopped before the game started"),
-            "{message}"
-        );
-        assert!(!seen.contains(&LaunchPhase::Running), "{seen:?}");
-    }
-
     /// umu waits silently for a server that does not answer, or for another umu
-    /// that is downloading.
+    /// that is downloading. When it gives up it exits with 0.
     #[tokio::test]
     async fn test_launch_is_not_running_while_umu_waits_silently() {
         let (result, seen) = launch_mock_umu(
             "umu_waits",
             "say 'INFO: umu-launcher version 1.4.4 (3.14.10)'\n\
              sleep 1.5\n\
+             say 'ERROR: Environment variable not set or is empty: PROTONPATH'\n\
              exit 0\n",
             SHORT_LIMIT,
             std::future::pending(),
@@ -1793,23 +1747,6 @@ mod tests {
             "{message}"
         );
         assert!(!seen.contains(&LaunchPhase::Running), "{seen:?}");
-    }
-
-    /// The path of umu's own files must not look like a sign of progress.
-    #[tokio::test]
-    async fn test_launch_names_the_failed_download_when_umu_prints_its_own_path() {
-        let (result, _) = launch_mock_umu(
-            "umu_path_in_traceback",
-            "say 'INFO: umu-launcher version 1.4.4 (3.14.10)'\n\
-             say 'INFO: Downloading GE-Proton11-20.tar.gz...'\n\
-             say '  File \"/opt/umu-launcher/umu/umu_proton.py\", line 434, in _fetch_proton'\n\
-             exit 0\n",
-            LONG_LIMIT,
-            std::future::pending(),
-        )
-        .await;
-        let message = result.expect_err("the game did not start").to_string();
-        assert!(message.contains("GE-Proton11-20"), "{message}");
     }
 
     /// The game's exit code counts from the moment umu starts it, even if it

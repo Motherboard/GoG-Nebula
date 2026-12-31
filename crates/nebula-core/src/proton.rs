@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fs::{File, TryLockError};
 use std::future::Future;
 use std::io::{Read, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -19,7 +20,6 @@ use tracing::debug;
 use crate::downloader::blocking::run_blocking_cancellable;
 use crate::downloader::check_available_space;
 use crate::error::NebulaError;
-use crate::fs_util::{acquire_sibling_file_lock, LockWaitError, SiblingFileLock};
 
 const GITHUB_API: &str = "https://api.github.com";
 const LATEST_RELEASE: &str = "/repos/GloriousEggroll/proton-ge-custom/releases/latest";
@@ -47,13 +47,13 @@ impl ProtonRelease {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtonUpdate {
     pub release: ProtonRelease,
-    /// Where umu looks for it.
-    compat_dir: PathBuf,
+    /// umu's.
+    data_dir: PathBuf,
 }
 
 impl ProtonUpdate {
     pub fn is_installed(&self) -> bool {
-        is_complete(&self.compat_dir.join(&self.release.folder))
+        is_complete(&compat_dir(&self.data_dir).join(&self.release.folder))
     }
 }
 
@@ -92,21 +92,18 @@ impl ProtonClient {
         &self,
         env: &BTreeMap<String, String>,
     ) -> Result<Option<ProtonUpdate>, NebulaError> {
-        let Some(compat_dir) = compat_dir_of(env) else {
+        let Some(data_dir) = data_dir_of(env) else {
             return Ok(None);
         };
         let Some(release) = self.latest().await? else {
             debug!("the newest GE-Proton release has nothing to download");
             return Ok(None);
         };
-        let installed = newest_installed_in(&compat_dir).await;
+        let installed = newest_installed_in(&compat_dir(&data_dir)).await;
         debug!(?release, ?installed, "looked for a newer GE-Proton");
         let is_newer =
             installed.is_none_or(|(installed, _)| version(&release.folder) > Some(installed));
-        Ok(is_newer.then_some(ProtonUpdate {
-            release,
-            compat_dir,
-        }))
+        Ok(is_newer.then_some(ProtonUpdate { release, data_dir }))
     }
 
     async fn latest(&self) -> Result<Option<ProtonRelease>, NebulaError> {
@@ -156,18 +153,18 @@ impl ProtonClient {
         progress: &watch::Sender<InstallProgress>,
         mut cancel: F,
     ) -> Result<(), NebulaError> {
-        let ProtonUpdate {
-            release,
-            compat_dir,
-        } = update;
+        let ProtonUpdate { release, data_dir } = update;
+        let compat_dir = compat_dir(data_dir);
         let cache_dir = cache_dir.join("proton");
-        let _lock = lock(&cache_dir)?;
+        let _lock = lock(data_dir)?;
+        tokio::fs::create_dir_all(&cache_dir).await?;
         if update.is_installed() {
             return Ok(());
         }
         let part = cache_dir.join(format!("{}.part", release.archive));
         remove_other_downloads(&cache_dir, &part).await?;
-        check_available_space(compat_dir, release.size.saturating_mul(UNPACKED_RATIO))?;
+        let done = tokio::fs::metadata(&part).await.map_or(0, |m| m.len());
+        check_available_space(&compat_dir, space_needed(release.size, done))?;
 
         self.download(release, &part, progress, &mut cancel).await?;
         progress.send_replace(InstallProgress::Verifying);
@@ -176,7 +173,7 @@ impl ProtonClient {
             return Err(NebulaError::DamagedDownload);
         }
         progress.send_replace(InstallProgress::Unpacking);
-        unpack(&part, compat_dir, &release.folder, &mut cancel).await?;
+        unpack(&part, &compat_dir, &release.folder, &mut cancel).await?;
         let _ = tokio::fs::remove_file(&part).await;
         Ok(())
     }
@@ -195,20 +192,22 @@ impl ProtonClient {
             if start == release.size {
                 return Ok(());
             }
-            let failure = match self
+            let result = self
                 .download_from(start, release, part, progress, cancel)
-                .await
-            {
+                .await;
+            let len = tokio::fs::metadata(part).await.map_or(0, |m| m.len());
+            let failure = match result {
+                Ok(()) if len == release.size => return Ok(()),
                 Ok(()) => NebulaError::DamagedDownload,
                 Err(e @ NebulaError::Http(_)) => e,
                 Err(e) => return Err(e),
             };
-            let len = tokio::fs::metadata(part).await.map_or(0, |m| m.len());
             if len > release.size {
                 tokio::fs::remove_file(part).await?;
+                return Err(NebulaError::DamagedDownload);
             }
             failures = if len > start { 0 } else { failures + 1 };
-            if len != release.size && failures == MAX_FAILURES {
+            if failures == MAX_FAILURES {
                 return Err(failure);
             }
             debug!(len, "the Proton download broke off: {failure}");
@@ -272,16 +271,22 @@ const MAX_FAILURES: u64 = 4;
 /// GE-Proton11-20 has 599 MB, and 1.6 GB when it is unpacked.
 const UNPACKED_RATIO: u64 = 3;
 
-/// Two windows must not write to the same files.
-fn lock(cache_dir: &Path) -> Result<SiblingFileLock, NebulaError> {
-    let no_wait = Duration::ZERO;
-    let target = cache_dir.join("install");
-    acquire_sibling_file_lock(&target, "install", "lock", no_wait, no_wait, None, true).map_err(
-        |e| match e {
-            LockWaitError::Io(e) => NebulaError::Io(e),
-            _ => NebulaError::Download("another window is already installing Proton".into()),
-        },
-    )
+/// How much space the installation takes, if `done` bytes of the archive are here.
+fn space_needed(archive: u64, done: u64) -> u64 {
+    let unpacked = archive.saturating_mul(UNPACKED_RATIO);
+    unpacked.saturating_add(archive.saturating_sub(done))
+}
+
+/// umu's lock for the same folder. umu waits for it before it downloads Proton,
+/// and then uses what it finds there. It must never be deleted.
+fn lock(data_dir: &Path) -> Result<File, NebulaError> {
+    std::fs::create_dir_all(data_dir.join("umu"))?;
+    let lock = File::create(data_dir.join("umu/compatibilitytools.d.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => Err(NebulaError::ProtonLocked),
+        Err(TryLockError::Error(e)) => Err(e.into()),
+    }
 }
 
 /// Removes what is left of a download of an older release.
@@ -300,7 +305,7 @@ async fn sha256<F: Future<Output = ()> + Unpin>(
     path: &Path,
     cancel: &mut F,
 ) -> Result<String, NebulaError> {
-    let mut file = std::fs::File::open(path)?;
+    let mut file = File::open(path)?;
     run_blocking_cancellable(cancel, "checksum", move |cancelled| {
         let mut context = digest::Context::new(&digest::SHA256);
         let mut buf = vec![0; 1 << 20];
@@ -381,7 +386,7 @@ pub fn wants_newest(env: &BTreeMap<String, String>) -> bool {
 /// The newest GE-Proton on this computer, if a launch with the environment `env`
 /// asks for that. umu would look for a newer one first, and download it.
 pub async fn newest_installed(env: &BTreeMap<String, String>) -> Option<PathBuf> {
-    let (_, path) = newest_installed_in(&compat_dir_of(env)?).await?;
+    let (_, path) = newest_installed_in(&compat_dir(&data_dir_of(env)?)).await?;
     Some(path)
 }
 
@@ -405,12 +410,17 @@ fn version(folder: &str) -> Option<(u32, u32)> {
     Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
-/// Where umu looks for GE-Proton, if `env` asks for the newest one.
-fn compat_dir_of(env: &BTreeMap<String, String>) -> Option<PathBuf> {
+/// Where umu looks for GE-Proton.
+fn compat_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("Steam/compatibilitytools.d")
+}
+
+/// umu's data folder, if `env` asks for the newest GE-Proton.
+fn data_dir_of(env: &BTreeMap<String, String>) -> Option<PathBuf> {
     if !wants_newest(env) {
         return None;
     }
-    compat_dir(|key| {
+    data_dir(|key| {
         env.get(key)
             .map(OsString::from)
             .or_else(|| std::env::var_os(key))
@@ -418,16 +428,15 @@ fn compat_dir_of(env: &BTreeMap<String, String>) -> Option<PathBuf> {
 }
 
 /// `var` reads an environment variable of umu.
-fn compat_dir(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+fn data_dir(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     let folder = |key| {
         var(key)
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
     };
-    let data = folder("UMU_FOLDERS_PATH")
+    folder("UMU_FOLDERS_PATH")
         .or_else(|| folder("XDG_DATA_HOME"))
-        .or_else(|| Some(folder("HOME")?.join(".local/share")))?;
-    Some(data.join("Steam/compatibilitytools.d"))
+        .or_else(|| Some(folder("HOME")?.join(".local/share")))
 }
 
 /// umu cannot start a Proton without this file.
@@ -492,7 +501,7 @@ mod tests {
         }
 
         fn compat_dir(&self) -> PathBuf {
-            self.dir.join("Steam/compatibilitytools.d")
+            compat_dir(&self.dir)
         }
 
         fn folder(&self, folder: &str) -> PathBuf {
@@ -594,7 +603,7 @@ mod tests {
     fn test_umus_data_folder_is_found_the_way_umu_does() {
         let folder = |vars: &[(&str, &str)]| {
             let vars = vars.to_vec();
-            compat_dir(|key| {
+            data_dir(|key| {
                 let value = vars.iter().find(|(k, _)| *k == key)?.1;
                 Some(value.into())
             })
@@ -607,8 +616,7 @@ mod tests {
             (&[home, xdg], "/data"),
             (&[home, xdg, ("UMU_FOLDERS_PATH", "/umu")], "/umu"),
         ] {
-            let expected = Path::new(expected).join("Steam/compatibilitytools.d");
-            assert_eq!(folder(vars), Some(expected));
+            assert_eq!(folder(vars), Some(expected.into()));
         }
         assert_eq!(folder(&[]), None);
     }
@@ -701,7 +709,7 @@ mod tests {
                 sha256: digest.as_ref().iter().map(|b| format!("{b:02x}")).collect(),
                 size: archive.len() as u64,
             },
-            compat_dir: umu.compat_dir(),
+            data_dir: umu.dir.clone(),
         }
     }
 
@@ -720,7 +728,6 @@ mod tests {
         };
         entries
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .filter(|name| !name.ends_with(".lock"))
             .collect()
     }
 
@@ -797,6 +804,61 @@ mod tests {
         assert_eq!(umu.installed(), [FOLDER]);
         let ranges = server.ranges.lock().unwrap().clone();
         assert_eq!(ranges, [Some("bytes=50000-".into())]);
+    }
+
+    /// umu would download it too, and then fail because the folder is there.
+    #[tokio::test]
+    async fn test_umu_and_nebula_do_not_install_at_the_same_time() {
+        let umu = Umu::new("proton_umu_lock", &[]);
+        let archive = proton_archive(&umu.dir);
+        let server = FileServer::new(archive.clone(), Some(50_000)).await;
+        let update = update_from(&umu, &server.url, &archive);
+        std::fs::create_dir_all(umu.dir.join("umu")).unwrap();
+        let lock = umu.dir.join("umu/compatibilitytools.d.lock");
+        let of_umu = std::fs::File::create(&lock).unwrap();
+
+        of_umu.lock().unwrap();
+        let message = install(&umu, &update).await.unwrap_err().to_string();
+        assert_eq!(message, "Proton is already being installed");
+        assert!(server.ranges.lock().unwrap().is_empty());
+        of_umu.unlock().unwrap();
+
+        let (progress, mut seen) = watch::channel(InstallProgress::Downloading(0));
+        let cancel = Box::pin(async {
+            let _ = seen
+                .wait_for(|p| *p == InstallProgress::Downloading(50_000))
+                .await;
+            assert!(of_umu.try_lock().is_err(), "umu would not wait");
+        });
+        let result = ProtonClient::new()
+            .unwrap()
+            .install(&update, &umu.dir.join("cache"), &progress, cancel)
+            .await;
+        assert!(matches!(result, Err(NebulaError::Cancelled)), "{result:?}");
+        of_umu.try_lock().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_a_file_that_is_too_large_is_downloaded_only_once() {
+        let umu = Umu::new("proton_too_large", &[]);
+        let archive = proton_archive(&umu.dir);
+        let larger = [&archive[..], b"more"].concat();
+        let server = FileServer::new(larger, None).await;
+        let update = update_from(&umu, &server.url, &archive);
+        let result = tokio::time::timeout(Duration::from_secs(2), install(&umu, &update)).await;
+        let result = result.expect("it is downloaded again and again");
+        assert!(matches!(result, Err(NebulaError::DamagedDownload)));
+        assert_eq!(server.ranges.lock().unwrap().len(), 1);
+        assert!(leftovers(&umu).is_empty());
+    }
+
+    #[test]
+    fn test_the_archive_and_the_unpacked_proton_have_to_fit() {
+        // GE-Proton11-20.
+        let (archive, unpacked) = (599_302_131, 1_665_241_088);
+        assert!(space_needed(archive, 0) >= archive + unpacked);
+        assert!(space_needed(archive, archive) >= unpacked);
+        assert!(space_needed(archive, archive) < archive + unpacked);
     }
 
     #[tokio::test]

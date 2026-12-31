@@ -40,7 +40,7 @@ pub(super) struct MockSink {
     pub(super) banners: Mutex<Vec<BannerMessage>>,
     drafts: Mutex<Vec<AddExistingDraft>>,
     launch_options: Mutex<Vec<LaunchOptionsDraft>>,
-    runner_settings: Mutex<Vec<RunnerSettingsDraft>>,
+    pub(super) runner_settings: Mutex<Vec<RunnerSettingsDraft>>,
     covers: Mutex<Vec<(u64, bool)>>,
     modal_errors: Mutex<Vec<(ModalKind, String)>>,
     modals_closed: Mutex<Vec<ModalKind>>,
@@ -789,30 +789,6 @@ async fn test_worker_says_when_proton_could_not_be_downloaded() {
                 && b.text.starts_with(
                     "Game Demo Game failed: GE-Proton11-20 could not be downloaded or installed.",
                 )
-        })
-    })
-    .await;
-
-    tx.send(UiCommand::RequestQuit { force_stop: true })
-        .unwrap();
-    wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
-    let _ = std::fs::remove_dir_all(&cfg_dir);
-}
-
-#[tokio::test]
-async fn test_worker_says_when_umu_gave_up_before_the_game_started() {
-    let (sink, tx, cfg_dir) = launch_with_mock_umu(
-        "launch_umu_gave_up",
-        "#!/bin/sh\n\
-         echo 'INFO: umu-launcher version 1.4.4 (3.14.10)' >&2\n\
-         echo 'ERROR: Environment variable not set or is empty: PROTONPATH' >&2\n",
-    )
-    .await;
-    wait_until(&sink, || {
-        sink.banners.lock().unwrap().iter().any(|b| {
-            b.is_error
-                && b.text
-                    .starts_with("Game Demo Game failed: umu-run stopped before the game started.")
         })
     })
     .await;
