@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -46,6 +46,8 @@ pub(super) struct MockSink {
     confirm_close_count: Mutex<usize>,
     shutting_down: Mutex<bool>,
     pub(super) quit_ready: Mutex<bool>,
+    pub(super) search_cleared: Mutex<usize>,
+    pub(super) shows_over_games: AtomicBool,
     notify: Notify,
 }
 
@@ -57,6 +59,12 @@ impl UiSink for MockSink {
     fn push_snapshot(&self, snapshot: UiSnapshot) {
         self.snapshots.lock().unwrap().push(snapshot);
         self.notify.notify_waiters();
+    }
+    fn shows_over_games(&self) -> bool {
+        self.shows_over_games.load(Ordering::Relaxed)
+    }
+    fn clear_search(&self) {
+        *self.search_cleared.lock().unwrap() += 1;
     }
     fn push_cover(&self, generation: u64, cover: Option<DecodedCover>) {
         self.covers
@@ -138,6 +146,7 @@ fn services_nowhere() -> WorkerServices {
         cover_http: nebula_core::http::client_builder().build().unwrap(),
         social_client: SocialClient::with_base_urls(nowhere, nowhere, nowhere, nowhere).unwrap(),
         pusher_url: "ws://127.0.0.1:1/".into(),
+        comm_addr: "127.0.0.1:0".parse().unwrap(),
         notifier: Arc::new(NoNotifier),
     }
 }
@@ -4247,7 +4256,7 @@ fn assert_switched_to_bob(state: &WorkerState, sink: &MockSink, dir: &Path) {
     assert_eq!(state.auth_view.user_id, "222");
     assert_eq!(state.auth_view.username, "bob");
     assert_eq!(state.social_generation, 1);
-    assert!(!state.social_auth_expired);
+    assert!(!state.auth_view.expired);
     assert!(state.library_cache.is_none());
     assert!(!library_cache_path(dir).exists());
     assert!(state.sync_slot.is_running(), "bob's library is synced");
@@ -4352,7 +4361,7 @@ async fn test_reconcile_three_cases() {
     assert!(state.reconcile_external_auth_change("111").await);
     assert!(!state.auth_view.logged_in);
     assert_eq!(state.social_generation, 1);
-    assert!(!state.social_auth_expired);
+    assert!(!state.auth_view.expired);
     assert!(!state.sync_slot.is_running());
     assert!(closed_account_modals(&sink));
     assert!(
@@ -4386,7 +4395,7 @@ async fn test_reconcile_three_cases() {
     let (mut state, sink, _ev_rx) = state_of_alice(&dir, Some(&tokens_of("111", "alice")));
     assert!(state.reconcile_external_auth_change("111").await);
     assert_eq!(saved_user(&dir).as_deref(), Some("111"));
-    assert!(state.social_auth_expired);
+    assert!(state.auth_view.expired);
     assert!(state.auth_view.logged_in);
     assert_eq!(state.auth_view.token_status, "Session expired");
     assert_eq!(state.social_generation, 1);
@@ -4416,7 +4425,7 @@ async fn test_login_after_expiry_starts_a_new_generation() {
         .handle_internal(InternalEvent::LoginFinished(Ok(alice)))
         .await;
 
-    assert!(!state.social_auth_expired);
+    assert!(!state.auth_view.expired);
     assert_eq!(state.social_generation, 2);
     assert_eq!(state.auth_view.user_id, "111");
     assert_eq!(state.auth_view.token_status, "Valid");
@@ -4452,7 +4461,7 @@ async fn test_background_token_checks_notice_an_account_change() {
         state.handle_internal(ev).await;
     }
     assert_eq!(state.social_generation, 0);
-    assert!(!state.social_auth_expired);
+    assert!(!state.auth_view.expired);
     let shown = banners(&sink);
     let failed = shown
         .iter()
@@ -4472,11 +4481,11 @@ async fn test_background_token_checks_notice_an_account_change() {
     state
         .handle_internal(warmed(0, Err(NebulaError::SocialHttp { status: 503 })))
         .await;
-    assert!(!state.social_auth_expired);
+    assert!(!state.auth_view.expired);
     state
         .handle_internal(warmed(0, Err(NebulaError::NotLoggedIn)))
         .await;
-    assert!(state.social_auth_expired);
+    assert!(state.auth_view.expired);
     assert_eq!(state.social_generation, 1);
     // One that was already queued when the session ended.
     state
@@ -4505,7 +4514,7 @@ async fn test_a_sign_in_that_works_again_ends_the_expiry() {
     let dir = temp_dir("sync_recovers");
     let (mut state, sink, mut ev_rx) = state_of_alice(&dir, Some(&tokens_of("111", "alice")));
     state.reconcile_external_auth_change("111").await;
-    assert!(state.social_auth_expired);
+    assert!(state.auth_view.expired);
     sink.modals_closed.lock().unwrap().clear();
 
     // Alice signed in again with the CLI. That the library fails is no matter.
@@ -4521,7 +4530,7 @@ async fn test_a_sign_in_that_works_again_ends_the_expiry() {
             let ev = ev_rx.recv().await.unwrap();
             state.handle_internal(ev).await;
         }
-        assert!(!state.social_auth_expired);
+        assert!(!state.auth_view.expired);
         assert_eq!(state.auth_view.token_status, "Valid");
         assert_eq!(state.social_generation, 1, "a sync ends no session");
         assert!(!closed_account_modals(&sink));
@@ -4556,7 +4565,7 @@ async fn test_startup_notices_a_refused_sign_in() {
         }
     };
     state.handle_internal(checked(&mut ev_rx).await).await;
-    assert!(state.social_auth_expired);
+    assert!(state.auth_view.expired);
     let _ = std::fs::remove_dir_all(&dir);
 
     // Bob signs in just after the window opened.
@@ -4574,6 +4583,8 @@ pub(super) fn running_game(user_id: Option<&str>, social_generation: u64) -> Run
         online: true,
         name: "Game One".into(),
         launch_phase: LaunchPhase::Running,
+        comm: None,
+        lobby: None,
         stop_requested: false,
         stop_tx: None,
         join: tokio::spawn(async {}),
@@ -4632,12 +4643,15 @@ async fn test_online_launch_is_for_the_account_on_screen() {
     let game = sample_game("Game One", Some("1001"), GameOs::Linux, exe);
     state.config.add_game("g1".into(), game);
 
-    assert!(!state.start_game_launch("missing", false));
-    assert!(state.start_game_launch("g1", false));
+    state.start_game_launch("missing", false, None);
+    assert!(state.running_games.is_empty());
+    state.start_game_launch("g1", false, None);
     let handle = &state.running_games["g1"];
     assert_eq!(handle.user_id.as_deref(), Some("111"));
     assert_eq!(handle.social_generation, 0);
-    assert!(!state.start_game_launch("g1", false), "already running");
+    state.start_game_launch("g1", false, None);
+    let banner = banners(&sink).pop().unwrap();
+    assert_eq!(banner, (true, "Game g1 is already running.".into()));
 
     sink.banners.lock().unwrap().clear();
     while !state.running_games.is_empty() {
@@ -4649,7 +4663,7 @@ async fn test_online_launch_is_for_the_account_on_screen() {
     assert_switched_to_bob(&state, &sink, &dir);
 
     // An offline game is nobody's.
-    assert!(state.start_game_launch("g1", true));
+    state.start_game_launch("g1", true, None);
     assert_eq!(state.running_games["g1"].user_id, None);
     assert_eq!(state.running_games["g1"].social_generation, 1);
     let _ = std::fs::remove_dir_all(&dir);
@@ -4661,7 +4675,7 @@ async fn test_online_launch_is_for_the_account_on_screen() {
     let (mut state, sink, mut ev_rx) = state_of_alice(&dir, Some(&tokens_of("111", "alice")));
     let game = sample_game("Game One", Some("1001"), GameOs::Linux, exe.clone());
     state.config.add_game("g1".into(), game);
-    assert!(state.start_game_launch("g1", false));
+    state.start_game_launch("g1", false, None);
     // The launch itself runs only once we wait for it.
     std::fs::remove_file(&exe).unwrap();
     while !state.running_games.is_empty() {

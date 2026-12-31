@@ -1,54 +1,21 @@
 //! Connects the Friends tab, the status pill and the remove dialog to the worker.
 
-use std::rc::Rc;
-
+use nebula_core::social::invites::InviteKey;
 use nebula_core::social::models::{PresenceState, Relationship};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::social_state::{PersonRow, SocialSnapshot};
+use crate::join_state::ActionView;
+use crate::social_state::{
+    HeldLaunchView, InviteView, PersonRow, SocialSnapshot, NO_FRIENDS, WAITING_FOR_FRIENDS,
+};
 use crate::state::title_monogram;
+use crate::ui_model::show_rows;
 use crate::worker::{SocialCommand, UiCommand};
 use crate::{
-    MainWindow, PresenceKind, RelationKind, SlintPerson, SlintSocialRow, SocialBridge,
-    SocialRowKind,
+    MainWindow, PresenceKind, RelationKind, SlintAction, SlintHeldLaunch, SlintInvite,
+    SlintLaunchOption, SlintPerson, SlintSocialRow, SocialBridge, SocialRowKind,
 };
-
-/// Indices of rows that differ between `old` and `new`, or `None` if the row
-/// count or any row's key changed (the caller then replaces the whole model, so
-/// a press can't be released onto a different row after a reorder).
-fn changed_rows<T: PartialEq, K: PartialEq>(
-    old: &[T],
-    new: &[T],
-    key: impl Fn(&T) -> K,
-) -> Option<Vec<usize>> {
-    if old.len() != new.len() || old.iter().zip(new).any(|(a, b)| key(a) != key(b)) {
-        return None;
-    }
-    let pairs = old.iter().zip(new).enumerate();
-    Some(pairs.filter(|(_, (a, b))| a != b).map(|p| p.0).collect())
-}
-
-/// Shows `new` in `model`.
-///
-/// `set_vec` rebuilds every row and drops a click whose press landed on the old
-/// one. With the same rows in the same order, only those that changed are
-/// updated, in place.
-pub(crate) fn sync_vec_model<T: Clone + PartialEq + 'static, K: PartialEq>(
-    model: &VecModel<T>,
-    new: Vec<T>,
-    key: impl Fn(&T) -> K,
-) {
-    let old: Vec<T> = model.iter().collect();
-    match changed_rows(&old, &new, key) {
-        Some(changed) => {
-            for i in changed {
-                model.set_row_data(i, new[i].clone());
-            }
-        }
-        None => model.set_vec(new),
-    }
-}
 
 /// Whether something typed or opened in session `then` belongs to another
 /// session than the one on screen now.
@@ -67,7 +34,7 @@ fn closes_remove_dialog(opened_in: i32, user_id: &str, snapshot: &SocialSnapshot
     is_other_session(opened_in, snapshot.social_generation) || !still_friends
 }
 
-fn presence_kind(state: PresenceState) -> PresenceKind {
+pub fn presence_kind(state: PresenceState) -> PresenceKind {
     match state {
         PresenceState::Offline => PresenceKind::Offline,
         PresenceState::Online => PresenceKind::Online,
@@ -119,9 +86,9 @@ fn sidebar_rows(snapshot: &SocialSnapshot, filtered: bool) -> Vec<SlintSocialRow
     rows.push(text(SocialRowKind::Heading, friends_label(snapshot)));
     if snapshot.friends.is_empty() {
         let note = match (snapshot.loaded, filtered && snapshot.friend_count > 0) {
-            (false, _) => "Waiting for GOG...",
+            (false, _) => WAITING_FOR_FRIENDS,
             (true, true) => "No friend matches the filter.",
-            (true, false) => "No friends yet.",
+            (true, false) => NO_FRIENDS,
         };
         rows.push(text(SocialRowKind::Note, note.into()));
     }
@@ -142,6 +109,14 @@ fn sidebar_rows(snapshot: &SocialSnapshot, filtered: bool) -> Vec<SlintSocialRow
         rows.extend(outgoing.map(|p| person(SocialRowKind::Outgoing, "Pending", p)));
     }
     rows
+}
+
+pub fn action(view: ActionView) -> SlintAction {
+    SlintAction {
+        label: view.label.into(),
+        hint: view.hint.into(),
+        enabled: view.enabled,
+    }
 }
 
 pub fn apply(ui: &MainWindow, snapshot: &SocialSnapshot) {
@@ -170,10 +145,29 @@ pub fn apply(ui: &MainWindow, snapshot: &SocialSnapshot) {
 
     let filtered = !bridge.get_filter_text().trim().is_empty();
     let rows = sidebar_rows(snapshot, filtered);
-    let model = bridge.get_rows();
-    match model.as_any().downcast_ref::<VecModel<SlintSocialRow>>() {
-        Some(model) => sync_vec_model(model, rows, |r| (r.kind, r.user_id.clone())),
-        None => bridge.set_rows(ModelRc::from(Rc::new(VecModel::from(rows)))),
+    show_rows(
+        bridge.get_rows(),
+        rows,
+        |r| (r.kind, r.user_id.clone()),
+        |rows| bridge.set_rows(rows),
+    );
+
+    // As a list of one, so that a press on an invite cannot be released onto the
+    // next one.
+    show_rows(
+        bridge.get_invites(),
+        snapshot.invite.iter().map(slint_invite).collect(),
+        |i| i.key,
+        |invites| bridge.set_invites(invites),
+    );
+
+    // A new list only for a new question, so that a press on one cannot be
+    // released onto the next one, and the options stay scrolled.
+    let shown = bridge.get_held_launches().row_data(0).map(|held| held.key);
+    let held = snapshot.held_launch.as_ref().map(slint_held_launch);
+    if shown != held.as_ref().map(|held| held.key) {
+        bridge.set_options_key(0);
+        bridge.set_held_launches(ModelRc::new(VecModel::from_iter(held)));
     }
 
     bridge.set_has_person(snapshot.detail.is_some());
@@ -186,6 +180,8 @@ pub fn apply(ui: &MainWindow, snapshot: &SocialSnapshot) {
             presence: d.state.map_or(PresenceKind::Unknown, presence_kind),
             game: d.game.as_str().into(),
             status_text: d.status_text.as_str().into(),
+            join: d.join.map(action).unwrap_or_default(),
+            invite: d.invite.map(action).unwrap_or_default(),
             busy: d.busy,
         });
     }
@@ -211,6 +207,29 @@ pub fn apply(ui: &MainWindow, snapshot: &SocialSnapshot) {
     }
 }
 
+pub fn slint_invite(invite: &InviteView) -> SlintInvite {
+    SlintInvite {
+        key: invite.key.0 as i32,
+        from: invite.from.as_str().into(),
+        game: invite.game.as_str().into(),
+        join: action(invite.join),
+        more: invite.more as i32,
+    }
+}
+
+fn slint_held_launch(held: &HeldLaunchView) -> SlintHeldLaunch {
+    let options = held.options.iter().map(|option| SlintLaunchOption {
+        text: option.text.expose().into(),
+        has_path: option.has_path,
+    });
+    SlintHeldLaunch {
+        key: held.key as i32,
+        from: held.from.as_str().into(),
+        game: held.game.as_str().into(),
+        options: ModelRc::new(VecModel::from_iter(options)),
+    }
+}
+
 pub fn bind(ui: &MainWindow, commands: UnboundedSender<UiCommand>) {
     let bridge = ui.global::<SocialBridge>();
     let send = |command: fn(String) -> SocialCommand| {
@@ -226,6 +245,18 @@ pub fn bind(ui: &MainWindow, commands: UnboundedSender<UiCommand>) {
     bridge.on_remove(send(SocialCommand::Remove));
     bridge.on_search(send(SocialCommand::Search));
     bridge.on_send_request(send(SocialCommand::SendRequest));
+    bridge.on_join_friend(send(SocialCommand::JoinFriend));
+    bridge.on_invite_friend(send(SocialCommand::InviteFriend));
+    let send_key = |command: fn(u64) -> SocialCommand| {
+        let commands = commands.clone();
+        move |key: i32| {
+            let _ = commands.send(UiCommand::Social(command(key as u64)));
+        }
+    };
+    bridge.on_join_invite(send_key(|key| SocialCommand::JoinInvite(InviteKey(key))));
+    bridge.on_dismiss_invite(send_key(|key| SocialCommand::DismissInvite(InviteKey(key))));
+    bridge.on_launch_held(send_key(SocialCommand::LaunchHeld));
+    bridge.on_cancel_held(send_key(SocialCommand::CancelHeld));
     bridge.on_refresh(move || {
         let _ = commands.send(UiCommand::Social(SocialCommand::Refresh));
     });
@@ -233,12 +264,15 @@ pub fn bind(ui: &MainWindow, commands: UnboundedSender<UiCommand>) {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::rc::Rc;
 
-    use slint::ModelExt;
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
+    use slint::{LogicalPosition, LogicalSize, PlatformError, Rgb8Pixel};
+    use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
-    use crate::social_state::{FriendDetail, FriendRow, SearchView};
+    use crate::social_state::{FriendDetail, FriendRow, OverGame, SearchView};
 
     fn snapshot() -> SocialSnapshot {
         SocialSnapshot {
@@ -247,6 +281,7 @@ mod tests {
             auth_expired: false,
             pill: String::new(),
             has_attention: true,
+            invite: None,
             loaded: true,
             problem: String::new(),
             live: true,
@@ -268,9 +303,13 @@ mod tests {
                 state: Some(PresenceState::Online),
                 game: String::new(),
                 status_text: String::new(),
+                join: None,
+                invite: None,
                 busy: false,
             }),
             search: SearchView::default(),
+            over_game: OverGame::default(),
+            held_launch: None,
         }
     }
 
@@ -285,64 +324,6 @@ mod tests {
             let rows = sidebar_rows(&snapshot, false);
             let friend = rows.iter().find(|r| r.kind == SocialRowKind::Friend);
             assert_eq!(friend.unwrap().presence, shown);
-        }
-    }
-
-    #[test]
-    fn test_changed_rows_lists_only_differing_rows_when_count_and_keys_are_unchanged() {
-        // Rows are (key, status).
-        let key = |r: &(&str, i32)| r.0.to_string();
-        let rows = [("a", 1), ("b", 2), ("c", 3)];
-        assert_eq!(changed_rows(&rows, &rows[..2], key), None);
-        assert_eq!(changed_rows(&rows[..2], &rows, key), None);
-        assert_eq!(changed_rows(&rows, &rows, key), Some(vec![]));
-        assert_eq!(
-            changed_rows(&rows, &[("a", 1), ("b", 9), ("c", 3)], key),
-            Some(vec![1])
-        );
-        assert_eq!(
-            changed_rows(&rows, &[("a", 0), ("b", 2), ("c", 4)], key),
-            Some(vec![0, 2])
-        );
-        assert_eq!(
-            changed_rows::<(&str, i32), String>(&[], &[], key),
-            Some(vec![])
-        );
-        // Same count but a different game at a row (a reorder): replace the whole
-        // model, so a press can't be released onto another game.
-        assert_eq!(
-            changed_rows(&rows, &[("a", 1), ("c", 3), ("b", 2)], key),
-            None
-        );
-        assert_eq!(
-            changed_rows(&rows, &[("a", 1), ("b", 2), ("d", 3)], key),
-            None
-        );
-    }
-
-    #[test]
-    fn test_sync_vec_model_updates_rows_in_place() {
-        let model = Rc::new(VecModel::from(vec![("a", 1), ("b", 2)]));
-        // Sees every row that is rebuilt.
-        let rebuilt = Rc::new(RefCell::new(vec![]));
-        let log = rebuilt.clone();
-        let window = model.clone().filter(move |row| {
-            log.borrow_mut().push(*row);
-            true
-        });
-        assert_eq!(window.row_count(), 2);
-        for (new, expected) in [
-            (vec![("a", 1), ("b", 9)], vec![("b", 9)]),
-            (vec![("a", 1), ("b", 9)], vec![]),
-            (vec![("b", 9), ("a", 1)], vec![("b", 9), ("a", 1)]),
-            (vec![("b", 9)], vec![("b", 9)]),
-            (vec![], vec![]),
-        ] {
-            rebuilt.borrow_mut().clear();
-            sync_vec_model(&model, new.clone(), |r| r.0);
-            assert_eq!(model.iter().collect::<Vec<_>>(), new);
-            assert_eq!(window.row_count(), new.len());
-            assert_eq!(*rebuilt.borrow(), expected);
         }
     }
 
@@ -366,6 +347,117 @@ mod tests {
         assert!(closes_remove_dialog(3, "1", &shown));
         shown.detail = None;
         assert!(closes_remove_dialog(3, "1", &shown));
+    }
+
+    /// Draws the window into memory.
+    struct InMemory(Rc<MinimalSoftwareWindow>);
+
+    impl Platform for InMemory {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn click(window: &MinimalSoftwareWindow, (x, y): (f32, f32)) {
+        let position = LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        for event in [
+            WindowEvent::PointerMoved { position },
+            WindowEvent::PointerPressed { position, button },
+            WindowEvent::PointerReleased { position, button },
+        ] {
+            window.window().dispatch_event(event);
+        }
+        draw(window);
+    }
+
+    /// Also lays the window out, so that the next click finds its buttons.
+    fn draw(window: &MinimalSoftwareWindow) -> Vec<Rgb8Pixel> {
+        window.request_redraw();
+        let size = window.size();
+        let mut pixels = vec![Rgb8Pixel::default(); (size.width * size.height) as usize];
+        window.draw_if_needed(|renderer| {
+            renderer.render(&mut pixels, size.width as usize);
+        });
+        pixels
+    }
+
+    fn held(key: u64) -> SocialSnapshot {
+        let code = r"-logFile Z:\home\you\.bashrc".to_string().into();
+        SocialSnapshot {
+            held_launch: Some(HeldLaunchView::new(key, "Bob", "Game One", &code)),
+            ..snapshot()
+        }
+    }
+
+    #[test]
+    fn test_held_launch_starts_only_from_its_options() {
+        const SHOW_OPTIONS: (f32, f32) = (870.0, 73.0);
+        const CANCEL: (f32, f32) = (959.0, 73.0);
+        const LAUNCH_ONCE: (f32, f32) = (704.0, 483.0);
+        const CANCEL_OPTIONS: (f32, f32) = (604.0, 483.0);
+        // Slint needs a thread of its own.
+        let test = || {
+            let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+            slint::platform::set_platform(Box::new(InMemory(window.clone()))).unwrap();
+            let ui = MainWindow::new().unwrap();
+            let (commands, mut sent) = unbounded_channel();
+            bind(&ui, commands);
+            ui.show().unwrap();
+            window.set_size(LogicalSize::new(1000.0, 700.0));
+            let options_open = || {
+                let open = ui.global::<SocialBridge>().get_options_key() != 0;
+                // Nothing behind the options may take the keyboard.
+                assert_eq!(ui.get_any_modal_open(), open);
+                open
+            };
+            let mut sent = || match sent.try_recv().ok()? {
+                UiCommand::Social(command) => Some(command),
+                other => panic!("{other:?}"),
+            };
+
+            apply(&ui, &held(7));
+            draw(&window);
+            click(&window, LAUNCH_ONCE);
+            assert_eq!(sent(), None, "the options were not seen");
+            click(&window, SHOW_OPTIONS);
+            assert!(options_open());
+            assert_eq!(sent(), None);
+            // Other news about friends change nothing.
+            apply(&ui, &held(7));
+            assert!(options_open());
+            click(&window, LAUNCH_ONCE);
+            assert_eq!(sent(), Some(SocialCommand::LaunchHeld(7)));
+            assert!(!options_open());
+
+            click(&window, SHOW_OPTIONS);
+            click(&window, CANCEL_OPTIONS);
+            assert_eq!(sent(), Some(SocialCommand::CancelHeld(7)));
+            assert!(!options_open());
+            click(&window, CANCEL);
+            assert_eq!(sent(), Some(SocialCommand::CancelHeld(7)));
+
+            click(&window, SHOW_OPTIONS);
+            apply(&ui, &held(8));
+            assert!(!options_open(), "those were of another question");
+            click(&window, SHOW_OPTIONS);
+            assert!(options_open());
+            apply(&ui, &snapshot());
+            assert!(!options_open());
+            draw(&window);
+            click(&window, SHOW_OPTIONS);
+            assert!(!options_open(), "nothing is held");
+
+            let mut long_names = held(9);
+            let launch = long_names.held_launch.as_mut().unwrap();
+            launch.from = "Longname".repeat(20);
+            launch.game = "Long title ".repeat(20);
+            apply(&ui, &long_names);
+            draw(&window);
+            click(&window, SHOW_OPTIONS);
+            assert!(options_open(), "the button is still there");
+        };
+        std::thread::spawn(test).join().unwrap();
     }
 
     #[test]

@@ -12,6 +12,7 @@ use nebula_core::http::configure_network;
 use nebula_core::launcher::{launch_game_with_hooks, LaunchHooks, LaunchOptions, LaunchPhase};
 use nebula_core::library::load_library_cache;
 use nebula_core::manifest::require_addable_gog_game;
+use nebula_core::redacted::RedactedString;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::info;
 
@@ -67,8 +68,8 @@ impl WorkerState {
             tokio::task::spawn_blocking(move || AppConfig::update_locked(&cfg_path, mutator)).await;
         match res {
             Ok(Ok((candidate, out))) => {
-                self.config = candidate;
-                self.refresh_local_builds().await;
+                self.set_config(candidate);
+                self.refresh_local_info().await;
                 self.sink.push_modal_closed(modal);
                 Some(out)
             }
@@ -103,8 +104,13 @@ impl WorkerState {
         }
     }
 
-    /// Returns whether the launch began. Why it did not is on the banner.
-    pub(super) fn start_game_launch(&mut self, slug: &str, offline: bool) -> bool {
+    /// If it cannot be launched, the banner says why.
+    pub(super) fn start_game_launch(
+        &mut self,
+        slug: &str,
+        offline: bool,
+        join_session: Option<RedactedString>,
+    ) {
         let guards = self.session_guards_for_configured_slug(slug);
         let allowed = if offline {
             guards.can_play_offline
@@ -123,18 +129,18 @@ impl WorkerState {
                     "Another game is already running online on {DEFAULT_COMM_ADDR}. Stop it first or use Play Offline."
                 ));
             }
-            return false;
+            return;
         }
         let game_name = match self.config.get_game(slug) {
             Ok(g) => g.name.clone(),
             Err(e) => {
                 self.banner_err(e.to_string());
-                return false;
+                return;
             }
         };
         if let Err(e) = self.config.validate_game(slug) {
             self.banner_err(e.to_string());
-            return false;
+            return;
         }
 
         let (stop_tx, stop_rx) = oneshot::channel();
@@ -163,6 +169,7 @@ impl WorkerState {
         let cfg_clone = self.config.clone();
         let auth_client = self.auth_client.clone();
         let auth_path = self.auth_path();
+        let comm_addr = self.comm_addr;
         let slug_clone = slug.to_string();
         let ev_tx = self.ev_tx.clone();
         let on_comm_ready = self.game_ready_hook(slug);
@@ -170,7 +177,8 @@ impl WorkerState {
             let opts = LaunchOptions {
                 offline,
                 expected_user_id,
-                ..LaunchOptions::default()
+                join: join_session,
+                comm_addr,
             };
             let shutdown = async move {
                 let _ = stop_rx.await;
@@ -205,6 +213,8 @@ impl WorkerState {
                 online: !offline,
                 name: game_name,
                 launch_phase: initial_phase,
+                comm: None,
+                lobby: None,
                 stop_requested: false,
                 stop_tx: Some(stop_tx),
                 join,
@@ -212,7 +222,6 @@ impl WorkerState {
         );
         info!(slug = %slug, offline, "launched game from GUI");
         self.push_snapshot_and_maybe_cover();
-        true
     }
 
     pub(super) async fn handle_command(&mut self, cmd: UiCommand) -> bool {
@@ -235,7 +244,7 @@ impl WorkerState {
                 match cfg_res {
                     Ok(cfg) => {
                         configure_network(cfg.network);
-                        self.config = cfg;
+                        self.set_config(cfg);
                     }
                     Err(e) => {
                         self.config.games.clear();
@@ -255,7 +264,7 @@ impl WorkerState {
                 if cache_owner_mismatch {
                     self.drop_library_cache("another account's");
                 }
-                self.refresh_local_builds().await;
+                self.refresh_local_info().await;
                 self.tab = default_tab(&self.config);
                 self.start_social();
                 self.push_snapshot_and_maybe_cover();
@@ -434,7 +443,7 @@ impl WorkerState {
                 self.push_snapshot_and_maybe_cover();
             }
             UiCommand::LaunchGame { slug, offline } => {
-                self.start_game_launch(&slug, offline);
+                self.start_game_launch(&slug, offline, None);
             }
             UiCommand::StopGame { slug } => {
                 if let Some((tx, name)) = self.running_games.get_mut(&slug).and_then(|h| {
@@ -444,6 +453,10 @@ impl WorkerState {
                     let _ = tx.send(());
                     self.banner_ok(format!("Stopping {name}..."));
                 }
+                if let Some(runtime) = self.social_runtime.as_mut() {
+                    runtime.disconnect_game(&slug);
+                }
+                self.push_social();
             }
             UiCommand::InstallGame {
                 id_or_slug,
@@ -633,8 +646,8 @@ impl WorkerState {
                         return true;
                     }
                 };
-                self.config = fresh;
-                self.refresh_local_builds().await;
+                self.set_config(fresh);
+                self.refresh_local_info().await;
                 self.push_snapshot_and_maybe_cover();
                 if !self
                     .session_guards_for_configured_slug(&slug)
@@ -737,8 +750,8 @@ impl WorkerState {
                         return true;
                     }
                 };
-                self.config = fresh;
-                self.refresh_local_builds().await;
+                self.set_config(fresh);
+                self.refresh_local_info().await;
                 self.push_snapshot_and_maybe_cover();
                 self.sink
                     .push_runner_settings(RunnerSettingsDraft::from_config(&self.config));

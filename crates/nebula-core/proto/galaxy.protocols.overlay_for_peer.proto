@@ -1,0 +1,24 @@
+syntax = "proto2";
+
+package galaxy.protocols.overlay_for_peer;
+
+enum MessageSort {
+    MESSAGE_SORT = 6;
+}
+
+enum MessageType {
+    UNKNOWN_MESSAGE = 0;
+    SHOW_INVITATION_DIALOG = 2;
+    GAME_JOIN_REQUEST_NOTIFICATION = 3;
+}
+
+message ShowInvitationDialog {
+    optional string connection_string = 1;
+}
+
+message GameJoinRequestNotification {
+    // Public copies of this file say uint64, but Galaxy64.dll reads and writes a fixed64.
+    optional fixed64 inviter_id = 1;
+    optional string connection_string = 2;
+    optional string client_id = 3;
+}

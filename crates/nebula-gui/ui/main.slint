@@ -1,10 +1,12 @@
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme, SlintGameRow } from "theme.slint";
 import { PillBadge, NebulaButton, DarkInput, NebulaCheckBox, OsToggle, FormField, PathField, ProgressCard, LaunchProgressCard } from "widgets.slint";
-import { LoginModal, AccountModal, SignOutModal, AddExistingModal, LaunchOptionsModal, RunnerSettingsModal, ConfirmCancelUpdateModal, ConfirmCloseModal, ConfirmRemoveFriendModal, ShuttingDownOverlay } from "dialogs.slint";
-import { FriendsTab, SocialBridge } from "friends.slint";
+import { LoginModal, AccountModal, SignOutModal, AddExistingModal, LaunchOptionsModal, RunnerSettingsModal, ConfirmCancelUpdateModal, ConfirmCloseModal, ReviewLaunchModal, ConfirmRemoveFriendModal, ShuttingDownOverlay } from "dialogs.slint";
+import { FriendsTab, InviteBanner, HeldLaunchBanner, SocialBridge } from "friends.slint";
 
-export { SlintGameRow, SocialBridge }
+import { InviteNotice, InvitePanel } from "panel.slint";
+
+export { SlintGameRow, SocialBridge, InvitePanel, InviteNotice }
 
 component DetailCoverBox inherits Rectangle {
     in property <bool> has-cover;
@@ -171,6 +173,7 @@ export component MainWindow inherits Window {
     in property <string> auth-username: "";
     in property <string> auth-user-id: "";
     in property <string> auth-token-status: "";
+    in property <bool> auth-expired: false;
     in property <string> auth-url: "";
     in property <bool> syncing-library: false;
     in property <bool> checking-updates: false;
@@ -300,6 +303,7 @@ export component MainWindow inherits Window {
         || root.launch-modal-open
         || root.runner-modal-open
         || SocialBridge.remove-open
+        || SocialBridge.options-key != 0
         || root.overlay-above-modals;
 
     // Callbacks into Rust controller
@@ -488,6 +492,9 @@ export component MainWindow inherits Window {
         }
 
         if root.banner-visible: Rectangle { height: 1px; background: root.banner-is-error ? Theme.crimson : Theme.border; }
+
+        for invite in SocialBridge.invites: InviteBanner { invite: invite; }
+        for held in SocialBridge.held-launches: HeldLaunchBanner { held: held; }
 
         // 2. Main Split Content Area
         Rectangle {
@@ -977,7 +984,7 @@ export component MainWindow inherits Window {
         username: root.auth-username;
         user-id: root.auth-user-id;
         token-status: root.auth-token-status;
-        session-expired: SocialBridge.auth-expired;
+        session-expired: root.auth-expired;
         focus-active: !root.overlay-above-modals;
         sign-in-again => {
             root.account-modal-open = false;
@@ -1102,6 +1109,21 @@ export component MainWindow inherits Window {
         confirm => {
             SocialBridge.remove-open = false;
             SocialBridge.remove(SocialBridge.remove-user-id);
+        }
+    }
+
+    if SocialBridge.options-key != 0: ReviewLaunchModal {
+        width: 100%;
+        height: 100%;
+        held: SocialBridge.held-launches[0];
+        focus-active: !root.overlay-above-modals;
+        cancel => {
+            SocialBridge.options-key = 0;
+            SocialBridge.cancel-held(self.held.key);
+        }
+        launch => {
+            SocialBridge.options-key = 0;
+            SocialBridge.launch-held(self.held.key);
         }
     }
 

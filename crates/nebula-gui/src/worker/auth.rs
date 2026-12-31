@@ -27,10 +27,10 @@ impl WorkerState {
         tokens.is_some_and(|t| t.is_expired_or_near(current_unix_secs()))
     }
 
-    /// Ends everything that belongs to the current GOG session.
+    /// Ends everything that belongs to the current GOG session. The caller then
+    /// sets `auth_view`.
     fn end_session(&mut self) {
         self.social_generation += 1;
-        self.social_auth_expired = false;
         self.stop_social();
         self.sync_slot.cancel();
         if let Some(task) = self.token_warm_task.take() {
@@ -58,7 +58,7 @@ impl WorkerState {
             }
             Some(_) => {
                 self.end_session();
-                self.social_auth_expired = true;
+                self.auth_view.expired = true;
                 self.auth_view.token_status = "Session expired".to_string();
                 self.banner_err("Your GOG session has expired. Sign in again.");
             }
@@ -75,7 +75,6 @@ impl WorkerState {
     /// GOG accepts `tokens` of the account on screen. After an expiry, someone
     /// signed in again outside this window.
     pub(super) fn confirm_sign_in(&mut self, tokens: &AuthTokens) {
-        self.social_auth_expired = false;
         self.auth_view = AuthView::of(tokens);
         self.start_social();
         self.push_snapshot_and_maybe_cover();

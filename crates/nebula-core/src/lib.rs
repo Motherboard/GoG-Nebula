@@ -12,6 +12,7 @@ pub mod library;
 pub mod manifest;
 pub mod notify;
 pub mod pusher;
+pub mod redacted;
 pub mod social;
 
 pub mod proto {
@@ -23,6 +24,13 @@ pub mod proto {
         include!(concat!(
             env!("OUT_DIR"),
             "/galaxy.protocols.communication_service.rs"
+        ));
+    }
+
+    pub mod overlay {
+        include!(concat!(
+            env!("OUT_DIR"),
+            "/galaxy.protocols.overlay_for_peer.rs"
         ));
     }
 
@@ -49,6 +57,46 @@ pub(crate) mod test_support {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::Notify;
     use tokio::task::JoinHandle;
+
+    /// What was logged since [`capture_log`].
+    #[derive(Clone, Default)]
+    pub struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            std::io::Write::write(&mut *self.0.lock().unwrap(), bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Log {
+        pub fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+
+        pub fn clear(&self) {
+            self.0.lock().unwrap().clear();
+        }
+    }
+
+    /// Captures what this thread logs, as long as the second value is kept.
+    pub fn capture_log(level: tracing::Level) -> (Log, impl Sized) {
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(level)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let capture = tracing::subscriber::set_default(subscriber);
+        // With a single subscriber, tracing turns off a log line for good if a
+        // test without one, on another thread, happens to reach it first.
+        let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        (log, (capture, second))
+    }
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 

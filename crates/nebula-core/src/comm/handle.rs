@@ -4,17 +4,34 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use prost::Message;
-use tokio::sync::{broadcast, mpsc};
-use tracing::warn;
+use std::time::Duration;
 
+use futures_util::future::join_all;
+use prost::Message;
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::time::timeout;
+use tracing::{debug, warn};
+
+use crate::auth::GameCredentials;
 use crate::comm::framing::Frame;
 use crate::comm::CommEvent;
-use crate::proto::{pb, webbroker};
+use crate::encode_galaxy_user_id;
+use crate::proto::{overlay, pb, webbroker};
 
 /// Messages waiting for one game. A game that reads too slowly misses the ones
 /// that do not fit.
 const OUTBOUND_CAPACITY: usize = 64;
+
+/// A join that the game has not been sent by then has failed.
+const JOIN_TIMEOUT: Duration = Duration::from_millis(2500);
+
+/// A message to write to a game.
+pub(super) struct Outbound {
+    pub(super) frame: Arc<Frame>,
+    /// Tells the sender that it was written. A message whose sender has given up
+    /// must not be written.
+    pub(super) written: Option<oneshot::Sender<()>>,
+}
 
 /// A handle to a comm server. It works before the server runs, and keeps
 /// working, with nothing connected, after it has stopped.
@@ -35,15 +52,17 @@ impl CommHandle {
     }
 
     /// Adds a connection, with the messages to write to it.
-    pub(super) fn register(&self) -> (Registration, mpsc::Receiver<Arc<Frame>>) {
+    pub(super) fn register(&self) -> (Registration, mpsc::Receiver<Outbound>) {
         let (outbound, outbound_rx) = mpsc::channel(OUTBOUND_CAPACITY);
         let mut connections = self.registry.lock();
         let id = connections.next_id;
         connections.next_id += 1;
-        let topics = HashSet::new();
-        connections
-            .by_id
-            .insert(id, Connection { topics, outbound });
+        let connection = Connection {
+            credentials: None,
+            topics: HashSet::new(),
+            outbound,
+        };
+        connections.by_id.insert(id, connection);
         let registry = self.registry.clone();
         (Registration { registry, id }, outbound_rx)
     }
@@ -77,13 +96,77 @@ impl CommHandle {
         if subscribers.is_empty() {
             return;
         }
+        debug!(topic, games = subscribers.len(), "passing a live event on");
         let frame = Arc::new(topic_message_frame(topic, content, id));
         for outbound in subscribers {
             // A closed queue is a game that has just disconnected.
-            if let Err(mpsc::error::TrySendError::Full(_)) = outbound.try_send(frame.clone()) {
+            let message = Outbound {
+                frame: frame.clone(),
+                written: None,
+            };
+            if let Err(mpsc::error::TrySendError::Full(_)) = outbound.try_send(message) {
                 warn!(topic, "a game is not reading; dropped a message for it");
             }
         }
+    }
+
+    /// Whether a game is connected and signed in.
+    pub fn has_signed_in_game(&self) -> bool {
+        let connections = self.registry.lock();
+        let mut games = connections.by_id.values();
+        games.any(|c| c.client_id().is_some())
+    }
+
+    /// What the game with `client_id` has signed in with, while it is connected.
+    pub fn game_credentials(&self, client_id: &str) -> Option<GameCredentials> {
+        let connections = self.registry.lock();
+        let mut games = connections.by_id.values();
+        let game = games.find(|c| c.client_id() == Some(client_id))?;
+        game.credentials.clone()
+    }
+
+    /// Tells the game with `client_id` to join a friend's session, if it is
+    /// signed in. Returns how many connections it was written to, after at most
+    /// 2.5 seconds. It is not written any more after that.
+    pub async fn send_game_join_request(
+        &self,
+        client_id: &str,
+        inviter_id: u64,
+        connection_string: &str,
+    ) -> usize {
+        let games: Vec<_> = {
+            let connections = self.registry.lock();
+            let signed_in = connections.by_id.values();
+            signed_in
+                .filter(|c| c.client_id() == Some(client_id))
+                .map(|c| c.outbound.clone())
+                .collect()
+        };
+        let frame = Arc::new(join_request_frame(client_id, inviter_id, connection_string));
+        let sent = games.into_iter().map(|outbound| {
+            let (written, was_written) = oneshot::channel();
+            let message = Outbound {
+                frame: frame.clone(),
+                written: Some(written),
+            };
+            timeout(JOIN_TIMEOUT, async move {
+                outbound.send(message).await.is_ok() && was_written.await.is_ok()
+            })
+        });
+        let sent = join_all(sent).await;
+        let written = sent.iter().filter(|sent| **sent == Ok(true)).count();
+        debug!(
+            connections = sent.len(),
+            written, "wrote a join to the game"
+        );
+        written
+    }
+
+    /// Makes games that sign in from now on ask us to invite friends, with
+    /// [`CommEvent::InviteDialogRequested`], instead of doing nothing. We must
+    /// then let the user choose whom.
+    pub fn announce_overlay(&self) {
+        self.registry.lock().overlay_announced = true;
     }
 }
 
@@ -94,15 +177,35 @@ fn topic_message_frame(topic: &str, content: &str, id: u64) -> Frame {
         id: Some(id),
     }
     .encode_to_vec();
+    notification_frame(
+        webbroker::MessageSort::MessageSort as u32,
+        webbroker::MessageType::MessageFromTopic as u32,
+        payload,
+    )
+}
+
+fn join_request_frame(client_id: &str, inviter_id: u64, connection_string: &str) -> Frame {
+    let payload = overlay::GameJoinRequestNotification {
+        inviter_id: Some(encode_galaxy_user_id(inviter_id)),
+        connection_string: Some(connection_string.to_string()),
+        // A game ignores a join that is not for its own client ID.
+        client_id: Some(client_id.to_string()),
+    }
+    .encode_to_vec();
+    notification_frame(
+        overlay::MessageSort::MessageSort as u32,
+        overlay::MessageType::GameJoinRequestNotification as u32,
+        payload,
+    )
+}
+
+/// A message that is not an answer.
+pub(super) fn notification_frame(sort: u32, msg_type: u32, payload: Vec<u8>) -> Frame {
     let header = pb::Header {
-        sort: webbroker::MessageSort::MessageSort as u32,
-        r#type: webbroker::MessageType::MessageFromTopic as u32,
+        sort,
+        r#type: msg_type,
         size: Some(payload.len() as u32),
-        oseq: None,
-        rseq: None,
-        code: None,
-        description: None,
-        retry_after: None,
+        ..Default::default()
     };
     Frame { header, payload }
 }
@@ -114,12 +217,21 @@ struct Registry(Arc<Mutex<Connections>>);
 #[derive(Default)]
 struct Connections {
     next_id: u64,
+    overlay_announced: bool,
     by_id: HashMap<u64, Connection>,
 }
 
 struct Connection {
+    /// Set once the game has signed in.
+    credentials: Option<GameCredentials>,
     topics: HashSet<String>,
-    outbound: mpsc::Sender<Arc<Frame>>,
+    outbound: mpsc::Sender<Outbound>,
+}
+
+impl Connection {
+    fn client_id(&self) -> Option<&str> {
+        self.credentials.as_ref().map(|c| c.client_id.as_str())
+    }
 }
 
 impl Registry {
@@ -140,6 +252,22 @@ impl Registration {
             connection.topics.insert(topic.to_string());
         }
     }
+
+    pub(super) fn set_credentials(&self, credentials: GameCredentials) {
+        if let Some(connection) = self.registry.lock().by_id.get_mut(&self.id) {
+            connection.credentials = Some(credentials);
+        }
+    }
+
+    pub(super) fn client_id(&self) -> Option<String> {
+        let connections = self.registry.lock();
+        let client_id = connections.by_id.get(&self.id)?.client_id()?;
+        Some(client_id.to_string())
+    }
+
+    pub(super) fn overlay_announced(&self) -> bool {
+        self.registry.lock().overlay_announced
+    }
 }
 
 impl Drop for Registration {
@@ -156,7 +284,7 @@ pub(crate) mod test_util {
     pub(crate) struct FakeGame {
         pub(crate) comm: CommHandle,
         registration: Registration,
-        outbound: mpsc::Receiver<Arc<Frame>>,
+        outbound: mpsc::Receiver<Outbound>,
     }
 
     impl FakeGame {
@@ -181,7 +309,7 @@ pub(crate) mod test_util {
         }
 
         pub(crate) async fn next_message(&mut self) -> webbroker::MessageFromTopic {
-            let frame = self.outbound.recv().await.unwrap();
+            let frame = self.outbound.recv().await.unwrap().frame;
             webbroker::MessageFromTopic::decode(frame.payload.as_slice()).unwrap()
         }
     }

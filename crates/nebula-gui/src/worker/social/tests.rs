@@ -16,7 +16,7 @@ use nebula_core::social::SocialClient;
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 
-use super::{SocialCommand, SocialEvent};
+use super::{SocialCommand, SocialEvent, SocialRuntime};
 use crate::social_state::SocialSnapshot;
 use crate::state::{GameKey, RunnerSettingsDraft, TabKind};
 use crate::worker::events::InternalEvent;
@@ -26,19 +26,24 @@ use crate::worker::tests::{
 };
 use crate::worker::{UiCommand, WorkerState};
 
+mod inviting;
+mod joins;
+mod logging;
+
 /// GOG's web services for account `111`. Unknown requests get a 404.
 #[derive(Default)]
 struct Site {
     answers: Mutex<HashMap<String, (&'static str, String)>>,
     requests: Mutex<Vec<String>>,
     /// While `true`, the list of friends gets no answer.
-    held: watch::Sender<bool>,
+    held: watch::Sender<Option<&'static str>>,
 }
 
 const FRIENDS: &str = "GET /users/111/friends";
 const INCOMING: &str = "GET /users/111/invitations";
 const OUTGOING: &str = "GET /users/111/sent_invites";
 const STATUSES: &str = "GET /statuses";
+const INBOX: &str = "GET /clients/46899977096215655/users/111/notifications";
 
 impl Site {
     /// Alice with the friends Bob (`2`, playing `900`) and Cleo (`3`, offline)
@@ -47,7 +52,9 @@ impl Site {
         let site = Arc::new(Self::default());
         site.friends(&[("2", "Bob"), ("3", "Cleo")]);
         site.incoming(&[("7", "Dan")]);
-        site.answer(OUTGOING, "200 OK", r#"{"items":[]}"#);
+        for empty in [OUTGOING, INBOX] {
+            site.answer(empty, "200 OK", r#"{"items":[]}"#);
+        }
         site.status("2", "900");
         for change in ["POST /users/111/status", "DELETE /users/111/status"] {
             site.answer(change, "204 No Content", "");
@@ -66,9 +73,8 @@ impl Site {
                     let request = String::from_utf8_lossy(&buf[..n]);
                     let line = request.split(" HTTP").next().unwrap_or("").to_string();
                     shared.requests.lock().unwrap().push(line.clone());
-                    if line == FRIENDS {
-                        let _ = shared.held.subscribe().wait_for(|held| !held).await;
-                    }
+                    let released = |held: &Option<&str>| held.is_none_or(|h| !line.starts_with(h));
+                    let _ = shared.held.subscribe().wait_for(released).await;
                     let (status, body) = shared.answer_to(&line);
                     write_http(&mut stream, status, &body).await;
                 });
@@ -138,6 +144,8 @@ struct Rig {
     sink: Arc<MockSink>,
     ev_rx: mpsc::UnboundedReceiver<InternalEvent>,
     site: Arc<Site>,
+    /// Where the site is.
+    base: String,
     shown: Arc<Shown>,
 }
 
@@ -166,6 +174,7 @@ impl Rig {
             sink,
             ev_rx,
             site,
+            base,
             shown,
         }
     }
@@ -190,7 +199,7 @@ impl Rig {
         self.state
             .social_runtime
             .as_ref()
-            .is_some_and(|r| r.refreshing)
+            .is_some_and(SocialRuntime::is_refreshing)
     }
 
     /// Until our online status was set (`POST`) or removed (`DELETE`) `count` times.
@@ -308,7 +317,7 @@ async fn test_events_from_an_old_generation_are_dropped() {
         rig.state.handle_internal(event).await;
     }
     assert_eq!(rig.friends().len(), 2);
-    assert!(!rig.state.social_auth_expired);
+    assert!(!rig.state.auth_view.expired);
 }
 
 #[tokio::test]
@@ -510,7 +519,7 @@ async fn test_remove_a_friend() {
     assert_eq!(rig.view().detail, None);
 
     // Asking them again must not turn the page.
-    let sent = r#"{"items":[{"id":"99","user":{"id":"3"},"status":1}]}"#;
+    let sent = r#"{"items":[{"id":"3","user_id":"3","date_created":"2026-12-25T16:38:35+00:00"}]}"#;
     rig.site.answer(OUTGOING, "200 OK", sent);
     let cleo = r#"{"items":[{"id":"3","username":"Cleo"}]}"#;
     rig.site.answer("GET /users?ids=3", "200 OK", cleo);
@@ -601,6 +610,42 @@ async fn test_first_connected_triggers_a_full_refresh() {
 }
 
 #[tokio::test]
+async fn test_friend_who_quits_goes_offline_while_connected() {
+    // GOG announces who comes online, but not who leaves.
+    let mut rig = Rig::new("social_friend_quits").await;
+    rig.event(SocialEvent::Live(PusherEvent::Connected)).await;
+    rig.loaded().await;
+    assert_eq!(rig.friends()[0], row("Bob", "In Game"));
+
+    rig.site.answer(STATUSES, "200 OK", r#"{"items":[]}"#);
+    let (lists, statuses) = (rig.site.count(FRIENDS), rig.site.count(STATUSES));
+    rig.event(SocialEvent::Tick).await;
+    rig.event(SocialEvent::Tick).await;
+    rig.until("Bob to be offline", |r| {
+        r.friends()[0] == row("Bob", "Offline")
+    })
+    .await;
+    assert_eq!(rig.site.count(STATUSES), statuses + 1, "every two minutes");
+    assert_eq!(
+        rig.site.count(FRIENDS),
+        lists,
+        "changes to it are announced"
+    );
+
+    // On the Friends tab, every minute.
+    rig.site.status("2", "900");
+    rig.state
+        .handle_command(UiCommand::SetTab(TabKind::Friends))
+        .await;
+    rig.event(SocialEvent::Tick).await;
+    rig.until("Bob to be back", |r| {
+        r.friends()[0] == row("Bob", "In Game")
+    })
+    .await;
+    assert_eq!(rig.site.count(FRIENDS), lists);
+}
+
+#[tokio::test]
 async fn test_a_change_during_a_refresh_is_not_missed() {
     let mut rig = Rig::new("social_again").await;
     rig.event(SocialEvent::Live(PusherEvent::Connected)).await;
@@ -619,7 +664,7 @@ async fn test_fallback_refresh_runs_only_while_disconnected() {
     let started = tokio::time::Instant::now();
     let refreshes = |rig: &mut Rig| {
         let was = rig.refreshing();
-        rig.state.social_runtime.as_mut().unwrap().end_refresh();
+        rig.state.social_runtime.as_mut().unwrap().end_refresh(true);
         was
     };
     assert!(refreshes(&mut rig), "the first one");
@@ -716,7 +761,7 @@ async fn test_sign_out_stops_everything() {
     rig.status_requests("POST", 1).await;
     rig.command(SocialCommand::SetFilter("bo".into())).await;
     rig.live(ParsedTopicEvent::FriendListChanged).await;
-    rig.site.held.send_replace(true);
+    rig.site.held.send_replace(Some(FRIENDS));
     let (friends, presence) = (rig.site.count(FRIENDS), rig.site.count(STATUSES));
     rig.command(SocialCommand::Refresh).await;
     let limit = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -726,7 +771,7 @@ async fn test_sign_out_stops_everything() {
     }
 
     rig.state.handle_command(sign_out("111")).await;
-    rig.site.held.send_replace(false);
+    rig.site.held.send_replace(None);
     let view = rig.view();
     assert!(!view.signed_in && view.friends.is_empty() && !view.has_attention);
     assert_eq!(view.pill, "Friends (Sign in)");
@@ -897,10 +942,15 @@ async fn test_a_game_gets_live_events_until_it_or_the_session_ends() {
     let mut rig = Rig::new("social_bridge").await;
     let alice = comm_server(tokens_of("111", "alice")).await;
     let bob = comm_server(tokens_of("222", "bob")).await;
-    let ready = |server: &CommServer| SocialEvent::GameReady {
-        slug: "g1".into(),
-        comm: server.handle(),
-    };
+    // Reports to the generation on screen, which an expiry changes.
+    async fn ready(rig: &mut Rig, server: &CommServer) {
+        let event = InternalEvent::GameReady {
+            social_generation: rig.state.social_generation,
+            slug: "g1".into(),
+            comm: server.handle(),
+        };
+        rig.state.handle_internal(event).await;
+    }
     let bridge = |rig: &Rig| rig.state.social_runtime.as_ref().unwrap().bridge("g1");
     async fn ended(bridge: AbortHandle) {
         let limit = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -910,7 +960,7 @@ async fn test_a_game_gets_live_events_until_it_or_the_session_ends() {
         }
     }
 
-    rig.event(ready(&bob)).await;
+    ready(&mut rig, &bob).await;
     assert!(bridge(&rig).is_none(), "not this account's game");
     // As the launcher does it.
     rig.state.game_ready_hook("g1")(alice.handle());
@@ -930,15 +980,15 @@ async fn test_a_game_gets_live_events_until_it_or_the_session_ends() {
     assert!(bridge(&rig).is_none());
     ended(first).await;
 
-    rig.event(ready(&alice)).await;
+    ready(&mut rig, &alice).await;
     let second = bridge(&rig).unwrap();
     rig.event(SocialEvent::SignInLost).await;
-    assert!(rig.state.social_auth_expired);
+    assert!(rig.state.auth_view.expired);
     ended(second).await;
 
     // A game that starts after an expiry ends the expiry.
-    rig.event(ready(&alice)).await;
-    assert!(!rig.state.social_auth_expired);
+    ready(&mut rig, &alice).await;
+    assert!(!rig.state.auth_view.expired);
     assert!(bridge(&rig).is_some());
 }
 

@@ -1,4 +1,5 @@
 use nebula_core::auth::{is_terminal_auth_error, AuthTokens};
+use nebula_core::comm::CommHandle;
 use nebula_core::config::AppConfig;
 use nebula_core::error::NebulaError;
 use nebula_core::launcher::LaunchPhase;
@@ -11,13 +12,25 @@ use crate::state::{
 };
 
 use super::jobs::JobOutcome;
-use super::social::SocialEvent;
+use super::social::{Lobby, SocialEvent};
 use super::{ModalKind, WorkerState};
 
 pub(super) enum InternalEvent {
     Social {
         social_generation: u64,
         event: SocialEvent,
+    },
+    /// The comm server of an online game is up.
+    GameReady {
+        social_generation: u64,
+        slug: String,
+        comm: CommHandle,
+    },
+    /// A game wants to invite friends. Not a `SocialEvent`, because the game
+    /// keeps its lobby while the GOG session is expired.
+    LobbyOpened {
+        slug: String,
+        lobby: Lobby,
     },
     LoginFinished(Result<AuthTokens, String>),
     /// The saved tokens of the account on screen were read, and refreshed if needed.
@@ -76,6 +89,16 @@ impl WorkerState {
                     self.handle_social_event(event).await;
                 }
             }
+            InternalEvent::GameReady {
+                social_generation,
+                slug,
+                comm,
+            } => {
+                if social_generation == self.social_generation {
+                    self.connect_game(slug, comm).await;
+                }
+            }
+            InternalEvent::LobbyOpened { slug, lobby } => self.lobby_opened(&slug, lobby),
             InternalEvent::LoginFinished(Ok(tokens)) => {
                 self.login_in_flight = false;
                 self.sink.push_login_busy(false);
@@ -289,9 +312,9 @@ impl WorkerState {
                             tokio::task::spawn_blocking(move || AppConfig::load_or_init(&cfg_path))
                                 .await
                         {
-                            self.config = reloaded;
+                            self.set_config(reloaded);
                         }
-                        self.refresh_local_builds().await;
+                        self.refresh_local_info().await;
                         if kind == JobKind::Install {
                             self.tab = GameTab::Installed;
                             self.selected_key = Some(GameKey::Installed(summary.slug.clone()));

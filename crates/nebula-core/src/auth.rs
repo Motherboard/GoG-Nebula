@@ -16,6 +16,7 @@ use crate::error::NebulaError;
 use crate::fs_util::write_file_atomic_private;
 #[cfg(unix)]
 use crate::fs_util::{acquire_sibling_file_lock as acquire_flock, LockWaitError, SiblingFileLock};
+use crate::redacted::RedactedString;
 
 pub const GALAXY_CLIENT_ID: &str = "46899977096215655";
 pub const GALAXY_CLIENT_SECRET: &str =
@@ -64,6 +65,13 @@ impl AuthTokens {
             .parse::<u64>()
             .map_err(|_| NebulaError::Auth(format!("invalid numeric user_id: {}", self.user_id)))
     }
+}
+
+/// What a game signs in to GOG with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameCredentials {
+    pub client_id: String,
+    pub client_secret: RedactedString,
 }
 
 #[derive(Clone, Deserialize)]
@@ -871,8 +879,7 @@ impl AuthClient {
 
     pub async fn exchange_game_token(
         &self,
-        client_id: &str,
-        client_secret: &str,
+        game: &GameCredentials,
         refresh_token: &str,
         openid: bool,
     ) -> Result<GameTokenResponse, NebulaError> {
@@ -882,8 +889,8 @@ impl AuthClient {
             let mut q = url.query_pairs_mut();
             q.append_pair("grant_type", "refresh_token")
                 .append_pair("without_new_session", "1")
-                .append_pair("client_id", client_id)
-                .append_pair("client_secret", client_secret)
+                .append_pair("client_id", &game.client_id)
+                .append_pair("client_secret", game.client_secret.expose())
                 .append_pair("refresh_token", refresh_token);
             if openid {
                 q.append_pair("scope", "openid");
@@ -1272,8 +1279,12 @@ mod tests {
         assert_eq!(load_tokens(&auth_path).unwrap().refresh_token, "ref2");
 
         // 4. exchange_game_token sends without_new_session=1 and scope=openid when openid=true
+        let game = GameCredentials {
+            client_id: "52906781386098560".into(),
+            client_secret: "bg3_sec".to_string().into(),
+        };
         let game_tok = client
-            .exchange_game_token("52906781386098560", "bg3_sec", "ref2", true)
+            .exchange_game_token(&game, "ref2", true)
             .await
             .unwrap();
         assert_eq!(game_tok.refresh_token, "game_ref");
@@ -1284,7 +1295,7 @@ mod tests {
 
         // 5. HTTP 403 maps to NebulaError::AuthHttp { status: 403, .. }
         let err = client
-            .exchange_game_token("52906781386098560", "bg3_sec", "bad_ref", false)
+            .exchange_game_token(&game, "bad_ref", false)
             .await
             .unwrap_err();
         assert!(matches!(err, NebulaError::AuthHttp { status: 403, .. }));
