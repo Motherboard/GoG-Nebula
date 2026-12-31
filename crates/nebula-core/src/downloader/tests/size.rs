@@ -299,6 +299,11 @@ fn test_room_for_an_update_on_disk() {
     };
     assert_eq!(room(false), too_little);
 
+    // Each way continues only its own downloads.
+    std::fs::write(dir.join(".installer-x.v2.sh.part"), b"12345").unwrap();
+    assert_eq!(room(false), Room::Enough);
+    assert_eq!(room(true), Room::OnlyInPlace { available: 9 });
+
     let staged = dir.join(".nebula-update");
     std::fs::create_dir(&staged).unwrap();
     std::fs::write(staged.join("piece"), b"12345").unwrap();

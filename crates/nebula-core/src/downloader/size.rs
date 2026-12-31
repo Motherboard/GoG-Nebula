@@ -9,6 +9,7 @@ use crate::manifest::{kept_info_file, DepotChunk, DepotManifestEnvelope, SmallFi
 
 use super::depot::{merge_depots, FileSpec};
 use super::fs_safety::{available_space, growth_of};
+use super::mojosetup::downloaded_size;
 use super::staging::{chunk_name, Staging};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +54,12 @@ pub fn room_for(size: &UpdateSize, staged: u64, available: u64) -> Room {
 
 /// The same for a game on disk.
 pub fn room_for_update(install_dir: &Path, size: &UpdateSize) -> Result<Room, NebulaError> {
-    let staged = Staging::new(install_dir).size();
+    // The two ways to update keep their downloads apart.
+    let staged = if size.can_update_in_place {
+        Staging::new(install_dir).size()
+    } else {
+        downloaded_size(install_dir)
+    };
     let available = available_space(install_dir)?;
     Ok(room_for(size, staged, available))
 }

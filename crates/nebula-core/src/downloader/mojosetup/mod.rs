@@ -21,6 +21,7 @@ use crate::manifest::{
 };
 use crate::update_marker::{mark_update_unfinished_async, update_is_unfinished};
 
+pub(super) use download::downloaded_size;
 use download::{download_mojosetup_parts, extract_mojosetup_parts};
 #[cfg(test)]
 pub(super) use download::{installer_part_name, MAX_INSTALLER_TRANSIENT_RETRIES};
