@@ -10,8 +10,8 @@ use crate::error::NebulaError;
 use crate::game_lock::GameLock;
 use crate::library::{LibraryCache, LibraryClient};
 use crate::manifest::{
-    load_install_record, read_local_build_info, save_install_record_atomic,
-    update_goggame_info_build_id, InstallRecord, InstallSource,
+    clear_update_unfinished, load_install_record, read_local_build_info,
+    save_install_record_atomic, update_goggame_info_build_id, InstallRecord, InstallSource,
 };
 
 use super::{
@@ -61,6 +61,13 @@ async fn persist_install_metadata_async(
     })
     .await
     .map_err(|e| NebulaError::Download(format!("metadata persistence task failed: {e}")))?
+}
+
+async fn finish_update(install_dir: &Path) -> Result<(), NebulaError> {
+    let dir = install_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || clear_update_unfinished(&dir))
+        .await
+        .map_err(|e| NebulaError::Download(format!("update cleanup task failed: {e}")))?
 }
 
 fn unresolved_install_dir_error(slug: &str, game: &GameConfig) -> NebulaError {
@@ -351,6 +358,7 @@ pub async fn update_game<F: Future<Output = ()>>(
             )
         }
     };
+    finish_update(&install_dir).await?;
     progress.phase(DownloadPhase::Completed);
 
     Ok(InstallSummary {
@@ -441,6 +449,7 @@ pub async fn verify_game<F: Future<Output = ()>>(
         progress.enter_critical_phase(DownloadPhase::Finalizing);
         persist_install_metadata_async(install_dir.clone(), record, None).await?;
     }
+    finish_update(&install_dir).await?;
     progress.phase(DownloadPhase::Completed);
 
     Ok(InstallSummary {

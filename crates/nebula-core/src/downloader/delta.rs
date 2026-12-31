@@ -22,7 +22,10 @@ use crate::manifest::{
 
 use super::adaptive::{AdaptiveConcurrency, ADAPTIVE_WINDOW_SECS};
 use super::blocking::run_blocking_cancellable;
-use super::fs_safety::{hash_file_md5, prepare_contained_parent, validate_relative_symlink_target};
+use super::fs_safety::{
+    hash_file_md5, mark_update_unfinished_async, prepare_contained_parent,
+    validate_relative_symlink_target,
+};
 use super::secure_link::SecureLinkCache;
 use super::{ConcurrencyMode, DownloadPhase, DownloadProgress, ProgressReporter};
 
@@ -870,6 +873,7 @@ pub(super) async fn execute_delta_plan_with_mode<F: Future<Output = ()>>(
         // Once Gen 2 update begins writing chunks/small files into install_dir,
         // cancelling leaves a mix of old and new build files until resumed.
         progress.mark_cancel_leaves_unplayable();
+        mark_update_unfinished_async(install_dir).await?;
     }
 
     progress.downloading(0, 0, bounds.initial_target);

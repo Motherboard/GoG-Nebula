@@ -16,8 +16,8 @@ use crate::library::{
     ProductInstaller,
 };
 use crate::manifest::{
-    detect_primary_executable_for_os, sanitize_depot_path, InstallRecord, InstallSource,
-    LocalBuildInfo,
+    detect_primary_executable_for_os, sanitize_depot_path, update_is_unfinished, InstallRecord,
+    InstallSource, LocalBuildInfo,
 };
 
 use download::{download_mojosetup_parts, extract_mojosetup_parts};
@@ -25,7 +25,7 @@ use download::{download_mojosetup_parts, extract_mojosetup_parts};
 pub(super) use download::{installer_part_name, MAX_INSTALLER_TRANSIENT_RETRIES};
 
 use super::blocking::run_blocking_cancellable;
-use super::fs_safety::{hash_file_md5, remove_obsolete_files};
+use super::fs_safety::{hash_file_md5, mark_update_unfinished_async, remove_obsolete_files};
 use super::{
     ensure_product_owned, product_ids_for_local, until_cancelled, DownloadOptions, DownloadPhase,
     InstallOutcome, ProgressReporter, UpdateOutcome, VerifyOutcome,
@@ -192,8 +192,10 @@ fn same_install_prefs(
             == installed_dlcs.iter().collect::<BTreeSet<_>>()
 }
 
+/// Downloads and checks all installer parts. The game itself stays as it is, so
+/// this can be cancelled.
 #[allow(clippy::too_many_arguments)]
-async fn install_mojosetup_set<F: Future<Output = ()> + Unpin>(
+async fn download_mojosetup_set<F: Future<Output = ()> + Unpin>(
     library_client: &LibraryClient,
     base_installer: &ProductInstaller,
     dlc_installers: &[(String, ProductInstaller)],
@@ -202,9 +204,7 @@ async fn install_mojosetup_set<F: Future<Output = ()> + Unpin>(
     auth_refresher: Option<(&AuthClient, Option<&Path>)>,
     progress: &ProgressReporter,
     cancel: &mut F,
-) -> Result<(u64, u64, MojoSetupExtractResult), NebulaError> {
-    // Download & MD5-verify every installer `.part` file first while honoring
-    // cancellation so cancelling leaves the existing game directory untouched.
+) -> Result<(u64, u64, Vec<PathBuf>), NebulaError> {
     let mut retained_extract_headroom = 0u64;
     let (mut bytes_downloaded, mut bytes_reused, mut part_paths) = download_mojosetup_parts(
         library_client,
@@ -238,6 +238,32 @@ async fn install_mojosetup_set<F: Future<Output = ()> + Unpin>(
         bytes_reused = bytes_reused.saturating_add(reused);
         part_paths.extend(dlc_parts);
     }
+
+    Ok((bytes_downloaded, bytes_reused, part_paths))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn install_mojosetup_set<F: Future<Output = ()> + Unpin>(
+    library_client: &LibraryClient,
+    base_installer: &ProductInstaller,
+    dlc_installers: &[(String, ProductInstaller)],
+    install_dir: &Path,
+    tokens: &mut AuthTokens,
+    auth_refresher: Option<(&AuthClient, Option<&Path>)>,
+    progress: &ProgressReporter,
+    cancel: &mut F,
+) -> Result<(u64, u64, MojoSetupExtractResult), NebulaError> {
+    let (bytes_downloaded, bytes_reused, part_paths) = download_mojosetup_set(
+        library_client,
+        base_installer,
+        dlc_installers,
+        install_dir,
+        tokens,
+        auth_refresher,
+        progress,
+        cancel,
+    )
+    .await?;
 
     // Critical phase: all `.part` files are complete; extract them without
     // honoring cancellation so files are never left half-overwritten.
@@ -368,14 +394,14 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     let same_prefs = prior_record.as_ref().is_some_and(|p| {
         same_install_prefs(p, &effective_lang, effective_include_dlcs, &installed_dlcs)
     });
-    if same_version && same_prefs {
+    if same_version && same_prefs && !update_is_unfinished(install_dir) {
         return Ok(UpdateOutcome::UpToDate {
             build_id: build_key,
             version_name,
         });
     }
 
-    let (bytes_downloaded, bytes_reused, extracted) = install_mojosetup_set(
+    let (bytes_downloaded, bytes_reused, part_paths) = download_mojosetup_set(
         library_client,
         &base_installer,
         &dlc_installers,
@@ -386,6 +412,9 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
         cancel,
     )
     .await?;
+
+    mark_update_unfinished_async(install_dir).await?;
+    let extracted = extract_mojosetup_parts(&part_paths, install_dir, progress).await?;
 
     progress.enter_critical_phase(DownloadPhase::Finalizing);
     let files_removed = match prior_record {

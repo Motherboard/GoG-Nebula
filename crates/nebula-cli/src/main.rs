@@ -824,6 +824,9 @@ fn cli_error_hint(e: &NebulaError) -> Option<String> {
         NebulaError::NotOwned { .. } => {
             ". If you bought it recently, run `gog-nebula library --refresh` and try again.".into()
         }
+        NebulaError::UpdateUnfinished { slug, .. } => {
+            format!(" — run `gog-nebula update {slug}`")
+        }
         _ => return None,
     })
 }
@@ -1178,6 +1181,13 @@ mod tests {
             (
                 NebulaError::NotOwned { name: "Foo".into() },
                 "gog-nebula library --refresh",
+            ),
+            (
+                NebulaError::UpdateUnfinished {
+                    slug: "foo".into(),
+                    name: "Foo".into(),
+                },
+                "gog-nebula update foo",
             ),
         ];
         for (e, cmd) in cases {

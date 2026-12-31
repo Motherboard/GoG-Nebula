@@ -71,6 +71,10 @@ pub enum NebulaError {
     #[error("{name} is running or being updated")]
     GameBusy { name: String },
 
+    /// The folder holds files of two versions.
+    #[error("The last update of {name} was not finished. Update it before you play")]
+    UpdateUnfinished { slug: String, name: String },
+
     #[error("address {0} is already in use (is GOG Galaxy running?)")]
     PortInUse(SocketAddr),
 
