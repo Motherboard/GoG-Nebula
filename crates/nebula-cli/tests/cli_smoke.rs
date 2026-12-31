@@ -52,7 +52,7 @@ fn test_cli_games_add_status_and_offline_play() {
     std::fs::write(&script, "exit 0\n").unwrap();
     write_gog_info(&dir, "1000000001", "Stub");
 
-    // 1. `games` auto-initializes config.toml with bg3
+    // 1. `games` creates config.toml, without any game
     let out = cli()
         .args(["--config-dir", dir.to_str().unwrap(), "games"])
         .output()
@@ -63,8 +63,8 @@ fn test_cli_games_add_status_and_offline_play() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("bg3"), "stdout: {stdout}");
-    assert!(stdout.contains("Baldur's Gate 3"), "stdout: {stdout}");
+    assert!(stdout.contains("No games configured"), "stdout: {stdout}");
+    assert!(dir.join("config.toml").is_file());
 
     // 2. `status` prints Not logged in cleanly
     let out = cli()
@@ -79,7 +79,7 @@ fn test_cli_games_add_status_and_offline_play() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("Not logged in"), "stdout: {stdout}");
 
-    // 3. `add` adds a game the signed-in account owns without losing bg3
+    // 3. `add` adds a game the signed-in account owns
     sign_in_owning(&dir, &[1000000001]);
     let out = cli()
         .args([
@@ -103,17 +103,14 @@ fn test_cli_games_add_status_and_offline_play() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // 4. `games` lists both bg3 and stub
+    // 4. `games` lists it
     let out = cli()
         .args(["--config-dir", dir.to_str().unwrap(), "games"])
         .output()
         .unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains("bg3") && stdout.contains("stub"),
-        "stdout: {stdout}"
-    );
+    assert!(stdout.starts_with("stub\tStub"), "stdout: {stdout}");
 
     // 5. Switch runner.umu_path to /bin/sh and run `play stub --offline`
     let cfg_path = dir.join("config.toml");
@@ -249,8 +246,14 @@ fn test_cli_library_reads_cache_filters_search_and_installed() {
         "owned_ids": [1456460669, 1207658924]
     }"#;
     std::fs::write(dir.join("library_cache.json"), cache_json).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        "[runner]\numu_path = 'u'\nproton_path = 'p'\ninstall_root = '/tmp'\n\
+         [games.bg3]\nname = 'BG3'\ngog_id = '1456460669'\nexe = 'bg3.exe'\n",
+    )
+    .unwrap();
 
-    // 1. `library` prints both games and marks BG3 as installed (from default config.toml)
+    // 1. `library` prints both games and marks BG3 as installed (from config.toml)
     let out = cli()
         .args(["--config-dir", dir.to_str().unwrap(), "library"])
         .output()
@@ -511,6 +514,7 @@ fn test_cli_add_autodetects_from_exe_and_from_dir() {
         String::from_utf8_lossy(&out.stderr)
     );
     let cfg = nebula_core::config::AppConfig::load_or_init(&dir.join("config.toml")).unwrap();
+    assert!(cfg.get_game("baldurs-gate-3").is_ok(), "first game lost");
     let game = cfg.get_game("bg3_auto").expect("custom slug missing");
     assert_eq!(game.name, "Baldur's Gate 3");
     assert_eq!(game.gog_id.as_deref(), Some("1456460669"));
