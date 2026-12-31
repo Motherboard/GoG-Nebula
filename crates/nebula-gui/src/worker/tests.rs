@@ -4437,11 +4437,7 @@ pub(super) fn state_of_alice(
     save_library_cache_atomic(&library_cache_path(dir), &cache_of("111")).unwrap();
     let sink = Arc::new(MockSink::default());
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-    // Without the default config's sample game, nothing loads a cover.
-    let mut config = AppConfig::default_for_host();
-    config.games.clear();
     let state = WorkerState {
-        config,
         auth_view: AuthView::of(&tokens_of("111", "alice")),
         library_cache: Some(cache_of("111")),
         ev_tx,
