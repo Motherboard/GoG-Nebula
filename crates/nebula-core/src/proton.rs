@@ -8,7 +8,7 @@ use std::future::Future;
 use std::io::{Read, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use aws_lc_rs::digest;
@@ -168,7 +168,11 @@ impl ProtonClient {
 
         until_cancelled(&mut cancel, self.download(release, &part, progress)).await?;
         progress.send_replace(InstallProgress::Verifying);
-        if sha256(&part, &mut cancel).await? != release.sha256 {
+        let archive = part.clone();
+        let checksum = run_blocking_cancellable(&mut cancel, "checksum", move |cancelled| {
+            sha256(&archive, cancelled)
+        });
+        if checksum.await? != release.sha256 {
             tokio::fs::remove_file(&part).await?;
             return Err(NebulaError::DamagedDownload);
         }
@@ -291,25 +295,20 @@ async fn remove_other_downloads(cache_dir: &Path, part: &Path) -> Result<(), Neb
     Ok(())
 }
 
-async fn sha256<F: Future<Output = ()> + Unpin>(
-    path: &Path,
-    cancel: &mut F,
-) -> Result<String, NebulaError> {
+/// Blocks until the whole file is read or `cancelled` is set.
+fn sha256(path: &Path, cancelled: &AtomicBool) -> Result<String, NebulaError> {
     let mut file = File::open(path)?;
-    run_blocking_cancellable(cancel, "checksum", move |cancelled| {
-        let mut context = digest::Context::new(&digest::SHA256);
-        let mut buf = vec![0; 1 << 20];
-        while !cancelled.load(Ordering::Relaxed) {
-            let len = file.read(&mut buf)?;
-            if len == 0 {
-                break;
-            }
-            context.update(&buf[..len]);
+    let mut context = digest::Context::new(&digest::SHA256);
+    let mut buf = vec![0; 1 << 20];
+    while !cancelled.load(Ordering::Relaxed) {
+        let len = file.read(&mut buf)?;
+        if len == 0 {
+            break;
         }
-        let digest = context.finish();
-        Ok(digest.as_ref().iter().map(|b| format!("{b:02x}")).collect())
-    })
-    .await
+        context.update(&buf[..len]);
+    }
+    let digest = context.finish();
+    Ok(digest.as_ref().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Unpacks `folder` from `archive` into `compat_dir`. It appears there only when
