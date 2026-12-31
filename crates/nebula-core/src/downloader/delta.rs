@@ -31,7 +31,7 @@ use super::staging::{chunk_name, Staging};
 use super::{ConcurrencyMode, DownloadPhase, DownloadProgress, ProgressReporter};
 
 const MAX_CHUNK_RETRIES: usize = 3;
-/// Named in errors about the chunks that hold a build's small files.
+/// Named in errors about the chunks that hold a depot's small files.
 const SMALL_FILES_CONTAINER: &str = "smallFilesContainer";
 
 #[derive(Debug, Clone)]

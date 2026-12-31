@@ -250,33 +250,40 @@ async fn test_installing_ignores_cancel_and_reports_progress() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// The new small files are as long as the old ones.
+/// The new files are as long as the old ones.
 #[tokio::test]
-async fn test_small_files_of_a_game_and_its_dlc_are_updated() {
-    let small = |id, game: &'static [u8], dlc: &'static [u8]| Build {
-        id,
-        depots: vec![
-            (GAME, vec![Item::Small("game.txt", game)]),
-            (DLC, vec![Item::Small("dlc.txt", dlc)]),
-        ],
-    };
-    let old = small("100", b"old game", b"old dlc");
-    let new = small("200", b"new game", b"new dlc");
-    for in_place in [false, true] {
-        let gog = FakeGog::start(&[old.clone(), new.clone()]).await;
-        let dir = unique_test_dir("staging_small");
-        install_on_disk(&dir, &old);
-        if in_place {
-            set_free_space(&dir, 0);
+async fn test_files_of_a_game_and_its_dlc_are_updated() {
+    let normal = |path, data: &'static [u8]| Item::File(path, vec![data.to_vec()]);
+    let kinds: [(&str, fn(&'static str, &'static [u8]) -> Item); 2] =
+        [("small", Item::Small), ("normal", normal)];
+    for (kind, file) in kinds {
+        let both = |id, game, dlc| Build {
+            id,
+            depots: vec![
+                (GAME, vec![file("game.txt", game)]),
+                (DLC, vec![file("dlc.txt", dlc)]),
+            ],
+        };
+        let old = both("100", b"old game", b"old dlc");
+        let new = both("200", b"new game", b"new dlc");
+        for in_place in [false, true] {
+            let what = format!("{kind} files, in place: {in_place}");
+            let gog = FakeGog::start(&[old.clone(), new.clone()]).await;
+            let dir = unique_test_dir("staging_dlc");
+            install_on_disk(&dir, &old);
+            if in_place {
+                set_free_space(&dir, 0);
+            }
+
+            let result = update_with(&gog, &dir, in_place, None, std::future::pending()).await;
+
+            assert!(result.is_ok(), "{what}: {result:?}");
+            assert_installed(&dir, &new);
+            for product in [GAME, DLC] {
+                assert!(gog.asked_for_link(product), "{what}: {product}");
+            }
+            let _ = fs::remove_dir_all(&dir);
         }
-
-        let result = update_with(&gog, &dir, in_place, None, std::future::pending()).await;
-
-        assert!(result.is_ok(), "in place: {in_place}: {result:?}");
-        assert_installed(&dir, &new);
-        assert!(gog.asked_for_link(GAME));
-        assert!(gog.asked_for_link(DLC));
-        let _ = fs::remove_dir_all(&dir);
     }
 }
 
