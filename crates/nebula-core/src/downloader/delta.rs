@@ -57,7 +57,6 @@ pub struct PlannedSfcFile {
     pub rel_path: PathBuf,
     pub sfc_ref: SfcRef,
     pub expected_md5: Option<String>,
-    pub flags: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -295,7 +294,6 @@ pub fn plan_delta_cancellable(
                     rel_path,
                     sfc_ref,
                     expected_md5: spec.md5,
-                    flags: spec.flags,
                 });
             }
             reports.file_done(expected_size);
@@ -1247,14 +1245,11 @@ fn finalize_file_sizes_and_modes_cancellable(
         if cancel_flag.load(Ordering::Relaxed) {
             return Err(NebulaError::Cancelled);
         }
-        if file.is_sfc {
-            continue;
-        }
         let abs = install_dir.join(&file.rel_path);
         let Ok(meta) = fs::metadata(&abs) else {
             continue;
         };
-        if meta.len() != file.expected_size {
+        if !file.is_sfc && meta.len() != file.expected_size {
             let f = open_to_write(&abs, OpenOptions::new().write(true))?;
             f.set_len(file.expected_size)?;
         }
@@ -1421,9 +1416,6 @@ fn verify_small_files_cancellable(
                     actual,
                 });
             }
-        }
-        if sf.flags.iter().any(|fl| fl == "executable") {
-            fs::set_permissions(&abs, fs::Permissions::from_mode(0o755))?;
         }
     }
     Ok(())
@@ -1660,6 +1652,39 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// An interrupted download can leave it complete, but not yet executable.
+    #[test]
+    fn test_intact_small_file_becomes_executable() {
+        let dir = unique_test_dir("small_file_mode");
+        let path = dir.join("start.sh");
+        fs::write(&path, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let depot = DepotManifestEnvelope {
+            version: 2,
+            depot: DepotBody {
+                items: vec![DepotItem::DepotFile {
+                    path: "start.sh".into(),
+                    chunks: vec![],
+                    flags: vec!["executable".into()],
+                    md5: Some(md5_hex(b"#!/bin/sh\n")),
+                    sha256: None,
+                    sfc_ref: Some(SfcRef {
+                        offset: 0,
+                        size: 10,
+                    }),
+                }],
+            },
+        };
+        let plan = plan_delta(&dir, &[("100".into(), depot)]).unwrap();
+        assert!(plan.sfc_files_needed.is_empty());
+
+        finish_files(&dir, &plan, &AtomicBool::new(false)).unwrap();
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o111, 0o111);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_verify_small_files_cancel_interrupts_hash() {
         let dir = unique_test_dir("sfc_verify_cancel");
@@ -1673,7 +1698,6 @@ mod tests {
                 offset: 0,
                 size: BIG,
             },
-            flags: vec![],
             expected_md5: Some("00000000000000000000000000000000".into()),
         }];
         let flag = Arc::new(AtomicBool::new(false));

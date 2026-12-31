@@ -16,8 +16,8 @@ use crate::library::{
     ProductInstaller,
 };
 use crate::manifest::{
-    detect_primary_executable_for_os, read_local_build_info, sanitize_depot_path,
-    update_is_unfinished, InstallRecord, InstallSource, LocalBuildInfo,
+    detect_primary_executable_for_os, sanitize_depot_path, update_is_unfinished, InstallRecord,
+    InstallSource, LocalBuildInfo,
 };
 
 use download::{download_mojosetup_parts, extract_mojosetup_parts};
@@ -271,6 +271,19 @@ async fn download_mojosetup_set<F: Future<Output = ()> + Unpin>(
     Ok((bytes_downloaded, bytes_reused, part_paths))
 }
 
+/// Unpacking rewrites every file, also the intact ones. So the game counts as
+/// unfinished until the caller has recorded the version.
+async fn unpack_installers<F: Future<Output = ()> + Unpin>(
+    part_paths: &[PathBuf],
+    install_dir: &Path,
+    progress: &ProgressReporter,
+    cancel: &mut F,
+) -> Result<MojoSetupExtractResult, NebulaError> {
+    check_mojosetup_parts(part_paths, install_dir, cancel).await?;
+    mark_update_unfinished_async(install_dir).await?;
+    extract_mojosetup_parts(part_paths, install_dir, progress).await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     library_client: &LibraryClient,
@@ -313,14 +326,7 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     )
     .await?;
 
-    let (build_key, version_name) = installer_version_key(&base_installer);
-    let installed = read_local_build_info(&install_dir, product_id);
-    check_mojosetup_parts(&part_paths, &install_dir, cancel).await?;
-    // From here on the folder can hold files of two versions.
-    if matches!(installed, Ok(Some(local)) if !installer_matches_local(&local, &build_key)) {
-        mark_update_unfinished_async(&install_dir).await?;
-    }
-    let extracted = extract_mojosetup_parts(&part_paths, &install_dir, progress).await?;
+    let extracted = unpack_installers(&part_paths, &install_dir, progress, cancel).await?;
 
     let rel_paths: Vec<PathBuf> = extracted.tracked_files.iter().map(PathBuf::from).collect();
     let empty_flags: Vec<String> = Vec::new();
@@ -341,6 +347,7 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
                 ))
             })?;
 
+    let (build_key, version_name) = installer_version_key(&base_installer);
     let record = InstallRecord {
         product_id: product_id.to_string(),
         build_id: build_key,
@@ -420,9 +427,7 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     )
     .await?;
 
-    check_mojosetup_parts(&part_paths, install_dir, cancel).await?;
-    mark_update_unfinished_async(install_dir).await?;
-    let extracted = extract_mojosetup_parts(&part_paths, install_dir, progress).await?;
+    let extracted = unpack_installers(&part_paths, install_dir, progress, cancel).await?;
 
     progress.enter_critical_phase(DownloadPhase::Finalizing);
     let files_removed = match prior_record {
@@ -543,7 +548,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
         cancel,
     )
     .await?;
-    let extracted = extract_mojosetup_parts(&part_paths, install_dir, progress).await?;
+    let extracted = unpack_installers(&part_paths, install_dir, progress, cancel).await?;
 
     let record = InstallRecord {
         product_id: gog_id.to_string(),

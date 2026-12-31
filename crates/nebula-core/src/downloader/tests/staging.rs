@@ -520,7 +520,7 @@ async fn test_room_is_checked_again_before_the_game_is_changed() {
     );
     assert_installed(&dir, &old);
     assert!(!update_is_unfinished(&dir));
-    // Everything is downloaded, so updating in place would need no less room.
+    // Updating in place would delete the pieces and download them all again.
     let requests = gog.chunk_requests().len();
     let result = update(&gog, &dir).await;
     assert!(

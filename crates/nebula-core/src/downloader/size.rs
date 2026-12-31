@@ -42,7 +42,7 @@ pub enum Room {
 }
 
 /// `staged`: bytes that are already downloaded. Once that is everything, updating in
-/// place needs no less room.
+/// place is not offered, because it would download it all again.
 pub fn room_for(size: &UpdateSize, staged: u64, available: u64, can_update_in_place: bool) -> Room {
     let download_first = size.download.saturating_add(size.growth);
     let without_staged = available.saturating_add(staged);

@@ -199,12 +199,21 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
         GameOs::Linux => container.to_path_buf(),
     };
 
+    // Before the installed files are read, as that can take minutes.
+    let acquire = || GameLock::acquire_async(install_dir.clone(), title.to_string());
+    let held = match install_dir.is_dir() {
+        true => Some(acquire().await?),
+        false => None,
+    };
     let plan = plan_delta_async(&install_dir, depots, progress, cancel).await?;
     // Before the folders, so that a refused installation leaves none behind.
     check_room_for(&install_dir, &plan)?;
     fs::create_dir_all(container).await?;
     fs::create_dir_all(&install_dir).await?;
-    let lock = GameLock::acquire_async(install_dir.clone(), title.to_string()).await?;
+    let lock = match held {
+        Some(lock) => lock,
+        None => acquire().await?,
+    };
     // From here on the folder can hold files of two versions.
     let installed = read_local_build_info(&install_dir, product_id);
     if matches!(installed, Ok(Some(local)) if local.build_id != latest.build_id) {

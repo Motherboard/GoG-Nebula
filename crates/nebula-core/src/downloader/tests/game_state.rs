@@ -11,7 +11,8 @@ use crate::downloader::test_support::{
     unique_test_dir, MockMojoOffer, MockMojoServer, RouteAction,
 };
 use crate::downloader::{
-    install_game, update_game, DownloadOptions, InstallSummary, UpdateOptions,
+    install_game, update_game, verify_game, ConcurrencyMode, DownloadOptions, InstallSummary,
+    UpdateOptions,
 };
 use crate::error::NebulaError;
 use crate::game_lock::GameLock;
@@ -64,6 +65,21 @@ async fn update_linux(server: &MockMojoServer, dir: &Path) -> Result<InstallSumm
     .await
 }
 
+async fn verify_linux(server: &MockMojoServer, dir: &Path) -> Result<InstallSummary, NebulaError> {
+    verify_game(
+        &config_with_game(dir, GameOs::Linux),
+        SLUG,
+        &server.lib_client(),
+        &owned(),
+        &mock_tokens(),
+        None,
+        ConcurrencyMode::Fixed(1),
+        None,
+        std::future::pending(),
+    )
+    .await
+}
+
 fn is_busy<T: std::fmt::Debug>(result: &Result<T, NebulaError>) -> bool {
     matches!(result, Err(NebulaError::GameBusy { name }) if name == TITLE)
 }
@@ -96,6 +112,9 @@ async fn test_installing_over_a_running_game_is_refused() {
     let dir = container.join("drive_c/Games/Stub");
     std::fs::create_dir_all(&dir).unwrap();
 
+    // Refused before the installed files are read, which can take minutes: the room
+    // is checked after that.
+    set_free_space(&dir, 0);
     let _running = GameLock::acquire(&dir, TITLE).unwrap();
     let result = install(&gog, &container).await;
 
@@ -161,13 +180,14 @@ async fn test_failing_to_install_over_another_version_is_unfinished() {
 }
 
 #[tokio::test]
-async fn test_failing_to_install_over_another_linux_version_is_unfinished() {
+async fn test_failing_to_install_over_a_linux_game_is_unfinished() {
     let sh = build_fake_mojosetup_sh(&[
         ("data/noarch/start.sh", b"#!/bin/sh\n", 0o100755),
         ("data/noarch/game.bin", b"new", 0o100644),
     ]);
     let server = spawn_mock_mojosetup_server(GAME, MockMojoOffer::new("2.0.0", sh)).await;
-    for (installed, unfinished) in [("1.0.0\n1000", true), ("2.0.0\n2000", false)] {
+    // Unlike a Gen 2 build, an installer rewrites the intact files too.
+    for installed in ["1.0.0\n1000", "2.0.0\n2000"] {
         let dir = unique_test_dir("install_over_linux");
         let gameinfo = format!("Stub Game\n{installed}\nen-US\n7788\n");
         std::fs::write(dir.join("gameinfo"), gameinfo).unwrap();
@@ -176,7 +196,7 @@ async fn test_failing_to_install_over_another_linux_version_is_unfinished() {
         let result = install_from(server.lib_client(), &dir, GameOs::Linux).await;
 
         assert!(result.is_err(), "{result:?}");
-        assert_eq!(update_is_unfinished(&dir), unfinished, "{installed}");
+        assert!(update_is_unfinished(&dir), "{installed}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -341,6 +361,43 @@ async fn test_linux_update_without_room_to_unpack_changes_nothing() {
         "{result:?}"
     );
     assert_eq!(std::fs::read(dir.join("game.bin")).unwrap(), b"old");
+    assert!(!update_is_unfinished(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Without a record Nebula cannot tell which files are intact, so Verify unpacks the
+/// installer over a game that may well be.
+#[tokio::test]
+async fn test_linux_verify_that_fails_while_unpacking_is_unfinished() {
+    let game = vec![1; 1 << 20];
+    let sh = build_fake_mojosetup_sh(&[
+        ("data/noarch/start.sh", b"#!/bin/sh\n", 0o100755),
+        ("data/noarch/game.bin", &game, 0o100644),
+    ]);
+    let room_to_download = 2 * sh.len() as u64;
+    let server = spawn_mock_mojosetup_server(GAME, MockMojoOffer::new("2.0.0", sh)).await;
+    let dir = unique_test_dir("failed_linux_verify");
+    let gameinfo = "Stub Game\n2.0.0\n2000\nen-US\n7788\n";
+    std::fs::write(dir.join("gameinfo"), gameinfo).unwrap();
+    std::fs::write(dir.join("start.sh"), b"intact").unwrap();
+    std::fs::create_dir_all(dir.join("game.bin/in_the_way")).unwrap();
+
+    set_free_space(&dir, room_to_download);
+    let result = verify_linux(&server, &dir).await;
+    assert!(
+        matches!(result, Err(NebulaError::InsufficientSpace { .. })),
+        "{result:?}"
+    );
+    assert_eq!(std::fs::read(dir.join("start.sh")).unwrap(), b"intact");
+    assert!(!update_is_unfinished(&dir));
+
+    set_free_space(&dir, 1 << 30);
+    assert!(verify_linux(&server, &dir).await.is_err());
+    assert!(update_is_unfinished(&dir));
+
+    std::fs::remove_dir_all(dir.join("game.bin")).unwrap();
+    verify_linux(&server, &dir).await.unwrap();
+    assert_eq!(std::fs::read(dir.join("game.bin")).unwrap(), game);
     assert!(!update_is_unfinished(&dir));
     let _ = std::fs::remove_dir_all(&dir);
 }
