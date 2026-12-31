@@ -14,6 +14,7 @@ use nebula_core::manifest::{
     detect_wine_prefix, require_addable_gog_game, slugify_game_name, DetectedGogInstall,
     LocalBuildInfo,
 };
+use nebula_core::proton::ProtonRelease;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateCheckRecord {
@@ -521,6 +522,7 @@ pub(crate) fn job_matches_game(job: &JobRef, slug: Option<&str>, gog_id: Option<
 pub fn launch_phase_progress_milli(phase: &LaunchPhase) -> i32 {
     match phase {
         LaunchPhase::Validating => 100,
+        LaunchPhase::CheckingProton => 150,
         LaunchPhase::Authenticating => 200,
         LaunchPhase::StartingGalaxyService => 300,
         LaunchPhase::PreparingRuntime(_) => 450,
@@ -547,13 +549,27 @@ fn launching_status_label(phase: &LaunchPhase) -> String {
     }
 }
 
-pub fn launch_phase_label(phase: &LaunchPhase, proton_path: &str) -> String {
+/// The way download pages give the size of a file.
+pub fn megabytes(bytes: u64) -> String {
+    format!("{} MB", (bytes + 500_000) / 1_000_000)
+}
+
+/// `download` is the Proton that GitHub offers for this launch, if known.
+pub fn launch_phase_label(
+    phase: &LaunchPhase,
+    proton_path: &str,
+    download: Option<&ProtonRelease>,
+) -> String {
     match phase {
         LaunchPhase::Validating => "Validating game configuration...".to_string(),
+        LaunchPhase::CheckingProton => "Checking for a newer Proton...".to_string(),
         LaunchPhase::Authenticating => "Authenticating with GOG...".to_string(),
         LaunchPhase::StartingGalaxyService => "Starting Galaxy service...".to_string(),
         LaunchPhase::PreparingRuntime(RuntimeStep::Downloading(name)) => {
-            format!("Downloading {name}...")
+            match download.filter(|release| release.name() == name) {
+                Some(release) => format!("Downloading {name} ({})...", megabytes(release.size)),
+                None => format!("Downloading {name}..."),
+            }
         }
         LaunchPhase::PreparingRuntime(RuntimeStep::Installing(name)) => {
             format!("Installing {name}...")
@@ -576,6 +592,18 @@ pub fn launch_phase_label(phase: &LaunchPhase, proton_path: &str) -> String {
 pub struct RunningGameStatus {
     pub online: bool,
     pub launch_phase: LaunchPhase,
+    /// The newest Proton, if this launch may download it.
+    pub proton_download: Option<ProtonRelease>,
+}
+
+/// A newer Proton can be downloaded, and the game waits for the answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtonQuestionView {
+    pub slug: String,
+    pub game: String,
+    pub newer: String,
+    pub size: String,
+    pub installed: String,
 }
 
 impl RunningGameStatus {
@@ -584,6 +612,7 @@ impl RunningGameStatus {
         Self {
             online,
             launch_phase: LaunchPhase::Running,
+            proton_download: None,
         }
     }
 }
@@ -835,7 +864,11 @@ pub fn project_detail(
                 match active_launch {
                     Some(rs) => (
                         true,
-                        launch_phase_label(&rs.launch_phase, &ctx.config.runner.proton_path),
+                        launch_phase_label(
+                            &rs.launch_phase,
+                            &ctx.config.runner.proton_path,
+                            rs.proton_download.as_ref(),
+                        ),
                         launch_phase_progress_milli(&rs.launch_phase),
                         launch_percent_label(&rs.launch_phase),
                     ),
@@ -1393,6 +1426,7 @@ mod tests {
             RunningGameStatus {
                 online: true,
                 launch_phase: LaunchPhase::StartingProton,
+                proton_download: None,
             },
         );
         let ctx = ProjectionContext {
@@ -1451,7 +1485,11 @@ mod tests {
         for (step, label) in [
             (
                 RuntimeStep::Downloading("GE-Proton11-20".into()),
-                "Downloading GE-Proton11-20...",
+                "Downloading GE-Proton11-20 (599 MB)...",
+            ),
+            (
+                RuntimeStep::Downloading("Steam Runtime".into()),
+                "Downloading Steam Runtime...",
             ),
             (
                 RuntimeStep::Installing("GE-Proton11-20".into()),
@@ -1463,6 +1501,10 @@ mod tests {
                 RunningGameStatus {
                     online: true,
                     launch_phase: LaunchPhase::PreparingRuntime(step),
+                    proton_download: Some(ProtonRelease {
+                        folder: "GE-Proton11-20-x86_64".into(),
+                        size: 599_302_131,
+                    }),
                 },
             )]);
             let ctx = ProjectionContext {

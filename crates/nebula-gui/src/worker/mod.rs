@@ -2,6 +2,7 @@ mod auth;
 mod commands;
 mod events;
 mod jobs;
+mod proton;
 mod social;
 mod updates;
 
@@ -26,6 +27,7 @@ use nebula_core::launcher::{LaunchOptions, LaunchPhase};
 use nebula_core::library::{LibraryCache, LibraryClient};
 use nebula_core::manifest::{read_local_build_info, read_local_client_id, LocalBuildInfo};
 use nebula_core::notify::{DesktopNotifier, NotifySendNotifier};
+use nebula_core::proton::{ProtonRelease, ProtonReleases};
 use nebula_core::pusher::transport::PUSHER_URL;
 use nebula_core::social::SocialClient;
 use tokio::sync::{mpsc, oneshot};
@@ -39,13 +41,14 @@ use crate::state::{
     compute_action_guards, launch_percent_label, launch_phase_label, project_detail, project_rows,
     ActionGuards, AddDetection, AddExistingDraft, AuthView, BannerMessage, DetectSource,
     GameDetailView, GameKey, GameRowView, GameTab, JobView, LaunchOptionsDraft, ProjectionContext,
-    RunnerSettingsDraft, RunningGameStatus, TabKind, UpdateCheckRecord,
+    ProtonQuestionView, RunnerSettingsDraft, RunningGameStatus, TabKind, UpdateCheckRecord,
 };
 
 use self::events::InternalEvent;
 use self::jobs::ActiveJobHandle;
 #[cfg(test)]
 use self::jobs::{spawn_progress_forwarder, JobOutcome};
+use self::proton::ProtonQuestion;
 pub use self::social::SocialCommand;
 use self::social::{Lobby, SocialRuntime};
 #[cfg(test)]
@@ -124,6 +127,7 @@ pub struct UiSnapshot {
     pub checking_updates: bool,
     pub has_active_work: bool,
     pub footer_status: String,
+    pub proton_question: Option<ProtonQuestionView>,
 }
 
 pub trait UiSink: Send + Sync + 'static {
@@ -171,6 +175,11 @@ pub enum UiCommand {
     },
     StopGame {
         slug: String,
+    },
+    /// Whether to download the newer Proton that `slug` waits for.
+    AnswerProton {
+        slug: String,
+        download: bool,
     },
     InstallGame {
         id_or_slug: String,
@@ -261,6 +270,8 @@ struct RunningGameHandle {
     online: bool,
     name: String,
     launch_phase: LaunchPhase,
+    proton_download: Option<ProtonRelease>,
+    proton_question: Option<ProtonQuestion>,
     /// What an online game talks to, once that is up.
     comm: Option<CommHandle>,
     /// The last one it reported. Whether it still exists is not known.
@@ -317,6 +328,7 @@ struct WorkerServices {
     cover_http: reqwest::Client,
     social_client: SocialClient,
     pusher_url: String,
+    proton_releases: ProtonReleases,
     /// Where games find us.
     comm_addr: SocketAddr,
     notifier: Arc<dyn DesktopNotifier>,
@@ -325,18 +337,20 @@ struct WorkerServices {
 impl WorkerServices {
     fn new() -> Result<Self, NebulaError> {
         #[allow(unused_mut)]
-        let (mut auth_client, mut social_client, mut pusher_url) = (
+        let (mut auth_client, mut social_client, mut pusher_url, mut proton_releases) = (
             AuthClient::new()?,
             SocialClient::new()?,
             PUSHER_URL.to_string(),
+            ProtonReleases::new()?,
         );
-        // Made-up friends for looking at the window during development.
+        // Made-up friends and Proton releases for looking at the window during development.
         #[cfg(debug_assertions)]
         if let Ok(port) = std::env::var("NEBULA_DEBUG_SOCIAL_PORT") {
             let base = format!("http://127.0.0.1:{port}");
             auth_client = AuthClient::with_base_urls(base.clone(), base.clone())?;
             social_client = SocialClient::with_base_urls(&base, &base, &base, &base)?;
             pusher_url = format!("ws://127.0.0.1:{port}/");
+            proton_releases = ProtonReleases::with_base_url(base)?;
         }
         Ok(Self {
             auth_client,
@@ -348,6 +362,7 @@ impl WorkerServices {
                 .build()?,
             social_client,
             pusher_url,
+            proton_releases,
             comm_addr: LaunchOptions::default().comm_addr,
             notifier: Arc::new(NotifySendNotifier::new()),
         })
@@ -387,6 +402,7 @@ struct WorkerState {
     cover_http: reqwest::Client,
     social_client: SocialClient,
     pusher_url: String,
+    proton_releases: ProtonReleases,
     comm_addr: SocketAddr,
     notifier: Arc<dyn DesktopNotifier>,
     social: SocialState,
@@ -434,6 +450,7 @@ impl WorkerState {
             cover_http: services.cover_http,
             social_client: services.social_client,
             pusher_url: services.pusher_url,
+            proton_releases: services.proton_releases,
             comm_addr: services.comm_addr,
             notifier: services.notifier,
             social: SocialState::default(),
@@ -500,6 +517,7 @@ impl WorkerState {
                     RunningGameStatus {
                         online: h.online,
                         launch_phase: h.launch_phase.clone(),
+                        proton_download: h.proton_download.clone(),
                     },
                 )
             })
@@ -541,8 +559,11 @@ impl WorkerState {
         if running_count == 1 {
             if let Some((_, h)) = self.running_games.iter().next() {
                 if !h.launch_phase.is_running() {
-                    let phase =
-                        launch_phase_label(&h.launch_phase, &self.config.runner.proton_path);
+                    let phase = launch_phase_label(
+                        &h.launch_phase,
+                        &self.config.runner.proton_path,
+                        h.proton_download.as_ref(),
+                    );
                     let mut launching = format!("Launching {}: {phase}", h.name);
                     let percent = launch_percent_label(&h.launch_phase);
                     if !percent.is_empty() {
@@ -659,6 +680,7 @@ impl WorkerState {
             checking_updates: self.update_scheduler.has_manual_pending(),
             has_active_work: !self.running_games.is_empty() || self.active_job.is_some(),
             footer_status: self.footer_status(),
+            proton_question: self.proton_question(),
         };
         self.sink.push_snapshot(snapshot);
         // Friends show the titles of games we know.

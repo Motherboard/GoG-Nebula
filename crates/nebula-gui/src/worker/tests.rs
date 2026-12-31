@@ -146,6 +146,7 @@ fn services_nowhere() -> WorkerServices {
         cover_http: nebula_core::http::client_builder().build().unwrap(),
         social_client: SocialClient::with_base_urls(nowhere, nowhere, nowhere, nowhere).unwrap(),
         pusher_url: "ws://127.0.0.1:1/".into(),
+        proton_releases: ProtonReleases::with_base_url(nowhere).unwrap(),
         comm_addr: "127.0.0.1:0".parse().unwrap(),
         notifier: Arc::new(NoNotifier),
     }
@@ -163,13 +164,22 @@ fn spawn_worker(
     cache_dir: PathBuf,
     sink: Arc<dyn UiSink>,
 ) -> mpsc::UnboundedSender<UiCommand> {
+    spawn_worker_with(config_dir, cache_dir, sink, services_nowhere())
+}
+
+fn spawn_worker_with(
+    config_dir: PathBuf,
+    cache_dir: PathBuf,
+    sink: Arc<dyn UiSink>,
+    services: WorkerServices,
+) -> mpsc::UnboundedSender<UiCommand> {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     tokio::spawn(run_worker_loop_with_shutdown(
         config_dir,
         cache_dir,
         sink,
         cmd_rx,
-        services_nowhere(),
+        services,
         Duration::from_secs(AUTO_UPDATE_INTERVAL_SECS),
         std::future::pending(),
     ));
@@ -679,6 +689,16 @@ async fn launch_with_mock_umu(
     name: &str,
     umu_script: &str,
 ) -> (Arc<MockSink>, mpsc::UnboundedSender<UiCommand>, PathBuf) {
+    launch_with_mock_umu_and_github(name, umu_script, "http://127.0.0.1:1", &[]).await
+}
+
+/// `installed` are the folders of the Protons that umu has.
+async fn launch_with_mock_umu_and_github(
+    name: &str,
+    umu_script: &str,
+    github: &str,
+    installed: &[&str],
+) -> (Arc<MockSink>, mpsc::UnboundedSender<UiCommand>, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
 
     let cfg_dir = temp_dir(name);
@@ -690,6 +710,10 @@ async fn launch_with_mock_umu(
 
     let mut cfg = AppConfig::default_for_host();
     cfg.runner.umu_path = umu;
+    cfg.runner.env = [("UMU_FOLDERS_PATH".into(), cfg_dir.display().to_string())].into();
+    for folder in installed {
+        std::fs::create_dir_all(proton_folder(&cfg_dir, folder)).unwrap();
+    }
     cfg.games.clear();
     cfg.add_game(
         "demo".into(),
@@ -703,7 +727,16 @@ async fn launch_with_mock_umu(
     cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
 
     let sink = Arc::new(MockSink::default());
-    let tx = spawn_worker(cfg_dir.clone(), cfg_dir.join("cache"), sink.clone());
+    let services = WorkerServices {
+        proton_releases: ProtonReleases::with_base_url(github).unwrap(),
+        ..services_nowhere()
+    };
+    let tx = spawn_worker_with(
+        cfg_dir.clone(),
+        cfg_dir.join("cache"),
+        sink.clone(),
+        services,
+    );
     tx.send(UiCommand::Init).unwrap();
     wait_until(&sink, || !sink.snapshots.lock().unwrap().is_empty()).await;
     tx.send(UiCommand::LaunchGame {
@@ -712,6 +745,134 @@ async fn launch_with_mock_umu(
     })
     .unwrap();
     (sink, tx, cfg_dir)
+}
+
+fn proton_folder(cfg_dir: &Path, folder: &str) -> PathBuf {
+    cfg_dir.join("Steam/compatibilitytools.d").join(folder)
+}
+
+/// Answers every request with GE-Proton11-20 as the newest release.
+async fn spawn_mock_github() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let body = r#"{"assets": [{"name": "GE-Proton11-20-x86_64.tar.gz", "size": 599302131}]}"#;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let _ = stream.read(&mut [0; 4096]).await;
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(answer.as_bytes()).await;
+        }
+    });
+    url
+}
+
+/// Launches a game while GE-Proton11-19 is installed and 11-20 is out, up to the
+/// question. The stand-in for umu writes the Proton it got to `proton.txt`.
+async fn launch_up_to_the_proton_question(
+    name: &str,
+) -> (Arc<MockSink>, mpsc::UnboundedSender<UiCommand>, PathBuf) {
+    let github = spawn_mock_github().await;
+    let (sink, tx, cfg_dir) = launch_with_mock_umu_and_github(
+        name,
+        "#!/bin/sh\n\
+         echo \"$PROTONPATH\" > \"$WINEPREFIX/proton.tmp\"\n\
+         mv \"$WINEPREFIX/proton.tmp\" \"$WINEPREFIX/proton.txt\"\n\
+         echo 'INFO: umu-launcher version 1.4.4 (3.14.10)' >&2\n\
+         echo 'INFO: Downloading GE-Proton11-20-x86_64.tar.gz...' >&2\n\
+         exec sleep 30\n",
+        &github,
+        &["GE-Proton11-19-x86_64"],
+    )
+    .await;
+    wait_until(&sink, || last_proton_question(&sink).is_some()).await;
+    let question = last_proton_question(&sink).unwrap();
+    let expected = ProtonQuestionView {
+        slug: "demo".into(),
+        game: "Demo Game".into(),
+        newer: "GE-Proton11-20".into(),
+        size: "599 MB".into(),
+        installed: "GE-Proton11-19".into(),
+    };
+    assert_eq!(question, expected);
+    assert!(!cfg_dir.join("proton.txt").exists(), "umu did not wait");
+    (sink, tx, cfg_dir)
+}
+
+fn last_proton_question(sink: &MockSink) -> Option<ProtonQuestionView> {
+    sink.snapshots
+        .lock()
+        .unwrap()
+        .last()?
+        .proton_question
+        .clone()
+}
+
+async fn quit_and_remove(sink: &MockSink, tx: &mpsc::UnboundedSender<UiCommand>, dir: &Path) {
+    tx.send(UiCommand::RequestQuit { force_stop: true })
+        .unwrap();
+    wait_until(sink, || *sink.quit_ready.lock().unwrap()).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn test_worker_plays_with_the_installed_proton_if_the_user_wants_that() {
+    let (sink, tx, cfg_dir) = launch_up_to_the_proton_question("proton_play").await;
+    tx.send(UiCommand::AnswerProton {
+        slug: "demo".into(),
+        download: false,
+    })
+    .unwrap();
+    let given = cfg_dir.join("proton.txt");
+    wait_until(&sink, || given.exists()).await;
+    assert_eq!(
+        std::fs::read_to_string(&given).unwrap().trim(),
+        proton_folder(&cfg_dir, "GE-Proton11-19-x86_64")
+            .display()
+            .to_string()
+    );
+    assert_eq!(last_proton_question(&sink), None);
+    quit_and_remove(&sink, &tx, &cfg_dir).await;
+}
+
+#[tokio::test]
+async fn test_worker_downloads_the_newer_proton_and_shows_its_size() {
+    let (sink, tx, cfg_dir) = launch_up_to_the_proton_question("proton_newer").await;
+    tx.send(UiCommand::AnswerProton {
+        slug: "demo".into(),
+        download: true,
+    })
+    .unwrap();
+    wait_until(&sink, || {
+        sink.snapshots.lock().unwrap().last().is_some_and(|s| {
+            s.footer_status == "Launching Demo Game: Downloading GE-Proton11-20 (599 MB)..."
+        })
+    })
+    .await;
+    let given = std::fs::read_to_string(cfg_dir.join("proton.txt")).unwrap();
+    assert_eq!(given.trim(), "GE-Proton");
+    quit_and_remove(&sink, &tx, &cfg_dir).await;
+}
+
+#[tokio::test]
+async fn test_worker_does_not_start_the_game_if_the_proton_question_is_cancelled() {
+    let (sink, tx, cfg_dir) = launch_up_to_the_proton_question("proton_cancel").await;
+    tx.send(UiCommand::StopGame {
+        slug: "demo".into(),
+    })
+    .unwrap();
+    wait_until(&sink, || {
+        let banners = sink.banners.lock().unwrap();
+        banners.iter().any(|b| b.text == "Stopped Demo Game.")
+    })
+    .await;
+    wait_until(&sink, || last_proton_question(&sink).is_none()).await;
+    assert!(!cfg_dir.join("proton.txt").exists(), "umu was started");
+    quit_and_remove(&sink, &tx, &cfg_dir).await;
 }
 
 #[tokio::test]
@@ -4809,6 +4970,8 @@ pub(super) fn running_game(user_id: Option<&str>, social_generation: u64) -> Run
         online: true,
         name: "Game One".into(),
         launch_phase: LaunchPhase::Running,
+        proton_download: None,
+        proton_question: None,
         comm: None,
         lobby: None,
         stop_requested: false,

@@ -4,6 +4,7 @@ use nebula_core::config::AppConfig;
 use nebula_core::error::NebulaError;
 use nebula_core::launcher::LaunchPhase;
 use nebula_core::library::{save_library_cache_atomic, LibraryCache, UpdateCheckStatus};
+use nebula_core::proton::ProtonRelease;
 use tracing::{debug, info, warn};
 
 use crate::covers::DecodedCover;
@@ -12,6 +13,7 @@ use crate::state::{
 };
 
 use super::jobs::JobOutcome;
+use super::proton::ProtonQuestion;
 use super::social::{Lobby, SocialEvent};
 use super::{ModalKind, WorkerState};
 
@@ -50,6 +52,12 @@ pub(super) enum InternalEvent {
     LaunchProgress {
         slug: String,
         phase: LaunchPhase,
+    },
+    /// There is a newer Proton than the installed one, or none is installed.
+    ProtonFound {
+        slug: String,
+        release: ProtonRelease,
+        question: Option<ProtonQuestion>,
     },
     GameExited {
         slug: String,
@@ -230,6 +238,17 @@ impl WorkerState {
                         handle.launch_phase = phase;
                         self.push_snapshot_and_maybe_cover();
                     }
+                }
+            }
+            InternalEvent::ProtonFound {
+                slug,
+                release,
+                question,
+            } => {
+                if let Some(handle) = self.running_games.get_mut(&slug) {
+                    handle.proton_download = Some(release);
+                    handle.proton_question = question;
+                    self.push_snapshot_and_maybe_cover();
                 }
             }
             InternalEvent::GameExited {

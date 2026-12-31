@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -15,6 +15,7 @@ use crate::auth::AuthClient;
 use crate::comm::{CommEvent, CommHandle, CommServer, DEFAULT_COMM_ADDR};
 use crate::config::{AppConfig, GameConfig, GameOs, RunnerConfig};
 use crate::error::NebulaError;
+use crate::proton::proton_name;
 use crate::redacted::RedactedString;
 
 pub const CANCELLED_EXIT_CODE: i32 = 130;
@@ -37,6 +38,8 @@ pub enum RuntimeStep {
 pub enum LaunchPhase {
     #[default]
     Validating,
+    /// Reported by a caller that looks for a newer Proton before the launch.
+    CheckingProton,
     Authenticating,
     StartingGalaxyService,
     PreparingRuntime(RuntimeStep),
@@ -200,7 +203,7 @@ fn runtime_name(file: &str) -> String {
         .filter_map(|suffix| file.find(suffix))
         .min()
         .unwrap_or(file.len());
-    file[..end].to_string()
+    proton_name(&file[..end]).to_string()
 }
 
 /// Phases only go forward, but umu may install one thing and then download another.
@@ -231,6 +234,8 @@ pub struct LaunchOptions {
     /// The connection string of a friend's session for the game to join, from
     /// an invite or their status.
     pub join: Option<RedactedString>,
+    /// Start with the Proton in this folder, whatever is configured.
+    pub proton: Option<PathBuf>,
 }
 
 /// The arguments a game gets for a friend's session. Anything that checks or
@@ -246,6 +251,7 @@ impl Default for LaunchOptions {
             comm_addr: DEFAULT_COMM_ADDR.parse().expect("valid DEFAULT_COMM_ADDR"),
             expected_user_id: None,
             join: None,
+            proton: None,
         }
     }
 }
@@ -496,6 +502,9 @@ async fn launch_game_inner<F: Future<Output = ()>>(
         // game after its sign-in is too early while it still loads.
         cmd.args(join_arguments(join));
         debug!("passing a friend's session to the game");
+    }
+    if let (Some(proton), GameOs::Windows) = (&options.proton, game.os) {
+        cmd.env("PROTONPATH", proton);
     }
     let pipe_runtime_output = progress_tx.is_some() && game.os == GameOs::Windows;
     if pipe_runtime_output {
@@ -1504,7 +1513,10 @@ mod tests {
         };
         for (line, name) in [
             ("INFO: Downloading GE-Proton11-20.sha512sum...", "GE-Proton11-20"),
-            ("INFO: Downloading GE-Proton11-20.tar.gz...", "GE-Proton11-20"),
+            (
+                "INFO: Downloading GE-Proton11-20-x86_64.tar.gz...",
+                "GE-Proton11-20",
+            ),
             ("Downloading GE-Proton...", "GE-Proton"),
             ("INFO: Downloading UMU-Proton-9.0-4e.tar.gz...", "UMU-Proton-9.0-4e"),
             (
@@ -1741,6 +1753,39 @@ mod tests {
             !seen.contains(&LaunchPhase::Authenticating),
             "offline launch must skip Authenticating: {seen:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_a_launch_can_be_given_its_proton() {
+        let dir = unique_test_dir("given_proton");
+        let script = dir.join("mock_umu.sh");
+        let seen = dir.join("seen");
+        std::fs::write(
+            &script,
+            format!("echo \"$PROTONPATH\" > '{}'\n", seen.display()),
+        )
+        .unwrap();
+        let mut cfg = make_stub_config(script, dir.clone());
+        cfg.runner
+            .env
+            .insert("PROTONPATH".into(), "GE-Proton".into());
+        launch_game(
+            &cfg,
+            "stub",
+            &AuthClient::new().unwrap(),
+            &dir.join("missing.json"),
+            LaunchOptions {
+                offline: true,
+                proton: Some("/protons/GE-Proton11-19".into()),
+                ..LaunchOptions::default()
+            },
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+        let proton = std::fs::read_to_string(&seen).unwrap();
+        assert_eq!(proton.trim(), "/protons/GE-Proton11-19");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

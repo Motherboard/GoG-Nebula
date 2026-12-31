@@ -288,6 +288,14 @@ impl UiSink for SlintUiSink {
                 TabKind::Library => 1,
                 TabKind::Friends => 2,
             });
+            ui.set_proton_question_open(snap.proton_question.is_some());
+            if let Some(question) = snap.proton_question {
+                ui.set_proton_question_slug(question.slug.into());
+                ui.set_proton_question_game(question.game.into());
+                ui.set_proton_question_newer(question.newer.into());
+                ui.set_proton_question_size(question.size.into());
+                ui.set_proton_question_installed(question.installed.into());
+            }
             ui.set_installed_count(snap.installed_count as i32);
             ui.set_library_count(snap.library_count as i32);
 
@@ -794,6 +802,20 @@ fn main() {
                 expected_user_id: user_id.to_string(),
                 remove_library,
             });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_answer_proton(move |slug, download| {
+            let slug = slug.to_string();
+            let _ = tx.send(UiCommand::AnswerProton { slug, download });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_cancel_proton(move |slug| {
+            let slug = slug.to_string();
+            let _ = tx.send(UiCommand::StopGame { slug });
         });
     }
     {

@@ -11,6 +11,7 @@ pub mod launcher;
 pub mod library;
 pub mod manifest;
 pub mod notify;
+pub mod proton;
 pub mod pusher;
 pub mod redacted;
 pub mod social;

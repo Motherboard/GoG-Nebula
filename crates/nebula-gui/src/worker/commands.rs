@@ -5,11 +5,13 @@ use nebula_core::auth::{
     SignOutOutcome,
 };
 use nebula_core::comm::DEFAULT_COMM_ADDR;
-use nebula_core::config::AppConfig;
+use nebula_core::config::{AppConfig, GameOs};
 use nebula_core::downloader::{install_game, ConcurrencyMode, DownloadOptions};
 use nebula_core::error::NebulaError;
 use nebula_core::http::configure_network;
-use nebula_core::launcher::{launch_game_with_hooks, LaunchHooks, LaunchOptions, LaunchPhase};
+use nebula_core::launcher::{
+    launch_game_with_hooks, LaunchHooks, LaunchOptions, LaunchPhase, CANCELLED_EXIT_CODE,
+};
 use nebula_core::library::load_library_cache;
 use nebula_core::manifest::require_addable_gog_game;
 use nebula_core::redacted::RedactedString;
@@ -24,6 +26,7 @@ use crate::state::{
 
 use super::events::InternalEvent;
 use super::jobs::{ExistingJobKind, JobSpec};
+use super::proton::choose_proton;
 use super::updates::UpdatePriority;
 use super::{ModalKind, PickContext, PickerTarget, RunningGameHandle, UiCommand, WorkerState};
 
@@ -131,8 +134,8 @@ impl WorkerState {
             }
             return;
         }
-        let game_name = match self.config.get_game(slug) {
-            Ok(g) => g.name.clone(),
+        let game = match self.config.get_game(slug) {
+            Ok(game) => game.clone(),
             Err(e) => {
                 self.banner_err(e.to_string());
                 return;
@@ -143,7 +146,7 @@ impl WorkerState {
             return;
         }
 
-        let (stop_tx, stop_rx) = oneshot::channel();
+        let (stop_tx, mut stop_rx) = oneshot::channel();
         let initial_phase = LaunchPhase::Validating;
         let (prog_tx, mut prog_rx) = watch::channel(initial_phase.clone());
         let slug_for_prog = slug.to_string();
@@ -173,12 +176,35 @@ impl WorkerState {
         let slug_clone = slug.to_string();
         let ev_tx = self.ev_tx.clone();
         let on_comm_ready = self.game_ready_hook(slug);
+        let proton_releases = self.proton_releases.clone();
+        let game_name = game.name.clone();
         let join = tokio::spawn(async move {
+            if game.os == GameOs::Windows {
+                let _ = prog_tx.send(LaunchPhase::CheckingProton);
+            }
+            let proton = tokio::select! {
+                proton = choose_proton(
+                    proton_releases,
+                    &cfg_clone.runner,
+                    &game,
+                    &slug_clone,
+                    &ev_tx,
+                ) => proton,
+                _ = &mut stop_rx => {
+                    let _ = ev_tx.send(InternalEvent::GameExited {
+                        slug: slug_clone,
+                        result: Ok(CANCELLED_EXIT_CODE),
+                        auth_lost: false,
+                    });
+                    return;
+                }
+            };
             let opts = LaunchOptions {
                 offline,
                 expected_user_id,
                 join: join_session,
                 comm_addr,
+                proton,
             };
             let shutdown = async move {
                 let _ = stop_rx.await;
@@ -213,6 +239,8 @@ impl WorkerState {
                 online: !offline,
                 name: game_name,
                 launch_phase: initial_phase,
+                proton_download: None,
+                proton_question: None,
                 comm: None,
                 lobby: None,
                 stop_requested: false,
@@ -457,6 +485,9 @@ impl WorkerState {
                     runtime.disconnect_game(&slug);
                 }
                 self.push_social();
+            }
+            UiCommand::AnswerProton { slug, download } => {
+                self.answer_proton_question(&slug, download);
             }
             UiCommand::InstallGame {
                 id_or_slug,
