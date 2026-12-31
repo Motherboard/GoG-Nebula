@@ -7,19 +7,26 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nebula_core::config::{config_file_path, library_cache_path, AppConfig, GameConfig, GameOs};
-use nebula_core::downloader::Room;
-use nebula_core::library::save_library_cache_atomic;
+use nebula_core::downloader::{DownloadProgress, Room};
+use nebula_core::library::{save_library_cache_atomic, UpdateCheckStatus};
 use nebula_core::manifest::{save_install_record_atomic, InstallRecord, InstallSource};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 use crate::play_state::PlayAction::{OpenNebula, PlayOffline, PlayWithoutUpdate, TryAgain};
-use crate::play_state::{PlayAction, PlayStateView, PlayView};
-use crate::state::sample_game;
+use crate::play_state::{PlayAction, PlayStateView, PlayView, Problem};
+use crate::state::{sample_game, JobKind, JobView};
+use crate::worker::events::InternalEvent;
+use crate::worker::jobs::{ActiveJobHandle, JobOutcome};
 use crate::worker::tests::{
-    cache_of, save_user, spawn_worker_with, temp_dir, tokens_of, wait_until, MockSink,
+    cache_of, save_user, spawn_worker_with, temp_dir, test_state, tokens_of, wait_until, MockSink,
 };
 use crate::worker::PlayCommand::{Action, CancelAndPlay, Skip, Update, UpdateInPlace};
-use crate::worker::{run_worker_loop_with_shutdown, PlayCommand, UiCommand, WorkerServices};
+use crate::worker::{
+    run_worker_loop_with_shutdown, PlayCommand, UiCommand, WorkerServices, WorkerState,
+};
+
+use super::{PlayEvent, Retry, Step};
 
 use fake_gog::{file, Answer, Build, FakeGog, File, BUILDS, CHUNKS, GAME, LIBRARY, LISTS, SIGN_IN};
 
@@ -79,6 +86,22 @@ fn update_too_large() -> Vec<Build> {
     vec![old_build(), new_build(a)]
 }
 
+fn old_record() -> InstallRecord {
+    InstallRecord {
+        product_id: GAME.into(),
+        build_id: "1".into(),
+        version_name: "v1".into(),
+        os: GameOs::Linux,
+        language: "en-US".into(),
+        source: InstallSource::Gen2,
+        installer_id: None,
+        include_dlcs: true,
+        installed_dlcs: Vec::new(),
+        files: old_build().files.iter().map(|f| f.path.into()).collect(),
+        file_md5s: BTreeMap::new(),
+    }
+}
+
 /// One window for one game, with build 1 installed.
 struct Rig {
     dir: PathBuf,
@@ -95,20 +118,7 @@ impl Rig {
         for file in old_build().files {
             std::fs::write(dir.join("game").join(file.path), file.text).unwrap();
         }
-        let record = InstallRecord {
-            product_id: GAME.into(),
-            build_id: "1".into(),
-            version_name: "v1".into(),
-            os: GameOs::Linux,
-            language: "en-US".into(),
-            source: InstallSource::Gen2,
-            installer_id: None,
-            include_dlcs: true,
-            installed_dlcs: Vec::new(),
-            files: old_build().files.iter().map(|f| f.path.into()).collect(),
-            file_md5s: BTreeMap::new(),
-        };
-        save_install_record_atomic(&dir.join("game"), &record).unwrap();
+        save_install_record_atomic(&dir.join("game"), &old_record()).unwrap();
 
         let rig = Self {
             gog: FakeGog::start(builds).await,
@@ -125,7 +135,7 @@ impl Rig {
         config.add_game(SLUG.into(), game);
         config.save_atomic(&config_file_path(&rig.dir)).unwrap();
         save_user(&rig.dir, &tokens_of("111", "alice"));
-        rig.save_library(&[GAME.parse().unwrap()]);
+        rig.save_library("111", &[GAME.parse().unwrap()]);
         rig
     }
 
@@ -135,8 +145,8 @@ impl Rig {
         rig
     }
 
-    fn save_library(&self, owned: &[u64]) {
-        let mut cache = cache_of("111");
+    fn save_library(&self, user_id: &str, owned: &[u64]) {
+        let mut cache = cache_of(user_id);
         cache.owned_ids = owned.to_vec();
         save_library_cache_atomic(&library_cache_path(&self.dir), &cache).unwrap();
     }
@@ -346,7 +356,7 @@ async fn test_game_starts_whatever_the_check_says() {
     };
     let skipped = async {
         let mut rig = Rig::new("skip", update()).await;
-        rig.gog.answer(BUILDS, Answer::Never);
+        rig.gog.answer(BUILDS, Answer::Hold);
         rig.open();
         rig.waits_for("checked", || rig.gog.requests(BUILDS) == 1)
             .await;
@@ -370,55 +380,257 @@ async fn test_game_starts_whatever_the_check_says() {
 #[tokio::test]
 async fn test_silent_gog_does_not_hold_up_the_game() {
     let mut rig = Rig::new("silent", update()).await;
-    rig.gog.answer(BUILDS, Answer::Never);
+    rig.gog.answer(BUILDS, Answer::Hold);
     rig.open_with(Duration::from_millis(100), rig.gog.services());
     rig.starts_game().await;
     rig.close().await;
 }
 
-/// The answer to a check that the player no longer waits for.
-#[tokio::test]
-async fn test_late_answer_asks_nothing() {
-    use crate::worker::events::InternalEvent;
-    use nebula_core::library::UpdateCheckStatus;
-
-    let dir = temp_dir("play_late");
+/// Without a loop, so that nothing happens in between. Nobody is signed in, and
+/// nothing gets an answer.
+async fn state_of(
+    tag: &str,
+    edit: impl FnOnce(&mut AppConfig),
+) -> (PathBuf, Arc<MockSink>, WorkerState) {
+    let dir = temp_dir(&format!("play_{tag}"));
     let sink = Arc::new(MockSink::default());
-    let mut state = crate::worker::tests::test_state(&dir, sink.clone());
+    let mut state = test_state(&dir, sink.clone());
     let game = sample_game(TITLE, Some(GAME), GameOs::Linux, dir.join("game.sh"));
     write_program(&dir.join("game.sh"), GAME_SCRIPT);
-    state.config.games.clear();
-    state.config.add_game(SLUG.into(), game);
-    let config = state.config.clone();
+    let mut config = state.config.clone();
+    config.games.clear();
+    config.add_game(SLUG.into(), game);
+    edit(&mut config);
     config.save_atomic(&config_file_path(&dir)).unwrap();
     state.init_play(SLUG.into(), NO_LIMIT).await;
-    let check_id = state.update_scheduler.in_flight[SLUG].id;
-    state.handle_play_command(Skip).await;
-    let shown = sink.plays.lock().unwrap().len();
+    (dir, sink, state)
+}
 
-    let found = UpdateCheckStatus::UpdateAvailable {
-        installed_build_id: "1".into(),
-        latest_build_id: "2".into(),
-        latest_version_name: "v2".into(),
-    };
-    let late = [
-        InternalEvent::UpdateCheckFinished {
-            check_id,
+fn starts_online(state: &WorkerState) -> Option<bool> {
+    state.running_games.get(SLUG).map(|game| game.online)
+}
+
+/// Answers that the player no longer waits for.
+#[tokio::test]
+async fn test_late_answer_asks_nothing() {
+    for skipped_before_the_check in [true, false] {
+        let (dir, sink, mut state) = state_of("late", |_| {}).await;
+        let found = UpdateCheckStatus::UpdateAvailable {
+            installed_build_id: "1".into(),
+            latest_build_id: "2".into(),
+            latest_version_name: "v2".into(),
+        };
+        let found = InternalEvent::UpdateCheckFinished {
+            check_id: state.update_scheduler.in_flight[SLUG].id,
             slug: SLUG.into(),
             result: Ok(found),
-        },
-        InternalEvent::Play(super::PlayEvent::Measured(Some((1, Room::Enough)))),
-        InternalEvent::Play(super::PlayEvent::TimedOut),
-    ];
-    for event in late {
-        state.handle_internal(event).await;
+        };
+        if skipped_before_the_check {
+            state.handle_play_command(Skip).await;
+            state.handle_internal(found).await;
+        } else {
+            state.handle_internal(found).await;
+            state.handle_play_command(Skip).await;
+        }
+        let shown = sink.plays.lock().unwrap().clone();
+        assert!(is_starting(&shown.last().unwrap().state));
+        for late in [
+            PlayEvent::Measured(Some((1, Room::Enough))),
+            PlayEvent::TimedOut,
+        ] {
+            state.handle_internal(InternalEvent::Play(late)).await;
+        }
+        assert_eq!(*sink.plays.lock().unwrap(), shown);
+        assert_eq!(starts_online(&state), Some(true));
+        state.perform_quit().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
-    assert_eq!(sink.plays.lock().unwrap().len(), shown);
-    assert!(is_starting(
-        &sink.plays.lock().unwrap().last().unwrap().state
-    ));
+}
+
+#[tokio::test]
+async fn test_game_starts_online_unless_the_player_said_otherwise() {
+    enum By {
+        Click(PlayCommand),
+        Event(PlayEvent),
+        Job(JobOutcome),
+        Exit(i32),
+    }
+    let problem = |actions: &[PlayAction], retry| Step::Problem {
+        problem: Problem {
+            text: String::new(),
+            actions: actions.to_vec(),
+        },
+        retry,
+    };
+    let asking = Step::Asking {
+        size: None,
+        room: None,
+    };
+    let in_place = false;
+    let update_failed = problem(&[PlayWithoutUpdate], Retry::Update { in_place });
+    let start_failed = |offline| problem(&[TryAgain, PlayOffline], Retry::Launch { offline });
+    // `None` is the step that the row before it led to.
+    let rows = [
+        (
+            "too slow",
+            Some(Step::Checking(JoinSet::new())),
+            By::Event(PlayEvent::TimedOut),
+            Some(true),
+        ),
+        (
+            "without update",
+            Some(asking),
+            By::Click(Action(PlayWithoutUpdate)),
+            Some(true),
+        ),
+        (
+            "failed update",
+            Some(update_failed),
+            By::Click(Action(PlayWithoutUpdate)),
+            Some(true),
+        ),
+        (
+            "cancelled sync",
+            Some(Step::Syncing { in_place }),
+            By::Click(CancelAndPlay),
+            Some(true),
+        ),
+        (
+            "cancelled update",
+            Some(Step::Updating { in_place }),
+            By::Job(JobOutcome::Cancelled),
+            Some(true),
+        ),
+        (
+            "again",
+            Some(start_failed(false)),
+            By::Click(Action(TryAgain)),
+            Some(true),
+        ),
+        (
+            "offline",
+            Some(start_failed(false)),
+            By::Click(Action(PlayOffline)),
+            Some(false),
+        ),
+        ("closed early", None, By::Exit(4), None),
+        (
+            "offline again",
+            None,
+            By::Click(Action(TryAgain)),
+            Some(false),
+        ),
+    ];
+
+    let (dir, _, mut state) = state_of("online", |_| {}).await;
+    let mut wrong = Vec::new();
+    for (what, step, by, expected) in rows {
+        state.running_games.clear();
+        if let Some(step) = step {
+            state.set_step(step);
+        }
+        match by {
+            By::Click(command) => state.handle_play_command(command).await,
+            By::Event(event) => state.handle_play_event(event),
+            By::Job(outcome) => state.play_job_finished(&outcome).await,
+            By::Exit(code) => state.play_exited(SLUG, &Ok(code), false),
+        }
+        let online = starts_online(&state);
+        if online != expected {
+            wrong.push((what, online));
+        }
+    }
+    assert_eq!(wrong, []);
     state.perform_quit().await;
     let _ = std::fs::remove_dir_all(&dir);
+
+    let no_check = |config: &mut AppConfig| config.updates.auto_check_updates = false;
+    let (dir, _, mut state) = state_of("online_no_check", no_check).await;
+    assert_eq!(starts_online(&state), Some(true));
+    state.perform_quit().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_unfinished_update_waits_for_the_library() {
+    let (dir, sink, mut state) = state_of("unfinished_sync", |_| {}).await;
+    state.flow().unfinished = true;
+    state.set_step(Step::Syncing { in_place: false });
+    let shown = sink.plays.lock().unwrap().clone();
+    let expected = PlayStateView::Updating {
+        job: None,
+        can_play: false,
+    };
+    assert_eq!(shown.last().unwrap().state, expected);
+    state.handle_play_command(CancelAndPlay).await;
+    assert_eq!(*sink.plays.lock().unwrap(), shown);
+    assert_eq!(starts_online(&state), None);
+    state.perform_quit().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_all_progress_of_the_update_is_shown() {
+    let (dir, sink, mut state) = state_of("progress", |_| {}).await;
+    let view = JobView::from_progress(
+        SLUG.into(),
+        None,
+        TITLE.into(),
+        JobKind::Update,
+        &DownloadProgress::default(),
+        0,
+    );
+    state.active_job = Some(ActiveJobHandle {
+        id: 1,
+        slug: SLUG.into(),
+        gog_id: None,
+        kind: JobKind::Update,
+        cancel_tx: None,
+        progress_rx: None,
+        progress_task: tokio::spawn(async {}),
+        join: tokio::spawn(async {}),
+        latest_view: view.clone(),
+    });
+    state.set_step(Step::Updating { in_place: false });
+    let view = JobView {
+        bytes_label: "1 MB more".into(),
+        ..view
+    };
+    let progress = InternalEvent::JobProgress {
+        job_id: 1,
+        view: view.clone(),
+        update_snapshot: false,
+    };
+    state.handle_internal(progress).await;
+    let shown = sink.plays.lock().unwrap().last().unwrap().state.clone();
+    assert!(matches!(shown, PlayStateView::Updating { job: Some(job), .. } if job == view));
+    state.active_job = None;
+    state.perform_quit().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Another game may be on a disk that has to start first.
+#[tokio::test]
+async fn test_only_the_folder_of_the_game_is_read() {
+    let dirs = ["one_folder_a", "one_folder_b"].map(temp_dir);
+    for dir in &dirs {
+        save_install_record_atomic(dir, &old_record()).unwrap();
+    }
+    let edit = |config: &mut AppConfig| {
+        let [game_dir, other_dir] = dirs.clone();
+        config.games.get_mut(SLUG).unwrap().install_dir = Some(game_dir);
+        let other = GameConfig {
+            install_dir: Some(other_dir),
+            ..sample_game("Other", Some(GAME), GameOs::Linux, "/none".into())
+        };
+        config.add_game("other".into(), other);
+    };
+    let (dir, _, mut state) = state_of("one_folder", edit).await;
+    assert_eq!(state.local_builds.keys().collect::<Vec<_>>(), [SLUG]);
+    state.perform_quit().await;
+    for dir in dirs.iter().chain([&dir]) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 #[tokio::test]
@@ -437,8 +649,8 @@ async fn test_update_question_has_the_size_and_the_free_space() {
     rig.close().await;
 
     let mut rig = Rig::new("slow_size", update()).await;
-    rig.gog.answer(LISTS, Answer::Never);
-    rig.open_with(Duration::from_millis(500), rig.gog.services());
+    rig.gog.answer(LISTS, Answer::Hold);
+    rig.open_with(Duration::from_secs(3), rig.gog.services());
     assert_eq!(rig.asks().await, asking(None, None));
     rig.close().await;
 }
@@ -455,7 +667,7 @@ async fn test_little_space_asks_about_updating_in_place() {
     rig.send(Update);
     rig.nothing_happens().await;
 
-    rig.gog.answer(CHUNKS, Answer::Never);
+    rig.gog.answer(CHUNKS, Answer::Hold);
     rig.send(UpdateInPlace);
     let locked = |s: &PlayStateView| matches!(s, PlayStateView::Updating { can_play: false, job: Some(job) } if !job.can_cancel);
     rig.wait_for("update that changes files", locked).await;
@@ -465,14 +677,7 @@ async fn test_little_space_asks_about_updating_in_place() {
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(rig.starts(), 0);
     assert!(locked(&rig.state().unwrap()));
-    // Without waiting for the update, which never ends.
-    drop(rig.commands.take());
-    let _ = std::fs::remove_dir_all(&rig.dir);
-
-    let mut rig = Rig::new("in_place_done", update_for_in_place()).await;
-    rig.open();
-    rig.asks().await;
-    rig.send(UpdateInPlace);
+    rig.gog.answer(CHUNKS, Answer::Serve);
     rig.starts_game().await;
     assert_eq!(rig.installed(), NEW);
     rig.close().await;
@@ -614,7 +819,7 @@ async fn test_cancel_and_play_starts_the_installed_version() {
         rig.open();
         rig.asks().await;
         let before = rig.gog.requests(request);
-        rig.gog.answer(request, Answer::Never);
+        rig.gog.answer(request, Answer::Hold);
         rig.send(Update);
         rig.waits_for(tag, || rig.gog.requests(request) > before)
             .await;
@@ -636,7 +841,7 @@ async fn test_unfinished_update_cannot_be_cancelled_into_playing() {
         room: Some(Room::Enough),
     };
     assert_eq!(rig.asks_to_finish().await, expected);
-    rig.gog.answer(CHUNKS, Answer::Never);
+    rig.gog.answer(CHUNKS, Answer::Hold);
     rig.send(Update);
     assert!(!rig.updates().await);
     rig.waits_for("downloading", || rig.gog.requests(CHUNKS) > 0)
@@ -660,7 +865,7 @@ async fn test_unfinished_update_cannot_be_cancelled_into_playing() {
 async fn test_check_does_not_wait_for_the_sign_in() {
     let mut rig = Rig::new("slow_sign_in", update()).await;
     rig.sign_in_expired();
-    rig.gog.answer(SIGN_IN, Answer::Never);
+    rig.gog.answer(SIGN_IN, Answer::Hold);
     rig.open();
     rig.asks().await;
     // Quitting waits for the refresh of the sign-in.
@@ -681,6 +886,28 @@ async fn test_update_syncs_a_missing_library_first() {
         (rig.installed(), rig.gog.requests(LIBRARY)),
         (NEW.map(String::from), 1)
     );
+    rig.close().await;
+}
+
+#[tokio::test]
+async fn test_update_waits_for_a_sync_that_already_runs() {
+    let mut rig = Rig::new("other_library", update()).await;
+    // It is replaced at once, because somebody else is signed in now.
+    rig.save_library("222", &[]);
+    rig.gog.answer(LIBRARY, Answer::Hold);
+    rig.open();
+    rig.asks().await;
+    rig.waits_for("synced", || rig.gog.requests(LIBRARY) == 1)
+        .await;
+    rig.send(Update);
+    assert!(rig.updates().await);
+    rig.gog.answer(LIBRARY, Answer::Serve);
+    rig.starts_game().await;
+    assert_eq!(
+        (rig.installed(), rig.gog.requests(LIBRARY)),
+        (NEW.map(String::from), 1)
+    );
+    assert!(!rig.has_problems());
     rig.close().await;
 }
 
@@ -723,7 +950,7 @@ async fn test_update_problems_before_the_job() {
     }
 
     let mut rig = Rig::new("not_owned", update()).await;
-    rig.save_library(&[5]);
+    rig.save_library("111", &[5]);
     rig.open();
     rig.asks().await;
     rig.send(Update);
@@ -735,13 +962,13 @@ async fn test_update_problems_before_the_job() {
 #[tokio::test]
 async fn test_unfinished_update_cannot_be_skipped() {
     let mut silent = Rig::unfinished("unfinished_silent", update()).await;
-    silent.gog.answer("/", Answer::Never);
+    silent.gog.answer("/", Answer::Hold);
     silent.open_with(Duration::from_millis(100), silent.gog.services());
     let mut turned_off = Rig::unfinished("unfinished_off", update()).await;
     turned_off.edit_config(|config| config.updates.auto_check_updates = false);
     turned_off.open();
     let mut impatient = Rig::unfinished("unfinished_skip", update()).await;
-    impatient.gog.answer("/", Answer::Never);
+    impatient.gog.answer("/", Answer::Hold);
     impatient.open();
     impatient.send(Skip);
     for rig in [silent, turned_off, impatient] {
@@ -802,6 +1029,43 @@ async fn test_second_click_reports_the_running_game() {
     second.quits().await;
     assert!(!*first.sink.quit_ready.lock().unwrap());
     first.close().await;
+
+    // Also if there is an update, about which the first window has asked.
+    let mut first = Rig::new("second_click_update", update()).await;
+    first.open();
+    first.asks().await;
+    first.send(Action(PlayWithoutUpdate));
+    first.starts_game().await;
+    let checks = first.gog.requests(BUILDS);
+    let mut second = first.second();
+    second.open();
+    let not_checking = |s: &PlayStateView| *s != PlayStateView::Checking;
+    let shown = second.wait_for("answer", not_checking).await;
+    let expected = PlayStateView::Problem {
+        text: "Stub Game is running or being updated.".into(),
+        actions: vec![],
+    };
+    assert_eq!(shown, expected);
+    assert_eq!(first.gog.requests(BUILDS), checks);
+    let quit = UiCommand::RequestQuit { force_stop: true };
+    second.commands.as_ref().unwrap().send(quit).unwrap();
+    second.quits().await;
+    first.close().await;
+}
+
+#[tokio::test]
+async fn test_sign_in_lost_while_the_window_asks() {
+    let mut rig = Rig::new("signed_out_later", update()).await;
+    rig.open();
+    rig.asks().await;
+    std::fs::remove_file(rig.dir.join("auth.json")).unwrap();
+    rig.send(Action(PlayWithoutUpdate));
+    let expected = "Sign in to GOG to play online.".to_string();
+    assert_eq!(
+        rig.has_problem().await,
+        (expected, vec![PlayOffline, OpenNebula])
+    );
+    rig.close().await;
 }
 
 /// Another program began an update after this one had looked.
@@ -915,9 +1179,9 @@ async fn test_main_window_opens_with_the_same_settings() {
     assert_eq!(std::fs::read_to_string(args).unwrap(), expected);
     rig.close().await;
 
-    // Without a program nothing opens, and the player can still read why.
-    let mut rig = Rig::new("open_nothing", update()).await;
-    rig.edit_config(|config| config.games.clear());
+    // Without a program nothing opens, and the other ways out remain.
+    let mut rig = Rig::new("open_nothing", vec![old_build()]).await;
+    std::fs::remove_file(rig.dir.join("auth.json")).unwrap();
     rig.open();
     rig.has_problem().await;
     rig.send(Action(OpenNebula));
@@ -927,6 +1191,9 @@ async fn test_main_window_opens_with_the_same_settings() {
         |s| matches!(s, PlayStateView::Problem { text, .. } if text == failed),
     )
     .await;
+    assert_eq!(rig.has_problem().await.1, [PlayOffline, OpenNebula]);
+    rig.send(Action(PlayOffline));
+    rig.starts_game().await;
     rig.close().await;
 }
 

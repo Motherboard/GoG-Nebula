@@ -96,6 +96,18 @@ pub fn start_problem(name: &str, error: &NebulaError) -> Problem {
             let text = "Another online game or GOG Galaxy is running.";
             Problem::new(text, &[TryAgain, PlayOffline])
         }
+        // Their own texts are for the main window and for config.toml.
+        NebulaError::InvalidPath {
+            field: "runner.umu_path",
+            ..
+        } => {
+            let text = "umu-run, which starts Windows games, was not found. Choose it in the settings of GoG-Nebula.";
+            Problem::new(text, &[TryAgain, OpenNebula])
+        }
+        NebulaError::RunnerGaveUp => {
+            let text = "umu-run stopped before the game started. If Proton or the Steam Runtime is not installed yet, connect to the internet, open GoG-Nebula, press Updates to download GE-Proton, and try again. Otherwise check the Proton version in its settings.";
+            Problem::new(text, &[TryAgain, OpenNebula])
+        }
         e => Problem::new(e.to_string(), &[TryAgain, OpenNebula]),
     }
 }
@@ -227,7 +239,12 @@ mod tests {
             (no_folder(), missing, &[OpenNebula]),
             (
                 bad_path("runner.umu_path"),
-                "invalid path for runner.umu_path: /games/bg3",
+                "umu-run, which starts Windows games, was not found. Choose it in the settings of GoG-Nebula.",
+                &[TryAgain, OpenNebula],
+            ),
+            (
+                NebulaError::RunnerGaveUp,
+                "umu-run stopped before the game started. If Proton or the Steam Runtime is not installed yet, connect to the internet, open GoG-Nebula, press Updates to download GE-Proton, and try again. Otherwise check the Proton version in its settings.",
                 &[TryAgain, OpenNebula],
             ),
             (

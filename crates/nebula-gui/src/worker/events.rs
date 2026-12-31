@@ -369,10 +369,12 @@ impl WorkerState {
                             None => self.banner_ok(format!("{} {slug} cancelled.", kind.verb())),
                         }
                     }
-                    JobOutcome::NoRoomToDownloadFirst {
+                    // Only changing the game's files directly is possible.
+                    JobOutcome::Failed(NebulaError::NoRoomToDownloadFirst {
                         download,
                         available,
-                    } => {
+                        ..
+                    }) => {
                         let game = self.config.games.get(&slug);
                         self.sink.push_in_place_question(InPlaceQuestion {
                             title: game.map_or_else(|| slug.clone(), |game| game.name.clone()),

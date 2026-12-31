@@ -536,7 +536,7 @@ impl WorkerState {
             .config
             .games
             .iter()
-            .filter(|(_, game)| game.gog_id.is_some())
+            .filter(|(slug, game)| game.gog_id.is_some() && self.shows_game(slug))
             .map(|(slug, game)| (slug.clone(), game.clone()))
             .collect();
         let info = tokio::task::spawn_blocking(move || {

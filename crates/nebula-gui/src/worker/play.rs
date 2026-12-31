@@ -10,6 +10,7 @@ use std::time::Duration;
 use nebula_core::auth::load_tokens;
 use nebula_core::downloader::{estimate_update_size, room_for_update, Room};
 use nebula_core::error::NebulaError;
+use nebula_core::game_lock::ensure_game_is_free;
 use nebula_core::library::{LibraryCache, UpdateCheckStatus};
 use nebula_core::update_marker::update_is_unfinished;
 use tokio::task::JoinSet;
@@ -99,6 +100,9 @@ impl WorkerState {
         if let Err(e) = self.config.get_game(&slug) {
             return self.start_failed(&e, false);
         }
+        if let Err(e) = self.game_is_free().await {
+            return self.start_failed(&e, false);
+        }
 
         let unfinished = self.files_are_unfinished().await;
         self.flow().unfinished = unfinished;
@@ -173,7 +177,7 @@ impl WorkerState {
                     }
                     (PlayAction::PlayOffline, _) => self.play_now(true),
                     (PlayAction::PlayWithoutUpdate, _) => self.play_now(false),
-                    (PlayAction::OpenNebula, _) => self.open_main_window(retry).await,
+                    (PlayAction::OpenNebula, _) => self.open_main_window().await,
                 }
             }
             // A click on what was on screen a moment ago.
@@ -191,6 +195,11 @@ impl WorkerState {
     /// Only while the window for one game is open.
     fn flow(&mut self) -> &mut PlayFlow {
         self.play.as_mut().expect("no game to play")
+    }
+
+    /// The window for one game leaves the others alone.
+    pub(super) fn shows_game(&self, slug: &str) -> bool {
+        self.play.as_ref().is_none_or(|flow| flow.slug == slug)
     }
 
     fn set_step(&mut self, step: Step) {
@@ -293,6 +302,18 @@ impl WorkerState {
         });
     }
 
+    /// Whoever clicks twice should not be asked about an update first.
+    async fn game_is_free(&mut self) -> Result<(), NebulaError> {
+        let slug = &self.flow().slug.clone();
+        let game = self.config.get_game(slug)?.clone();
+        let look = move || match game.resolve_install_dir().filter(|dir| dir.is_dir()) {
+            Some(dir) => ensure_game_is_free(&dir, &game.name),
+            None => Ok(()),
+        };
+        // The launch looks again.
+        tokio::task::spawn_blocking(look).await.unwrap_or(Ok(()))
+    }
+
     async fn files_are_unfinished(&mut self) -> bool {
         let slug = &self.flow().slug.clone();
         let game = self.config.games.get(slug).cloned();
@@ -342,28 +363,28 @@ impl WorkerState {
         };
         let in_place = *in_place;
         self.flow().unfinished = self.files_are_unfinished().await;
-        let (size, room) = match outcome {
+        let error = match outcome {
             // It is only cancelled to play.
             JobOutcome::Done(_) | JobOutcome::Cancelled => return self.play_now(false),
-            JobOutcome::NoRoomToDownloadFirst {
+            JobOutcome::Failed(e) => e,
+        };
+        let (size, room) = match *error {
+            NebulaError::NoRoomToDownloadFirst {
                 download,
                 available,
-            } => {
-                let available = *available;
-                (Some(*download), Room::OnlyInPlace { available })
-            }
-            JobOutcome::Failed(NebulaError::InsufficientSpace {
+                ..
+            } => (Some(download), Room::OnlyInPlace { available }),
+            NebulaError::InsufficientSpace {
                 required,
                 available,
-            }) => {
-                let (required, available) = (*required, *available);
+            } => {
                 let room = Room::TooLittle {
                     required,
                     available,
                 };
                 (None, room)
             }
-            JobOutcome::Failed(e) => return self.update_failed(e, in_place),
+            _ => return self.update_failed(error, in_place),
         };
         let room = Some(room);
         self.set_step(Step::Asking { size, room });
@@ -429,7 +450,7 @@ impl WorkerState {
         self.set_step(Step::Problem { problem, retry });
     }
 
-    async fn open_main_window(&mut self, retry: Retry) {
+    async fn open_main_window(&mut self) {
         let (program, config_dir) = (self.program.clone(), self.config_dir.clone());
         let open = move || {
             let program = program.ok_or(std::io::ErrorKind::NotFound)?;
@@ -442,9 +463,10 @@ impl WorkerState {
             Ok(Ok(_)) => self.set_step(Step::Over),
             failed => {
                 warn!("could not open the main window: {failed:?}");
-                let text = "GoG-Nebula could not be opened.".into();
-                let actions = vec![PlayAction::OpenNebula];
-                self.show_problem(Problem { text, actions }, retry);
+                if let Step::Problem { problem, .. } = &mut self.flow().step {
+                    problem.text = "GoG-Nebula could not be opened.".into();
+                }
+                self.push_play();
             }
         }
     }

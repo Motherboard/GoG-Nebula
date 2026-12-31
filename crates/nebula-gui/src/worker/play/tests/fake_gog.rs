@@ -24,7 +24,8 @@ pub(super) enum Answer {
     Serve,
     /// Like a server that does not have it.
     Fail,
-    Never,
+    /// Keeps the request waiting until the test chooses another answer.
+    Hold,
 }
 
 /// A file made of one piece. What the lists say about its size may be untrue, to
@@ -90,8 +91,7 @@ impl FakeGog {
             answers: Arc::default(),
             requests: Arc::default(),
         };
-        let (base, builds) = (gog.base.clone(), gog.builds.clone());
-        let (answers, requests) = (gog.answers.clone(), gog.requests.clone());
+        let server = gog.clone();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let mut buf = vec![0u8; 8192];
@@ -100,23 +100,18 @@ impl FakeGog {
                 let request = String::from_utf8_lossy(&buf[..n.unwrap().unwrap_or(0)]).into_owned();
                 let target = request.split_whitespace().nth(1).unwrap_or_default();
                 let path = target.split('?').next().unwrap_or_default().to_string();
-                let answer = {
-                    let answers = answers.lock().unwrap();
-                    let chosen = answers.iter().rev().find(|(part, _)| path.contains(part));
-                    chosen.map_or(Answer::Serve, |(_, answer)| *answer)
-                };
-                let body = body(&base, &builds.lock().unwrap(), &path);
-                requests.lock().unwrap().push(path);
-                match (answer, body) {
-                    (Answer::Never, _) => {
-                        tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_secs(120)).await;
-                            drop(stream);
-                        });
+                server.requests.lock().unwrap().push(path.clone());
+                let server = server.clone();
+                tokio::spawn(async move {
+                    while server.answer_to(&path) == Answer::Hold {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
                     }
-                    (Answer::Serve, Some(body)) => write_http(&mut stream, "200 OK", &body).await,
-                    _ => write_http(&mut stream, "404 Not Found", "").await,
-                }
+                    let body = body(&server.base, &server.builds.lock().unwrap(), &path);
+                    match body.filter(|_| server.answer_to(&path) == Answer::Serve) {
+                        Some(body) => write_http(&mut stream, "200 OK", &body).await,
+                        None => write_http(&mut stream, "404 Not Found", "").await,
+                    }
+                });
             }
         });
         gog
@@ -125,6 +120,12 @@ impl FakeGog {
     /// For all requests with `part` in their path, from now on.
     pub(super) fn answer(&self, part: &str, answer: Answer) {
         self.answers.lock().unwrap().push((part.into(), answer));
+    }
+
+    fn answer_to(&self, path: &str) -> Answer {
+        let answers = self.answers.lock().unwrap();
+        let chosen = answers.iter().rev().find(|(part, _)| path.contains(part));
+        chosen.map_or(Answer::Serve, |(_, answer)| *answer)
     }
 
     pub(super) fn set_builds(&self, builds: Vec<Build>) {

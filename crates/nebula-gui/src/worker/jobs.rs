@@ -76,11 +76,6 @@ impl ActiveJobHandle {
 pub(super) enum JobOutcome {
     Done(InstallSummary),
     Cancelled,
-    /// Only changing the game's files directly is possible.
-    NoRoomToDownloadFirst {
-        download: u64,
-        available: u64,
-    },
     Failed(NebulaError),
 }
 
@@ -89,14 +84,6 @@ impl From<Result<InstallSummary, NebulaError>> for JobOutcome {
         match res {
             Ok(summary) => JobOutcome::Done(summary),
             Err(NebulaError::Cancelled) => JobOutcome::Cancelled,
-            Err(NebulaError::NoRoomToDownloadFirst {
-                download,
-                available,
-                ..
-            }) => JobOutcome::NoRoomToDownloadFirst {
-                download,
-                available,
-            },
             Err(e) => JobOutcome::Failed(e),
         }
     }
