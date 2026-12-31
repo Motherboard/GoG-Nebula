@@ -126,6 +126,11 @@ pub enum NebulaError {
     #[error("{name} could not be downloaded or installed. Check your internet connection and free disk space, then try again")]
     RuntimeNotInstalled { name: String },
 
+    /// The runner exited before it started the game, and did not name a reason
+    /// that Nebula knows.
+    #[error("umu-run stopped before the game started. If Proton is not installed yet, connect to the internet and try again. Otherwise check the Proton version in the settings")]
+    RunnerGaveUp,
+
     #[error("download error: {0}")]
     Download(String),
 }

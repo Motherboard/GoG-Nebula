@@ -22,7 +22,11 @@ pub const CANCELLED_EXIT_CODE: i32 = 130;
 /// What umu does before it starts Proton.
 #[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RuntimeStep {
+    /// Nothing says whether the runner is still preparing or the game is already
+    /// starting: it is not umu, or a umu that does not announce the start.
     #[default]
+    Unknown,
+    /// umu is at work, and will say when it starts the game.
     Checking,
     /// Proton or the Steam Runtime, by name. umu does not say how much is done.
     Downloading(String),
@@ -47,8 +51,7 @@ impl LaunchPhase {
         matches!(self, Self::Running)
     }
 
-    /// The name of what is being downloaded or installed. That takes as long as
-    /// it takes, so no time limit applies.
+    /// The name of what is being downloaded or installed.
     pub fn fetching(&self) -> Option<&str> {
         match self {
             Self::PreparingRuntime(
@@ -56,6 +59,12 @@ impl LaunchPhase {
             ) => Some(name),
             _ => None,
         }
+    }
+
+    /// The game has certainly not been started yet. That takes as long as it
+    /// takes, so no time limit applies, and a runner that exits now has failed.
+    fn before_game(&self) -> bool {
+        matches!(self, Self::PreparingRuntime(step) if *step != RuntimeStep::Unknown)
     }
 }
 
@@ -112,6 +121,7 @@ pub fn classify_runtime_line(line: &str) -> Option<LaunchPhase> {
         Some(LaunchPhase::LaunchingExecutable)
     } else if line.contains("ProtonFixes")
         || line.contains("Running '")
+        || line.contains("Re-entering container")
         || line.starts_with("Proton: ")
     {
         Some(LaunchPhase::StartingProton)
@@ -139,14 +149,44 @@ fn classify_runtime_step(line: &str) -> Option<RuntimeStep> {
         .or_else(|| message.split_once(": SHA256 is OK"))
     {
         Some(RuntimeStep::Installing(runtime_name(file)))
-    } else if message.starts_with("Using ")
-        || line.contains("umu-launcher")
-        || line.contains("is up to date")
-        || line.contains("Checking ")
-    {
+    } else if message.starts_with("Using ") || umu_version(line).is_some() {
+        // umu starts its work, or has what it was fetching.
         Some(RuntimeStep::Checking)
     } else {
         None
+    }
+}
+
+/// Major and minor version from umu's first line, "umu-launcher version 1.4.4 (...)".
+fn umu_version(line: &str) -> Option<(u32, u32)> {
+    let (_, version) = line.split_once("umu-launcher version ")?;
+    let mut parts = version
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|part| part.parse().unwrap_or(0));
+    Some((parts.next()?, parts.next().unwrap_or(0)))
+}
+
+/// Follows the output of the runner, which can be umu or any other program.
+#[derive(Default)]
+struct RunnerOutput {
+    umu_version: Option<(u32, u32)>,
+}
+
+impl RunnerOutput {
+    fn phase_of(&mut self, line: &str) -> Option<LaunchPhase> {
+        self.umu_version = self.umu_version.or_else(|| umu_version(line));
+        let phase = classify_runtime_line(line)?;
+        match (&phase, self.umu_version) {
+            // Another program may use the same words for something else.
+            (LaunchPhase::PreparingRuntime(_), None) => None,
+            // Before 1.4 umu does not print "Running '...'" when it starts the game.
+            (LaunchPhase::PreparingRuntime(RuntimeStep::Checking), Some(version))
+                if version < (1, 4) =>
+            {
+                Some(LaunchPhase::PreparingRuntime(RuntimeStep::Unknown))
+            }
+            _ => Some(phase),
+        }
     }
 }
 
@@ -215,6 +255,8 @@ pub type CommReadyHook = Box<dyn FnOnce(CommHandle) + Send>;
 /// What a caller can follow or join in on during a launch.
 #[derive(Default)]
 pub struct LaunchHooks {
+    /// Without it the runner's output is not read, so a runner that gives up
+    /// before the game starts is not noticed: its exit code is returned.
     pub progress_tx: Option<watch::Sender<LaunchPhase>>,
     /// Called once the comm server is up and before the game starts, so that
     /// nothing the game does is missed. Not called for offline launches. It runs
@@ -464,7 +506,7 @@ async fn launch_game_inner<F: Future<Output = ()>>(
     if game.os == GameOs::Windows {
         advance_phase(
             progress_tx.as_ref(),
-            LaunchPhase::PreparingRuntime(RuntimeStep::Checking),
+            LaunchPhase::PreparingRuntime(RuntimeStep::Unknown),
         );
     } else {
         advance_phase(progress_tx.as_ref(), LaunchPhase::LaunchingExecutable);
@@ -488,16 +530,17 @@ async fn launch_game_inner<F: Future<Output = ()>>(
         on_game_started();
     }
 
-    let mut progress_rx = progress_tx.as_ref().map(watch::Sender::subscribe);
+    let progress_rx = progress_tx.as_ref().map(watch::Sender::subscribe);
+    let mut output_readers = JoinSet::new();
     if let Some(tx) = progress_tx {
         if pipe_runtime_output {
             // umu may print its command line, which has the session in it.
             let log_output = options.join.is_none();
             if let Some(stdout) = child.stdout.take() {
-                background.spawn(monitor_runtime_stream(stdout, tx.clone(), log_output));
+                output_readers.spawn(monitor_runtime_stream(stdout, tx.clone(), log_output));
             }
             if let Some(stderr) = child.stderr.take() {
-                background.spawn(monitor_runtime_stream(stderr, tx.clone(), log_output));
+                output_readers.spawn(monitor_runtime_stream(stderr, tx.clone(), log_output));
             }
         }
         background.spawn(monitor_launch_completion(
@@ -511,8 +554,8 @@ async fn launch_game_inner<F: Future<Output = ()>>(
 
     let wait_res = tokio::select! {
         res = child.wait() => {
-            match unfinished_fetch(progress_rx.as_mut()).await {
-                Some(name) => Err(NebulaError::RuntimeNotInstalled { name }),
+            match failed_start(progress_rx.as_ref(), &mut output_readers).await {
+                Some(failure) => Err(failure),
                 None => res.map(|status| status.code().unwrap_or(1)).map_err(NebulaError::Io),
             }
         }
@@ -523,24 +566,34 @@ async fn launch_game_inner<F: Future<Output = ()>>(
         }
     };
 
+    output_readers.shutdown().await;
     teardown(&mut background, comm_task).await;
     wait_res
 }
 
-/// What the runner was still downloading or installing when it exited. umu exits
-/// with 0 if that failed and there is nothing else to start the game with.
-async fn unfinished_fetch(
-    progress_rx: Option<&mut watch::Receiver<LaunchPhase>>,
-) -> Option<String> {
+/// Why the runner exited without starting the game. umu exits with 0 then, so
+/// only its output tells.
+async fn failed_start(
+    progress_rx: Option<&watch::Receiver<LaunchPhase>>,
+    output_readers: &mut JoinSet<()>,
+) -> Option<NebulaError> {
     let progress_rx = progress_rx?;
-    // Its last lines may not have been read yet.
-    let _ = tokio::time::timeout(
-        Duration::from_millis(500),
-        progress_rx.wait_for(|phase| phase.fetching().is_none()),
-    )
-    .await;
-    let name = progress_rx.borrow().fetching().map(str::to_string);
-    name
+    if matches!(*progress_rx.borrow(), LaunchPhase::PreparingRuntime(_)) {
+        // Its last lines may not have been read yet. The limit is for processes
+        // it left behind, which keep the output open.
+        let read_to_end = async { while output_readers.join_next().await.is_some() {} };
+        let _ = tokio::time::timeout(Duration::from_millis(500), read_to_end).await;
+    }
+    let phase = progress_rx.borrow();
+    if !phase.before_game() {
+        return None;
+    }
+    Some(match phase.fetching() {
+        Some(name) => NebulaError::RuntimeNotInstalled {
+            name: name.to_string(),
+        },
+        None => NebulaError::RunnerGaveUp,
+    })
 }
 
 async fn read_bounded_line<R: AsyncRead + Unpin>(
@@ -579,6 +632,7 @@ async fn monitor_runtime_stream<R: AsyncRead + Unpin>(
 ) {
     let mut buf_reader = BufReader::new(reader);
     let mut line = Vec::with_capacity(256);
+    let mut output = RunnerOutput::default();
     loop {
         if *progress_tx.borrow() >= LaunchPhase::Running {
             let _ = tokio::io::copy(&mut buf_reader, &mut tokio::io::sink()).await;
@@ -594,7 +648,7 @@ async fn monitor_runtime_stream<R: AsyncRead + Unpin>(
                     if log_output {
                         debug!(target: "nebula_core::game_output", "{trimmed}");
                     }
-                    if let Some(phase) = classify_runtime_line(trimmed) {
+                    if let Some(phase) = output.phase_of(trimmed) {
                         advance_phase(Some(&progress_tx), phase);
                     }
                 }
@@ -628,7 +682,7 @@ async fn monitor_launch_completion(
         ),
     };
 
-    // `None` while something is being downloaded or installed.
+    // `None` while the game has certainly not been started.
     let mut max_deadline = Some(tokio::time::Instant::now() + max_timeout);
     let mut post_exec_deadline: Option<tokio::time::Instant> = None;
     let mut progress_rx = progress_tx.subscribe();
@@ -660,7 +714,7 @@ async fn monitor_launch_completion(
                 if phase >= LaunchPhase::Running {
                     break;
                 }
-                if phase.fetching().is_some() {
+                if phase.before_game() {
                     max_deadline = None;
                 } else if max_deadline.is_none() {
                     max_deadline = Some(tokio::time::Instant::now() + max_timeout);
@@ -1416,8 +1470,10 @@ mod tests {
             Some(LaunchPhase::PreparingRuntime(RuntimeStep::Checking))
         );
         assert_eq!(
-            classify_runtime_line("INFO: GE-Proton is up to date"),
-            Some(LaunchPhase::PreparingRuntime(RuntimeStep::Checking))
+            classify_runtime_line(
+                "INFO: Re-entering container through bus 'com.steampowered.App1'"
+            ),
+            Some(LaunchPhase::StartingProton)
         );
         assert_eq!(
             classify_runtime_line("INFO: Running 'GE-Proton11-19-x86_64' using runtime 'steamrt4'"),
@@ -1489,9 +1545,35 @@ mod tests {
         for line in [
             "INFO: Using GE-Proton11-20",
             "INFO: Using steamrt4 (latest)",
-            "INFO: steamrt4 is up to date",
         ] {
             assert_eq!(step(line), RuntimeStep::Checking, "{line}");
+        }
+    }
+
+    #[test]
+    fn test_umu_version_is_read_from_its_first_line() {
+        for (line, version) in [
+            (
+                "INFO: umu-launcher version 1.4.4 (3.14.10 (main) [GCC 16.2.1])",
+                Some((1, 4)),
+            ),
+            (
+                "INFO: umu-launcher version 1.4.0.rc1 (3.14.10)",
+                Some((1, 4)),
+            ),
+            ("INFO: umu-launcher version 1.10 (3.14.10)", Some((1, 10))),
+            // 1.1 prints its lines in bold, also into a pipe.
+            (
+                "\u{1b}[1mumu-launcher version 1.1.4 (3.13.1)\u{1b}[0m",
+                Some((1, 1)),
+            ),
+            ("INFO: umu-launcher version unknown", Some((0, 0))),
+            (
+                "  File \"/opt/umu-launcher/umu/umu_run.py\", line 205",
+                None,
+            ),
+        ] {
+            assert_eq!(umu_version(line), version, "{line}");
         }
     }
 
@@ -1662,16 +1744,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Launches a stand-in for umu offline, with a limit of 150 ms until the
-    /// game counts as running. Returns the result and the phases seen.
+    /// Launches a stand-in for umu offline. `say` in the script prints a line
+    /// the way umu does, and `limit` is the time until a quiet game counts as
+    /// running. Returns the result and the phases seen.
     async fn launch_mock_umu(
         name: &str,
         script: &str,
+        limit: Duration,
         shutdown: impl Future<Output = ()>,
     ) -> (Result<i32, NebulaError>, Vec<LaunchPhase>) {
         let dir = unique_test_dir(name);
         let path = dir.join("mock_umu.sh");
-        std::fs::write(&path, script).unwrap();
+        std::fs::write(&path, format!("say() {{ echo \"$1\" >&2; }}\n{script}")).unwrap();
         let cfg = make_stub_config(path, dir.clone());
         let (tx, mut rx) = watch::channel(LaunchPhase::default());
         let observer = tokio::spawn(async move {
@@ -1683,7 +1767,7 @@ mod tests {
         });
         let settle = LaunchSettleTimings {
             windows_offline_after_exec: Duration::from_millis(20),
-            windows_offline_max: Duration::from_millis(150),
+            windows_offline_max: limit,
             ..LaunchSettleTimings::default()
         };
         let result = launch_game_inner(
@@ -1707,6 +1791,11 @@ mod tests {
         (result, observer.await.unwrap())
     }
 
+    /// For the tests in which the limit runs out: the scripts wait longer.
+    const SHORT_LIMIT: Duration = Duration::from_secs(1);
+    /// For the tests in which it must not.
+    const LONG_LIMIT: Duration = Duration::from_secs(30);
+
     // Once `Running` is reported, later lines are ignored. So the phase of a
     // later line can only be seen if `Running` was not reported too early.
 
@@ -1714,14 +1803,17 @@ mod tests {
     async fn test_launch_is_not_running_while_proton_downloads() {
         let (result, seen) = launch_mock_umu(
             "proton_download",
-            "echo 'INFO: Downloading GE-Proton11-20.tar.gz...' >&2\n\
-             sleep 0.6\n\
-             echo 'INFO: GE-Proton11-20.tar.gz: SHA512 is OK' >&2\n\
-             echo 'INFO: Extracting GE-Proton11-20.tar.gz...' >&2\n\
-             sleep 0.6\n\
-             echo 'INFO: Using GE-Proton11-20' >&2\n\
-             echo 'ntsync: up and running.' >&2\n\
+            "say 'INFO: umu-launcher version 1.4.4 (3.14.10)'\n\
+             say 'INFO: Downloading GE-Proton11-20.tar.gz...'\n\
+             sleep 1.3\n\
+             say 'INFO: GE-Proton11-20.tar.gz: SHA512 is OK'\n\
+             say 'INFO: Extracting GE-Proton11-20.tar.gz...'\n\
+             sleep 1.3\n\
+             say 'INFO: Using GE-Proton11-20'\n\
+             say \"INFO: Running 'GE-Proton11-20' using runtime 'steamrt4'\"\n\
+             say 'ntsync: up and running.'\n\
              sleep 0.3\n",
+            SHORT_LIMIT,
             std::future::pending(),
         )
         .await;
@@ -1737,12 +1829,13 @@ mod tests {
     async fn test_launch_time_limit_counts_from_the_end_of_the_download() {
         let (result, seen) = launch_mock_umu(
             "proton_download_limit",
-            "echo 'INFO: Downloading GE-Proton11-20.tar.gz...' >&2\n\
-             sleep 0.3\n\
-             echo 'INFO: Using GE-Proton11-20' >&2\n\
-             sleep 0.05\n\
-             echo 'ProtonFixes[1] INFO: Running checks' >&2\n\
-             sleep 0.5\n",
+            "say 'INFO: umu-launcher version 1.4.4 (3.14.10)'\n\
+             say 'INFO: Downloading GE-Proton11-20.tar.gz...'\n\
+             sleep 1.3\n\
+             say 'INFO: Using GE-Proton11-20'\n\
+             say \"INFO: Running 'GE-Proton11-20' using runtime 'steamrt4'\"\n\
+             sleep 1.6\n",
+            SHORT_LIMIT,
             std::future::pending(),
         )
         .await;
@@ -1763,13 +1856,16 @@ mod tests {
     async fn test_launch_shows_the_steam_runtime_download_after_that_of_proton() {
         let (result, seen) = launch_mock_umu(
             "runtime_download",
-            "echo 'INFO: Extracting GE-Proton11-20.tar.gz...' >&2\n\
+            "say 'INFO: umu-launcher version 1.4.4 (3.14.10)'\n\
+             say 'INFO: Extracting GE-Proton11-20.tar.gz...'\n\
              sleep 0.05\n\
-             echo 'INFO: Downloading steamrt4 (4.0.20261201.1), please wait...' >&2\n\
-             sleep 0.6\n\
-             echo 'INFO: Using steamrt4 (latest)' >&2\n\
-             echo \"INFO: Running 'GE-Proton11-20' using runtime 'steamrt4'\" >&2\n\
-             sleep 0.3\n",
+             say 'INFO: Using GE-Proton11-20'\n\
+             say 'INFO: Downloading steamrt4 (4.0.20261201.1), please wait...'\n\
+             sleep 1.3\n\
+             say 'INFO: Using steamrt4 (latest)'\n\
+             say \"INFO: Running 'GE-Proton11-20' using runtime 'steamrt4'\"\n\
+             sleep 1.6\n",
+            SHORT_LIMIT,
             std::future::pending(),
         )
         .await;
@@ -1788,11 +1884,12 @@ mod tests {
     async fn test_launch_reports_a_failed_proton_download() {
         let (result, seen) = launch_mock_umu(
             "proton_download_failed",
-            "echo 'INFO: Downloading GE-Proton11-20.tar.gz...' >&2\n\
-             sleep 0.05\n\
-             echo 'ERROR: Aborting Proton install due to network error' >&2\n\
-             echo 'FileNotFoundError: Environment variable not set or is empty: PROTONPATH' >&2\n\
+            "say 'INFO: umu-launcher version 1.4.4 (3.14.10)'\n\
+             say 'INFO: Downloading GE-Proton11-20.tar.gz...'\n\
+             say 'ERROR: Aborting Proton install due to network error'\n\
+             say 'FileNotFoundError: Environment variable not set or is empty: PROTONPATH'\n\
              exit 0\n",
+            LONG_LIMIT,
             std::future::pending(),
         )
         .await;
@@ -1801,23 +1898,170 @@ mod tests {
         assert!(!seen.contains(&LaunchPhase::Running), "{seen:?}");
     }
 
+    /// Without a network umu fails before it names a download, and exits with 0.
+    #[tokio::test]
+    async fn test_launch_reports_that_umu_gave_up_before_the_game_started() {
+        let (result, seen) = launch_mock_umu(
+            "umu_gave_up",
+            "say 'INFO: umu-launcher version 1.4.4 (3.14.10)'\n\
+             say 'ERROR: Environment variable not set or is empty: PROTONPATH'\n\
+             say 'Traceback (most recent call last):'\n\
+             say '  File \"/opt/umu-launcher/umu/umu_run.py\", line 205, in download_proton'\n\
+             exit 0\n",
+            LONG_LIMIT,
+            std::future::pending(),
+        )
+        .await;
+        let message = result.expect_err("the game did not start").to_string();
+        assert!(
+            message.starts_with("umu-run stopped before the game started"),
+            "{message}"
+        );
+        assert!(!seen.contains(&LaunchPhase::Running), "{seen:?}");
+    }
+
+    /// umu waits silently for a server that does not answer, or for another umu
+    /// that is downloading.
+    #[tokio::test]
+    async fn test_launch_is_not_running_while_umu_waits_silently() {
+        let (result, seen) = launch_mock_umu(
+            "umu_waits",
+            "say 'INFO: umu-launcher version 1.4.4 (3.14.10)'\n\
+             sleep 1.5\n\
+             exit 0\n",
+            SHORT_LIMIT,
+            std::future::pending(),
+        )
+        .await;
+        let message = result.expect_err("the game did not start").to_string();
+        assert!(
+            message.starts_with("umu-run stopped before the game started"),
+            "{message}"
+        );
+        assert!(!seen.contains(&LaunchPhase::Running), "{seen:?}");
+    }
+
+    /// The path of umu's own files must not look like a sign of progress.
+    #[tokio::test]
+    async fn test_launch_names_the_failed_download_when_umu_prints_its_own_path() {
+        let (result, _) = launch_mock_umu(
+            "umu_path_in_traceback",
+            "say 'INFO: umu-launcher version 1.4.4 (3.14.10)'\n\
+             say 'INFO: Downloading GE-Proton11-20.tar.gz...'\n\
+             say '  File \"/opt/umu-launcher/umu/umu_proton.py\", line 434, in _fetch_proton'\n\
+             exit 0\n",
+            LONG_LIMIT,
+            std::future::pending(),
+        )
+        .await;
+        let message = result.expect_err("the game did not start").to_string();
+        assert!(message.contains("GE-Proton11-20"), "{message}");
+    }
+
+    /// The game's exit code counts from the moment umu starts it, even if it
+    /// leaves a process behind that holds on to the output.
+    #[tokio::test]
+    async fn test_launch_of_a_game_that_exits_at_once_is_not_a_failed_start() {
+        let started = std::time::Instant::now();
+        let (result, _) = launch_mock_umu(
+            "game_exits_at_once",
+            "say 'INFO: umu-launcher version 1.4.4 (3.14.10)'\n\
+             say \"INFO: Running 'GE-Proton11-20' using runtime 'steamrt4'\"\n\
+             sleep 5 &\n\
+             exit 0\n",
+            LONG_LIMIT,
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(result.unwrap(), 0);
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    /// umu before 1.4 does not say when it starts the game, so its silence means
+    /// nothing: the time limit applies and the exit code is passed on.
+    #[tokio::test]
+    async fn test_launch_with_an_older_umu_keeps_the_limit_and_the_exit_code() {
+        let (result, seen) = launch_mock_umu(
+            "old_umu",
+            "say 'INFO: umu-launcher version 1.3.0 (3.13.1)'\n\
+             say 'INFO: Downloading GE-Proton11-20.tar.gz...'\n\
+             sleep 1.3\n\
+             say 'INFO: Using GE-Proton11-20'\n\
+             sleep 1.6\n",
+            SHORT_LIMIT,
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(result.unwrap(), 0);
+        assert_eq!(seen.last(), Some(&LaunchPhase::Running), "{seen:?}");
+
+        let (result, _) = launch_mock_umu(
+            "old_umu_quick_exit",
+            "say 'INFO: umu-launcher version 1.3.0 (3.13.1)'\n\
+             exit 0\n",
+            LONG_LIMIT,
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(result.unwrap(), 0);
+    }
+
+    /// umu before 1.4 checks the Steam Runtime while it downloads Proton.
+    #[tokio::test]
+    async fn test_launch_with_an_older_umu_is_not_running_while_proton_downloads() {
+        let (result, seen) = launch_mock_umu(
+            "old_umu_download",
+            "say 'INFO: umu-launcher version 1.3.0 (3.13.1)'\n\
+             say 'INFO: Downloading GE-Proton11-20.tar.gz...'\n\
+             sleep 0.1\n\
+             say 'INFO: steamrt3 is up to date'\n\
+             sleep 1.5\n\
+             say 'INFO: Using GE-Proton11-20'\n\
+             say 'ProtonFixes[1] INFO: Running checks'\n\
+             sleep 0.3\n",
+            SHORT_LIMIT,
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(result.unwrap(), 0);
+        assert!(
+            seen.contains(&LaunchPhase::StartingProton),
+            "reported as running during the download: {seen:?}"
+        );
+    }
+
+    /// The runner can be any script, and what it prints is its own business.
+    #[tokio::test]
+    async fn test_launch_with_a_runner_that_is_not_umu_passes_on_its_exit_code() {
+        let (result, seen) = launch_mock_umu(
+            "own_runner",
+            "say 'Downloading my mods...'\n\
+             exit 0\n",
+            LONG_LIMIT,
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(result.unwrap(), 0, "{seen:?}");
+    }
+
     /// umu then uses an older Proton that is installed.
     #[tokio::test]
     async fn test_launch_goes_on_with_an_older_proton_after_a_failed_download() {
         let (result, seen) = launch_mock_umu(
             "proton_download_fallback",
-            "echo 'INFO: Downloading GE-Proton11-20.tar.gz...' >&2\n\
-             sleep 0.3\n\
-             echo 'ERROR: Aborting Proton install due to network error' >&2\n\
-             echo 'INFO: Using GE-Proton11-19' >&2\n\
-             echo 'ntsync: up and running.' >&2\n\
+            "say 'INFO: umu-launcher version 1.4.4 (3.14.10)'\n\
+             say 'INFO: Downloading GE-Proton11-20.tar.gz...'\n\
+             say 'ERROR: Aborting Proton install due to network error'\n\
+             say 'INFO: Using GE-Proton11-19'\n\
+             say \"INFO: Running 'GE-Proton11-19' using runtime 'steamrt4'\"\n\
+             say 'ntsync: up and running.'\n\
              sleep 0.3\n",
+            LONG_LIMIT,
             std::future::pending(),
         )
         .await;
         assert_eq!(result.unwrap(), 0);
-        assert!(seen.contains(&LaunchPhase::LaunchingExecutable), "{seen:?}");
-        assert_eq!(seen.last(), Some(&LaunchPhase::Running));
+        assert_eq!(seen.last(), Some(&LaunchPhase::Running), "{seen:?}");
     }
 
     #[tokio::test]
@@ -1825,13 +2069,15 @@ mod tests {
         let started = std::time::Instant::now();
         let (result, seen) = launch_mock_umu(
             "proton_download_stop",
-            "echo 'INFO: Downloading GE-Proton11-20.tar.gz...' >&2\n\
+            "say 'INFO: umu-launcher version 1.4.4 (3.14.10)'\n\
+             say 'INFO: Downloading GE-Proton11-20.tar.gz...'\n\
              exec sleep 30\n",
-            tokio::time::sleep(Duration::from_millis(400)),
+            SHORT_LIMIT,
+            tokio::time::sleep(Duration::from_millis(1500)),
         )
         .await;
         assert_eq!(result.unwrap(), CANCELLED_EXIT_CODE);
-        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(started.elapsed() < Duration::from_secs(10));
         assert!(!seen.contains(&LaunchPhase::Running), "{seen:?}");
     }
 

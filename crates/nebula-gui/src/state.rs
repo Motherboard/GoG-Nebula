@@ -558,7 +558,7 @@ pub fn launch_phase_label(phase: &LaunchPhase, proton_path: &str) -> String {
         LaunchPhase::PreparingRuntime(RuntimeStep::Installing(name)) => {
             format!("Installing {name}...")
         }
-        LaunchPhase::PreparingRuntime(RuntimeStep::Checking) => {
+        LaunchPhase::PreparingRuntime(RuntimeStep::Unknown | RuntimeStep::Checking) => {
             if proton_path.is_empty() {
                 "Preparing Proton runtime...".to_string()
             } else {
