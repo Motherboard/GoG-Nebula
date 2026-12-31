@@ -71,8 +71,8 @@ pub enum NebulaError {
     #[error("{name} is running or being updated")]
     GameBusy { name: String },
 
-    /// The folder holds files of two versions.
-    #[error("The last update of {name} was not finished. Update it before you play")]
+    /// Something began to change the game's files and did not end.
+    #[error("The files of {name} are not complete. Update it before you play")]
     UpdateUnfinished { slug: String, name: String },
 
     #[error("address {0} is already in use (is GOG Galaxy running?)")]
