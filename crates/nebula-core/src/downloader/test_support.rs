@@ -294,6 +294,20 @@ pub(super) struct MockMojoOffer {
     pub(super) fail_next_n_with: Option<(MockInstallerFault, usize)>,
 }
 
+impl MockMojoOffer {
+    pub(super) fn new(version: &str, sh: Vec<u8>) -> Self {
+        Self {
+            version: version.into(),
+            file_id: "en3installer0".into(),
+            sh: Arc::new(sh),
+            with_checksum: true,
+            truncate_next_full_download_at: None,
+            hide_size: false,
+            fail_next_n_with: None,
+        }
+    }
+}
+
 pub(super) struct MockMojoServer {
     pub(super) base_url: String,
     pub(super) offer: Arc<Mutex<MockMojoOffer>>,

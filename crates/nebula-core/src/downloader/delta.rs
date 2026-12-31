@@ -1598,31 +1598,25 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Plans one 2 GiB sparse small file (no real disk or RAM use) whose MD5
-    /// doesn't match, sets the cancel flag from a plain thread after 200 ms, and returns
-    /// the result and how long planning took.
-    fn plan_big_file_cancelled_after_200ms(
-        tag: &str,
-    ) -> (Result<DeltaPlan, NebulaError>, Duration) {
-        const SIZE: u64 = 2 * 1024 * 1024 * 1024;
+    const BIG: u64 = 2 * 1024 * 1024 * 1024;
+
+    /// Plans one sparse file of `BIG` bytes (no real disk or RAM use) whose MD5
+    /// does not match, and cancels after 200 ms. As it is the only file, the cancel
+    /// must come from the hash itself, not from the next loop check.
+    fn assert_cancel_interrupts_hash(tag: &str, chunks: Vec<DepotChunk>, sfc_ref: Option<SfcRef>) {
         let dir = unique_test_dir(tag);
-        File::create(dir.join("big.bin"))
-            .unwrap()
-            .set_len(SIZE)
-            .unwrap();
+        let file = File::create(dir.join("big.bin")).unwrap();
+        file.set_len(BIG).unwrap();
         let depot = DepotManifestEnvelope {
             version: 2,
             depot: DepotBody {
                 items: vec![DepotItem::DepotFile {
                     path: "big.bin".into(),
-                    chunks: vec![],
+                    chunks,
                     flags: vec![],
                     md5: Some("0".repeat(32)),
                     sha256: None,
-                    sfc_ref: Some(SfcRef {
-                        offset: 0,
-                        size: SIZE,
-                    }),
+                    sfc_ref,
                 }],
             },
         };
@@ -1637,68 +1631,32 @@ mod tests {
         let elapsed = start.elapsed();
         setter.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
-        (res, elapsed)
+        assert!(
+            matches!(res, Err(NebulaError::Cancelled)),
+            "{:?}",
+            res.err()
+        );
+        assert!(elapsed < Duration::from_secs(1), "cancel took {elapsed:?}");
     }
 
     #[test]
     fn test_plan_delta_cancel_interrupts_small_file_hash() {
-        // Small files (SFC) are hashed whole too; this one is also the last file,
-        // so the cancel must come from the hash itself, not the next loop check.
-        let (res, elapsed) = plan_big_file_cancelled_after_200ms("plan_cancel_sfc");
-        assert!(
-            matches!(res, Err(NebulaError::Cancelled)),
-            "{:?}",
-            res.err()
-        );
-        assert!(elapsed < Duration::from_secs(1), "cancel took {elapsed:?}");
+        let whole = SfcRef {
+            offset: 0,
+            size: BIG,
+        };
+        assert_cancel_interrupts_hash("plan_cancel_sfc", vec![], Some(whole));
     }
 
     #[test]
     fn test_plan_delta_cancel_interrupts_chunk_range_hash() {
-        // Without a whole-file MD5, plan_delta falls through to streaming_range_md5
-        // on the single chunk; cancel must interrupt it mid-chunk.
-        const SIZE: u64 = 2 * 1024 * 1024 * 1024;
-        let dir = unique_test_dir("plan_cancel_range_md5");
-        File::create(dir.join("big.bin"))
-            .unwrap()
-            .set_len(SIZE)
-            .unwrap();
-        let zero = "00000000000000000000000000000000".to_string();
-        let depot = DepotManifestEnvelope {
-            version: 2,
-            depot: DepotBody {
-                items: vec![DepotItem::DepotFile {
-                    path: "big.bin".into(),
-                    chunks: vec![DepotChunk {
-                        md5: zero.clone(),
-                        size: SIZE,
-                        compressed_md5: zero,
-                        compressed_size: 1,
-                    }],
-                    flags: vec![],
-                    md5: None,
-                    sha256: None,
-                    sfc_ref: None,
-                }],
-            },
+        let chunk = DepotChunk {
+            md5: "0".repeat(32),
+            size: BIG,
+            compressed_md5: "0".repeat(32),
+            compressed_size: 1,
         };
-        let flag = Arc::new(AtomicBool::new(false));
-        let setter_flag = flag.clone();
-        let setter = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
-            setter_flag.store(true, Ordering::Relaxed);
-        });
-        let start = std::time::Instant::now();
-        let res = plan_delta_cancellable(&dir, &[("100".into(), depot)], &flag, &mut |_, _| {});
-        let elapsed = start.elapsed();
-        setter.join().unwrap();
-        let _ = fs::remove_dir_all(&dir);
-        assert!(
-            matches!(res, Err(NebulaError::Cancelled)),
-            "{:?}",
-            res.err()
-        );
-        assert!(elapsed < Duration::from_secs(1), "cancel took {elapsed:?}");
+        assert_cancel_interrupts_hash("plan_cancel_range_md5", vec![chunk], None);
     }
 
     #[test]

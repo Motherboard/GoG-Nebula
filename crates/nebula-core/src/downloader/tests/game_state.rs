@@ -2,18 +2,16 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
 
 use super::fake_gog::*;
 use crate::config::GameOs;
 use crate::downloader::fs_safety::set_free_space;
 use crate::downloader::test_support::{
     build_fake_mojosetup_sh, mock_owned_cache, mock_tokens, spawn_mock_mojosetup_server,
-    unique_test_dir, MockMojoOffer, RouteAction,
+    unique_test_dir, MockMojoOffer, MockMojoServer, RouteAction,
 };
 use crate::downloader::{
-    install_game, update_game, verify_game, ConcurrencyMode, DownloadOptions, InstallSummary,
-    UpdateOptions,
+    install_game, update_game, DownloadOptions, InstallSummary, UpdateOptions,
 };
 use crate::error::NebulaError;
 use crate::game_lock::GameLock;
@@ -21,39 +19,6 @@ use crate::manifest::{
     mark_update_unfinished, save_install_record_atomic, update_is_unfinished, InstallRecord,
     InstallSource,
 };
-
-async fn update(gog: &FakeGog, dir: &Path) -> Result<InstallSummary, NebulaError> {
-    update_game(
-        &config_with_game(dir, GameOs::Windows),
-        SLUG,
-        &gog.client(),
-        &owned(),
-        &mock_tokens(),
-        None,
-        UpdateOptions {
-            concurrency: ConcurrencyMode::Fixed(1),
-            ..UpdateOptions::default()
-        },
-        None,
-        std::future::pending(),
-    )
-    .await
-}
-
-async fn verify(gog: &FakeGog, dir: &Path) -> Result<InstallSummary, NebulaError> {
-    verify_game(
-        &config_with_game(dir, GameOs::Windows),
-        SLUG,
-        &gog.client(),
-        &owned(),
-        &mock_tokens(),
-        None,
-        ConcurrencyMode::Fixed(1),
-        None,
-        std::future::pending(),
-    )
-    .await
-}
 
 async fn install(gog: &FakeGog, container: &Path) -> Result<InstallSummary, NebulaError> {
     install_game(
@@ -66,6 +31,21 @@ async fn install(gog: &FakeGog, container: &Path) -> Result<InstallSummary, Nebu
         SLUG,
         Some(container),
         DownloadOptions::default(),
+        None,
+        std::future::pending(),
+    )
+    .await
+}
+
+async fn update_linux(server: &MockMojoServer, dir: &Path) -> Result<InstallSummary, NebulaError> {
+    update_game(
+        &config_with_game(dir, GameOs::Linux),
+        SLUG,
+        &server.lib_client(),
+        &owned(),
+        &mock_tokens(),
+        None,
+        UpdateOptions::default(),
         None,
         std::future::pending(),
     )
@@ -171,18 +151,8 @@ async fn test_update_cancelled_before_writing_is_not_unfinished() {
     install_on_disk(&dir, &old);
     gog.answer_path("/meta/200", RouteAction::Stall);
 
-    let result = update_game(
-        &config_with_game(&dir, GameOs::Windows),
-        SLUG,
-        &gog.client(),
-        &owned(),
-        &mock_tokens(),
-        None,
-        UpdateOptions::default(),
-        None,
-        tokio::time::sleep(std::time::Duration::from_millis(100)),
-    )
-    .await;
+    let soon = tokio::time::sleep(std::time::Duration::from_millis(100));
+    let result = update_with(&gog, &dir, false, None, soon).await;
 
     assert!(matches!(result, Err(NebulaError::Cancelled)), "{result:?}");
     assert!(!update_is_unfinished(&dir));
@@ -197,18 +167,7 @@ async fn test_only_a_completed_verify_finishes_an_unfinished_update() {
     install_on_disk(&dir, &old);
     mark_update_unfinished(&dir).unwrap();
 
-    let cancelled = verify_game(
-        &config_with_game(&dir, GameOs::Windows),
-        SLUG,
-        &gog.client(),
-        &owned(),
-        &mock_tokens(),
-        None,
-        ConcurrencyMode::Fixed(1),
-        None,
-        std::future::ready(()),
-    )
-    .await;
+    let cancelled = verify_until(&gog, &dir, std::future::ready(())).await;
     assert!(matches!(cancelled, Err(NebulaError::Cancelled)));
     assert!(update_is_unfinished(&dir));
 
@@ -223,19 +182,14 @@ async fn test_unfinished_linux_update_is_not_taken_for_up_to_date() {
     let gameinfo = b"Stub Game\n2.0.0\n2000\nen-US\n7788\n";
     let server = spawn_mock_mojosetup_server(
         GAME,
-        MockMojoOffer {
-            version: "2.0.0".into(),
-            file_id: "en3installer0".into(),
-            sh: Arc::new(build_fake_mojosetup_sh(&[
+        MockMojoOffer::new(
+            "2.0.0",
+            build_fake_mojosetup_sh(&[
                 ("data/noarch/start.sh", b"#!/bin/sh\n", 0o100755),
                 ("data/noarch/gameinfo", gameinfo, 0o100644),
                 ("data/noarch/game.bin", b"new", 0o100644),
-            ])),
-            with_checksum: true,
-            truncate_next_full_download_at: None,
-            hide_size: false,
-            fail_next_n_with: None,
-        },
+            ]),
+        ),
     )
     .await;
     let dir = unique_test_dir("unfinished_linux");
@@ -259,27 +213,12 @@ async fn test_unfinished_linux_update_is_not_taken_for_up_to_date() {
         },
     )
     .unwrap();
-    let update = || async {
-        update_game(
-            &config_with_game(&dir, GameOs::Linux),
-            SLUG,
-            &server.lib_client(),
-            &owned(),
-            &mock_tokens(),
-            None,
-            UpdateOptions::default(),
-            None,
-            std::future::pending(),
-        )
-        .await
-        .unwrap()
-    };
 
-    update().await;
+    update_linux(&server, &dir).await.unwrap();
     assert_eq!(std::fs::read(dir.join("game.bin")).unwrap(), b"old");
 
     mark_update_unfinished(&dir).unwrap();
-    update().await;
+    update_linux(&server, &dir).await.unwrap();
     assert_eq!(std::fs::read(dir.join("game.bin")).unwrap(), b"new");
     assert!(!update_is_unfinished(&dir));
     let _ = std::fs::remove_dir_all(&dir);
@@ -290,18 +229,13 @@ async fn test_unfinished_linux_update_is_not_taken_for_up_to_date() {
 async fn test_linux_update_that_fails_while_unpacking_is_unfinished() {
     let server = spawn_mock_mojosetup_server(
         GAME,
-        MockMojoOffer {
-            version: "2.0.0".into(),
-            file_id: "en3installer0".into(),
-            sh: Arc::new(build_fake_mojosetup_sh(&[
+        MockMojoOffer::new(
+            "2.0.0",
+            build_fake_mojosetup_sh(&[
                 ("data/noarch/start.sh", b"#!/bin/sh\n", 0o100755),
                 ("data/noarch/game.bin", b"new", 0o100644),
-            ])),
-            with_checksum: true,
-            truncate_next_full_download_at: None,
-            hide_size: false,
-            fail_next_n_with: None,
-        },
+            ]),
+        ),
     )
     .await;
     let dir = unique_test_dir("failed_linux");
@@ -312,18 +246,7 @@ async fn test_linux_update_that_fails_while_unpacking_is_unfinished() {
     .unwrap();
     std::fs::create_dir_all(dir.join("game.bin/in_the_way")).unwrap();
 
-    let result = update_game(
-        &config_with_game(&dir, GameOs::Linux),
-        SLUG,
-        &server.lib_client(),
-        &owned(),
-        &mock_tokens(),
-        None,
-        UpdateOptions::default(),
-        None,
-        std::future::pending(),
-    )
-    .await;
+    let result = update_linux(&server, &dir).await;
 
     assert!(result.is_err(), "{result:?}");
     assert!(update_is_unfinished(&dir));
@@ -335,37 +258,14 @@ async fn test_linux_update_without_room_to_unpack_changes_nothing() {
     // Unpacks to far more than the download itself.
     let sh = build_fake_mojosetup_sh(&[("data/noarch/game.bin", &[0; 1 << 20], 0o100644)]);
     let room_to_download = 2 * sh.len() as u64;
-    let server = spawn_mock_mojosetup_server(
-        GAME,
-        MockMojoOffer {
-            version: "2.0.0".into(),
-            file_id: "en3installer0".into(),
-            sh: Arc::new(sh),
-            with_checksum: true,
-            truncate_next_full_download_at: None,
-            hide_size: false,
-            fail_next_n_with: None,
-        },
-    )
-    .await;
+    let server = spawn_mock_mojosetup_server(GAME, MockMojoOffer::new("2.0.0", sh)).await;
     let dir = unique_test_dir("linux_no_room");
     let gameinfo = "Stub Game\n1.0.0\n1000\nen-US\n7788\n";
     std::fs::write(dir.join("gameinfo"), gameinfo).unwrap();
     std::fs::write(dir.join("game.bin"), b"old").unwrap();
     set_free_space(&dir, room_to_download);
 
-    let result = update_game(
-        &config_with_game(&dir, GameOs::Linux),
-        SLUG,
-        &server.lib_client(),
-        &owned(),
-        &mock_tokens(),
-        None,
-        UpdateOptions::default(),
-        None,
-        std::future::pending(),
-    )
-    .await;
+    let result = update_linux(&server, &dir).await;
 
     assert!(
         matches!(result, Err(NebulaError::InsufficientSpace { required, .. }) if required == 1 << 20),

@@ -1,7 +1,6 @@
 //! An update downloads everything first and only then changes the game.
 
 use std::fs;
-use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -11,54 +10,13 @@ use super::fake_gog::*;
 use crate::auth::AuthClient;
 use crate::config::GameOs;
 use crate::downloader::fs_safety::set_free_space;
-use crate::downloader::test_support::{make_chunk, mock_tokens, unique_test_dir, RouteAction};
-use crate::downloader::{
-    estimate_update_size, update_game, verify_game, ConcurrencyMode, DownloadPhase,
-    DownloadProgress, InstallSummary, UpdateOptions, UpdateSize,
-};
+use crate::downloader::test_support::{make_chunk, unique_test_dir, RouteAction};
+use crate::downloader::{DownloadPhase, DownloadProgress, InstallSummary, UpdateSize};
 use crate::error::NebulaError;
 use crate::launcher::{launch_game_with_hooks, LaunchHooks, LaunchOptions};
 use crate::manifest::{load_install_record, update_is_unfinished};
 
 const STAGED: &str = ".nebula-update";
-
-async fn update_until(
-    gog: &FakeGog,
-    dir: &Path,
-    progress: Option<watch::Sender<DownloadProgress>>,
-    cancel: impl Future<Output = ()>,
-) -> Result<InstallSummary, NebulaError> {
-    update_with(gog, dir, false, progress, cancel).await
-}
-
-async fn update_with(
-    gog: &FakeGog,
-    dir: &Path,
-    in_place: bool,
-    progress: Option<watch::Sender<DownloadProgress>>,
-    cancel: impl Future<Output = ()>,
-) -> Result<InstallSummary, NebulaError> {
-    update_game(
-        &config_with_game(dir, GameOs::Windows),
-        SLUG,
-        &gog.client(),
-        &owned(),
-        &mock_tokens(),
-        None,
-        UpdateOptions {
-            concurrency: ConcurrencyMode::Fixed(1),
-            in_place,
-            ..UpdateOptions::default()
-        },
-        progress,
-        cancel,
-    )
-    .await
-}
-
-async fn update(gog: &FakeGog, dir: &Path) -> Result<InstallSummary, NebulaError> {
-    update_until(gog, dir, None, std::future::pending()).await
-}
 
 /// Cancels the update once its progress is as described.
 async fn update_cancelled_when(
@@ -67,7 +25,7 @@ async fn update_cancelled_when(
     reached: impl FnMut(&DownloadProgress) -> bool,
 ) -> Result<InstallSummary, NebulaError> {
     let (tx, mut rx) = watch::channel(DownloadProgress::default());
-    update_until(gog, dir, Some(tx), async move {
+    update_with(gog, dir, false, Some(tx), async move {
         if rx.wait_for(reached).await.is_err() {
             std::future::pending::<()>().await;
         }
@@ -271,7 +229,7 @@ async fn test_installing_ignores_cancel_and_reports_progress() {
 
     // The number stays, so a cancel is pending from the first moment of
     // installing until the end.
-    let result = update_until(&gog, &dir, Some(tx), async move {
+    let result = update_with(&gog, &dir, false, Some(tx), async move {
         let _ = cancel_rx.wait_for(|p| p.bytes_to_install > 0).await;
     })
     .await;
@@ -299,7 +257,7 @@ async fn test_update_reports_how_much_it_has_checked() {
     install_on_disk(&dir, &old);
     let (tx, rx) = watch::channel(DownloadProgress::default());
 
-    update_until(&gog, &dir, Some(tx), std::future::pending())
+    update_with(&gog, &dir, false, Some(tx), std::future::pending())
         .await
         .unwrap();
 
@@ -341,30 +299,14 @@ async fn test_verify_deletes_a_partly_downloaded_update() {
     let _ = update_cancelled_when(&gog, &dir, |p| p.chunks_completed == 1).await;
     assert!(dir.join(STAGED).exists());
 
-    verify_game(
-        &config_with_game(&dir, GameOs::Windows),
-        SLUG,
-        &gog.client(),
-        &owned(),
-        &mock_tokens(),
-        None,
-        ConcurrencyMode::Fixed(1),
-        None,
-        std::future::pending(),
-    )
-    .await
-    .unwrap();
+    verify(&gog, &dir).await.unwrap();
 
     assert!(!dir.join(STAGED).exists());
     let _ = fs::remove_dir_all(&dir);
 }
 
 async fn estimated(gog: &FakeGog, dir: &Path) -> UpdateSize {
-    let config = config_with_game(dir, GameOs::Windows);
-    estimate_update_size(&config, SLUG, &gog.client(), &owned(), None, None)
-        .await
-        .unwrap()
-        .unwrap()
+    estimate(gog, dir).await.unwrap().unwrap()
 }
 
 async fn update_in_place(gog: &FakeGog, dir: &Path) -> Result<InstallSummary, NebulaError> {
@@ -407,7 +349,7 @@ async fn test_update_asks_before_it_reads_or_changes_anything() {
     set_free_space(&dir, free);
 
     let (tx, rx) = watch::channel(DownloadProgress::default());
-    let result = update_until(&gog, &dir, Some(tx), std::future::pending()).await;
+    let result = update_with(&gog, &dir, false, Some(tx), std::future::pending()).await;
 
     let Err(NebulaError::NoRoomToDownloadFirst {
         slug,
@@ -452,7 +394,7 @@ async fn test_exact_numbers_are_checked_too() {
     set_free_space(&dir, size.growth);
 
     let (tx, rx) = watch::channel(DownloadProgress::default());
-    let result = update_until(&gog, &dir, Some(tx), std::future::pending()).await;
+    let result = update_with(&gog, &dir, false, Some(tx), std::future::pending()).await;
     let Err(NebulaError::NoRoomToDownloadFirst { download, .. }) = result else {
         panic!("{result:?}");
     };

@@ -2,14 +2,23 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::future::{pending, Future};
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use serde_json::json;
+use tokio::sync::watch;
 
 use crate::config::{AppConfig, GameConfig, GameOs};
-use crate::downloader::test_support::{make_chunk, spawn_route_server, zlib_compress, RouteAction};
+use crate::downloader::test_support::{
+    make_chunk, mock_tokens, spawn_route_server, zlib_compress, RouteAction,
+};
+use crate::downloader::{
+    estimate_update_size, update_game, verify_game, ConcurrencyMode, DownloadProgress,
+    InstallSummary, UpdateOptions, UpdateSize,
+};
+use crate::error::NebulaError;
 use crate::library::LibraryClient;
 use crate::manifest::{
     md5_hex, save_install_record_atomic, DepotChunk, InstallRecord, InstallSource,
@@ -272,4 +281,69 @@ pub(super) fn config_with_game(dir: &Path, os: GameOs) -> AppConfig {
 
 pub(super) fn owned() -> HashSet<u64> {
     HashSet::from([GAME.parse().unwrap()])
+}
+
+pub(super) async fn update_with(
+    gog: &FakeGog,
+    dir: &Path,
+    in_place: bool,
+    progress: Option<watch::Sender<DownloadProgress>>,
+    cancel: impl Future<Output = ()>,
+) -> Result<InstallSummary, NebulaError> {
+    update_game(
+        &config_with_game(dir, GameOs::Windows),
+        SLUG,
+        &gog.client(),
+        &owned(),
+        &mock_tokens(),
+        None,
+        UpdateOptions {
+            concurrency: ConcurrencyMode::Fixed(1),
+            in_place,
+            ..UpdateOptions::default()
+        },
+        progress,
+        cancel,
+    )
+    .await
+}
+
+pub(super) async fn update(gog: &FakeGog, dir: &Path) -> Result<InstallSummary, NebulaError> {
+    update_with(gog, dir, false, None, pending()).await
+}
+
+pub(super) async fn verify_until(
+    gog: &FakeGog,
+    dir: &Path,
+    cancel: impl Future<Output = ()>,
+) -> Result<InstallSummary, NebulaError> {
+    verify_game(
+        &config_with_game(dir, GameOs::Windows),
+        SLUG,
+        &gog.client(),
+        &owned(),
+        &mock_tokens(),
+        None,
+        ConcurrencyMode::Fixed(1),
+        None,
+        cancel,
+    )
+    .await
+}
+
+pub(super) async fn verify(gog: &FakeGog, dir: &Path) -> Result<InstallSummary, NebulaError> {
+    verify_until(gog, dir, pending()).await
+}
+
+pub(super) async fn estimate_for(
+    gog: &FakeGog,
+    dir: &Path,
+    owned: &HashSet<u64>,
+) -> Result<Option<UpdateSize>, NebulaError> {
+    let config = config_with_game(dir, GameOs::Windows);
+    estimate_update_size(&config, SLUG, &gog.client(), owned, None, None).await
+}
+
+pub(super) async fn estimate(gog: &FakeGog, dir: &Path) -> Result<Option<UpdateSize>, NebulaError> {
+    estimate_for(gog, dir, &owned()).await
 }

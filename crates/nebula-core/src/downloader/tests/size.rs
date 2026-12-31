@@ -1,8 +1,5 @@
 //! The estimated size of an update, compared with what the update then does.
 
-use std::path::Path;
-use std::sync::Arc;
-
 use super::fake_gog::*;
 use crate::config::GameOs;
 use crate::downloader::fs_safety::set_free_space;
@@ -11,22 +8,7 @@ use crate::downloader::test_support::{
     make_chunk, mock_tokens, mojo_v, spawn_mock_mojosetup_server, unique_test_dir, MockMojoOffer,
     RouteAction,
 };
-use crate::downloader::{
-    estimate_update_size, room_for, room_for_update, update_game, Room, UpdateOptions, UpdateSize,
-};
-use crate::error::NebulaError;
-
-async fn estimate(gog: &FakeGog, dir: &Path) -> Result<Option<UpdateSize>, NebulaError> {
-    estimate_update_size(
-        &config_with_game(dir, GameOs::Windows),
-        SLUG,
-        &gog.client(),
-        &owned(),
-        None,
-        None,
-    )
-    .await
-}
+use crate::downloader::{estimate_update_size, room_for, room_for_update, Room, UpdateSize};
 
 fn packed_size(chunks: &[&[u8]]) -> u64 {
     chunks.iter().map(|c| make_chunk(c).0.compressed_size).sum()
@@ -43,19 +25,7 @@ async fn assert_size(what: &str, old: &Build, new: &Build, chunks: &[&[u8]], gro
     let download = packed_size(chunks);
     assert_eq!(size, Some(UpdateSize { download, growth }), "{what}");
 
-    let updated = update_game(
-        &config_with_game(&dir, GameOs::Windows),
-        SLUG,
-        &gog.client(),
-        &owned(),
-        &mock_tokens(),
-        None,
-        UpdateOptions::default(),
-        None,
-        std::future::pending(),
-    )
-    .await
-    .unwrap();
+    let updated = update(&gog, &dir).await.unwrap();
     assert_eq!(updated.bytes_downloaded, download, "updater: {what}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -176,17 +146,7 @@ async fn test_update_size_leaves_out_dlcs_that_are_not_owned() {
     // Bought since the installation, so the update brings it.
     let mut owned = owned();
     owned.insert(999);
-    let size = estimate_update_size(
-        &config_with_game(&dir, GameOs::Windows),
-        SLUG,
-        &gog.client(),
-        &owned,
-        None,
-        None,
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let size = estimate_for(&gog, &dir, &owned).await.unwrap().unwrap();
     assert_eq!(size.download, packed_size(&[b"new", b"DLC"]));
     assert_eq!(size.growth, 3);
     let _ = std::fs::remove_dir_all(&dir);
@@ -219,15 +179,7 @@ async fn test_no_update_size_when_gog_does_not_say() {
     gog.answer_path("/meta/100", RouteAction::NotFound);
     assert!(estimate(&gog, &dir).await.is_err());
 
-    let not_owned = estimate_update_size(
-        &config_with_game(&dir, GameOs::Windows),
-        SLUG,
-        &gog.client(),
-        &Default::default(),
-        None,
-        None,
-    )
-    .await;
+    let not_owned = estimate_for(&gog, &dir, &Default::default()).await;
     assert_eq!(not_owned.unwrap(), None);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -236,19 +188,7 @@ async fn test_no_update_size_when_gog_does_not_say() {
 async fn test_update_size_of_a_linux_installer() {
     let installer = mojo_v("v2");
     let expected = installer.len() as u64;
-    let server = spawn_mock_mojosetup_server(
-        GAME,
-        MockMojoOffer {
-            version: "2.0.0".into(),
-            file_id: "en3installer0".into(),
-            sh: Arc::new(installer),
-            with_checksum: true,
-            truncate_next_full_download_at: None,
-            hide_size: false,
-            fail_next_n_with: None,
-        },
-    )
-    .await;
+    let server = spawn_mock_mojosetup_server(GAME, MockMojoOffer::new("2.0.0", installer)).await;
     let dir = unique_test_dir("update_size_linux");
     std::fs::write(
         dir.join("gameinfo"),
