@@ -13,6 +13,7 @@ use crate::state::{
 };
 
 use super::jobs::JobOutcome;
+use super::play::PlayEvent;
 use super::proton::ProtonEvent;
 use super::social::{Lobby, SocialEvent};
 use super::InPlaceQuestion;
@@ -36,6 +37,7 @@ pub(super) enum InternalEvent {
         lobby: Lobby,
     },
     Proton(ProtonEvent),
+    Play(PlayEvent),
     LoginFinished(Result<AuthTokens, String>),
     /// The saved tokens of the account on screen were read, and refreshed if needed.
     TokensChecked {
@@ -44,7 +46,7 @@ pub(super) enum InternalEvent {
     },
     SyncFinished {
         generation: u64,
-        result: Result<LibraryCache, String>,
+        result: Result<LibraryCache, NebulaError>,
     },
     UpdateCheckFinished {
         check_id: u64,
@@ -57,9 +59,9 @@ pub(super) enum InternalEvent {
     },
     GameExited {
         slug: String,
-        result: Result<i32, String>,
-        /// It did not start because its account is no longer signed in.
-        auth_lost: bool,
+        result: Result<i32, NebulaError>,
+        /// Whether its launch had come as far as [`LaunchPhase::Running`].
+        was_running: bool,
     },
     JobProgress {
         job_id: u64,
@@ -104,6 +106,7 @@ impl WorkerState {
             }
             InternalEvent::LobbyOpened { slug, lobby } => self.lobby_opened(&slug, lobby),
             InternalEvent::Proton(event) => self.handle_proton_event(event),
+            InternalEvent::Play(event) => self.handle_play_event(event),
             InternalEvent::LoginFinished(Ok(tokens)) => {
                 self.login_in_flight = false;
                 self.sink.push_login_busy(false);
@@ -153,9 +156,11 @@ impl WorkerState {
                         self.library_cache = Some(cache);
                         self.reset_cover();
                         self.banner_ok(format!("Synced {count} owned GOG games."));
+                        self.play_synced(None);
                     }
                     Err(e) => {
                         self.banner_err(format!("Library sync failed: {e}"));
+                        self.play_synced(Some(&e));
                     }
                 }
                 self.push_snapshot_and_maybe_cover();
@@ -187,6 +192,8 @@ impl WorkerState {
                             .insert(slug.clone(), UpdateCheckRecord::Failed(err.clone()));
                     }
                 }
+
+                self.play_checked(&result);
 
                 // Batch summary reporting for manual bulk `↑ Updates`
                 let (handled_by_batch, finished_batch) =
@@ -240,9 +247,12 @@ impl WorkerState {
             InternalEvent::GameExited {
                 slug,
                 result,
-                auth_lost,
+                was_running,
             } => {
+                // It did not start because its account is no longer signed in.
+                let auth_lost = result.as_ref().is_err_and(is_terminal_auth_error);
                 let handle = self.running_games.remove(&slug);
+                self.play_exited(&slug, &result, was_running);
                 if let Some(social) = &mut self.social_runtime {
                     social.disconnect_game(&slug);
                 }
@@ -287,7 +297,7 @@ impl WorkerState {
                     }
                     self.sink.push_job(Some(view.clone()));
                     job.latest_view = view;
-                    if update_snapshot {
+                    if update_snapshot || self.play.is_some() {
                         self.push_snapshot_and_maybe_cover();
                     }
                 }
@@ -307,7 +317,7 @@ impl WorkerState {
                     None => {}
                 }
                 self.sink.push_job(None);
-                match outcome {
+                match &outcome {
                     JobOutcome::Done(summary) => {
                         let cfg_path = self.cfg_path();
                         if let Ok(Ok(reloaded)) =
@@ -367,14 +377,15 @@ impl WorkerState {
                         self.sink.push_in_place_question(InPlaceQuestion {
                             title: game.map_or_else(|| slug.clone(), |game| game.name.clone()),
                             slug,
-                            download,
-                            available,
+                            download: *download,
+                            available: *available,
                         });
                     }
-                    JobOutcome::Failed(msg) => {
-                        self.banner_err(format!("{} {slug} failed: {msg}", kind.verb()));
+                    JobOutcome::Failed(e) => {
+                        self.banner_err(format!("{} {slug} failed: {e}", kind.verb()));
                     }
                 }
+                self.play_job_finished(&outcome).await;
                 self.push_snapshot_and_maybe_cover();
             }
             InternalEvent::CoverReady { generation, cover } => {

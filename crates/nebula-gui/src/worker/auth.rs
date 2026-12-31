@@ -1,4 +1,5 @@
 use nebula_core::auth::{current_unix_secs, is_terminal_auth_error, load_tokens, AuthTokens};
+use nebula_core::error::NebulaError;
 use nebula_core::library::remove_library_cache;
 use tracing::warn;
 
@@ -63,6 +64,8 @@ impl WorkerState {
                 self.banner_err("Your GOG session has expired. Sign in again.");
             }
         }
+        // This ended the sync, too.
+        self.play_synced(Some(&NebulaError::NotLoggedIn));
         self.push_snapshot_and_maybe_cover();
         true
     }
@@ -174,15 +177,14 @@ impl WorkerState {
                         return;
                     }
                     Err(e) => {
-                        finished(Err(e.to_string()));
+                        finished(Err(e));
                         return;
                     }
                 };
                 checked(Ok(tokens.clone()));
                 // The library refusing the token (403, say) need not mean that
                 // the sign-in is lost.
-                let cache = lib_client.sync_library_for(&tokens).await;
-                finished(cache.map_err(|e| e.to_string()));
+                finished(lib_client.sync_library_for(&tokens).await);
             })
         });
         self.push_snapshot_and_maybe_cover();

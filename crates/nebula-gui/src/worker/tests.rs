@@ -34,6 +34,7 @@ pub(super) fn temp_dir(tag: &str) -> PathBuf {
 #[derive(Default)]
 pub(super) struct MockSink {
     pub(super) snapshots: Mutex<Vec<UiSnapshot>>,
+    pub(super) plays: Mutex<Vec<PlayView>>,
     pub(super) proton: Mutex<Vec<Option<ProtonBannerView>>>,
     pub(super) social: Mutex<Vec<SocialSnapshot>>,
     jobs: Mutex<Vec<Option<JobView>>>,
@@ -41,7 +42,7 @@ pub(super) struct MockSink {
     drafts: Mutex<Vec<AddExistingDraft>>,
     launch_options: Mutex<Vec<LaunchOptionsDraft>>,
     pub(super) runner_settings: Mutex<Vec<RunnerSettingsDraft>>,
-    covers: Mutex<Vec<(u64, bool)>>,
+    pub(super) covers: Mutex<Vec<(u64, bool)>>,
     modal_errors: Mutex<Vec<(ModalKind, String)>>,
     modals_closed: Mutex<Vec<ModalKind>>,
     in_place_questions: Mutex<Vec<InPlaceQuestion>>,
@@ -64,6 +65,10 @@ impl UiSink for MockSink {
     }
     fn push_snapshot(&self, snapshot: UiSnapshot) {
         self.snapshots.lock().unwrap().push(snapshot);
+        self.notify.notify_waiters();
+    }
+    fn push_play(&self, view: PlayView) {
+        self.plays.lock().unwrap().push(view);
         self.notify.notify_waiters();
     }
     fn shows_over_games(&self) -> bool {
@@ -135,7 +140,8 @@ impl UiSink for MockSink {
 }
 
 pub(super) async fn wait_until<F: Fn() -> bool>(sink: &MockSink, pred: F) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    // Linux games count as running after 5 seconds.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while !pred() {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         assert!(
@@ -159,6 +165,7 @@ pub(super) fn services_nowhere() -> WorkerServices {
         proton_client: ProtonClient::with_api_url(nowhere).unwrap(),
         comm_addr: "127.0.0.1:0".parse().unwrap(),
         notifier: Arc::new(NoNotifier),
+        program: None,
     }
 }
 
@@ -1490,7 +1497,9 @@ async fn test_job_failure_mentioning_cancelled_shows_error_banner() {
             job_id: 1,
             kind: JobKind::Verify,
             slug: "bg3".into(),
-            outcome: JobOutcome::Failed("blocking task failed: task 12 was cancelled".into()),
+            outcome: JobOutcome::Failed(NebulaError::Download(
+                "blocking task failed: task 12 was cancelled".into(),
+            )),
         })
         .await;
     let last = sink.banners.lock().unwrap().last().cloned().unwrap();
@@ -4961,10 +4970,17 @@ fn not_started() -> (bool, String) {
 async fn test_game_exit_with_lost_auth_reconciles_and_other_failures_do_not() {
     let failed = |auth_lost| InternalEvent::GameExited {
         slug: "g1".into(),
-        result: Err("some reason".into()),
-        auth_lost,
+        result: Err(if auth_lost {
+            NebulaError::NotLoggedIn
+        } else {
+            NebulaError::ProtonLocked
+        }),
+        was_running: false,
     };
-    let game_failed = [(true, "Game Game One failed: some reason".to_string())];
+    let game_failed = [(
+        true,
+        "Game Game One failed: Proton is already being installed".to_string(),
+    )];
 
     let dir = temp_dir("game_exit_auth");
     let (mut state, sink, _ev_rx) = state_of_alice(&dir, Some(&tokens_of("222", "bob")));

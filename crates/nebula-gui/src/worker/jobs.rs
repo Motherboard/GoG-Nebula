@@ -81,7 +81,7 @@ pub(super) enum JobOutcome {
         download: u64,
         available: u64,
     },
-    Failed(String),
+    Failed(NebulaError),
 }
 
 impl From<Result<InstallSummary, NebulaError>> for JobOutcome {
@@ -97,7 +97,7 @@ impl From<Result<InstallSummary, NebulaError>> for JobOutcome {
                 download,
                 available,
             },
-            Err(e) => JobOutcome::Failed(e.to_string()),
+            Err(e) => JobOutcome::Failed(e),
         }
     }
 }
@@ -116,6 +116,14 @@ impl WorkerState {
             .get(slug)
             .and_then(|g| g.gog_id.as_deref());
         self.is_job_on_game(slug, gog_id)
+    }
+
+    /// Returns `false` if there is nothing to cancel, or it is too late.
+    pub(super) fn cancel_active_job(&mut self) -> bool {
+        let job = self.active_job.as_mut();
+        let cancel = job.filter(|job| !job.is_in_critical_phase());
+        let cancel = cancel.and_then(|job| job.cancel_tx.take());
+        cancel.is_some_and(|cancel| cancel.send(()).is_ok())
     }
 
     pub(super) fn alloc_job_id(&mut self) -> u64 {

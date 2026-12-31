@@ -2,6 +2,8 @@ mod covers;
 mod in_place_question;
 mod join_state;
 mod panel;
+mod play_state;
+mod program;
 mod social_state;
 mod state;
 mod ui_model;
@@ -27,6 +29,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::covers::DecodedCover;
 use crate::panel::PanelHandle;
+use crate::play_state::PlayView;
 use crate::social_state::SocialSnapshot;
 use crate::state::{
     wayland_mode_from_override, wayland_override_from_mode, AddDetection, AddExistingDraft,
@@ -254,6 +257,9 @@ impl SlintUiSink {
 }
 
 impl UiSink for SlintUiSink {
+    /// This window shows all games.
+    fn push_play(&self, _view: PlayView) {}
+
     fn push_social(&self, mut snapshot: SocialSnapshot) {
         let over_game = std::mem::take(&mut snapshot.over_game);
         if let Some(panel) = &self.panel {

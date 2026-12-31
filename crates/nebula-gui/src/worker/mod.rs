@@ -2,6 +2,7 @@ mod auth;
 mod commands;
 mod events;
 mod jobs;
+mod play;
 mod proton;
 mod social;
 mod updates;
@@ -36,6 +37,8 @@ use tracing::{debug, info, warn};
 
 use crate::covers::{load_or_fetch_cover, DecodedCover};
 use crate::join_state::GameRun;
+use crate::play_state::{PlayAction, PlayView};
+use crate::program::own_program;
 use crate::social_state::{SocialSnapshot, SocialState};
 use crate::state::{
     compute_action_guards, launch_percent_label, launch_phase_label, project_detail, project_rows,
@@ -48,6 +51,7 @@ use self::events::InternalEvent;
 use self::jobs::ActiveJobHandle;
 #[cfg(test)]
 use self::jobs::{spawn_progress_forwarder, JobOutcome};
+use self::play::PlayFlow;
 use self::proton::ProtonState;
 pub use self::social::SocialCommand;
 use self::social::{Lobby, SocialRuntime};
@@ -131,6 +135,8 @@ pub struct UiSnapshot {
 
 pub trait UiSink: Send + Sync + 'static {
     fn push_snapshot(&self, snapshot: UiSnapshot);
+    /// The one game of [`UiCommand::InitPlay`]. Sent only when it changed.
+    fn push_play(&self, view: PlayView);
     /// Friends. Sent only when something about them changed.
     fn push_social(&self, snapshot: SocialSnapshot);
     /// Whether this desktop can show [`SocialSnapshot::over_game`].
@@ -166,9 +172,32 @@ pub struct InPlaceQuestion {
     pub available: u64,
 }
 
+/// What the player clicked in the window for one game.
+#[cfg_attr(not(test), expect(dead_code, reason = "its window comes next"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayCommand {
+    /// Not to wait for GOG any longer.
+    Skip,
+    Update,
+    /// Update by changing the game's files directly.
+    UpdateInPlace,
+    /// Stop the update and start the installed version.
+    CancelAndPlay,
+    Action(PlayAction),
+}
+
 #[derive(Debug, Clone)]
 pub enum UiCommand {
     Init,
+    /// Instead of `Init`, to start this game only.
+    #[cfg_attr(not(test), expect(dead_code, reason = "its window comes next"))]
+    InitPlay {
+        slug: String,
+        /// How long the player waits for GOG at most.
+        check_limit: Duration,
+    },
+    #[cfg_attr(not(test), expect(dead_code, reason = "its window comes next"))]
+    Play(PlayCommand),
     SetTab(TabKind),
     SetSearch(String),
     SelectGame(GameKey),
@@ -345,6 +374,8 @@ struct WorkerServices {
     /// Where games find us.
     comm_addr: SocketAddr,
     notifier: Arc<dyn DesktopNotifier>,
+    /// This program, to open the main window.
+    program: Option<PathBuf>,
 }
 
 impl WorkerServices {
@@ -378,6 +409,7 @@ impl WorkerServices {
             proton_client,
             comm_addr: LaunchOptions::default().comm_addr,
             notifier: Arc::new(NotifySendNotifier::new()),
+            program: own_program().ok(),
         })
     }
 }
@@ -418,6 +450,9 @@ struct WorkerState {
     proton: ProtonState,
     comm_addr: SocketAddr,
     notifier: Arc<dyn DesktopNotifier>,
+    program: Option<PathBuf>,
+    /// Only in the window for one game.
+    play: Option<PlayFlow>,
     social: SocialState,
     /// Runs while an account is signed in that GOG accepts.
     social_runtime: Option<SocialRuntime>,
@@ -466,6 +501,8 @@ impl WorkerState {
             proton: ProtonState::new(services.proton_client),
             comm_addr: services.comm_addr,
             notifier: services.notifier,
+            program: services.program,
+            play: None,
             social: SocialState::default(),
             social_runtime: None,
             last_social: None,
@@ -635,6 +672,11 @@ impl WorkerState {
     }
 
     fn push_snapshot_and_maybe_cover(&mut self) {
+        // The window for one game has no list.
+        if self.play.is_some() {
+            self.push_play();
+            return self.push_social();
+        }
         let running = self.running_status_map();
         let job_view = self.active_job.as_ref().map(|j| j.latest_view.clone());
         let rows = {
@@ -955,10 +997,14 @@ async fn run_worker_loop_with_shutdown<F: Future<Output = ()>>(
                 }
             }
             _ = auto_update_tick.tick() => {
-                if state.config.updates.auto_check_updates {
+                if state.config.updates.auto_check_updates && state.play.is_none() {
                     state.enqueue_auto_update_checks();
                 }
             }
+        }
+        if state.play_is_over() {
+            state.perform_quit().await;
+            break;
         }
     }
 }
