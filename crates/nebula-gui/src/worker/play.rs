@@ -8,6 +8,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use nebula_core::auth::load_tokens;
+use nebula_core::config::AppConfig;
 use nebula_core::downloader::{estimate_update_size, room_for_update, Room};
 use nebula_core::error::NebulaError;
 use nebula_core::game_lock::ensure_game_is_free;
@@ -171,7 +172,9 @@ impl WorkerState {
             {
                 let retry = *retry;
                 match (action, retry) {
-                    (PlayAction::TryAgain, Retry::Launch { offline }) => self.play_now(offline),
+                    (PlayAction::TryAgain, Retry::Launch { offline }) => {
+                        self.play_again(offline).await;
+                    }
                     (PlayAction::TryAgain, Retry::Update { in_place }) => {
                         self.begin_update(in_place);
                     }
@@ -397,6 +400,22 @@ impl WorkerState {
         }
         self.set_step(Step::Playing { offline });
         self.start_game_launch(&slug, offline, None);
+    }
+
+    /// The player may have changed the settings in the main window meanwhile.
+    async fn play_again(&mut self, offline: bool) {
+        let path = self.cfg_path();
+        let load = move || AppConfig::load_or_init(&path);
+        match tokio::task::spawn_blocking(load).await {
+            Ok(Ok(config)) => {
+                self.set_config(config);
+                self.play_now(offline);
+            }
+            failed => {
+                warn!("cannot read config.toml: {:?}", failed.map(|r| r.err()));
+                self.show_problem(settings_problem(), Retry::Launch { offline });
+            }
+        }
     }
 
     pub(super) fn play_exited(

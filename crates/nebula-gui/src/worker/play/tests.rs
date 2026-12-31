@@ -410,20 +410,47 @@ fn starts_online(state: &WorkerState) -> Option<bool> {
     state.running_games.get(SLUG).map(|game| game.online)
 }
 
+fn found_update() -> UpdateCheckStatus {
+    UpdateCheckStatus::UpdateAvailable {
+        installed_build_id: "1".into(),
+        latest_build_id: "2".into(),
+        latest_version_name: "v2".into(),
+    }
+}
+
+#[tokio::test]
+async fn test_check_and_size_share_one_limit() {
+    let (dir, sink, mut state) = state_of("one_limit", |_| {}).await;
+    let (ev_tx, mut events) = mpsc::unbounded_channel();
+    state.ev_tx = ev_tx;
+    tokio::time::pause();
+    let begin = tokio::time::Instant::now();
+    state.wait_for_gog();
+    tokio::time::sleep(NO_LIMIT.mul_f32(0.8)).await;
+    state.play_checked(&Ok(found_update()));
+    let timed_out = |event| matches!(event, InternalEvent::Play(PlayEvent::TimedOut));
+    while !timed_out(events.recv().await.unwrap()) {}
+    assert!(begin.elapsed() < NO_LIMIT.mul_f32(1.1));
+
+    state.handle_play_event(PlayEvent::TimedOut);
+    // This comes too late.
+    state.handle_play_event(PlayEvent::Measured(Some((1, Room::Enough))));
+    let shown = sink.plays.lock().unwrap().last().unwrap().state.clone();
+    assert_eq!(shown, asking(None, None));
+    tokio::time::resume();
+    state.perform_quit().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Answers that the player no longer waits for.
 #[tokio::test]
 async fn test_late_answer_asks_nothing() {
     for skipped_before_the_check in [true, false] {
         let (dir, sink, mut state) = state_of("late", |_| {}).await;
-        let found = UpdateCheckStatus::UpdateAvailable {
-            installed_build_id: "1".into(),
-            latest_build_id: "2".into(),
-            latest_version_name: "v2".into(),
-        };
         let found = InternalEvent::UpdateCheckFinished {
             check_id: state.update_scheduler.in_flight[SLUG].id,
             slug: SLUG.into(),
-            result: Ok(found),
+            result: Ok(found_update()),
         };
         if skipped_before_the_check {
             state.handle_play_command(Skip).await;
@@ -645,12 +672,6 @@ async fn test_update_question_has_the_size_and_the_free_space() {
     let mut rig = Rig::new("no_size", update()).await;
     rig.gog.answer(LISTS, Answer::Fail);
     rig.open();
-    assert_eq!(rig.asks().await, asking(None, None));
-    rig.close().await;
-
-    let mut rig = Rig::new("slow_size", update()).await;
-    rig.gog.answer(LISTS, Answer::Hold);
-    rig.open_with(Duration::from_secs(3), rig.gog.services());
     assert_eq!(rig.asks().await, asking(None, None));
     rig.close().await;
 }
@@ -1127,6 +1148,38 @@ async fn test_game_that_closes_before_it_started_is_a_problem() {
     std::fs::remove_file(rig.dir.join("exit-code")).unwrap();
     rig.send(Action(TryAgain));
     rig.waits_for("started again", || rig.starts() == 2).await;
+    rig.close().await;
+}
+
+/// The player may have followed the advice and changed them in the main window.
+#[tokio::test]
+async fn test_try_again_uses_the_present_settings() {
+    let closed = "Stub Game closed before it started (code 4).";
+    let unreadable = "The settings of GoG-Nebula could not be read.";
+    let says = |wanted: &'static str| move |s: &PlayStateView| matches!(s, PlayStateView::Problem { text, .. } if text == wanted);
+    let mut rig = Rig::new("new_settings", vec![old_build()]).await;
+    rig.end_game(4);
+    rig.open();
+    rig.wait_for("problem", says(closed)).await;
+    std::fs::remove_file(rig.dir.join("exit-code")).unwrap();
+    std::fs::write(config_file_path(&rig.dir), "games = 3").unwrap();
+    rig.send(Action(TryAgain));
+    rig.wait_for("problem with the settings", says(unreadable))
+        .await;
+    rig.close().await;
+
+    let mut rig = Rig::new("other_program", vec![old_build()]).await;
+    rig.end_game(4);
+    rig.open();
+    rig.wait_for("problem", says(closed)).await;
+    std::fs::remove_file(rig.dir.join("exit-code")).unwrap();
+    let other = rig.dir.join("other.sh");
+    write_program(&other, &GAME_SCRIPT.replace("echo started", "echo other"));
+    rig.edit_config(|config| config.games.get_mut(SLUG).unwrap().exe = other.clone());
+    rig.send(Action(TryAgain));
+    rig.waits_for("started again", || rig.starts() == 2).await;
+    let starts = std::fs::read_to_string(rig.dir.join("starts")).unwrap();
+    assert_eq!(starts, "started\nother\n");
     rig.close().await;
 }
 
