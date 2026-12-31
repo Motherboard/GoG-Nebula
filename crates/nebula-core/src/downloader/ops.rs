@@ -148,18 +148,11 @@ pub async fn install_game<F: Future<Output = ()>>(
     let progress = ProgressReporter::new(progress_tx);
 
     progress.phase(DownloadPhase::FetchingManifest);
-    let builds = match until_cancelled(
+    let builds = until_cancelled(
         &mut cancel,
-        library_client.fetch_builds(&product_id, options.os),
+        fetch_builds(library_client, &product_id, options.os),
     )
-    .await
-    {
-        Ok(b) => b,
-        // Checked before the Linux fallback, which would otherwise swallow it.
-        Err(NebulaError::Cancelled) => return Err(NebulaError::Cancelled),
-        Err(_) if options.os == GameOs::Linux => Vec::new(),
-        Err(e) => return Err(e),
-    };
+    .await?;
     let latest_opt = LibraryClient::select_latest_public_build(&builds);
 
     let outcome = if latest_opt.is_none() && options.os == GameOs::Linux {
@@ -209,6 +202,8 @@ pub async fn install_game<F: Future<Output = ()>>(
         gen2_gog_id,
     )
     .await?;
+    // The folder can hold an update that was interrupted.
+    finish_update(&outcome.install_dir).await?;
 
     let prefix = if options.os == GameOs::Windows {
         container

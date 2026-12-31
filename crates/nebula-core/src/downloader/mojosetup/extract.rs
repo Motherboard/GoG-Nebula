@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use md5::{Digest, Md5};
 
@@ -44,15 +44,19 @@ fn entry_name<'a, R: Read>(
         .map_err(|e| NebulaError::Download(format!("failed reading ZIP entry {index} name: {e}")))
 }
 
-fn extract_mojosetup_archive(
-    archive_path: &Path,
-    install_dir: &Path,
-) -> Result<MojoSetupExtractResult, NebulaError> {
+/// An installer whose list of files could be read.
+struct Installer {
+    archive: zip::ZipArchive<File>,
+    has_x86_64: bool,
+    unpacked_size: u64,
+}
+
+fn open_installer(archive_path: &Path) -> Result<Installer, NebulaError> {
     let file = File::open(archive_path)?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| NebulaError::Download(format!("failed to open MojoSetup ZIP archive: {e}")))?;
 
-    // Pass 1: detect x86_64 presence and sum uncompressed size for preflight space check
+    // Pass 1: detect x86_64 presence and sum uncompressed size for the space check
     let mut has_x86_64 = false;
     for i in 0..archive.len() {
         let entry = archive
@@ -76,7 +80,43 @@ fn extract_mojosetup_archive(
             total_extracted_bytes = total_extracted_bytes.saturating_add(entry.size());
         }
     }
-    check_available_space(install_dir, total_extracted_bytes)?;
+    Ok(Installer {
+        archive,
+        has_x86_64,
+        unpacked_size: total_extracted_bytes,
+    })
+}
+
+/// Finds out what would stop unpacking before it changes anything. Only the first
+/// archive's size counts: each is deleted before the next one is unpacked.
+pub(super) async fn check_mojosetup_parts(
+    part_paths: &[PathBuf],
+    install_dir: &Path,
+) -> Result<(), NebulaError> {
+    let (parts, dir) = (part_paths.to_vec(), install_dir.to_path_buf());
+    tokio::task::spawn_blocking(move || {
+        for (index, part) in parts.iter().enumerate() {
+            let installer = open_installer(part)?;
+            if index == 0 {
+                check_available_space(&dir, installer.unpacked_size)?;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| NebulaError::Download(format!("installer check task failed: {e}")))?
+}
+
+fn extract_mojosetup_archive(
+    archive_path: &Path,
+    install_dir: &Path,
+) -> Result<MojoSetupExtractResult, NebulaError> {
+    let Installer {
+        mut archive,
+        has_x86_64,
+        unpacked_size,
+    } = open_installer(archive_path)?;
+    check_available_space(install_dir, unpacked_size)?;
     fs::create_dir_all(install_dir)?;
     let canon_root = fs::canonicalize(install_dir)?;
 

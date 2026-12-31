@@ -24,10 +24,11 @@ use crate::manifest::{
 use super::adaptive::{AdaptiveConcurrency, ADAPTIVE_WINDOW_SECS};
 use super::blocking::run_blocking_cancellable;
 use super::fs_safety::{
-    available_space, hash_file_md5, prepare_contained_parent, validate_relative_symlink_target,
+    check_available_space, hash_file_md5, prepare_contained_parent,
+    validate_relative_symlink_target,
 };
 use super::secure_link::SecureLinkCache;
-use super::size::{room_for, Room, UpdateSize};
+use super::size::{growth_of, room_for_update, Room, UpdateSize};
 use super::staging::{chunk_name, Staging};
 use super::{ConcurrencyMode, DownloadPhase, DownloadProgress, ProgressReporter};
 
@@ -187,9 +188,7 @@ pub fn plan_delta(
     plan_delta_cancellable(install_dir, depots, &never_cancel, &mut |_, _| {})
 }
 
-/// Whether the whole-file MD5 of `path` equals `expected`. A read error counts
-/// as "no match"; a cancel during the hash (which can take a long time for a
-/// multi-GB file) returns `Cancelled`.
+/// Bytes read between two reports.
 const CHECK_REPORT_STEP: u64 = 16 * 1024 * 1024;
 
 /// Reports how many of the game's bytes have been checked.
@@ -221,6 +220,9 @@ impl CheckReports<'_> {
     }
 }
 
+/// Whether the whole-file MD5 of `path` equals `expected`. A read error counts
+/// as "no match"; a cancel during the hash (which can take a long time for a
+/// multi-GB file) returns `Cancelled`.
 fn file_md5_matches(
     path: &Path,
     expected: &str,
@@ -892,12 +894,6 @@ async fn await_workers<F: Future<Output = ()> + Unpin>(
     }
     Ok(())
 }
-/// How much larger files get, each given as its size now and then.
-fn growth(sizes: impl IntoIterator<Item = (u64, u64)>) -> u64 {
-    let grows = sizes.into_iter().map(|(now, new)| new.saturating_sub(now));
-    grows.fold(0, u64::saturating_add)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DeltaExecutionMode {
     Install,
@@ -1074,29 +1070,25 @@ pub(super) async fn prepare_staged_update<F: Future<Output = ()> + Unpin>(
     run_blocking_cancellable(cancel, "staged update check", move |flag| {
         staging.keep_only(&names)?;
         let chunks_total = chunks.len();
-        let (mut download, mut staged) = (0u64, 0u64);
+        let mut download = 0u64;
         let mut missing = Vec::new();
         for planned in chunks {
             if flag.load(Ordering::Relaxed) {
                 return Err(NebulaError::Cancelled);
             }
-            let bytes = planned.chunk.compressed_size;
-            download = download.saturating_add(bytes);
-            if staging.has(&planned.chunk) {
-                staged = staged.saturating_add(bytes);
-            } else {
+            download = download.saturating_add(planned.chunk.compressed_size);
+            if !staging.has(&planned.chunk) {
                 missing.push(planned);
             }
         }
         let size = UpdateSize {
             download,
-            growth: growth(files.iter().map(|file| {
-                let now = fs::symlink_metadata(dir.join(&file.rel_path));
-                let now = now.ok().filter(|meta| meta.is_file());
-                (now.map_or(0, |meta| meta.len()), file.expected_size)
-            })),
+            growth: files
+                .iter()
+                .map(|file| growth_of(&dir.join(&file.rel_path), file.expected_size))
+                .fold(0, u64::saturating_add),
         };
-        let room = room_for(&size, staged, available_space(&dir)?);
+        let room = room_for_update(&dir, &size, true)?;
         Ok(StagedUpdate {
             staging,
             missing,
@@ -1129,7 +1121,7 @@ pub(super) async fn execute_staged_update<F: Future<Output = ()> + Unpin>(
         chunks_total,
         size: UpdateSize {
             download: bytes_total,
-            ..
+            growth,
         },
         ..
     } = update;
@@ -1170,7 +1162,14 @@ pub(super) async fn execute_staged_update<F: Future<Output = ()> + Unpin>(
         transfer.progress.clone(),
     );
     tokio::task::spawn_blocking(move || {
-        install_staged_update(&dir, &plan, &small_files_chunks, &staging, &progress)
+        install_staged_update(
+            &dir,
+            &plan,
+            &small_files_chunks,
+            &staging,
+            growth,
+            &progress,
+        )
     })
     .await
     .map_err(|e| NebulaError::Download(format!("update install task failed: {e}")))??;
@@ -1184,6 +1183,7 @@ fn install_staged_update(
     plan: &DeltaPlan,
     small_files_chunks: &[DepotChunk],
     staging: &Staging,
+    growth: u64,
     progress: &ProgressReporter,
 ) -> Result<(), NebulaError> {
     let chunks = plan.chunks_to_download.iter().map(|c| &c.chunk);
@@ -1192,6 +1192,8 @@ fn install_staged_update(
     progress.installing(installed, total);
 
     sync_disk_of(install_dir)?;
+    // The download can have taken hours, and something else can have filled the disk.
+    check_available_space(install_dir, growth)?;
     mark_update_unfinished(install_dir)?;
 
     let not_cancelled = AtomicBool::new(false);
@@ -1519,16 +1521,6 @@ mod tests {
     use super::*;
     use crate::downloader::test_support::{make_chunk, run_offline_plan, unique_test_dir};
     use crate::manifest::{DepotBody, DepotItem};
-
-    #[test]
-    fn test_growth_ignores_files_that_shrink() {
-        let grows = (100, 150);
-        let is_new = (0, 30);
-        // Its space is free only after everything else was written.
-        let shrinks = (80, 10);
-        assert_eq!(growth([grows, is_new, shrinks]), 80);
-        assert_eq!(growth([]), 0);
-    }
 
     #[test]
     fn test_plan_delta_reports_checked_bytes() {

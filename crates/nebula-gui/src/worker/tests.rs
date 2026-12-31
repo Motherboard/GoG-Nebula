@@ -4306,6 +4306,72 @@ async fn test_cancelled_update_says_whether_the_game_can_be_played() {
     let _ = std::fs::remove_dir_all(&cfg_dir);
 }
 
+/// An update in place still downloads while it cannot be cancelled.
+#[tokio::test]
+async fn test_quitting_lets_a_critical_job_renew_the_sign_in() {
+    let cfg_dir = temp_dir("quit_critical_sign_in");
+    sign_in_owning(&cfg_dir, &[]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let gog = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut [0; 2048]).await;
+        let body =
+            r#"{"access_token":"new","refresh_token":"r2","expires_in":3600,"user_id":"111"}"#;
+        write_http(&mut stream, "200 OK", body).await;
+    });
+    let auth_client = AuthClient::with_base_urls(url.clone(), url).unwrap();
+    let sink = Arc::new(MockSink::default());
+    let mut state = WorkerState {
+        auth_client: auth_client.clone(),
+        ..test_state(&cfg_dir, sink.clone())
+    };
+
+    let progress = DownloadProgress {
+        phase: DownloadPhase::Downloading,
+        in_critical_phase: true,
+        ..DownloadProgress::default()
+    };
+    let (_progress_tx, progress_rx) = watch::channel(progress.clone());
+    let (renewed_tx, renewed) = oneshot::channel();
+    let (job_auth, auth_path) = (auth_client.clone(), auth_file_path(&cfg_dir));
+    let quit_sink = sink.clone();
+    let join = tokio::spawn(async move {
+        // Sent while quitting, after new sign-ins would have been stopped.
+        wait_until(&quit_sink, || !quit_sink.social.lock().unwrap().is_empty()).await;
+        let _ = renewed_tx.send(job_auth.ensure_fresh_tokens(&auth_path).await);
+    });
+    state.active_job = Some(ActiveJobHandle {
+        id: 1,
+        slug: "bg3".into(),
+        gog_id: Some("1456460669".into()),
+        kind: JobKind::Update,
+        cancel_tx: None,
+        progress_rx: Some(progress_rx),
+        progress_task: tokio::spawn(async {}),
+        join,
+        latest_view: JobView::from_progress(
+            "bg3".into(),
+            Some("1456460669".into()),
+            "Baldur's Gate 3".into(),
+            JobKind::Update,
+            &progress,
+            0,
+        ),
+    });
+
+    state.perform_quit().await;
+
+    assert_eq!(renewed.await.unwrap().unwrap().access_token, "new");
+    assert!(*sink.quit_ready.lock().unwrap());
+    sign_in_owning(&cfg_dir, &[]);
+    let auth_path = auth_file_path(&cfg_dir);
+    let refused = auth_client.ensure_fresh_tokens(&auth_path).await;
+    assert!(refused.is_err(), "nothing is renewed after quitting");
+    gog.await.unwrap();
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
 #[tokio::test]
 async fn test_worker_perform_quit_waits_for_critical_phase_job_without_cancelling_or_timing_out() {
     use std::sync::atomic::AtomicBool;

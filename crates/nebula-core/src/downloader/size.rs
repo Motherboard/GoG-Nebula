@@ -1,7 +1,8 @@
-//! How large an update is, from GOG's file lists alone, so that it can be said
-//! before anything is read or downloaded.
+//! How large an update is, from GOG's file lists and the sizes of the installed
+//! files, so that it can be said before anything is read or downloaded.
 
 use std::collections::HashSet;
+use std::fs;
 use std::path::Path;
 
 use crate::auth::{AuthClient, AuthTokens};
@@ -129,9 +130,13 @@ pub async fn estimate_update_size(
     let Some(installed) = installed else {
         return Ok(None);
     };
-    let kept = kept_info_file(&install_dir, gog_id);
-    let small_files = new_build.small_files_container.as_ref();
-    update_size(&installed, &new, small_files, kept.as_deref()).map(Some)
+    let gog_id = gog_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        let container = new_build.small_files_container.as_ref();
+        update_size(&install_dir, &gog_id, &installed, &new, container).map(Some)
+    })
+    .await
+    .map_err(|e| NebulaError::Download(format!("update size task failed: {e}")))?
 }
 
 /// What the installed build consists of. `None` if GOG no longer lists it.
@@ -160,13 +165,15 @@ pub(super) async fn installed_depots(
 }
 
 /// Counts what the updater downloads if the files are as `old` says: a chunk is
-/// reused only at its own place in its own file. `kept` is not updated.
+/// reused only at its own place in its own file.
 pub(super) fn update_size(
+    install_dir: &Path,
+    gog_id: &str,
     old: &[(String, DepotManifestEnvelope)],
     new: &[(String, DepotManifestEnvelope)],
     new_small_files: Option<&SmallFilesContainer>,
-    kept: Option<&Path>,
 ) -> Result<UpdateSize, NebulaError> {
+    let kept = kept_info_file(install_dir, gog_id);
     let old = merge_depots(old)?.files;
     let new = merge_depots(new)?.files;
 
@@ -178,12 +185,11 @@ pub(super) fn update_size(
     };
     let mut small_files_changed = false;
     for (path, file) in &new {
-        if kept == Some(path.as_path()) {
+        if kept.as_ref() == Some(path) {
             continue;
         }
         let before = old.get(path);
-        let size_before = before.map_or(0, FileSpec::size);
-        let growth = file.size().saturating_sub(size_before);
+        let growth = growth_of(&install_dir.join(path), file.size());
         size.growth = size.growth.saturating_add(growth);
         if before.is_some_and(|before| same_content(before, file)) {
             continue;
@@ -205,6 +211,14 @@ pub(super) fn update_size(
         }
     }
     Ok(size)
+}
+
+/// How much larger the file at `path` gets. A link counts as no file.
+pub(super) fn growth_of(path: &Path, new_size: u64) -> u64 {
+    let now = fs::symlink_metadata(path)
+        .ok()
+        .filter(|meta| meta.is_file());
+    new_size.saturating_sub(now.map_or(0, |meta| meta.len()))
 }
 
 fn same_content(old: &FileSpec, new: &FileSpec) -> bool {

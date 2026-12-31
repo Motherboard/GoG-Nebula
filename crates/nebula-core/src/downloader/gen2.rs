@@ -130,16 +130,14 @@ fn small_files(build: &BuildManifest) -> Option<(&str, &SmallFilesContainer)> {
     Some((build.base_product_id.as_str(), container))
 }
 
-/// A game that is being installed. Updates and repairs hold its lock already.
-struct NewGame<'a> {
-    title: &'a str,
-    container: &'a Path,
+fn check_room_for(install_dir: &Path, plan: &DeltaPlan) -> Result<(), NebulaError> {
+    let needed = plan.total_installed_bytes.saturating_sub(plan.bytes_reused);
+    check_available_space(install_dir, needed)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_delta_plan<F: Future<Output = ()> + Unpin>(
     install_dir: &Path,
-    new_game: Option<NewGame<'_>>,
     plan: &DeltaPlan,
     build_manifest: &BuildManifest,
     library_client: &LibraryClient,
@@ -149,22 +147,9 @@ async fn run_delta_plan<F: Future<Output = ()> + Unpin>(
     progress: &ProgressReporter,
     mode: DeltaExecutionMode,
     cancel: &mut F,
-) -> Result<(DownloadProgress, Option<GameLock>), NebulaError> {
-    let space_needed = plan.total_installed_bytes.saturating_sub(plan.bytes_reused);
-    check_available_space(install_dir, space_needed)?;
-    let lock = match new_game {
-        // Only now is it known that there is room, so that a refused installation
-        // leaves no folder behind.
-        Some(NewGame { title, container }) => {
-            fs::create_dir_all(container).await?;
-            fs::create_dir_all(install_dir).await?;
-            Some(GameLock::acquire_async(install_dir.to_path_buf(), title.to_string()).await?)
-        }
-        None => None,
-    };
-
+) -> Result<DownloadProgress, NebulaError> {
     let secure_links = make_secure_link_cache(library_client, tokens, auth_refresher);
-    let progress = execute_delta_plan_with_mode(
+    execute_delta_plan_with_mode(
         install_dir,
         plan,
         small_files(build_manifest),
@@ -175,8 +160,7 @@ async fn run_delta_plan<F: Future<Output = ()> + Unpin>(
         mode,
         &mut *cancel,
     )
-    .await?;
-    Ok((progress, lock))
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -216,9 +200,13 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     };
 
     let plan = plan_delta_async(&install_dir, depots, progress, cancel).await?;
-    let (final_prog, lock) = run_delta_plan(
+    // Before the folders, so that a refused installation leaves none behind.
+    check_room_for(&install_dir, &plan)?;
+    fs::create_dir_all(container).await?;
+    fs::create_dir_all(&install_dir).await?;
+    let lock = GameLock::acquire_async(install_dir.clone(), title.to_string()).await?;
+    let final_prog = run_delta_plan(
         &install_dir,
-        Some(NewGame { title, container }),
         &plan,
         &build_manifest,
         library_client,
@@ -335,7 +323,7 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     progress: &ProgressReporter,
     cancel: &mut F,
 ) -> Result<UpdateOutcome, NebulaError> {
-    // An interrupted update already made some files larger.
+    // After an interrupted update the files are not as the list of that build says.
     let local = local.filter(|_| !update_is_unfinished(install_dir));
     let ((build_manifest, depots, installed_dlcs), installed) = until_cancelled(cancel, async {
         let new = fetch_build_and_depots(
@@ -355,12 +343,19 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     .await?;
 
     // Ask now if possible, as reading the installed files can take minutes.
-    let kept = kept_info_file(install_dir, gog_id);
-    let container = build_manifest.small_files_container.as_ref();
-    let estimate = installed
-        .and_then(|installed| update_size(&installed, &depots, container, kept.as_deref()).ok());
-    if let Some(size) = estimate {
-        let room = room_for_update(install_dir, &size, true)?;
+    let (dir, id) = (install_dir.to_path_buf(), gog_id.to_string());
+    let container = build_manifest.small_files_container.clone();
+    let (depots, estimate) = tokio::task::spawn_blocking(move || {
+        let size = installed
+            .and_then(|old| update_size(&dir, &id, &old, &depots, container.as_ref()).ok());
+        let estimate = size
+            .map(|size| room_for_update(&dir, &size, true).map(|room| (size, room)))
+            .transpose();
+        (depots, estimate)
+    })
+    .await
+    .map_err(|e| NebulaError::Download(format!("update size task failed: {e}")))?;
+    if let Some((size, room)) = estimate? {
         must_update_in_place(room, &size, slug, may_update_in_place)?;
     }
 
@@ -494,9 +489,9 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
             "local verification found missing/corrupt files that cannot be repaired without ownership",
         )?;
     }
-    let (final_prog, _) = run_delta_plan(
+    check_room_for(install_dir, &plan)?;
+    let final_prog = run_delta_plan(
         install_dir,
-        None,
         &plan,
         &build_manifest,
         library_client,

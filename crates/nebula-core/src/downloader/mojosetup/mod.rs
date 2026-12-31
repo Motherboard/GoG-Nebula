@@ -23,6 +23,7 @@ use crate::manifest::{
 use download::{download_mojosetup_parts, extract_mojosetup_parts};
 #[cfg(test)]
 pub(super) use download::{installer_part_name, MAX_INSTALLER_TRANSIENT_RETRIES};
+use extract::check_mojosetup_parts;
 
 use super::blocking::run_blocking_cancellable;
 use super::fs_safety::{hash_file_md5, mark_update_unfinished_async, remove_obsolete_files};
@@ -383,7 +384,7 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
         working_dir,
         bytes_downloaded,
         bytes_reused,
-        _lock: Some(lock),
+        _lock: lock,
     })
 }
 
@@ -441,6 +442,7 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     )
     .await?;
 
+    check_mojosetup_parts(&part_paths, install_dir).await?;
     mark_update_unfinished_async(install_dir).await?;
     let extracted = extract_mojosetup_parts(&part_paths, install_dir, progress).await?;
 

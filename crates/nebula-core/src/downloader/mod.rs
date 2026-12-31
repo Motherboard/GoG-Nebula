@@ -157,7 +157,7 @@ pub(super) struct InstallOutcome {
     pub(super) bytes_downloaded: u64,
     pub(super) bytes_reused: u64,
     /// Held until the installation is recorded.
-    pub(super) _lock: Option<GameLock>,
+    pub(super) _lock: GameLock,
 }
 
 pub(super) enum UpdateOutcome {

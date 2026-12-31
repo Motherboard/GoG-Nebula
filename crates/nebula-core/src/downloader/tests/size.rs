@@ -6,6 +6,7 @@ use std::sync::Arc;
 use super::fake_gog::*;
 use crate::config::GameOs;
 use crate::downloader::fs_safety::set_free_space;
+use crate::downloader::size::growth_of;
 use crate::downloader::test_support::{
     make_chunk, mock_tokens, mojo_v, spawn_mock_mojosetup_server, unique_test_dir, MockMojoOffer,
     RouteAction,
@@ -279,6 +280,18 @@ async fn test_update_size_of_a_linux_installer() {
     assert_eq!(estimate(None).await, None);
     server.offer.lock().unwrap().hide_size = true;
     assert_eq!(estimate(Some(&tokens)).await, None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_growth_ignores_files_that_shrink() {
+    let dir = unique_test_dir("update_growth");
+    let file = dir.join("file");
+    assert_eq!(growth_of(&file, 30), 30);
+    std::fs::write(&file, [0; 100]).unwrap();
+    assert_eq!(growth_of(&file, 150), 50);
+    // Its space is free only after everything else was written.
+    assert_eq!(growth_of(&file, 10), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

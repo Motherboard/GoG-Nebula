@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use super::fake_gog::*;
 use crate::config::GameOs;
+use crate::downloader::fs_safety::set_free_space;
 use crate::downloader::test_support::{
     build_fake_mojosetup_sh, mock_owned_cache, mock_tokens, spawn_mock_mojosetup_server,
     unique_test_dir, MockMojoOffer, RouteAction,
@@ -54,6 +55,23 @@ async fn verify(gog: &FakeGog, dir: &Path) -> Result<InstallSummary, NebulaError
     .await
 }
 
+async fn install(gog: &FakeGog, container: &Path) -> Result<InstallSummary, NebulaError> {
+    install_game(
+        &mut config_with_game(container, GameOs::Windows),
+        &container.join("config.toml"),
+        &gog.client(),
+        &mock_owned_cache(7788, TITLE, SLUG, GameOs::Windows),
+        &mock_tokens(),
+        None,
+        SLUG,
+        Some(container),
+        DownloadOptions::default(),
+        None,
+        std::future::pending(),
+    )
+    .await
+}
+
 fn is_busy<T: std::fmt::Debug>(result: &Result<T, NebulaError>) -> bool {
     matches!(result, Err(NebulaError::GameBusy { name }) if name == TITLE)
 }
@@ -85,28 +103,49 @@ async fn test_installing_over_a_running_game_is_refused() {
     let container = unique_test_dir("install_locked");
     let dir = container.join("drive_c/Games/Stub");
     std::fs::create_dir_all(&dir).unwrap();
-    let mut config = config_with_game(&dir, GameOs::Windows);
-    let cache = mock_owned_cache(7788, TITLE, SLUG, GameOs::Windows);
 
     let _running = GameLock::acquire(&dir, TITLE).unwrap();
-    let result = install_game(
-        &mut config,
-        &container.join("config.toml"),
-        &gog.client(),
-        &cache,
-        &mock_tokens(),
-        None,
-        SLUG,
-        Some(&container),
-        DownloadOptions::default(),
-        None,
-        std::future::pending(),
-    )
-    .await;
+    let result = install(&gog, &container).await;
 
     assert!(is_busy(&result), "{result:?}");
     assert!(!dir.join("game.bin").exists());
     assert!(gog.chunk_requests().is_empty());
+    let _ = std::fs::remove_dir_all(&container);
+}
+
+#[tokio::test]
+async fn test_a_refused_installation_leaves_no_folder() {
+    let new = build("200", vec![Item::File("game.bin", vec![b"new".to_vec()])]);
+    let gog = FakeGog::start(&[new]).await;
+    let container = unique_test_dir("install_no_room").join("game");
+    set_free_space(&container.join("drive_c/Games/Stub"), 2);
+
+    let result = install(&gog, &container).await;
+
+    assert!(
+        matches!(result, Err(NebulaError::InsufficientSpace { .. })),
+        "{result:?}"
+    );
+    assert!(!container.exists());
+    let _ = std::fs::remove_dir_all(container.parent().unwrap());
+}
+
+#[tokio::test]
+async fn test_installing_again_finishes_an_unfinished_update() {
+    let (old, new) = two_changed_files();
+    let gog = FakeGog::start(&[old.clone(), new]).await;
+    let container = unique_test_dir("install_unfinished");
+    let dir = container.join("drive_c/Games/Stub");
+    std::fs::create_dir_all(dir.join(".nebula-update")).unwrap();
+    std::fs::write(dir.join(".nebula-update/piece"), b"piece").unwrap();
+    install_on_disk(&dir, &old);
+    mark_update_unfinished(&dir).unwrap();
+
+    install(&gog, &container).await.unwrap();
+
+    assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"new a");
+    assert!(!update_is_unfinished(&dir));
+    assert!(!dir.join(".nebula-update").exists());
     let _ = std::fs::remove_dir_all(&container);
 }
 
@@ -288,5 +327,51 @@ async fn test_linux_update_that_fails_while_unpacking_is_unfinished() {
 
     assert!(result.is_err(), "{result:?}");
     assert!(update_is_unfinished(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_linux_update_without_room_to_unpack_changes_nothing() {
+    // Unpacks to far more than the download itself.
+    let sh = build_fake_mojosetup_sh(&[("data/noarch/game.bin", &[0; 1 << 20], 0o100644)]);
+    let room_to_download = 2 * sh.len() as u64;
+    let server = spawn_mock_mojosetup_server(
+        GAME,
+        MockMojoOffer {
+            version: "2.0.0".into(),
+            file_id: "en3installer0".into(),
+            sh: Arc::new(sh),
+            with_checksum: true,
+            truncate_next_full_download_at: None,
+            hide_size: false,
+            fail_next_n_with: None,
+        },
+    )
+    .await;
+    let dir = unique_test_dir("linux_no_room");
+    let gameinfo = "Stub Game\n1.0.0\n1000\nen-US\n7788\n";
+    std::fs::write(dir.join("gameinfo"), gameinfo).unwrap();
+    std::fs::write(dir.join("game.bin"), b"old").unwrap();
+    set_free_space(&dir, room_to_download);
+
+    let result = update_game(
+        &config_with_game(&dir, GameOs::Linux),
+        SLUG,
+        &server.lib_client(),
+        &owned(),
+        &mock_tokens(),
+        None,
+        UpdateOptions::default(),
+        None,
+        std::future::pending(),
+    )
+    .await;
+
+    assert!(
+        matches!(result, Err(NebulaError::InsufficientSpace { required, .. }) if required == 1 << 20),
+        "{result:?}"
+    );
+    assert_eq!(std::fs::read(dir.join("game.bin")).unwrap(), b"old");
+    assert!(!update_is_unfinished(&dir));
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -556,3 +556,68 @@ async fn test_in_place_is_not_used_when_there_is_room() {
     assert!(seen.iter().all(|s| !s.marked && !s.critical), "{seen:?}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Something else fills the disk during the download.
+#[tokio::test]
+async fn test_room_is_checked_again_before_the_game_is_changed() {
+    let (old, new) = old_and_new();
+    let gog = FakeGog::start(&[old.clone(), new.clone()]).await;
+    let dir = unique_test_dir("staging_disk_filled");
+    install_on_disk(&dir, &old);
+    let size = estimated(&gog, &dir).await;
+    set_free_space(&dir, size.download + size.growth);
+    let filled = dir.clone();
+    gog.on_chunk(move || set_free_space(&filled, size.growth - 1));
+
+    let result = update(&gog, &dir).await;
+
+    assert!(
+        matches!(result, Err(NebulaError::InsufficientSpace { required, .. }) if required == size.growth),
+        "{result:?}"
+    );
+    assert_installed(&dir, &old);
+    assert!(!update_is_unfinished(&dir));
+    let requests = gog.chunk_requests().len();
+    set_free_space(&dir, size.growth);
+    update(&gog, &dir).await.unwrap();
+    assert_installed(&dir, &new);
+    assert_eq!(gog.chunk_requests().len(), requests, "the pieces were kept");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// An older Nebula wrote updates directly, and left no mark when it was cancelled.
+#[tokio::test]
+async fn test_files_that_already_grew_need_no_more_room() {
+    let (old, new) = old_and_new();
+    let gog = FakeGog::start(&[old.clone(), new.clone()]).await;
+    let dir = unique_test_dir("staging_half_updated");
+    install_on_disk(&dir, &old);
+    let size = estimated(&gog, &dir).await;
+    fs::write(dir.join("added.bin"), b"added").unwrap();
+    assert_eq!(estimated(&gog, &dir).await.growth, size.growth - 5);
+
+    set_free_space(&dir, size.growth - 5);
+    update_in_place(&gog, &dir).await.unwrap();
+    assert_installed(&dir, &new);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_pieces_that_are_already_there_need_no_more_room() {
+    let (old, new) = old_and_new();
+    let gog = FakeGog::start(&[old.clone(), new.clone()]).await;
+    let dir = unique_test_dir("staging_resumed_room");
+    install_on_disk(&dir, &old);
+    let size = estimated(&gog, &dir).await;
+    update_cancelled_when(&gog, &dir, |p| p.chunks_completed == 1)
+        .await
+        .unwrap_err();
+    let staged = fs::read_dir(dir.join(STAGED)).unwrap();
+    let staged: u64 = staged.map(|e| e.unwrap().metadata().unwrap().len()).sum();
+    assert!(staged > 0);
+
+    set_free_space(&dir, size.download + size.growth - staged);
+    update(&gog, &dir).await.unwrap();
+    assert_installed(&dir, &new);
+    let _ = fs::remove_dir_all(&dir);
+}
