@@ -1,6 +1,6 @@
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme, SlintGameRow } from "theme.slint";
-import { PillBadge, NebulaButton, DarkInput, NebulaCheckBox, OsToggle, FormField, PathField, ProgressCard, LaunchProgressCard } from "widgets.slint";
+import { PillBadge, NebulaButton, DarkInput, NebulaCheckBox, OsToggle, FormField, PathField, ProgressCard, LaunchProgressCard, ProtonBanner, SlintProtonBanner } from "widgets.slint";
 import { LoginModal, AccountModal, SignOutModal, AddExistingModal, LaunchOptionsModal, RunnerSettingsModal, ConfirmCancelUpdateModal, ConfirmCloseModal, ReviewLaunchModal, ConfirmRemoveFriendModal, ShuttingDownOverlay } from "dialogs.slint";
 import { FriendsTab, InviteBanner, HeldLaunchBanner, SocialBridge } from "friends.slint";
 
@@ -191,6 +191,7 @@ export component MainWindow inherits Window {
     in property <bool> detail-is-launching: false;
     in property <string> detail-launch-phase: "";
     in property <int> detail-launch-fraction-milli: 0;
+    in property <string> detail-launch-percent: "";
     in property <string> detail-runner-label: "";
     in property <string> detail-build-label: "";
     in property <string> detail-update-label: "";
@@ -236,6 +237,7 @@ export component MainWindow inherits Window {
     in-out property <bool> banner-visible: false;
     in property <bool> banner-is-error: false;
     in property <string> banner-text: "";
+    in property <SlintProtonBanner> proton;
     in property <bool> has-active-work: false;
     in property <string> footer-status: "Ready";
 
@@ -312,6 +314,9 @@ export component MainWindow inherits Window {
         || root.overlay-above-modals;
 
     // Callbacks into Rust controller
+    callback download-proton();
+    callback cancel-proton();
+    callback dismiss-proton();
     callback tab-changed(int);
     callback search-changed(string);
     callback game-selected(string);
@@ -497,6 +502,14 @@ export component MainWindow inherits Window {
         }
 
         if root.banner-visible: Rectangle { height: 1px; background: root.banner-is-error ? Theme.crimson : Theme.border; }
+
+        if root.proton.visible: ProtonBanner {
+            banner: root.proton;
+            download => { root.download-proton(); }
+            cancel => { root.cancel-proton(); }
+            dismiss => { root.dismiss-proton(); }
+        }
+        if root.proton.visible: Rectangle { height: 1px; background: Theme.border; }
 
         for invite in SocialBridge.invites: InviteBanner { invite: invite; }
         for held in SocialBridge.held-launches: HeldLaunchBanner { held: held; }
@@ -815,6 +828,7 @@ export component MainWindow inherits Window {
                                     heading: "Launching " + root.detail-title;
                                     phase: root.detail-launch-phase;
                                     fraction-milli: root.detail-launch-fraction-milli;
+                                    percent: root.detail-launch-percent;
                                     stop-clicked => { root.stop-game(); }
                                 }
 

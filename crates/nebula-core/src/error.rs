@@ -122,6 +122,25 @@ pub enum NebulaError {
     #[error("operation cancelled")]
     Cancelled,
 
+    /// The runner gave up while it fetched Proton or the Steam Runtime.
+    #[error("{name} could not be downloaded or installed. Check your internet connection and free disk space, then try again")]
+    RuntimeNotInstalled { name: String },
+
+    /// The runner exited before it started the game, and did not name a reason
+    /// that Nebula knows.
+    #[error("umu-run stopped before the game started. If Proton or the Steam Runtime is not installed yet, connect to the internet, press Updates to download GE-Proton, and try again. Otherwise check the Proton version in the settings")]
+    RunnerGaveUp,
+
+    #[error("{} is version {version}, which is too old. Nebula needs umu-run 1.4 or newer", path.display())]
+    UmuTooOld { path: PathBuf, version: String },
+
+    #[error("The download is damaged. Try again")]
+    DamagedDownload,
+
+    /// By umu or another Nebula.
+    #[error("Proton is already being installed")]
+    ProtonLocked,
+
     #[error("download error: {0}")]
     Download(String),
 }

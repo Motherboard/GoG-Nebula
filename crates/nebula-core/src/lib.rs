@@ -11,9 +11,11 @@ pub mod launcher;
 pub mod library;
 pub mod manifest;
 pub mod notify;
+pub mod proton;
 pub mod pusher;
 pub mod redacted;
 pub mod social;
+mod umu;
 
 pub mod proto {
     pub mod pb {

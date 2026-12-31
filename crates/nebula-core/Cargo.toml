@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# Already here as the backend of rustls.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc", "sink"] }
 libc = "0.2"

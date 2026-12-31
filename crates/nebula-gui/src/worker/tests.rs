@@ -34,12 +34,13 @@ pub(super) fn temp_dir(tag: &str) -> PathBuf {
 #[derive(Default)]
 pub(super) struct MockSink {
     pub(super) snapshots: Mutex<Vec<UiSnapshot>>,
+    pub(super) proton: Mutex<Vec<Option<ProtonBannerView>>>,
     pub(super) social: Mutex<Vec<SocialSnapshot>>,
     jobs: Mutex<Vec<Option<JobView>>>,
-    banners: Mutex<Vec<BannerMessage>>,
+    pub(super) banners: Mutex<Vec<BannerMessage>>,
     drafts: Mutex<Vec<AddExistingDraft>>,
     launch_options: Mutex<Vec<LaunchOptionsDraft>>,
-    runner_settings: Mutex<Vec<RunnerSettingsDraft>>,
+    pub(super) runner_settings: Mutex<Vec<RunnerSettingsDraft>>,
     covers: Mutex<Vec<(u64, bool)>>,
     modal_errors: Mutex<Vec<(ModalKind, String)>>,
     modals_closed: Mutex<Vec<ModalKind>>,
@@ -54,6 +55,10 @@ pub(super) struct MockSink {
 impl UiSink for MockSink {
     fn push_social(&self, snapshot: SocialSnapshot) {
         self.social.lock().unwrap().push(snapshot);
+        self.notify.notify_waiters();
+    }
+    fn push_proton(&self, banner: Option<ProtonBannerView>) {
+        self.proton.lock().unwrap().push(banner);
         self.notify.notify_waiters();
     }
     fn push_snapshot(&self, snapshot: UiSnapshot) {
@@ -124,7 +129,7 @@ impl UiSink for MockSink {
     }
 }
 
-async fn wait_until<F: Fn() -> bool>(sink: &MockSink, pred: F) {
+pub(super) async fn wait_until<F: Fn() -> bool>(sink: &MockSink, pred: F) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !pred() {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -137,7 +142,7 @@ async fn wait_until<F: Fn() -> bool>(sink: &MockSink, pred: F) {
 }
 
 /// Services at an address where nothing listens, so that no test reaches GOG.
-fn services_nowhere() -> WorkerServices {
+pub(super) fn services_nowhere() -> WorkerServices {
     let nowhere = "http://127.0.0.1:1";
     let url = || nowhere.to_string();
     WorkerServices {
@@ -146,6 +151,7 @@ fn services_nowhere() -> WorkerServices {
         cover_http: nebula_core::http::client_builder().build().unwrap(),
         social_client: SocialClient::with_base_urls(nowhere, nowhere, nowhere, nowhere).unwrap(),
         pusher_url: "ws://127.0.0.1:1/".into(),
+        proton_client: ProtonClient::with_api_url(nowhere).unwrap(),
         comm_addr: "127.0.0.1:0".parse().unwrap(),
         notifier: Arc::new(NoNotifier),
     }
@@ -163,13 +169,22 @@ fn spawn_worker(
     cache_dir: PathBuf,
     sink: Arc<dyn UiSink>,
 ) -> mpsc::UnboundedSender<UiCommand> {
+    spawn_worker_with(config_dir, cache_dir, sink, services_nowhere())
+}
+
+pub(super) fn spawn_worker_with(
+    config_dir: PathBuf,
+    cache_dir: PathBuf,
+    sink: Arc<dyn UiSink>,
+    services: WorkerServices,
+) -> mpsc::UnboundedSender<UiCommand> {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     tokio::spawn(run_worker_loop_with_shutdown(
         config_dir,
         cache_dir,
         sink,
         cmd_rx,
-        services_nowhere(),
+        services,
         Duration::from_secs(AUTO_UPDATE_INTERVAL_SECS),
         std::future::pending(),
     ));
@@ -208,7 +223,7 @@ fn test_state(cfg_dir: &Path, sink: Arc<MockSink>) -> WorkerState {
     let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
     WorkerState::new(
         cfg_dir.to_path_buf(),
-        covers_cache_dir(cfg_dir),
+        cfg_dir.to_path_buf(),
         services_nowhere(),
         sink,
         ev_tx,
@@ -666,6 +681,117 @@ async fn test_worker_launch_emits_launch_progress_and_transitions_to_running() {
         banners.iter().any(|b| b.text.contains("Stopped")),
         "expected neutral Stopped banner, got: {banners:?}"
     );
+
+    tx.send(UiCommand::RequestQuit { force_stop: true })
+        .unwrap();
+    wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
+/// Launches a Windows game with a stand-in for umu and returns its sink, the
+/// commands of the window and the folder to delete.
+async fn launch_with_mock_umu(
+    name: &str,
+    umu_script: &str,
+) -> (Arc<MockSink>, mpsc::UnboundedSender<UiCommand>, PathBuf) {
+    let cfg_dir = config_with_mock_umu(name, umu_script);
+    let sink = Arc::new(MockSink::default());
+    let tx = spawn_worker(cfg_dir.clone(), cfg_dir.join("cache"), sink.clone());
+    tx.send(UiCommand::Init).unwrap();
+    wait_until(&sink, || !sink.snapshots.lock().unwrap().is_empty()).await;
+    tx.send(launch_demo()).unwrap();
+    (sink, tx, cfg_dir)
+}
+
+pub(super) fn launch_demo() -> UiCommand {
+    UiCommand::LaunchGame {
+        slug: "demo".into(),
+        offline: true,
+    }
+}
+
+/// A folder with the settings for a Windows game, "demo". umu's own data folder
+/// is in it too.
+pub(super) fn config_with_mock_umu(name: &str, umu_script: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let cfg_dir = temp_dir(name);
+    let umu = cfg_dir.join("umu-run");
+    std::fs::write(&umu, umu_script).unwrap();
+    std::fs::set_permissions(&umu, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let exe = cfg_dir.join("game.exe");
+    std::fs::write(&exe, "").unwrap();
+
+    let mut cfg = AppConfig::default_for_host();
+    cfg.runner.umu_path = umu;
+    cfg.runner.env = [("UMU_FOLDERS_PATH".into(), cfg_dir.display().to_string())].into();
+    cfg.games.clear();
+    cfg.add_game(
+        "demo".into(),
+        GameConfig {
+            prefix: cfg_dir.clone(),
+            install_dir: Some(cfg_dir.clone()),
+            working_dir: Some(cfg_dir.clone()),
+            ..sample_game("Demo Game", None, GameOs::Windows, exe)
+        },
+    );
+    cfg.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+    cfg_dir
+}
+
+#[tokio::test]
+async fn test_worker_shows_the_proton_download_and_can_stop_it() {
+    let (sink, tx, cfg_dir) = launch_with_mock_umu(
+        "launch_proton_download",
+        "#!/bin/sh\n\
+         echo 'INFO: umu-launcher version 1.4.4 (3.14.10)' >&2\n\
+         echo 'INFO: Downloading GE-Proton11-20.tar.gz...' >&2\n\
+         exec sleep 30\n",
+    )
+    .await;
+    wait_until(&sink, || {
+        sink.snapshots.lock().unwrap().last().is_some_and(|s| {
+            s.footer_status == "Launching Demo Game: Downloading GE-Proton11-20..."
+        })
+    })
+    .await;
+
+    tx.send(UiCommand::StopGame {
+        slug: "demo".into(),
+    })
+    .unwrap();
+    wait_until(&sink, || {
+        let banners = sink.banners.lock().unwrap();
+        banners.iter().any(|b| b.text == "Stopped Demo Game.")
+    })
+    .await;
+    assert!(!sink.banners.lock().unwrap().iter().any(|b| b.is_error));
+
+    tx.send(UiCommand::RequestQuit { force_stop: true })
+        .unwrap();
+    wait_until(&sink, || *sink.quit_ready.lock().unwrap()).await;
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
+#[tokio::test]
+async fn test_worker_says_when_proton_could_not_be_downloaded() {
+    let (sink, tx, cfg_dir) = launch_with_mock_umu(
+        "launch_proton_download_failed",
+        "#!/bin/sh\n\
+         echo 'INFO: umu-launcher version 1.4.4 (3.14.10)' >&2\n\
+         echo 'INFO: Downloading GE-Proton11-20.tar.gz...' >&2\n\
+         echo 'ERROR: Aborting Proton install due to network error' >&2\n",
+    )
+    .await;
+    wait_until(&sink, || {
+        sink.banners.lock().unwrap().iter().any(|b| {
+            b.is_error
+                && b.text.starts_with(
+                    "Game Demo Game failed: GE-Proton11-20 could not be downloaded or installed.",
+                )
+        })
+    })
+    .await;
 
     tx.send(UiCommand::RequestQuit { force_stop: true })
         .unwrap();
