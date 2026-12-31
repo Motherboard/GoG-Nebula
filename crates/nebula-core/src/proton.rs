@@ -21,6 +21,8 @@ use crate::downloader::blocking::run_blocking_cancellable;
 use crate::downloader::{check_available_space, until_cancelled};
 use crate::error::NebulaError;
 
+/// The folder for a Proton that is not complete yet, next to the installed ones.
+const UNPACKING: &str = ".gog-nebula-unpacking";
 const GITHUB_API: &str = "https://api.github.com";
 const LATEST_RELEASE: &str = "/repos/GloriousEggroll/proton-ge-custom/releases/latest";
 /// The value of PROTONPATH that means the newest GE-Proton.
@@ -157,6 +159,8 @@ impl ProtonClient {
         let compat_dir = compat_dir(data_dir);
         let cache_dir = cache_dir.join("proton");
         let _lock = lock(data_dir)?;
+        // Left by an installation that was killed. It would take up the space.
+        let _ = tokio::fs::remove_dir_all(compat_dir.join(UNPACKING)).await;
         tokio::fs::create_dir_all(&cache_dir).await?;
         if update.is_installed() {
             return Ok(());
@@ -228,7 +232,8 @@ impl ProtonClient {
         if start > 0 {
             request = request.header("Range", format!("bytes={start}-"));
         }
-        let mut response = request.send().await?.error_for_status()?;
+        let response = request.send().await.and_then(|r| r.error_for_status());
+        let mut response = response.map_err(|e| NebulaError::Http(e.without_url()))?;
         let goes_on = response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
         let mut len = if goes_on { start } else { 0 };
         let mut file = tokio::fs::OpenOptions::new()
@@ -320,8 +325,7 @@ async fn unpack<F: Future<Output = ()> + Unpin>(
     cancel: &mut F,
 ) -> Result<(), NebulaError> {
     let target = compat_dir.join(folder);
-    let unpacked = compat_dir.join(".gog-nebula-unpacking");
-    let _ = tokio::fs::remove_dir_all(&unpacked).await;
+    let unpacked = compat_dir.join(UNPACKING);
     tokio::fs::create_dir_all(&unpacked).await?;
     let mut tar = tokio::process::Command::new("tar")
         .arg("-xf")
@@ -797,6 +801,58 @@ mod tests {
         assert_eq!(umu.installed(), [FOLDER]);
         let ranges = server.ranges.lock().unwrap().clone();
         assert_eq!(ranges, [Some("bytes=50000-".into())]);
+    }
+
+    /// The archive is complete then, and only has to be unpacked again.
+    #[tokio::test]
+    async fn test_an_install_that_is_cancelled_while_unpacking_leaves_only_the_archive() {
+        let umu = Umu::new("proton_cancel_unpacking", &[]);
+        let archive = proton_archive(&umu.dir);
+        let server = FileServer::new(archive.clone(), None).await;
+        let update = update_from(&umu, &server.url, &archive);
+        let (progress, mut seen) = watch::channel(InstallProgress::Downloading(0));
+        let cancel = Box::pin(async move {
+            let _ = seen.wait_for(|p| *p == InstallProgress::Unpacking).await;
+        });
+        let result = ProtonClient::new()
+            .unwrap()
+            .install(&update, &umu.dir.join("cache"), &progress, cancel)
+            .await;
+        assert!(matches!(result, Err(NebulaError::Cancelled)), "{result:?}");
+        assert!(umu.installed().is_empty());
+        assert_eq!(leftovers(&umu), [format!("{FOLDER}.tar.gz.part")]);
+    }
+
+    /// The computer may have lost power while Nebula was unpacking.
+    #[tokio::test]
+    async fn test_what_an_interrupted_install_left_does_not_take_the_space_of_the_next() {
+        let umu = Umu::new("proton_interrupted", &[]);
+        std::fs::create_dir(umu.folder(".gog-nebula-unpacking")).unwrap();
+        std::fs::write(umu.folder(".gog-nebula-unpacking/half"), "").unwrap();
+        let mut update = update_from(&umu, "http://127.0.0.1:1", b"");
+        update.release.size = u64::MAX;
+        let result = install(&umu, &update).await;
+        assert!(
+            matches!(result, Err(NebulaError::InsufficientSpace { .. })),
+            "{result:?}"
+        );
+        assert!(umu.installed().is_empty());
+    }
+
+    /// GitHub's address for the file is some hundred characters long.
+    #[tokio::test]
+    async fn test_a_failed_download_does_not_show_the_address() {
+        let umu = Umu::new("proton_address", &[]);
+        let github = spawn_mock_token_server(404, "").await;
+        let update = update_from(&umu, &github.base_url, b"file");
+        let (progress, _) = watch::channel(InstallProgress::Downloading(0));
+        let result = ProtonClient::new()
+            .unwrap()
+            .download_from(0, &update.release, &umu.dir.join("part"), &progress)
+            .await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("404"), "{message}");
+        assert!(!message.contains("http://"), "{message}");
     }
 
     /// umu would download it too, and then fail because the folder is there.

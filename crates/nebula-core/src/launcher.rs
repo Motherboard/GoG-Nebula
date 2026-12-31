@@ -1754,6 +1754,8 @@ mod tests {
             message.starts_with("umu-run stopped before the game started"),
             "{message}"
         );
+        // umu 1.4.0 cannot download the current releases itself.
+        assert!(message.contains("press Updates"), "{message}");
         assert!(!seen.contains(&LaunchPhase::Running), "{seen:?}");
     }
 

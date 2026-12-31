@@ -128,7 +128,7 @@ pub enum NebulaError {
 
     /// The runner exited before it started the game, and did not name a reason
     /// that Nebula knows.
-    #[error("umu-run stopped before the game started. If Proton or the Steam Runtime is not installed yet, connect to the internet and try again. Otherwise check the Proton version in the settings")]
+    #[error("umu-run stopped before the game started. If Proton or the Steam Runtime is not installed yet, connect to the internet, press Updates to download GE-Proton, and try again. Otherwise check the Proton version in the settings")]
     RunnerGaveUp,
 
     #[error("{} is version {version}, which is too old. Nebula needs umu-run 1.4 or newer", path.display())]

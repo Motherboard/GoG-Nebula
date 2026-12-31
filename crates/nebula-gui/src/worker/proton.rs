@@ -398,6 +398,12 @@ mod tests {
             wait_until(&self.sink, || self.proton().is_some_and(|b| b.text == text)).await;
         }
 
+        /// The text would match a little earlier, because it is rounded.
+        async fn wait_for_the_stalled_download(&self) {
+            let arrived = || self.proton().is_some_and(|b| b.fraction_milli == 333);
+            wait_until(&self.sink, arrived).await;
+        }
+
         async fn wait_for_message(&self, text: &str) {
             wait_until(&self.sink, || {
                 let banners = self.sink.banners.lock().unwrap();
@@ -493,12 +499,10 @@ mod tests {
         let window = Window::open(&dir, &github.url);
         window.wait_for(OFFER).await;
         window.send(UiCommand::DownloadProton);
-        window
-            .wait_for("Downloading GE-Proton11-20: 1 of 3 MB")
-            .await;
+        window.wait_for_the_stalled_download().await;
         let banner = window.proton().unwrap();
         assert!(banner.installing);
-        assert_eq!(banner.fraction_milli, 333);
+        assert_eq!(banner.text, "Downloading GE-Proton11-20: 1 of 3 MB");
 
         window.send(UiCommand::CancelProton);
         window.wait_for(OFFER).await;
@@ -517,9 +521,7 @@ mod tests {
         let window = Window::open(&dir, &github.url);
         window.wait_for(OFFER).await;
         window.send(UiCommand::DownloadProton);
-        window
-            .wait_for("Downloading GE-Proton11-20: 1 of 3 MB")
-            .await;
+        window.wait_for_the_stalled_download().await;
         let asked = std::time::Instant::now();
         window.quit().await;
         // Quitting gives up waiting after 5 s.
