@@ -27,7 +27,8 @@ use crate::panel::PanelHandle;
 use crate::social_state::SocialSnapshot;
 use crate::state::{
     wayland_mode_from_override, wayland_override_from_mode, AddDetection, AddExistingDraft,
-    BannerMessage, GameKey, JobView, LaunchOptionsDraft, RunnerSettingsDraft, TabKind,
+    BannerMessage, GameKey, JobView, LaunchOptionsDraft, ProtonBannerView, RunnerSettingsDraft,
+    TabKind,
 };
 use crate::ui_model::sync_vec_model;
 use crate::worker::{
@@ -288,14 +289,6 @@ impl UiSink for SlintUiSink {
                 TabKind::Library => 1,
                 TabKind::Friends => 2,
             });
-            ui.set_proton_question_open(snap.proton_question.is_some());
-            if let Some(question) = snap.proton_question {
-                ui.set_proton_question_slug(question.slug.into());
-                ui.set_proton_question_game(question.game.into());
-                ui.set_proton_question_newer(question.newer.into());
-                ui.set_proton_question_size(question.size.into());
-                ui.set_proton_question_installed(question.installed.into());
-            }
             ui.set_installed_count(snap.installed_count as i32);
             ui.set_library_count(snap.library_count as i32);
 
@@ -467,6 +460,24 @@ impl UiSink for SlintUiSink {
                     ui.set_confirm_cancel_update_open(false);
                 }
             }
+        });
+    }
+
+    fn push_proton(&self, banner: Option<ProtonBannerView>) {
+        let weak = self.weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            ui.set_proton(match banner {
+                Some(banner) => SlintProtonBanner {
+                    visible: true,
+                    text: banner.text.into(),
+                    installing: banner.installing,
+                    fraction_milli: banner.fraction_milli,
+                },
+                None => SlintProtonBanner::default(),
+            });
         });
     }
 
@@ -767,6 +778,24 @@ fn main() {
     }
     {
         let tx = cmd_tx.clone();
+        ui.on_download_proton(move || {
+            let _ = tx.send(UiCommand::DownloadProton);
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_cancel_proton(move || {
+            let _ = tx.send(UiCommand::CancelProton);
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_dismiss_proton(move || {
+            let _ = tx.send(UiCommand::DismissProton);
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
         ui.on_check_updates_all(move || {
             let _ = tx.send(UiCommand::CheckUpdatesAll);
         });
@@ -802,20 +831,6 @@ fn main() {
                 expected_user_id: user_id.to_string(),
                 remove_library,
             });
-        });
-    }
-    {
-        let tx = cmd_tx.clone();
-        ui.on_answer_proton(move |slug, download| {
-            let slug = slug.to_string();
-            let _ = tx.send(UiCommand::AnswerProton { slug, download });
-        });
-    }
-    {
-        let tx = cmd_tx.clone();
-        ui.on_cancel_proton(move |slug| {
-            let slug = slug.to_string();
-            let _ = tx.send(UiCommand::StopGame { slug });
         });
     }
     {

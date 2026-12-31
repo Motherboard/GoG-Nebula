@@ -1,5 +1,5 @@
 mod adaptive;
-mod blocking;
+pub(crate) mod blocking;
 mod delta;
 mod fs_safety;
 mod gen2;

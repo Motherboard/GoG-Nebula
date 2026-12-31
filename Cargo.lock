@@ -2893,6 +2893,7 @@ dependencies = [
 name = "nebula-core"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "flate2",
  "futures-util",
  "libc",

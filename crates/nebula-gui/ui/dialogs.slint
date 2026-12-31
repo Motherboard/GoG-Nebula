@@ -712,51 +712,6 @@ export component ConfirmRemoveFriendModal inherits Rectangle {
     }
 }
 
-export component NewerProtonModal inherits Rectangle {
-    in property <string> game;
-    in property <string> newer;
-    in property <string> size;
-    in property <string> installed;
-    in property <bool> focus-active: true;
-    callback cancel();
-    callback download();
-    callback play();
-
-    init => { modal-focus.focus(); }
-
-    modal-focus := FocusScope { enabled: root.focus-active; }
-
-    ModalShell {
-        width: 100%;
-        height: 100%;
-        max-card-width: 480px;
-        max-card-height: 190px;
-        card-padding: 20px;
-        card-spacing: 12px;
-
-        Text {
-            text: "Newer Proton Available";
-            color: Theme.text;
-            font-size: 17px;
-            font-weight: 700;
-        }
-        Text {
-            text: root.newer + " is available (" + root.size + "). Download it now, or play " + root.game + " with " + root.installed + "?";
-            color: Theme.text-muted;
-            font-size: 12px;
-            wrap: word-wrap;
-        }
-        Rectangle { vertical-stretch: 1; }
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: end;
-            NebulaButton { label: "Cancel"; clicked => { root.cancel(); } }
-            NebulaButton { label: "Download"; clicked => { root.download(); } }
-            NebulaButton { label: "Play with " + root.installed; primary: true; clicked => { root.play(); } }
-        }
-    }
-}
-
 // The launch options that came with a friend's session, one on each line.
 export component ReviewLaunchModal inherits Rectangle {
     in property <SlintHeldLaunch> held;

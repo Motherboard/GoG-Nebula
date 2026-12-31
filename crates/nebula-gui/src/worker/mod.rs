@@ -27,7 +27,7 @@ use nebula_core::launcher::{LaunchOptions, LaunchPhase};
 use nebula_core::library::{LibraryCache, LibraryClient};
 use nebula_core::manifest::{read_local_build_info, read_local_client_id, LocalBuildInfo};
 use nebula_core::notify::{DesktopNotifier, NotifySendNotifier};
-use nebula_core::proton::{ProtonRelease, ProtonReleases};
+use nebula_core::proton::ProtonClient;
 use nebula_core::pusher::transport::PUSHER_URL;
 use nebula_core::social::SocialClient;
 use tokio::sync::{mpsc, oneshot};
@@ -41,14 +41,14 @@ use crate::state::{
     compute_action_guards, launch_percent_label, launch_phase_label, project_detail, project_rows,
     ActionGuards, AddDetection, AddExistingDraft, AuthView, BannerMessage, DetectSource,
     GameDetailView, GameKey, GameRowView, GameTab, JobView, LaunchOptionsDraft, ProjectionContext,
-    ProtonQuestionView, RunnerSettingsDraft, RunningGameStatus, TabKind, UpdateCheckRecord,
+    ProtonBannerView, RunnerSettingsDraft, RunningGameStatus, TabKind, UpdateCheckRecord,
 };
 
 use self::events::InternalEvent;
 use self::jobs::ActiveJobHandle;
 #[cfg(test)]
 use self::jobs::{spawn_progress_forwarder, JobOutcome};
-use self::proton::ProtonQuestion;
+use self::proton::ProtonState;
 pub use self::social::SocialCommand;
 use self::social::{Lobby, SocialRuntime};
 #[cfg(test)]
@@ -127,7 +127,6 @@ pub struct UiSnapshot {
     pub checking_updates: bool,
     pub has_active_work: bool,
     pub footer_status: String,
-    pub proton_question: Option<ProtonQuestionView>,
 }
 
 pub trait UiSink: Send + Sync + 'static {
@@ -140,6 +139,8 @@ pub trait UiSink: Send + Sync + 'static {
     fn clear_search(&self);
     fn push_cover(&self, generation: u64, cover: Option<DecodedCover>);
     fn push_job(&self, job: Option<JobView>);
+    /// The offer to download a newer Proton. Sent only when it changed.
+    fn push_proton(&self, banner: Option<ProtonBannerView>);
     fn push_banner(&self, banner: BannerMessage);
     fn push_add_draft(&self, generation: u64, detection: AddDetection);
     fn push_launch_options(&self, draft: LaunchOptionsDraft);
@@ -176,11 +177,11 @@ pub enum UiCommand {
     StopGame {
         slug: String,
     },
-    /// Whether to download the newer Proton that `slug` waits for.
-    AnswerProton {
-        slug: String,
-        download: bool,
-    },
+    /// Downloads the newer Proton that the banner offers.
+    DownloadProton,
+    CancelProton,
+    /// Not to offer this version again.
+    DismissProton,
     InstallGame {
         id_or_slug: String,
         os: GameOs,
@@ -270,8 +271,6 @@ struct RunningGameHandle {
     online: bool,
     name: String,
     launch_phase: LaunchPhase,
-    proton_download: Option<ProtonRelease>,
-    proton_question: Option<ProtonQuestion>,
     /// What an online game talks to, once that is up.
     comm: Option<CommHandle>,
     /// The last one it reported. Whether it still exists is not known.
@@ -328,7 +327,7 @@ struct WorkerServices {
     cover_http: reqwest::Client,
     social_client: SocialClient,
     pusher_url: String,
-    proton_releases: ProtonReleases,
+    proton_client: ProtonClient,
     /// Where games find us.
     comm_addr: SocketAddr,
     notifier: Arc<dyn DesktopNotifier>,
@@ -337,11 +336,11 @@ struct WorkerServices {
 impl WorkerServices {
     fn new() -> Result<Self, NebulaError> {
         #[allow(unused_mut)]
-        let (mut auth_client, mut social_client, mut pusher_url, mut proton_releases) = (
+        let (mut auth_client, mut social_client, mut pusher_url, mut proton_client) = (
             AuthClient::new()?,
             SocialClient::new()?,
             PUSHER_URL.to_string(),
-            ProtonReleases::new()?,
+            ProtonClient::new()?,
         );
         // Made-up friends and Proton releases for looking at the window during development.
         #[cfg(debug_assertions)]
@@ -350,7 +349,7 @@ impl WorkerServices {
             auth_client = AuthClient::with_base_urls(base.clone(), base.clone())?;
             social_client = SocialClient::with_base_urls(&base, &base, &base, &base)?;
             pusher_url = format!("ws://127.0.0.1:{port}/");
-            proton_releases = ProtonReleases::with_base_url(base)?;
+            proton_client = ProtonClient::with_api_url(base)?;
         }
         Ok(Self {
             auth_client,
@@ -362,7 +361,7 @@ impl WorkerServices {
                 .build()?,
             social_client,
             pusher_url,
-            proton_releases,
+            proton_client,
             comm_addr: LaunchOptions::default().comm_addr,
             notifier: Arc::new(NotifySendNotifier::new()),
         })
@@ -371,7 +370,7 @@ impl WorkerServices {
 
 struct WorkerState {
     config_dir: PathBuf,
-    covers_dir: PathBuf,
+    cache_dir: PathBuf,
     config: AppConfig,
     library_cache: Option<LibraryCache>,
     updates: HashMap<String, UpdateCheckRecord>,
@@ -402,7 +401,7 @@ struct WorkerState {
     cover_http: reqwest::Client,
     social_client: SocialClient,
     pusher_url: String,
-    proton_releases: ProtonReleases,
+    proton: ProtonState,
     comm_addr: SocketAddr,
     notifier: Arc<dyn DesktopNotifier>,
     social: SocialState,
@@ -416,14 +415,14 @@ struct WorkerState {
 impl WorkerState {
     fn new(
         config_dir: PathBuf,
-        covers_dir: PathBuf,
+        cache_dir: PathBuf,
         services: WorkerServices,
         sink: Arc<dyn UiSink>,
         ev_tx: mpsc::UnboundedSender<InternalEvent>,
     ) -> Self {
         Self {
             config_dir,
-            covers_dir,
+            cache_dir,
             config: AppConfig::default_for_host(),
             library_cache: None,
             updates: HashMap::new(),
@@ -450,7 +449,7 @@ impl WorkerState {
             cover_http: services.cover_http,
             social_client: services.social_client,
             pusher_url: services.pusher_url,
-            proton_releases: services.proton_releases,
+            proton: ProtonState::new(services.proton_client),
             comm_addr: services.comm_addr,
             notifier: services.notifier,
             social: SocialState::default(),
@@ -517,7 +516,6 @@ impl WorkerState {
                     RunningGameStatus {
                         online: h.online,
                         launch_phase: h.launch_phase.clone(),
-                        proton_download: h.proton_download.clone(),
                     },
                 )
             })
@@ -559,11 +557,8 @@ impl WorkerState {
         if running_count == 1 {
             if let Some((_, h)) = self.running_games.iter().next() {
                 if !h.launch_phase.is_running() {
-                    let phase = launch_phase_label(
-                        &h.launch_phase,
-                        &self.config.runner.proton_path,
-                        h.proton_download.as_ref(),
-                    );
+                    let phase =
+                        launch_phase_label(&h.launch_phase, &self.config.runner.proton_path);
                     let mut launching = format!("Launching {}: {phase}", h.name);
                     let percent = launch_percent_label(&h.launch_phase);
                     if !percent.is_empty() {
@@ -680,9 +675,9 @@ impl WorkerState {
             checking_updates: self.update_scheduler.has_manual_pending(),
             has_active_work: !self.running_games.is_empty() || self.active_job.is_some(),
             footer_status: self.footer_status(),
-            proton_question: self.proton_question(),
         };
         self.sink.push_snapshot(snapshot);
+        self.push_proton();
         // Friends show the titles of games we know.
         self.push_social();
 
@@ -699,7 +694,7 @@ impl WorkerState {
 
             if let Some((gog_id, image_prefix)) = cover_target {
                 let http = self.cover_http.clone();
-                let covers_dir = self.covers_dir.clone();
+                let covers_dir = covers_cache_dir(&self.cache_dir);
                 let ev_tx = self.ev_tx.clone();
                 self.cover_task = Some(tokio::spawn(async move {
                     let cover =
@@ -746,13 +741,14 @@ impl WorkerState {
         }
         self.sync_slot.cancel();
         self.update_scheduler.abort_all();
-        let mut game_joins: Vec<JoinHandle<()>> = Vec::new();
+        let mut joins: Vec<JoinHandle<()>> = Vec::new();
         for (_, mut g) in self.running_games.drain() {
             if let Some(tx) = g.stop_tx.take() {
                 let _ = tx.send(());
             }
-            game_joins.push(g.join);
+            joins.push(g.join);
         }
+        joins.extend(self.proton.stop());
         // Takes the panel off the screen: nobody listens to its buttons now.
         self.push_social();
 
@@ -791,7 +787,7 @@ impl WorkerState {
         };
         let work_fut = tokio::time::timeout(shutdown_timeout, async {
             let games_fut = async {
-                for j in game_joins {
+                for j in joins {
                     let _ = j.await;
                 }
             };
@@ -908,13 +904,7 @@ async fn run_worker_loop_with_shutdown<F: Future<Output = ()>>(
 ) {
     tokio::pin!(shutdown_signal);
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-    let mut state = WorkerState::new(
-        config_dir,
-        covers_cache_dir(&cache_dir),
-        services,
-        sink,
-        ev_tx,
-    );
+    let mut state = WorkerState::new(config_dir, cache_dir, services, sink, ev_tx);
 
     let mut auto_update_tick = tokio::time::interval_at(
         tokio::time::Instant::now() + auto_update_interval,

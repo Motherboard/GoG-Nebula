@@ -383,6 +383,92 @@ export component MultilineFormField inherits VerticalLayout {
     }
 }
 
+export component ProgressLine inherits Rectangle {
+    in property <int> fraction-milli: 0;
+    in property <bool> animate-fill: false;
+
+    height: 8px;
+    border-radius: 4px;
+    background: Theme.bg;
+    clip: true;
+
+    if !root.animate-fill: Rectangle {
+        x: 0px;
+        y: 0px;
+        height: 100%;
+        width: parent.width * (Math.clamp(root.fraction-milli, 0, 1000) / 1000.0);
+        border-radius: 4px;
+        background: Theme.accent;
+    }
+    if root.animate-fill: Rectangle {
+        x: 0px;
+        y: 0px;
+        height: 100%;
+        width: parent.width * (Math.clamp(root.fraction-milli, 0, 1000) / 1000.0);
+        border-radius: 4px;
+        background: Theme.accent;
+
+        animate width { duration: 180ms; easing: ease-out; }
+    }
+}
+
+// Offers a newer Proton, or shows how far its download is.
+export struct SlintProtonBanner {
+    visible: bool,
+    text: string,
+    installing: bool,
+    fraction-milli: int,
+}
+
+export component ProtonBanner inherits Rectangle {
+    in property <SlintProtonBanner> banner;
+    callback download();
+    callback cancel();
+    callback dismiss();
+
+    background: Theme.surface-alt;
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 10px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 8px;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 5px;
+            Text {
+                text: root.banner.text;
+                color: Theme.text;
+                font-size: 12px;
+                overflow: elide;
+            }
+            if root.banner.installing: ProgressLine {
+                height: 4px;
+                fraction-milli: root.banner.fraction-milli;
+            }
+        }
+        if root.banner.installing: NebulaButton {
+            label: "Cancel";
+            compact: true;
+            clicked => { root.cancel(); }
+        }
+        if !root.banner.installing: NebulaButton {
+            label: "Download";
+            compact: true;
+            primary: true;
+            clicked => { root.download(); }
+        }
+        if !root.banner.installing: NebulaButton {
+            label: "×";
+            compact: true;
+            clicked => { root.dismiss(); }
+        }
+    }
+}
+
 component ProgressCardShell inherits Rectangle {
     in property <string> heading;
     in property <int> fraction-milli: 0;
@@ -422,30 +508,9 @@ component ProgressCardShell inherits Rectangle {
             }
         }
 
-        Rectangle {
-            height: 8px;
-            border-radius: 4px;
-            background: Theme.bg;
-            clip: true;
-
-            if !root.animate-fill: Rectangle {
-                x: 0px;
-                y: 0px;
-                height: 100%;
-                width: parent.width * (Math.clamp(root.fraction-milli, 0, 1000) / 1000.0);
-                border-radius: 4px;
-                background: Theme.accent;
-            }
-            if root.animate-fill: Rectangle {
-                x: 0px;
-                y: 0px;
-                height: 100%;
-                width: parent.width * (Math.clamp(root.fraction-milli, 0, 1000) / 1000.0);
-                border-radius: 4px;
-                background: Theme.accent;
-
-                animate width { duration: 180ms; easing: ease-out; }
-            }
+        ProgressLine {
+            fraction-milli: root.fraction-milli;
+            animate-fill: root.animate-fill;
         }
 
         @children

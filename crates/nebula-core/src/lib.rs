@@ -15,6 +15,7 @@ pub mod proton;
 pub mod pusher;
 pub mod redacted;
 pub mod social;
+mod umu;
 
 pub mod proto {
     pub mod pb {

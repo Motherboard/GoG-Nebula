@@ -83,6 +83,9 @@ pub struct UpdateConfig {
     pub auto_check_updates: bool,
     #[serde(default = "default_max_parallel_update_checks")]
     pub max_parallel_checks: usize,
+    /// The newest Proton that the user does not want to hear about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_proton: Option<String>,
 }
 
 impl Default for UpdateConfig {
@@ -90,6 +93,7 @@ impl Default for UpdateConfig {
         Self {
             auto_check_updates: DEFAULT_AUTO_CHECK_UPDATES,
             max_parallel_checks: DEFAULT_MAX_PARALLEL_UPDATE_CHECKS,
+            dismissed_proton: None,
         }
     }
 }
@@ -942,11 +946,13 @@ proton_path = "GE-Proton"
         let zero = UpdateConfig {
             auto_check_updates: false,
             max_parallel_checks: 0,
+            ..UpdateConfig::default()
         };
         assert_eq!(zero.effective_max_parallel_checks(), 1);
         let huge = UpdateConfig {
             auto_check_updates: true,
             max_parallel_checks: 999,
+            ..UpdateConfig::default()
         };
         assert_eq!(huge.effective_max_parallel_checks(), 16);
     }
