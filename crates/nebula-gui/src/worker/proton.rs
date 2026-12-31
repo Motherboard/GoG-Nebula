@@ -34,8 +34,7 @@ pub(super) struct ProtonState {
     client: ProtonClient,
     check: TaskSlot,
     /// Install what the check finds. It may be another check than the one that
-    /// was started for this. Never set during an installation, or Cancel would
-    /// not hold.
+    /// was started for this.
     is_needed: bool,
     offer: Option<ProtonUpdate>,
     /// Of the offered one.
@@ -125,7 +124,7 @@ impl WorkerState {
     /// For a game that is being added or installed. Play would leave the
     /// download to umu, which waits for this one if it is still running.
     pub(super) async fn install_first_proton(&mut self, os: GameOs) {
-        if os != GameOs::Windows || self.proton.install.is_some() {
+        if os != GameOs::Windows {
             return;
         }
         let Some(env) = self.new_game_env() else {
@@ -185,6 +184,8 @@ impl WorkerState {
             }
             ProtonEvent::InstallFinished(result) => {
                 self.proton.install = None;
+                // Cancel also holds if a game was added during the download.
+                self.proton.is_needed = false;
                 let Some(offer) = &self.proton.offer else {
                     return;
                 };
@@ -211,7 +212,6 @@ impl WorkerState {
         if self.proton.install.is_some() {
             return;
         }
-        self.proton.is_needed = false;
         let progress = InstallProgress::Downloading(0);
         let (progress_tx, mut progress_rx) = watch::channel(progress);
         let (cancel, cancelled) = oneshot::channel::<()>();
@@ -457,6 +457,13 @@ mod tests {
                 banners.iter().any(|b| b.text == text)
             })
             .await;
+        }
+
+        /// Until GitHub was asked `count` times, and the answer had its effect.
+        async fn wait_for_checks(&self, github: &Github, count: usize) {
+            let asked = || github.checks.load(Ordering::SeqCst) == count;
+            wait_until(&self.sink, asked).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
         }
 
         /// The Proton that the stand-in for umu gets for the game.
@@ -839,56 +846,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cancel_holds_after_another_game_was_added_during_the_download() {
+    async fn test_cancel_holds_until_another_game_is_added() {
         let dir = setup_without_games("proton_first_twice", &[]);
         let github = Github::new(&dir, Download::Stalls).await;
         let window = Window::open(&dir, &github.url);
+        let add_again = || {
+            window.send(UiCommand::RemoveGame { slug: "new".into() });
+            window.send(add_new_game(&dir, GameOs::Windows));
+        };
         window.send(add_new_game(&dir, GameOs::Windows));
         window.wait_for_the_stalled_download().await;
-        window.send(UiCommand::RemoveGame { slug: "new".into() });
-        window.send(add_new_game(&dir, GameOs::Windows));
+        add_again();
+        window.wait_for_checks(&github, 2).await;
         window.send(UiCommand::CancelProton);
         window.wait_for(OFFER).await;
 
         window.send(UiCommand::CheckUpdatesAll);
-        let checked = || github.checks.load(Ordering::SeqCst) >= 2;
-        wait_until(&window.sink, checked).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        window.wait_for_checks(&github, 3).await;
         assert_eq!(window.proton().unwrap().text, OFFER);
         assert!(!folder(&dir, NEWEST).exists());
+
+        add_again();
+        window.wait_for_message(INSTALLED).await;
         window.quit().await;
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// The newest release, as a check finds it.
-    async fn find_update(state: &WorkerState, github: &Github) -> ProtonUpdate {
-        let env = state.new_game_env().unwrap();
-        let client = ProtonClient::with_api_url(&github.url).unwrap();
-        client.find_update(&env).await.unwrap().unwrap()
-    }
-
     #[tokio::test]
-    async fn test_a_download_started_by_the_user_is_not_started_again_after_cancel() {
-        let dir = setup("proton_first_click", &[]);
+    async fn test_a_dismissed_proton_is_not_installed_for_the_first_game() {
+        let dir = setup_without_games("proton_first_dismissed", &[]);
+        edit_config(&dir, |config| {
+            config.updates.dismissed_proton = Some("GE-Proton11-20".into());
+        });
         let github = Github::new(&dir, Download::Works).await;
-        let mut state = test_state(&dir, Arc::new(MockSink::default()));
-        state.handle_command(UiCommand::Init).await;
-        let update = find_update(&state, &github).await;
-        let found = |state: &WorkerState| ProtonEvent::Checked {
-            generation: state.proton.check.generation(),
-            manual: true,
-            result: Ok(Some(update.clone())),
-        };
-        state.proton.offer = Some(update.clone());
-        state.install_first_proton(GameOs::Windows).await;
-        state.download_proton();
-        state.handle_proton_event(found(&state));
-        state.handle_proton_event(ProtonEvent::InstallFinished(Err(NebulaError::Cancelled)));
-
-        state.check_for_newer_proton(true);
-        state.handle_proton_event(found(&state));
-        assert!(state.proton.offer.is_some());
-        assert!(state.proton.install.is_none());
+        let window = Window::open(&dir, &github.url);
+        window.send(add_new_game(&dir, GameOs::Windows));
+        window.wait_for_checks(&github, 1).await;
+        assert_eq!(window.proton(), None);
+        assert!(!folder(&dir, NEWEST).exists());
+        window.quit().await;
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -902,7 +898,9 @@ mod tests {
         state
             .handle_command(install_new_game(GameOs::Windows))
             .await;
-        state.proton.offer = Some(find_update(&state, &github).await);
+        let client = ProtonClient::with_api_url(&github.url).unwrap();
+        let env = state.new_game_env().unwrap();
+        state.proton.offer = client.find_update(&env).await.unwrap();
         state.push_proton();
         let banner = sink.proton.lock().unwrap().last().cloned().flatten();
         assert_eq!(banner.map(|b| b.text).as_deref(), Some(OFFER));
