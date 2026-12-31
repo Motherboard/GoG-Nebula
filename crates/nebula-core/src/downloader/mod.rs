@@ -6,6 +6,7 @@ mod gen2;
 mod mojosetup;
 mod ops;
 mod secure_link;
+mod staging;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
@@ -36,6 +37,8 @@ pub enum DownloadPhase {
     PlanningDelta,
     Downloading,
     ExtractingSmallFiles,
+    /// A downloaded update is being written into the game's files.
+    Installing,
     Finalizing,
     Completed,
 }
@@ -66,6 +69,9 @@ pub struct DownloadProgress {
     pub bytes_downloaded: u64,
     pub bytes_to_download: u64,
     pub bytes_reused: u64,
+    /// How far [`DownloadPhase::Installing`] is, in unpacked bytes.
+    pub bytes_installed: u64,
+    pub bytes_to_install: u64,
     pub chunks_completed: usize,
     pub chunks_total: usize,
     pub files_total: usize,
@@ -74,9 +80,6 @@ pub struct DownloadProgress {
     /// extraction after `.part` downloads finish, or Gen 2 cleanup/finalization)
     /// where cancellation is ignored to avoid half-applied state.
     pub in_critical_phase: bool,
-    /// True once a Gen 2 update has begun writing files into the install directory,
-    /// so cancelling leaves the game unplayable until the update is resumed and completed.
-    pub cancel_leaves_unplayable: bool,
 }
 
 impl Default for DownloadProgress {
@@ -86,12 +89,13 @@ impl Default for DownloadProgress {
             bytes_downloaded: 0,
             bytes_to_download: 0,
             bytes_reused: 0,
+            bytes_installed: 0,
+            bytes_to_install: 0,
             chunks_completed: 0,
             chunks_total: 0,
             files_total: 0,
             active_concurrency: 0,
             in_critical_phase: false,
-            cancel_leaves_unplayable: false,
         }
     }
 }
@@ -206,7 +210,6 @@ impl ProgressReporter {
             p.phase = phase;
             if phase == DownloadPhase::Completed {
                 p.in_critical_phase = false;
-                p.cancel_leaves_unplayable = false;
             }
             let _ = tx.send(p);
         }
@@ -221,11 +224,16 @@ impl ProgressReporter {
         }
     }
 
-    pub(super) fn mark_cancel_leaves_unplayable(&self) {
+    /// The step that writes a downloaded update into the game. It cannot be
+    /// cancelled.
+    pub(super) fn installing(&self, bytes_installed: u64, bytes_to_install: u64) {
         if let Some(ref tx) = self.tx {
-            let mut p = tx.borrow().clone();
-            p.cancel_leaves_unplayable = true;
-            let _ = tx.send(p);
+            tx.send_modify(|p| {
+                p.phase = DownloadPhase::Installing;
+                p.in_critical_phase = true;
+                p.bytes_installed = bytes_installed;
+                p.bytes_to_install = bytes_to_install;
+            });
         }
     }
 
@@ -236,33 +244,23 @@ impl ProgressReporter {
         chunks_completed: usize,
         active_concurrency: usize,
     ) -> DownloadProgress {
-        let (in_critical_phase, cancel_leaves_unplayable) = self
+        let now = self
             .tx
             .as_ref()
-            .map(|tx| {
-                let cur = tx.borrow();
-                (cur.in_critical_phase, cur.cancel_leaves_unplayable)
-            })
-            .unwrap_or((false, false));
+            .map(|tx| tx.borrow().clone())
+            .unwrap_or_default();
         DownloadProgress {
             phase,
             bytes_downloaded,
             bytes_to_download: self.bytes_to_download,
             bytes_reused: self.bytes_reused,
+            bytes_installed: now.bytes_installed,
+            bytes_to_install: now.bytes_to_install,
             chunks_completed,
             chunks_total: self.chunks_total,
             files_total: self.files_total,
             active_concurrency,
-            in_critical_phase: if phase == DownloadPhase::Completed {
-                false
-            } else {
-                in_critical_phase
-            },
-            cancel_leaves_unplayable: if phase == DownloadPhase::Completed {
-                false
-            } else {
-                cancel_leaves_unplayable
-            },
+            in_critical_phase: now.in_critical_phase && phase != DownloadPhase::Completed,
         }
     }
 
@@ -363,6 +361,19 @@ where
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    #[test]
+    fn test_installing_an_update_cannot_be_cancelled() {
+        let (tx, rx) = watch::channel(DownloadProgress::default());
+        ProgressReporter::new(Some(tx)).installing(5, 10);
+        let progress = rx.borrow().clone();
+        assert_eq!(progress.phase, DownloadPhase::Installing);
+        assert!(progress.in_critical_phase);
+        assert_eq!(
+            (progress.bytes_installed, progress.bytes_to_install),
+            (5, 10)
+        );
+    }
 
     #[test]
     fn test_ownership_check_rejects_non_numeric_gog_id() {

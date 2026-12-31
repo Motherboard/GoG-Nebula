@@ -123,8 +123,10 @@ async fn run_delta_plan<F: Future<Output = ()> + Unpin>(
     mode: DeltaExecutionMode,
     cancel: &mut F,
 ) -> Result<(DownloadProgress, Option<GameLock>), NebulaError> {
-    let space_needed = plan.total_installed_bytes.saturating_sub(plan.bytes_reused);
-    check_available_space(install_dir, space_needed)?;
+    if mode != DeltaExecutionMode::Update {
+        let space_needed = plan.total_installed_bytes.saturating_sub(plan.bytes_reused);
+        check_available_space(install_dir, space_needed)?;
+    }
     let lock = match new_game {
         // Only now is it known that there is room, so that a refused installation
         // leaves no folder behind.

@@ -3,17 +3,21 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 
 use tokio::sync::watch;
+use tracing::warn;
 
 use crate::auth::{AuthClient, AuthTokens};
 use crate::config::{AppConfig, GameConfig, GameOs};
 use crate::error::NebulaError;
+use crate::fs_util::sync_disk_of;
 use crate::game_lock::GameLock;
 use crate::library::{LibraryCache, LibraryClient};
 use crate::manifest::{
     clear_update_unfinished, load_install_record, read_local_build_info,
-    save_install_record_atomic, update_goggame_info_build_id, InstallRecord, InstallSource,
+    save_install_record_atomic, update_goggame_info_build_id, update_is_unfinished, InstallRecord,
+    InstallSource,
 };
 
+use super::staging::Staging;
 use super::{
     ensure_product_owned, gen2, mojosetup, until_cancelled, ConcurrencyMode, DownloadOptions,
     DownloadPhase, DownloadProgress, InstallSummary, ProgressReporter, UpdateOptions,
@@ -63,11 +67,22 @@ async fn persist_install_metadata_async(
     .map_err(|e| NebulaError::Download(format!("metadata persistence task failed: {e}")))?
 }
 
+/// Call this once the files and the install record belong to one version.
 async fn finish_update(install_dir: &Path) -> Result<(), NebulaError> {
     let dir = install_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || clear_update_unfinished(&dir))
-        .await
-        .map_err(|e| NebulaError::Download(format!("update cleanup task failed: {e}")))?
+    tokio::task::spawn_blocking(move || {
+        if update_is_unfinished(&dir) {
+            // Else a power cut could leave old content in files without the mark.
+            sync_disk_of(&dir)?;
+            clear_update_unfinished(&dir)?;
+        }
+        if let Err(e) = Staging::new(&dir).clear() {
+            warn!("could not delete the downloaded update: {e}");
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| NebulaError::Download(format!("update cleanup task failed: {e}")))?
 }
 
 fn unresolved_install_dir_error(slug: &str, game: &GameConfig) -> NebulaError {

@@ -319,6 +319,9 @@ async fn test_worker_rapid_selection_discards_stale_cover_generation_and_guards_
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    let other_dir = cfg_dir.join("g2");
+    std::fs::create_dir(&other_dir).unwrap();
+
     let mut cfg = AppConfig::default_for_host();
     cfg.games.clear();
     cfg.updates.auto_check_updates = false;
@@ -332,7 +335,7 @@ async fn test_worker_rapid_selection_discards_stale_cover_generation_and_guards_
     cfg.add_game(
         "g2".into(),
         GameConfig {
-            install_dir: Some(cfg_dir.clone()),
+            install_dir: Some(other_dir),
             ..sample_game("Game Two", Some("1002"), GameOs::Linux, script)
         },
     );
@@ -602,6 +605,39 @@ async fn test_progress_forwarder_throttles_internal_events_to_integer_percent_ch
         vec![10, 11],
         "expected one snapshot-updating JobProgress event per integer percent, got: {events:?}"
     );
+}
+
+/// An update that goes on after a cancel starts with bytes it already has.
+#[tokio::test(start_paused = true)]
+async fn test_bytes_from_an_earlier_download_do_not_count_as_speed() {
+    let (prog_tx, prog_rx) = watch::channel(DownloadProgress::default());
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let _handle = spawn_progress_forwarder(
+        7,
+        "bg3".into(),
+        None,
+        "Baldur's Gate 3".into(),
+        JobKind::Update,
+        prog_rx,
+        ev_tx,
+    );
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(900)).await;
+
+    prog_tx
+        .send(DownloadProgress {
+            phase: DownloadPhase::Downloading,
+            bytes_downloaded: 500_000_000,
+            bytes_to_download: 1_000_000_000,
+            ..DownloadProgress::default()
+        })
+        .unwrap();
+    let Some(InternalEvent::JobProgress { view, .. }) = ev_rx.recv().await else {
+        panic!("no progress");
+    };
+
+    assert_eq!(view.progress_fraction_milli, 500);
+    assert_eq!(view.speed_label, "");
 }
 
 #[tokio::test]
@@ -4114,7 +4150,6 @@ async fn test_worker_cancel_active_job_is_ignored_during_critical_phase() {
         &DownloadProgress {
             phase: DownloadPhase::Finalizing,
             in_critical_phase: true,
-            cancel_leaves_unplayable: true,
             ..DownloadProgress::default()
         },
         0,
@@ -4142,92 +4177,73 @@ async fn test_worker_cancel_active_job_is_ignored_during_critical_phase() {
 }
 
 #[tokio::test]
-async fn test_worker_cancelled_gen2_update_warns_game_unplayable() {
-    let cfg_dir = temp_dir("cancel_update_warns_unplayable");
+async fn test_cancelled_update_says_whether_the_game_can_be_played() {
+    let cfg_dir = temp_dir("cancelled_update");
+    let game_dir = cfg_dir.join("bg3");
+    std::fs::create_dir(&game_dir).unwrap();
     let sink = Arc::new(MockSink::default());
     let mut state = test_state(&cfg_dir, sink.clone());
-
-    let unplayable_view = JobView::from_progress(
+    let mut config = AppConfig::default_for_host();
+    config.games.clear();
+    config.add_game(
         "bg3".into(),
-        Some("1456460669".into()),
-        "Baldur's Gate 3".into(),
-        JobKind::Update,
-        &DownloadProgress {
-            phase: DownloadPhase::Downloading,
-            cancel_leaves_unplayable: true,
-            ..DownloadProgress::default()
+        GameConfig {
+            install_dir: Some(game_dir.clone()),
+            ..sample_game(
+                "Baldur's Gate 3",
+                Some("1456460669"),
+                GameOs::Windows,
+                game_dir.join("bg3.exe"),
+            )
         },
-        0,
     );
-    state.active_job = Some(ActiveJobHandle {
-        id: 1,
-        slug: "bg3".into(),
-        gog_id: Some("1456460669".into()),
-        kind: JobKind::Update,
-        cancel_tx: None,
-        progress_rx: None,
-        progress_task: tokio::spawn(async {}),
-        join: tokio::spawn(async {}),
-        latest_view: unplayable_view,
-    });
+    state.set_config(config);
 
-    state
-        .handle_internal(InternalEvent::JobFinished {
-            job_id: 1,
-            kind: JobKind::Update,
+    let mut banner_after_cancel = async |job_id| {
+        state.active_job = Some(ActiveJobHandle {
+            id: job_id,
             slug: "bg3".into(),
-            outcome: JobOutcome::Cancelled,
-        })
-        .await;
-
-    let banner = sink.banners.lock().unwrap().last().cloned().unwrap();
-    assert!(
-        banner.is_error,
-        "cancelled Gen 2 update must show a warning/error banner: {banner:?}"
-    );
-    assert!(
-        banner
-            .text
-            .contains("will not be playable until the update is resumed and completed"),
-        "banner must warn that the game is unplayable until resumed: {banner:?}"
-    );
-    assert!(!banner.text.contains('`'), "{banner:?}");
-
-    // Safe cancel (e.g. Gen 1 Linux .part download or pre-write Gen 2) stays neutral.
-    let safe_view = JobView::from_progress(
-        "linux_game".into(),
-        Some("1234".into()),
-        "Linux Game".into(),
-        JobKind::Update,
-        &DownloadProgress {
-            phase: DownloadPhase::Downloading,
-            cancel_leaves_unplayable: false,
-            ..DownloadProgress::default()
-        },
-        0,
-    );
-    state.active_job = Some(ActiveJobHandle {
-        id: 2,
-        slug: "linux_game".into(),
-        gog_id: Some("1234".into()),
-        kind: JobKind::Update,
-        cancel_tx: None,
-        progress_rx: None,
-        progress_task: tokio::spawn(async {}),
-        join: tokio::spawn(async {}),
-        latest_view: safe_view,
-    });
-    state
-        .handle_internal(InternalEvent::JobFinished {
-            job_id: 2,
+            gog_id: Some("1456460669".into()),
             kind: JobKind::Update,
-            slug: "linux_game".into(),
-            outcome: JobOutcome::Cancelled,
-        })
-        .await;
-    let safe_banner = sink.banners.lock().unwrap().last().cloned().unwrap();
-    assert!(!safe_banner.is_error, "{safe_banner:?}");
-    assert_eq!(safe_banner.text, "Updating linux_game cancelled.");
+            cancel_tx: None,
+            progress_rx: None,
+            progress_task: tokio::spawn(async {}),
+            join: tokio::spawn(async {}),
+            latest_view: JobView::from_progress(
+                "bg3".into(),
+                Some("1456460669".into()),
+                "Baldur's Gate 3".into(),
+                JobKind::Update,
+                &DownloadProgress::default(),
+                0,
+            ),
+        });
+        state
+            .handle_internal(InternalEvent::JobFinished {
+                job_id,
+                kind: JobKind::Update,
+                slug: "bg3".into(),
+                outcome: JobOutcome::Cancelled,
+            })
+            .await;
+        sink.banners.lock().unwrap().last().cloned().unwrap()
+    };
+
+    let playable = banner_after_cancel(1).await;
+    assert!(!playable.is_error, "{playable:?}");
+    assert_eq!(
+        playable.text,
+        "Updating Baldur's Gate 3 cancelled. You can still play the installed version."
+    );
+
+    // An earlier update was interrupted while it changed the game.
+    std::fs::write(game_dir.join(".nebula-update-unfinished"), b"").unwrap();
+    let unplayable = banner_after_cancel(2).await;
+    assert!(unplayable.is_error, "{unplayable:?}");
+    assert_eq!(
+        unplayable.text,
+        "Updating Baldur's Gate 3 cancelled. Update it before you play."
+    );
 
     let _ = std::fs::remove_dir_all(&cfg_dir);
 }
@@ -4244,7 +4260,6 @@ async fn test_worker_perform_quit_waits_for_critical_phase_job_without_cancellin
     let critical_progress = DownloadProgress {
         phase: DownloadPhase::Finalizing,
         in_critical_phase: true,
-        cancel_leaves_unplayable: true,
         ..DownloadProgress::default()
     };
     let (_prog_tx, prog_rx) = watch::channel(critical_progress.clone());
@@ -4320,7 +4335,6 @@ async fn test_worker_perform_quit_waits_when_job_enters_critical_phase_during_qu
     let initial_progress = DownloadProgress {
         phase: DownloadPhase::Downloading,
         in_critical_phase: false,
-        cancel_leaves_unplayable: true,
         ..DownloadProgress::default()
     };
     let (prog_tx, prog_rx) = watch::channel(initial_progress.clone());

@@ -68,14 +68,6 @@ impl ActiveJobHandle {
         });
         from_rx || !self.latest_view.can_cancel
     }
-
-    pub(super) fn cancel_leaves_unplayable(&self) -> bool {
-        let from_rx = self
-            .progress_rx
-            .as_ref()
-            .is_some_and(|rx| rx.borrow().cancel_leaves_unplayable);
-        from_rx || self.latest_view.cancel_leaves_unplayable
-    }
 }
 
 /// How a job ended. Cancellation is decided from the error type, never from the
@@ -299,7 +291,6 @@ pub(super) fn spawn_progress_forwarder(
         let mut last_emit: Option<tokio::time::Instant> = None;
         let mut last_phase = DownloadPhase::FetchingManifest;
         let mut last_in_critical = false;
-        let mut last_cancel_unplayable = false;
         let mut last_emitted_pct: i32 = -1;
         let mut speed_anchor_time = tokio::time::Instant::now();
         let mut speed_anchor_bytes = 0u64;
@@ -353,7 +344,8 @@ pub(super) fn spawn_progress_forwarder(
                     }
                     let snap = rx.borrow_and_update().clone();
                     let now = tokio::time::Instant::now();
-                    if snap.phase != DownloadPhase::Downloading {
+                    // What is there when the download begins was not downloaded now.
+                    if snap.phase != DownloadPhase::Downloading || snap.phase != last_phase {
                         current_bps = 0;
                         speed_anchor_time = now;
                         speed_anchor_bytes = snap.bytes_downloaded;
@@ -368,8 +360,7 @@ pub(super) fn spawn_progress_forwarder(
                         stall_tick.reset();
                     }
                     let phase_changed = snap.phase != last_phase
-                        || snap.in_critical_phase != last_in_critical
-                        || snap.cancel_leaves_unplayable != last_cancel_unplayable;
+                        || snap.in_critical_phase != last_in_critical;
                     let throttle_ok = last_emit.is_none_or(|prev| {
                         now.duration_since(prev) >= Duration::from_millis(PROGRESS_THROTTLE_MS)
                     });
@@ -377,7 +368,6 @@ pub(super) fn spawn_progress_forwarder(
                     if phase_changed || throttle_ok || snap.phase == DownloadPhase::Completed {
                         last_phase = snap.phase;
                         last_in_critical = snap.in_critical_phase;
-                        last_cancel_unplayable = snap.cancel_leaves_unplayable;
                         last_emit = Some(now);
                         let force_snapshot =
                             phase_changed || snap.phase == DownloadPhase::Completed;

@@ -4,6 +4,7 @@ use nebula_core::config::AppConfig;
 use nebula_core::error::NebulaError;
 use nebula_core::launcher::LaunchPhase;
 use nebula_core::library::{save_library_cache_atomic, LibraryCache, UpdateCheckStatus};
+use nebula_core::manifest::update_is_unfinished;
 use tracing::{debug, info, warn};
 
 use crate::covers::DecodedCover;
@@ -296,17 +297,14 @@ impl WorkerState {
                 slug,
                 outcome,
             } => {
-                let finished_job = match self.active_job.take() {
+                match self.active_job.take() {
                     Some(job) if job.id != job_id => {
                         self.active_job = Some(job);
                         return;
                     }
-                    Some(job) => {
-                        job.progress_task.abort();
-                        Some(job)
-                    }
-                    None => None,
-                };
+                    Some(job) => job.progress_task.abort(),
+                    None => {}
+                }
                 self.sink.push_job(None);
                 match outcome {
                     JobOutcome::Done(summary) => {
@@ -342,21 +340,22 @@ impl WorkerState {
                         ));
                     }
                     JobOutcome::Cancelled => {
-                        if kind == JobKind::Update
-                            && finished_job
-                                .as_ref()
-                                .is_some_and(super::jobs::ActiveJobHandle::cancel_leaves_unplayable)
-                        {
-                            let title = finished_job
-                                .as_ref()
-                                .map(|j| j.latest_view.title.as_str())
-                                .filter(|t| !t.is_empty())
-                                .unwrap_or(&slug);
-                            self.banner_err(format!(
-                                "Updating {title} cancelled. The game will not be playable until the update is resumed and completed."
-                            ));
-                        } else {
-                            self.banner_ok(format!("{} {slug} cancelled.", kind.verb()));
+                        let updated = self.config.games.get(&slug);
+                        match updated.filter(|_| kind == JobKind::Update) {
+                            Some(game) => {
+                                let dir = game.resolve_install_dir();
+                                let text = format!("Updating {} cancelled.", game.name);
+                                // Left behind by an earlier update: cancelling
+                                // this one changed nothing.
+                                if dir.is_some_and(|dir| update_is_unfinished(&dir)) {
+                                    self.banner_err(format!("{text} Update it before you play."));
+                                } else {
+                                    self.banner_ok(format!(
+                                        "{text} You can still play the installed version."
+                                    ));
+                                }
+                            }
+                            None => self.banner_ok(format!("{} {slug} cancelled.", kind.verb())),
                         }
                     }
                     JobOutcome::Failed(msg) => {

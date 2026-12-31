@@ -125,24 +125,6 @@ fn two_changed_files() -> (Build, Build) {
 }
 
 #[tokio::test]
-async fn test_failed_update_stays_unfinished_until_it_is_done() {
-    let (old, new) = two_changed_files();
-    let gog = FakeGog::start(&[old.clone(), new]).await;
-    let dir = unique_test_dir("unfinished_update");
-    install_on_disk(&dir, &old);
-    gog.answer_chunk(b"new b", RouteAction::NotFound);
-
-    assert!(update(&gog, &dir).await.is_err());
-    assert!(update_is_unfinished(&dir));
-
-    gog.answer_chunk(b"new b", RouteAction::Serve);
-    assert_eq!(update(&gog, &dir).await.unwrap().build_id, "200");
-    assert!(!update_is_unfinished(&dir));
-    assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), b"new b");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
 async fn test_update_cancelled_before_writing_is_not_unfinished() {
     let (old, new) = two_changed_files();
     let gog = FakeGog::start(&[old.clone(), new]).await;
@@ -171,7 +153,7 @@ async fn test_update_cancelled_before_writing_is_not_unfinished() {
 #[tokio::test]
 async fn test_only_a_completed_verify_finishes_an_unfinished_update() {
     let (old, _) = two_changed_files();
-    let gog = FakeGog::start(&[old.clone()]).await;
+    let gog = FakeGog::start(std::slice::from_ref(&old)).await;
     let dir = unique_test_dir("unfinished_verify");
     install_on_disk(&dir, &old);
     mark_update_unfinished(&dir).unwrap();

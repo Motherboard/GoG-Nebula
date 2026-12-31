@@ -651,7 +651,6 @@ export component RunnerSettingsModal inherits Rectangle {
 export component ConfirmCloseModal inherits Rectangle {
     in property <string> status-summary;
     in property <bool> in-critical-phase: false;
-    in property <bool> cancel-warns-unplayable: false;
     in property <bool> focus-active: true;
     callback keep-open();
     callback stop-and-quit();
@@ -663,7 +662,6 @@ export component ConfirmCloseModal inherits Rectangle {
         body-text: root.in-critical-phase
             ? ("A critical installation or update step is finishing and cannot be cancelled safely. Please wait for it to finish before closing.\n\n" + root.status-summary)
             : ("Closing GoG-Nebula will stop active game sessions (including the local 127.0.0.1:9977 Galaxy service) and cancel any active download."
-                + (root.cancel-warns-unplayable ? "\n\nWarning: cancelling this update will leave the game unplayable until you resume and complete the update." : "")
                 + "\n\n" + root.status-summary);
         keep-label: "Keep Open";
         confirm-label: "Stop & Quit";
@@ -671,25 +669,6 @@ export component ConfirmCloseModal inherits Rectangle {
         focus-active: root.focus-active;
         keep-clicked => { root.keep-open(); }
         confirm-clicked => { root.stop-and-quit(); }
-    }
-}
-
-export component ConfirmCancelUpdateModal inherits Rectangle {
-    in property <string> game-title;
-    in property <bool> focus-active: true;
-    callback keep-updating();
-    callback confirm-cancel();
-
-    ConfirmDialogShell {
-        width: 100%;
-        height: 100%;
-        title: "Cancel Update?";
-        body-text: "Cancelling the update for " + root.game-title + " will leave it unplayable until you resume and complete the update.";
-        keep-label: "Keep Updating";
-        confirm-label: "Cancel Update";
-        focus-active: root.focus-active;
-        keep-clicked => { root.keep-updating(); }
-        confirm-clicked => { root.confirm-cancel(); }
     }
 }
 

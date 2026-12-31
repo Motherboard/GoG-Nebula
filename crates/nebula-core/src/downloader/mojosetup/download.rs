@@ -806,15 +806,10 @@ mod tests {
             tokio::sync::watch::channel(crate::downloader::DownloadProgress::default());
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
         let saw_critical = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let saw_unplayable = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let saw_critical_clone = saw_critical.clone();
-        let saw_unplayable_clone = saw_unplayable.clone();
         tokio::spawn(async move {
             loop {
                 let p = progress_rx.borrow().clone();
-                if p.cancel_leaves_unplayable {
-                    saw_unplayable_clone.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
                 if p.phase == DownloadPhase::ExtractingSmallFiles {
                     if p.in_critical_phase {
                         saw_critical_clone.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -850,10 +845,6 @@ mod tests {
         assert!(
             saw_critical.load(std::sync::atomic::Ordering::Relaxed),
             "MojoSetup extraction must enter critical phase"
-        );
-        assert!(
-            !saw_unplayable.load(std::sync::atomic::Ordering::Relaxed),
-            "MojoSetup must not set Gen 2 cancel_leaves_unplayable flag"
         );
         assert!(
             install_dir.join("start.sh").is_file(),

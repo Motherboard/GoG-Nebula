@@ -530,7 +530,6 @@ async fn run(cli: Cli, writes_files: &Cell<bool>) -> Result<i32, NebulaError> {
                 concurrency: concurrency_mode(concurrency),
             };
 
-            let progress_rx = ctx.progress_tx.subscribe();
             let res = update_game(
                 &ctx.cfg,
                 &game,
@@ -545,13 +544,6 @@ async fn run(cli: Cli, writes_files: &Cell<bool>) -> Result<i32, NebulaError> {
             .await;
             let _ = ctx.printer.await;
             finish_auth_shutdown(&ctx.auth_client).await;
-            if matches!(res, Err(NebulaError::Cancelled))
-                && progress_rx.borrow().cancel_leaves_unplayable
-            {
-                print_error(&format!(
-                    "Warning: `{game}` will not be playable until the update is resumed and completed (`gog-nebula update {game}`)."
-                ));
-            }
             let summary = res?;
 
             println!(
@@ -1057,6 +1049,11 @@ fn spawn_progress_printer(
                 DownloadPhase::ExtractingSmallFiles => format!(
                     "Extracting small files ({}/{} chunks)...",
                     p.chunks_completed, p.chunks_total
+                ),
+                DownloadPhase::Installing => format!(
+                    "Installing update: {}/{}",
+                    format_bytes(p.bytes_installed),
+                    format_bytes(p.bytes_to_install)
                 ),
                 DownloadPhase::Finalizing => "Finalizing metadata...".to_string(),
                 DownloadPhase::Completed => "Done.".to_string(),

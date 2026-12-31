@@ -159,7 +159,6 @@ pub struct JobView {
     pub eta_label: String,
     pub concurrency_label: String,
     pub can_cancel: bool,
-    pub cancel_leaves_unplayable: bool,
 }
 
 impl JobView {
@@ -171,31 +170,26 @@ impl JobView {
         prog: &DownloadProgress,
         speed_bps: u64,
     ) -> Self {
-        let fraction = if prog.bytes_to_download > 0 {
-            ((prog.bytes_downloaded.min(prog.bytes_to_download) as f64
-                / prog.bytes_to_download as f64)
-                * 1000.0)
-                .round() as i32
+        let installing = prog.phase == DownloadPhase::Installing;
+        let (done, total) = if installing {
+            (prog.bytes_installed, prog.bytes_to_install)
+        } else {
+            (prog.bytes_downloaded, prog.bytes_to_download)
+        };
+        let fraction = if total > 0 {
+            ((done.min(total) as f64 / total as f64) * 1000.0).round() as i32
         } else if prog.phase == DownloadPhase::Completed {
             1000
         } else {
             0
         };
         let remaining = prog.bytes_to_download.saturating_sub(prog.bytes_downloaded);
-        let bytes_label = if prog.bytes_to_download > 0 {
-            if prog.bytes_reused > 0 {
-                format!(
-                    "{} / {} (reused {})",
-                    format_bytes(prog.bytes_downloaded),
-                    format_bytes(prog.bytes_to_download),
-                    format_bytes(prog.bytes_reused)
-                )
+        let bytes_label = if total > 0 {
+            let progress = format!("{} / {}", format_bytes(done), format_bytes(total));
+            if prog.bytes_reused > 0 && !installing {
+                format!("{progress} (reused {})", format_bytes(prog.bytes_reused))
             } else {
-                format!(
-                    "{} / {}",
-                    format_bytes(prog.bytes_downloaded),
-                    format_bytes(prog.bytes_to_download)
-                )
+                progress
             }
         } else if prog.bytes_reused > 0 {
             format!("Verified {} locally", format_bytes(prog.bytes_reused))
@@ -223,7 +217,6 @@ impl JobView {
             eta_label: format_eta(remaining, speed_bps),
             concurrency_label,
             can_cancel: !prog.in_critical_phase && prog.phase != DownloadPhase::Completed,
-            cancel_leaves_unplayable: prog.cancel_leaves_unplayable,
         }
     }
 }
@@ -1093,6 +1086,7 @@ pub fn phase_label(phase: DownloadPhase) -> &'static str {
         DownloadPhase::PlanningDelta => "Planning delta",
         DownloadPhase::Downloading => "Downloading",
         DownloadPhase::ExtractingSmallFiles => "Extracting files",
+        DownloadPhase::Installing => "Installing update",
         DownloadPhase::Finalizing => "Finalizing",
         DownloadPhase::Completed => "Completed",
     }
@@ -1642,6 +1636,33 @@ mod tests {
         let args = parse_args_lines("--skip-launcher\n  -vulkan  \n\n");
         assert_eq!(args, vec!["--skip-launcher", "-vulkan"]);
         assert_eq!(format_args_lines(&args), "--skip-launcher\n-vulkan");
+    }
+
+    #[test]
+    fn test_job_view_shows_how_far_installing_an_update_is() {
+        let view = JobView::from_progress(
+            "bg3".into(),
+            None,
+            "Baldur's Gate 3".into(),
+            JobKind::Update,
+            &DownloadProgress {
+                phase: DownloadPhase::Installing,
+                in_critical_phase: true,
+                bytes_downloaded: 1000,
+                bytes_to_download: 1000,
+                bytes_installed: 512,
+                bytes_to_install: 2048,
+                ..DownloadProgress::default()
+            },
+            0,
+        );
+        assert_eq!(view.phase_label, "Installing update");
+        assert_eq!(view.progress_fraction_milli, 250);
+        assert_eq!(
+            view.bytes_label,
+            format!("{} / {}", format_bytes(512), format_bytes(2048))
+        );
+        assert!(!view.can_cancel);
     }
 
     #[test]

@@ -4,3 +4,4 @@ mod fake_gog;
 mod game_state;
 mod gen2;
 mod mojosetup;
+mod staging;

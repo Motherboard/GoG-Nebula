@@ -1572,7 +1572,7 @@ async fn test_install_game_fails_preflight_on_invalid_config_toml_without_downlo
 }
 
 #[tokio::test]
-async fn test_gen2_update_marks_cancel_leaves_unplayable_and_ignores_cancel_in_finalizing() {
+async fn test_gen2_update_ignores_cancel_in_finalizing() {
     let new_raw = b"new-build-200-payload".to_vec();
     let new_md5 = md5_hex(&new_raw);
     let new_comp = zlib_compress(&new_raw);
@@ -1689,11 +1689,10 @@ async fn test_gen2_update_marks_cancel_leaves_unplayable_and_ignores_cancel_in_f
                     cancel_fired_clone.store(true, Ordering::Relaxed);
                 }
             }
-            snapshots_clone.lock().unwrap().push((
-                p.phase,
-                p.in_critical_phase,
-                p.cancel_leaves_unplayable,
-            ));
+            snapshots_clone
+                .lock()
+                .unwrap()
+                .push((p.phase, p.in_critical_phase));
         }
     });
 
@@ -1731,12 +1730,12 @@ async fn test_gen2_update_marks_cancel_leaves_unplayable_and_ignores_cancel_in_f
     let log = snapshots.lock().unwrap().clone();
     assert!(
         log.iter()
-            .any(|(ph, crit, unp)| *ph == DownloadPhase::Downloading && !*crit && *unp),
-        "expected Downloading with cancel_leaves_unplayable=true, in_critical_phase=false: {log:?}"
+            .any(|(ph, crit)| *ph == DownloadPhase::Downloading && !*crit),
+        "expected Downloading with in_critical_phase=false: {log:?}"
     );
     assert!(
         log.iter()
-            .any(|(ph, crit, _)| *ph == DownloadPhase::Finalizing && *crit),
+            .any(|(ph, crit)| *ph == DownloadPhase::Finalizing && *crit),
         "expected Finalizing with in_critical_phase=true: {log:?}"
     );
 
