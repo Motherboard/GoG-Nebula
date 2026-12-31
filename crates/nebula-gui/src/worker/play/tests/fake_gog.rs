@@ -61,7 +61,7 @@ impl Build {
             let path = file.path;
             // Equal checksums mean that it is not compressed.
             format!(
-                r#"{{"type":"DepotFile","path":"{path}","md5":"{md5}","chunks":[{{"md5":"{md5}","size":{size},"compressedMd5":"{md5}","compressedSize":{download}}}]}}"#
+                r#"{{"type":"DepotFile","path":"{path}","chunks":[{{"md5":"{md5}","size":{size},"compressedMd5":"{md5}","compressedSize":{download}}}]}}"#
             )
         });
         let files: Vec<_> = files.collect();
