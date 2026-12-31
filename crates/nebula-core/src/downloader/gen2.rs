@@ -12,20 +12,19 @@ use crate::error::NebulaError;
 use crate::game_lock::GameLock;
 use crate::library::LibraryClient;
 use crate::manifest::{
-    detect_primary_executable_for_os, read_local_build_info, sanitize_depot_path, select_depots,
-    update_is_unfinished, BuildItem, BuildManifest, DepotManifestEnvelope, InstallRecord,
-    InstallSource, LocalBuildInfo, SmallFilesContainer,
+    detect_primary_executable_for_os, kept_info_file, read_local_build_info, sanitize_depot_path,
+    select_depots, BuildItem, BuildManifest, DepotManifestEnvelope, InstallRecord, InstallSource,
+    LocalBuildInfo, SmallFilesContainer,
 };
+use crate::update_marker::{mark_update_unfinished_async, update_is_unfinished};
 
 use super::delta::{
     execute_delta_plan_with_mode, execute_staged_update, plan_delta_async, prepare_staged_update,
     DeltaExecutionMode, DeltaPlan,
 };
-use super::fs_safety::{
-    check_available_space, mark_update_unfinished_async, remove_obsolete_files,
-};
+use super::fs_safety::{check_available_space, remove_obsolete_files};
 use super::secure_link::make_secure_link_cache;
-use super::size::{installed_depots, room_for_update, update_size, Room, UpdateSize};
+use super::size::{room_for_update, update_size, Room, UpdateSize};
 use super::staging::Staging;
 use super::{
     ensure_product_owned, product_ids_for_local, until_cancelled, ConcurrencyMode, DownloadOptions,
@@ -97,10 +96,29 @@ async fn fetch_selected_depots(
     Ok((depots, installed_dlcs.into_iter().collect()))
 }
 
-/// The `goggame-<id>.info` that updates leave as it is, if there is one.
-pub(super) fn kept_info_file(install_dir: &Path, gog_id: &str) -> Option<PathBuf> {
-    let info = PathBuf::from(format!("goggame-{gog_id}.info"));
-    install_dir.join(&info).is_file().then_some(info)
+/// What the installed build consists of. `None` if GOG no longer lists it.
+pub(super) async fn installed_depots(
+    library_client: &LibraryClient,
+    gog_id: &str,
+    builds: &[BuildItem],
+    local: &LocalBuildInfo,
+    owned_ids: &HashSet<u64>,
+) -> Result<Option<Vec<(String, DepotManifestEnvelope)>>, NebulaError> {
+    let Some(build) = builds
+        .iter()
+        .find(|b| b.build_id == local.build_id && b.generation == 2)
+    else {
+        return Ok(None);
+    };
+    let (_, depots, _) = fetch_build_and_depots(
+        library_client,
+        &build.link,
+        &product_ids_for_local(gog_id, local, owned_ids),
+        local.language.as_deref().unwrap_or("en-US"),
+        local.include_dlcs.unwrap_or(true),
+    )
+    .await?;
+    Ok(Some(depots))
 }
 
 /// Prevent `offlineDepot` from overwriting an existing customized `goggame-<id>.info`

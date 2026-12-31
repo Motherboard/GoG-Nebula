@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom};
@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use flate2::read::ZlibDecoder;
 use md5::{Digest, Md5};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -17,18 +16,19 @@ use tracing::{debug, warn};
 use crate::error::NebulaError;
 use crate::fs_util::sync_disk_of;
 use crate::manifest::{
-    hex_encode, mark_update_unfinished, md5_hex, sanitize_depot_path, DepotChunk, DepotItem,
-    DepotManifestEnvelope, SfcRef, SmallFilesContainer,
+    hex_encode, md5_hex, DepotChunk, DepotManifestEnvelope, SfcRef, SmallFilesContainer,
 };
+use crate::update_marker::mark_update_unfinished;
 
 use super::adaptive::{AdaptiveConcurrency, ADAPTIVE_WINDOW_SECS};
 use super::blocking::run_blocking_cancellable;
+use super::depot::{merge_depots, unpack_chunk, FileSpec, MergedDepots};
 use super::fs_safety::{
-    check_available_space, hash_file_md5, open_to_write, prepare_contained_parent,
+    check_available_space, growth_of, hash_file_md5, open_to_write, prepare_contained_parent,
     validate_relative_symlink_target,
 };
 use super::secure_link::SecureLinkCache;
-use super::size::{growth_of, room_for_update, Room, UpdateSize};
+use super::size::{room_for_update, Room, UpdateSize};
 use super::staging::{chunk_name, Staging};
 use super::{ConcurrencyMode, DownloadPhase, DownloadProgress, ProgressReporter};
 
@@ -76,80 +76,6 @@ pub struct DeltaPlan {
     pub bytes_reused: u64,
     pub total_installed_bytes: u64,
     pub tracked_relative_paths: Vec<String>,
-}
-
-pub(super) struct FileSpec {
-    pub(super) product_id: String,
-    pub(super) chunks: Vec<DepotChunk>,
-    pub(super) flags: Vec<String>,
-    pub(super) md5: Option<String>,
-    pub(super) sfc_ref: Option<SfcRef>,
-}
-
-impl FileSpec {
-    pub(super) fn size(&self) -> u64 {
-        match &self.sfc_ref {
-            Some(small) => small.size,
-            None => self.chunks.iter().map(|chunk| chunk.size).sum(),
-        }
-    }
-}
-
-/// What a build consists of.
-pub(super) struct MergedDepots {
-    pub(super) directories: BTreeSet<PathBuf>,
-    pub(super) files: BTreeMap<PathBuf, FileSpec>,
-    pub(super) links: BTreeMap<PathBuf, String>,
-}
-
-/// A later depot's entry for the same path wins, whatever its type.
-pub(super) fn merge_depots(
-    depots: &[(String, DepotManifestEnvelope)],
-) -> Result<MergedDepots, NebulaError> {
-    let mut directories = BTreeSet::new();
-    let mut files = BTreeMap::new();
-    let mut links = BTreeMap::new();
-    for (product_id, depot_env) in depots {
-        for item in &depot_env.depot.items {
-            match item {
-                DepotItem::DepotDirectory { path } => {
-                    directories.insert(sanitize_depot_path(path)?);
-                }
-                DepotItem::DepotFile {
-                    path,
-                    chunks,
-                    flags,
-                    md5,
-                    sfc_ref,
-                    ..
-                } => {
-                    let clean = sanitize_depot_path(path)?;
-                    links.remove(&clean);
-                    files.insert(
-                        clean,
-                        FileSpec {
-                            product_id: product_id.clone(),
-                            chunks: chunks.clone(),
-                            flags: flags.clone(),
-                            md5: md5.clone(),
-                            sfc_ref: sfc_ref.clone(),
-                        },
-                    );
-                }
-                DepotItem::DepotLink { path, target } => {
-                    let clean = sanitize_depot_path(path)?;
-                    files.remove(&clean);
-                    links.insert(clean, target.clone());
-                }
-                DepotItem::Other => {}
-            }
-        }
-    }
-    Ok(MergedDepots {
-        directories,
-        files,
-        links,
-    })
 }
 
 fn streaming_range_md5(
@@ -491,45 +417,6 @@ async fn download_chunk(
                 warn!(attempt, "uncompressed chunk MD5 mismatch; retrying");
             }
             Err(e) => return Err(e),
-        }
-    }
-}
-
-/// Unpacks a chunk and checks the result. `path` is named if it is wrong.
-pub(super) fn unpack_chunk(
-    packed: &[u8],
-    chunk: &DepotChunk,
-    path: &Path,
-) -> Result<Vec<u8>, NebulaError> {
-    let raw = decompress_chunk_bytes(packed, chunk)?;
-    let actual = md5_hex(&raw);
-    if !actual.eq_ignore_ascii_case(&chunk.md5) {
-        return Err(NebulaError::ChecksumMismatch {
-            path: path.to_path_buf(),
-            expected: chunk.md5.clone(),
-            actual,
-        });
-    }
-    Ok(raw)
-}
-
-fn decompress_chunk_bytes(comp_bytes: &[u8], chunk: &DepotChunk) -> Result<Vec<u8>, NebulaError> {
-    let mut decoder = ZlibDecoder::new(comp_bytes);
-    let mut out = Vec::with_capacity(chunk.size as usize);
-    match decoder.read_to_end(&mut out) {
-        Ok(_) => Ok(out),
-        Err(e) => {
-            // Some GOG chunks are stored uncompressed when compressed_md5 == md5
-            if chunk.compressed_md5.eq_ignore_ascii_case(&chunk.md5)
-                && comp_bytes.len() as u64 == chunk.size
-            {
-                Ok(comp_bytes.to_vec())
-            } else {
-                Err(NebulaError::Download(format!(
-                    "failed to decompress chunk {}: {e}",
-                    chunk.compressed_md5
-                )))
-            }
         }
     }
 }

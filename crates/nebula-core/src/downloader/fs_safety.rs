@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use md5::{Digest, Md5};
 
 use crate::error::NebulaError;
-use crate::manifest::{hex_encode, mark_update_unfinished, sanitize_depot_path};
+use crate::manifest::{hex_encode, sanitize_depot_path};
 
 /// What [`available_space`] says about a folder in a test.
 #[cfg(test)]
@@ -75,13 +75,6 @@ pub fn check_available_space(target_dir: &Path, required_bytes: u64) -> Result<(
         });
     }
     Ok(())
-}
-
-pub(super) async fn mark_update_unfinished_async(install_dir: &Path) -> Result<(), NebulaError> {
-    let dir = install_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || mark_update_unfinished(&dir))
-        .await
-        .map_err(|e| NebulaError::Download(format!("update marker task failed: {e}")))?
 }
 
 /// Ensure every already-existing ancestor of `rel_dir` under `install_dir` resolves (after
@@ -241,4 +234,12 @@ pub(super) fn hash_file_md5(
         hasher.update(&buf[..n]);
     }
     Ok(hex_encode(&hasher.finalize()))
+}
+
+/// How much larger the file at `path` gets. A link counts as no file.
+pub(super) fn growth_of(path: &Path, new_size: u64) -> u64 {
+    let now = fs::symlink_metadata(path)
+        .ok()
+        .filter(|meta| meta.is_file());
+    new_size.saturating_sub(now.map_or(0, |meta| meta.len()))
 }

@@ -17,6 +17,7 @@ pub mod pusher;
 pub mod redacted;
 pub mod social;
 mod umu;
+pub mod update_marker;
 
 pub mod proto {
     pub mod pb {

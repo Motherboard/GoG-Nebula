@@ -2,8 +2,8 @@
 
 use super::fake_gog::*;
 use crate::config::GameOs;
+use crate::downloader::fs_safety::growth_of;
 use crate::downloader::fs_safety::set_free_space;
-use crate::downloader::size::growth_of;
 use crate::downloader::test_support::{
     make_chunk, mock_tokens, mojo_v, spawn_mock_mojosetup_server, unique_test_dir, MockMojoOffer,
     RouteAction,

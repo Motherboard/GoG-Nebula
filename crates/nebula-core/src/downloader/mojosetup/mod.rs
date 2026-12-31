@@ -16,9 +16,10 @@ use crate::library::{
     ProductInstaller,
 };
 use crate::manifest::{
-    detect_primary_executable_for_os, sanitize_depot_path, update_is_unfinished, InstallRecord,
-    InstallSource, LocalBuildInfo,
+    detect_primary_executable_for_os, sanitize_depot_path, InstallRecord, InstallSource,
+    LocalBuildInfo,
 };
+use crate::update_marker::{mark_update_unfinished_async, update_is_unfinished};
 
 use download::{download_mojosetup_parts, extract_mojosetup_parts};
 #[cfg(test)]
@@ -26,7 +27,7 @@ pub(super) use download::{installer_part_name, MAX_INSTALLER_TRANSIENT_RETRIES};
 use extract::check_mojosetup_parts;
 
 use super::blocking::run_blocking_cancellable;
-use super::fs_safety::{hash_file_md5, mark_update_unfinished_async, remove_obsolete_files};
+use super::fs_safety::{hash_file_md5, remove_obsolete_files};
 use super::{
     ensure_product_owned, product_ids_for_local, until_cancelled, DownloadOptions, DownloadPhase,
     InstallOutcome, ProgressReporter, UpdateOutcome, VerifyOutcome,

@@ -16,9 +16,9 @@ use crate::comm::{CommEvent, CommHandle, CommServer, DEFAULT_COMM_ADDR};
 use crate::config::{AppConfig, GameConfig, GameOs, RunnerConfig};
 use crate::error::NebulaError;
 use crate::game_lock::GameLock;
-use crate::manifest::update_is_unfinished;
 use crate::redacted::RedactedString;
 use crate::umu::{RunnerOutput, UmuTooOld};
+use crate::update_marker::update_is_unfinished;
 
 pub const CANCELLED_EXIT_CODE: i32 = 130;
 
@@ -1348,7 +1348,7 @@ mod tests {
         std::fs::write(&script, format!("touch {}/started\n", dir.display())).unwrap();
         let mut cfg = make_stub_config(script, dir.clone());
         cfg.games.get_mut("stub").unwrap().install_dir = Some(dir.clone());
-        crate::manifest::mark_update_unfinished(&dir).unwrap();
+        crate::update_marker::mark_update_unfinished(&dir).unwrap();
 
         let refused = launch_game(
             &cfg,

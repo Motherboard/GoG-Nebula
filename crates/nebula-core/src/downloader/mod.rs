@@ -1,6 +1,7 @@
 mod adaptive;
 pub(crate) mod blocking;
 mod delta;
+mod depot;
 mod fs_safety;
 mod gen2;
 mod mojosetup;
@@ -29,9 +30,9 @@ pub use delta::{
     PlannedLink, PlannedSfcFile,
 };
 pub use fs_safety::{available_space, check_available_space};
-pub use ops::{install_game, update_game, verify_game};
+pub use ops::{estimate_update_size, install_game, update_game, verify_game};
 pub use secure_link::SecureLinkCache;
-pub use size::{estimate_update_size, room_for, room_for_update, Room, UpdateSize};
+pub use size::{room_for, room_for_update, Room, UpdateSize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloadPhase {

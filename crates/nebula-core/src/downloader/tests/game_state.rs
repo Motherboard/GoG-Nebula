@@ -17,10 +17,8 @@ use crate::downloader::{
 use crate::error::NebulaError;
 use crate::game_lock::GameLock;
 use crate::library::LibraryClient;
-use crate::manifest::{
-    mark_update_unfinished, save_install_record_atomic, update_is_unfinished, InstallRecord,
-    InstallSource,
-};
+use crate::manifest::{save_install_record_atomic, InstallRecord, InstallSource};
+use crate::update_marker::{mark_update_unfinished, update_is_unfinished};
 
 async fn install_from(
     client: LibraryClient,

@@ -14,7 +14,8 @@ use crate::downloader::test_support::{make_chunk, unique_test_dir, RouteAction};
 use crate::downloader::{DownloadPhase, DownloadProgress, InstallSummary, UpdateSize};
 use crate::error::NebulaError;
 use crate::launcher::{launch_game_with_hooks, LaunchHooks, LaunchOptions};
-use crate::manifest::{load_install_record, update_is_unfinished};
+use crate::manifest::load_install_record;
+use crate::update_marker::update_is_unfinished;
 
 const STAGED: &str = ".nebula-update";
 

@@ -12,7 +12,6 @@ use crate::error::NebulaError;
 use crate::fs_util::write_file_atomic;
 
 pub const INSTALL_RECORD_FILE: &str = "nebula-install.json";
-const UNFINISHED_UPDATE_FILE: &str = ".nebula-update-unfinished";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct BuildsResponse {
@@ -361,26 +360,6 @@ pub fn save_install_record_atomic(
     write_json_atomic(&path, &serialized)
 }
 
-/// Whether an update of this game began to change its files and did not end.
-pub fn update_is_unfinished(install_dir: &Path) -> bool {
-    install_dir.join(UNFINISHED_UPDATE_FILE).exists()
-}
-
-/// Call this before an update changes the first file. It is on disk when this
-/// returns, so it also survives a power cut.
-pub(crate) fn mark_update_unfinished(install_dir: &Path) -> Result<(), NebulaError> {
-    write_file_atomic(&install_dir.join(UNFINISHED_UPDATE_FILE), b"")?;
-    Ok(())
-}
-
-/// Call this once all files and the install record belong to one version again.
-pub(crate) fn clear_update_unfinished(install_dir: &Path) -> Result<(), NebulaError> {
-    match std::fs::remove_file(install_dir.join(UNFINISHED_UPDATE_FILE)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-        _ => Ok(()),
-    }
-}
-
 pub fn read_local_build_info(
     install_dir: &Path,
     gog_id: &str,
@@ -454,6 +433,12 @@ pub fn read_local_client_id(install_dir: &Path, gog_id: &str) -> Option<String> 
         let client_id = info["clientId"].as_str().filter(|id| !id.is_empty());
         client_id.map(str::to_string)
     })
+}
+
+/// The `goggame-<id>.info` that updates leave as it is, if there is one.
+pub(crate) fn kept_info_file(install_dir: &Path, gog_id: &str) -> Option<PathBuf> {
+    let info = PathBuf::from(format!("goggame-{gog_id}.info"));
+    install_dir.join(&info).is_file().then_some(info)
 }
 
 pub fn update_goggame_info_build_id(
