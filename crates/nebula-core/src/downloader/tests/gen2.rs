@@ -281,12 +281,11 @@ async fn test_install_game_registers_windows_and_linux_games_in_config() {
 async fn test_update_preserves_custom_exe_playtasks_and_untracked_files_while_cleaning_obsolete() {
     let new_exe_raw = b"MZ-bg3-patch9";
     let new_dat_raw = b"new-content-file";
-    let offline_info_raw = br#"{"buildId":"200","gameId":"1456460669","playTasks":[{"type":"FileTask","isPrimary":true,"path":"Launcher/LariLauncher.exe"}]}"#;
+    let info_raw = br#"{"buildId":"200","gameId":"1456460669","playTasks":[{"type":"FileTask","isPrimary":true,"path":"Launcher/LariLauncher.exe"}]}"#;
     let (c_exe, c_exe_comp) = make_chunk(new_exe_raw);
     let (c_dat, c_dat_comp) = make_chunk(new_dat_raw);
-    let (c_off, c_off_comp) = make_chunk(offline_info_raw);
+    let (c_info, c_info_comp) = make_chunk(info_raw);
     let depot_hash = "cc330000000000000000000000000003";
-    let offline_depot_hash = "ee550000000000000000000000000005";
 
     let depot = serde_json::json!({
         "version": 2,
@@ -305,20 +304,13 @@ async fn test_update_preserves_custom_exe_playtasks_and_untracked_files_while_cl
                     "flags": [],
                     "md5": md5_hex(new_dat_raw),
                     "chunks": [c_dat]
-                }
-            ]
-        }
-    });
-    let offline_depot = serde_json::json!({
-        "version": 2,
-        "depot": {
-            "items": [
+                },
                 {
                     "type": "DepotFile",
                     "path": "goggame-1456460669.info",
                     "flags": [],
-                    "md5": md5_hex(offline_info_raw),
-                    "chunks": [c_off]
+                    "md5": md5_hex(info_raw),
+                    "chunks": [c_info]
                 }
             ]
         }
@@ -329,10 +321,6 @@ async fn test_update_preserves_custom_exe_playtasks_and_untracked_files_while_cl
         "buildId": "200",
         "installDirectory": "Baldurs Gate 3",
         "products": [{"name": "BG3", "productId": "1456460669"}],
-        "offlineDepot": {
-            "manifest": offline_depot_hash,
-            "productId": "1456460669"
-        },
         "depots": [{
             "manifest": depot_hash,
             "size": new_exe_raw.len() + new_dat_raw.len(),
@@ -353,17 +341,13 @@ async fn test_update_preserves_custom_exe_playtasks_and_untracked_files_while_cl
         zlib_compress(depot.to_string().as_bytes()),
     );
     base_routes.insert(
-        format!("/content-system/v2/meta/ee/55/{offline_depot_hash}"),
-        zlib_compress(offline_depot.to_string().as_bytes()),
-    );
-    base_routes.insert(
         format!(
             "/store/1456460669/{}/{}/{}",
-            &c_off.compressed_md5[0..2],
-            &c_off.compressed_md5[2..4],
-            c_off.compressed_md5
+            &c_info.compressed_md5[0..2],
+            &c_info.compressed_md5[2..4],
+            c_info.compressed_md5
         ),
-        c_off_comp,
+        c_info_comp,
     );
     base_routes.insert(
         format!(
