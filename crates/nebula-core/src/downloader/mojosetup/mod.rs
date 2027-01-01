@@ -25,7 +25,7 @@ pub(super) use download::downloaded_size;
 use download::{download_mojosetup_parts, extract_mojosetup_parts};
 #[cfg(test)]
 pub(super) use download::{installer_part_name, MAX_INSTALLER_TRANSIENT_RETRIES};
-use extract::check_mojosetup_parts;
+use extract::check_mojosetup_parts_async;
 
 use super::blocking::run_blocking_cancellable;
 use super::fs_safety::{hash_file_md5, remove_obsolete_files};
@@ -286,7 +286,7 @@ async fn unpack_installers<F: Future<Output = ()> + Unpin>(
     progress: &ProgressReporter,
     cancel: &mut F,
 ) -> Result<MojoSetupExtractResult, NebulaError> {
-    check_mojosetup_parts(part_paths, install_dir, cancel).await?;
+    check_mojosetup_parts_async(part_paths, install_dir, cancel).await?;
     mark_update_unfinished_async(install_dir).await?;
     extract_mojosetup_parts(part_paths, install_dir, progress).await
 }
