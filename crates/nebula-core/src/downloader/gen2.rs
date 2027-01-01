@@ -12,9 +12,9 @@ use crate::error::NebulaError;
 use crate::game_lock::GameLock;
 use crate::library::LibraryClient;
 use crate::manifest::{
-    detect_primary_executable_for_os, kept_info_file, read_local_build_info, sanitize_depot_path,
-    select_depots, BuildItem, BuildManifest, DepotManifestEnvelope, InstallRecord, InstallSource,
-    LocalBuildInfo,
+    detect_primary_executable_for_os, ensure_language_offered, kept_info_file,
+    read_local_build_info, sanitize_depot_path, select_depots, BuildItem, BuildManifest,
+    DepotManifestEnvelope, InstallRecord, InstallSource, LocalBuildInfo,
 };
 use crate::update_marker::{mark_update_unfinished_async, update_is_unfinished};
 
@@ -67,6 +67,7 @@ async fn fetch_selected_depots(
     language: &str,
     include_dlcs: bool,
 ) -> Result<(Vec<(String, DepotManifestEnvelope)>, Vec<String>), NebulaError> {
+    ensure_language_offered(build_manifest, language)?;
     let selected = select_depots(build_manifest, owned_ids, language, include_dlcs);
     let mut depots = Vec::with_capacity(selected.len());
     let mut installed_dlcs = BTreeSet::new();
@@ -208,7 +209,7 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
         true => Some(acquire().await?),
         false => None,
     };
-    let plan = plan_delta_async(&install_dir, depots, progress, cancel).await?;
+    let plan = plan_delta_async(&install_dir, depots, options.os, progress, cancel).await?;
     // Before the folders, so that a refused installation leaves none behind.
     check_room_for(&install_dir, &plan)?;
     fs::create_dir_all(container).await?;
@@ -373,7 +374,7 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
         must_update_in_place(room, &size, slug, may_update_in_place)?;
     }
 
-    let mut plan = plan_delta_async(install_dir, depots, progress, cancel).await?;
+    let mut plan = plan_delta_async(install_dir, depots, os, progress, cancel).await?;
     preserve_existing_goggame_info(install_dir, gog_id, &mut plan);
     let staged = prepare_staged_update(install_dir, &plan, cancel).await?;
     let in_place = must_update_in_place(staged.room, &staged.size, slug, may_update_in_place)?;
@@ -491,7 +492,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
     )
     .await?;
 
-    let mut plan = plan_delta_async(install_dir, depots, progress, cancel).await?;
+    let mut plan = plan_delta_async(install_dir, depots, os, progress, cancel).await?;
     preserve_existing_goggame_info(install_dir, gog_id, &mut plan);
     if !plan.chunks_to_download.is_empty() || !plan.small_files.is_empty() {
         ensure_product_owned(

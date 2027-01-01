@@ -13,9 +13,13 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
+use crate::config::GameOs;
 use crate::error::NebulaError;
 use crate::fs_util::sync_disk_of;
-use crate::manifest::{hex_encode, md5_hex, DepotChunk, DepotManifestEnvelope, SfcRef};
+use crate::manifest::{
+    hex_encode, md5_hex, sanitize_depot_path, DepotChunk, DepotItem, DepotManifestEnvelope, SfcRef,
+};
+use crate::path_case::PathSpelling;
 use crate::update_marker::mark_update_unfinished;
 
 use super::adaptive::{AdaptiveConcurrency, ADAPTIVE_WINDOW_SECS};
@@ -1095,9 +1099,28 @@ fn install_staged_update(
     create_depot_links(install_dir, &plan.links)
 }
 
+/// Gives paths that differ only in case the same spelling, the installed one if any.
+fn unify_path_case(
+    install_dir: &Path,
+    depots: &mut [(String, DepotManifestEnvelope)],
+) -> Result<(), NebulaError> {
+    let mut spelling = PathSpelling::new(install_dir);
+    for item in depots.iter_mut().flat_map(|(_, env)| &mut env.depot.items) {
+        if let DepotItem::DepotFile { path, .. }
+        | DepotItem::DepotDirectory { path }
+        | DepotItem::DepotLink { path, .. } = item
+        {
+            let unified = spelling.resolve(&sanitize_depot_path(path)?);
+            *path = unified.to_string_lossy().into_owned();
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn plan_delta_async<F: Future<Output = ()> + Unpin>(
     install_dir: &Path,
-    depots: Vec<(String, DepotManifestEnvelope)>,
+    mut depots: Vec<(String, DepotManifestEnvelope)>,
+    os: GameOs,
     progress: &ProgressReporter,
     cancel: &mut F,
 ) -> Result<DeltaPlan, NebulaError> {
@@ -1105,6 +1128,9 @@ pub(super) async fn plan_delta_async<F: Future<Output = ()> + Unpin>(
     let progress = progress.clone();
     progress.phase(DownloadPhase::PlanningDelta);
     run_blocking_cancellable(cancel, "delta planning", move |flag| {
+        if os == GameOs::Windows {
+            unify_path_case(&dir_owned, &mut depots)?;
+        }
         plan_delta_cancellable(&dir_owned, &depots, flag, &mut |checked, total| {
             progress.checking(checked, total)
         })
