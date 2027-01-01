@@ -16,7 +16,7 @@ use crate::downloader::{DownloadPhase, DownloadProgress, InstallSummary, UpdateS
 use crate::error::NebulaError;
 use crate::launcher::{launch_game_with_hooks, LaunchHooks, LaunchOptions};
 use crate::manifest::load_install_record;
-use crate::update_marker::update_is_unfinished;
+use crate::update_marker::{mark_update_unfinished, update_is_unfinished};
 
 const STAGED: &str = ".nebula-update";
 
@@ -647,6 +647,14 @@ async fn test_room_is_checked_again_before_the_game_is_changed() {
         matches!(result, Err(NebulaError::InsufficientSpace { required, .. }) if required == size.growth),
         "{result:?}"
     );
+    // Without an estimate, as after an interrupted installation.
+    mark_update_unfinished(&dir).unwrap();
+    let result = update(&gog, &dir).await;
+    assert!(
+        matches!(result, Err(NebulaError::InsufficientSpace { required, .. }) if required == size.growth),
+        "{result:?}"
+    );
+
     set_free_space(&dir, size.growth);
     update(&gog, &dir).await.unwrap();
     assert_installed(&dir, &new);
