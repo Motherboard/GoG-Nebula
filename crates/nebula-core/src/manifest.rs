@@ -490,7 +490,7 @@ pub fn ensure_language_offered(
     }
     let offered = offered.into_iter().collect::<Vec<_>>().join(", ");
     Err(NebulaError::Download(format!(
-        "the game is not available in {language}; choose one of its languages: {offered}"
+        "the game is not available in {language}, only in: {offered}"
     )))
 }
 
@@ -1080,6 +1080,23 @@ mod tests {
         ] {
             assert!(!selects(wanted, label), "{wanted} selected {label}");
         }
+    }
+
+    #[test]
+    fn test_language_of_a_dlc_does_not_count_for_the_game() {
+        let build = serde_json::json!({
+            "version": 2, "baseProductId": "1",
+            "depots": [
+                {"manifest": "aa", "productId": "1", "languages": ["fr-FR"]},
+                {"manifest": "bb", "productId": "2", "languages": ["en-US"]},
+            ],
+        });
+        let build: BuildManifest = serde_json::from_value(build).unwrap();
+
+        let refused = ensure_language_offered(&build, "en-US").unwrap_err();
+
+        let expected = "the game is not available in en-US, only in: fr-FR";
+        assert!(refused.to_string().ends_with(expected), "{refused}");
     }
 
     #[test]
