@@ -186,7 +186,7 @@ impl Rig {
             .handle_internal(InternalEvent::GameExited {
                 slug: slug.into(),
                 result: Ok(0),
-                auth_lost: false,
+                was_running: true,
             })
             .await;
     }

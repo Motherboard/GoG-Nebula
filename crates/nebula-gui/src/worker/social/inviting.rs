@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use nebula_core::error::NebulaError;
-use nebula_core::notify::notify_lobby;
+use nebula_core::notify::{notify_lobby, notify_lobby_needs_window};
 use nebula_core::redacted::RedactedString;
 use tracing::debug;
 
@@ -65,6 +65,13 @@ impl WorkerState {
             }
             // It comes with every click.
             Ok(_) if repeated => return,
+            // The window for one game has no friends.
+            lobby if self.play.is_some() => {
+                if lobby.is_ok() && signed_in && self.config.social.desktop_notifications {
+                    notify_lobby_needs_window(self.notifier.as_ref());
+                }
+                return;
+            }
             Ok((game, _)) if signed_in && self.config.social.desktop_notifications => {
                 notify_lobby(self.notifier.as_ref(), &game.name);
             }

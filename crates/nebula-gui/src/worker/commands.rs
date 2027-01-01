@@ -1,8 +1,7 @@
 use std::path::PathBuf;
 
 use nebula_core::auth::{
-    authorization_url, extract_auth_code, is_terminal_auth_error, save_tokens_atomic, AuthTokens,
-    SignOutOutcome,
+    authorization_url, extract_auth_code, save_tokens_atomic, AuthTokens, SignOutOutcome,
 };
 use nebula_core::comm::DEFAULT_COMM_ADDR;
 use nebula_core::config::AppConfig;
@@ -108,6 +107,76 @@ impl WorkerState {
         }
     }
 
+    /// Without games if `config.toml` cannot be read.
+    pub(super) async fn load_settings(&mut self) -> Result<(), NebulaError> {
+        let cfg_path = self.cfg_path();
+        let cache_path = self.cache_path();
+        let (cfg_res, cache_opt) = tokio::task::spawn_blocking(move || {
+            let cfg_res = AppConfig::load_or_init(&cfg_path);
+            let cache_opt = load_library_cache(&cache_path).ok().flatten();
+            (cfg_res, cache_opt)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            (
+                Err(NebulaError::Config(format!("Init task failed: {e}"))),
+                None,
+            )
+        });
+        self.library_cache = cache_opt;
+        match cfg_res {
+            Ok(cfg) => {
+                configure_network(cfg.network);
+                self.set_config(cfg);
+                Ok(())
+            }
+            Err(e) => {
+                self.config.games.clear();
+                // The user may have turned either off.
+                self.config.social.appear_online = false;
+                self.config.social.desktop_notifications = false;
+                Err(e)
+            }
+        }
+    }
+
+    /// Goes on with the account that is signed in.
+    pub(super) async fn restore_session(&mut self) {
+        let token_needs_refresh = self.load_auth_view().await;
+        let cache_owner_mismatch = self.auth_view.logged_in
+            && self
+                .library_cache
+                .as_ref()
+                .is_some_and(|c| c.owned_by_other(&self.auth_view.user_id));
+        if cache_owner_mismatch {
+            self.drop_library_cache("another account's");
+        }
+        self.refresh_local_info().await;
+        self.start_social();
+        self.push_snapshot_and_maybe_cover();
+        if cache_owner_mismatch {
+            let _ = self.start_library_sync();
+        }
+        // Quietly refresh an expired/near-expiry token in the background on GUI startup
+        // so the token is already valid before the user clicks Play or Sync.
+        if token_needs_refresh {
+            let auth_client = self.auth_client.clone();
+            let auth_path = self.auth_path();
+            let user_id = self.auth_view.user_id.clone();
+            let social_generation = self.social_generation;
+            let ev_tx = self.ev_tx.clone();
+            self.token_warm_task = Some(tokio::spawn(async move {
+                let result = auth_client
+                    .ensure_fresh_tokens_for_user(&auth_path, &user_id)
+                    .await;
+                let _ = ev_tx.send(InternalEvent::TokensChecked {
+                    social_generation,
+                    result,
+                });
+            }));
+        }
+    }
+
     /// If it cannot be launched, the banner says why.
     pub(super) fn start_game_launch(
         &mut self,
@@ -150,6 +219,7 @@ impl WorkerState {
         let (stop_tx, stop_rx) = oneshot::channel();
         let initial_phase = LaunchPhase::Validating;
         let (prog_tx, mut prog_rx) = watch::channel(initial_phase.clone());
+        let last_phase = prog_rx.clone();
         let slug_for_prog = slug.to_string();
         let ev_tx_prog = self.ev_tx.clone();
         tokio::spawn(async move {
@@ -206,8 +276,8 @@ impl WorkerState {
             .await;
             let _ = ev_tx.send(InternalEvent::GameExited {
                 slug: slug_clone,
-                auth_lost: res.as_ref().is_err_and(is_terminal_auth_error),
-                result: res.map_err(|e| e.to_string()),
+                result: res,
+                was_running: last_phase.borrow().is_running(),
             });
         });
 
@@ -233,72 +303,17 @@ impl WorkerState {
     pub(super) async fn handle_command(&mut self, cmd: UiCommand) -> bool {
         match cmd {
             UiCommand::Init => {
-                let cfg_path = self.cfg_path();
-                let cache_path = self.cache_path();
-                let (cfg_res, cache_opt) = tokio::task::spawn_blocking(move || {
-                    let cfg_res = AppConfig::load_or_init(&cfg_path);
-                    let cache_opt = load_library_cache(&cache_path).ok().flatten();
-                    (cfg_res, cache_opt)
-                })
-                .await
-                .unwrap_or_else(|e| {
-                    (
-                        Err(NebulaError::Config(format!("Init task failed: {e}"))),
-                        None,
-                    )
-                });
-                match cfg_res {
-                    Ok(cfg) => {
-                        configure_network(cfg.network);
-                        self.set_config(cfg);
-                    }
-                    Err(e) => {
-                        self.config.games.clear();
-                        // The user may have turned either off.
-                        self.config.social.appear_online = false;
-                        self.config.social.desktop_notifications = false;
-                        self.banner_err(format!("Failed to load config.toml: {e}"));
-                    }
+                if let Err(e) = self.load_settings().await {
+                    self.banner_err(format!("Failed to load config.toml: {e}"));
                 }
-                self.library_cache = cache_opt;
-                let token_needs_refresh = self.load_auth_view().await;
-                let cache_owner_mismatch = self.auth_view.logged_in
-                    && self
-                        .library_cache
-                        .as_ref()
-                        .is_some_and(|c| c.owned_by_other(&self.auth_view.user_id));
-                if cache_owner_mismatch {
-                    self.drop_library_cache("another account's");
-                }
-                self.refresh_local_info().await;
                 self.tab = default_tab(&self.config);
-                self.start_social();
-                self.push_snapshot_and_maybe_cover();
-                if cache_owner_mismatch {
-                    let _ = self.start_library_sync();
-                }
-                // Quietly refresh an expired/near-expiry token in the background on GUI startup
-                // so the token is already valid before the user clicks Play or Sync.
-                if token_needs_refresh {
-                    let auth_client = self.auth_client.clone();
-                    let auth_path = self.auth_path();
-                    let user_id = self.auth_view.user_id.clone();
-                    let social_generation = self.social_generation;
-                    let ev_tx = self.ev_tx.clone();
-                    self.token_warm_task = Some(tokio::spawn(async move {
-                        let result = auth_client
-                            .ensure_fresh_tokens_for_user(&auth_path, &user_id)
-                            .await;
-                        let _ = ev_tx.send(InternalEvent::TokensChecked {
-                            social_generation,
-                            result,
-                        });
-                    }));
-                }
+                self.restore_session().await;
                 if self.config.updates.auto_check_updates {
                     self.enqueue_auto_update_checks();
                 }
             }
+            UiCommand::InitPlay { slug, check_limit } => self.init_play(slug, check_limit).await,
+            UiCommand::Play(command) => self.handle_play_command(command).await,
             UiCommand::SetTab(tab) => {
                 self.friends_open = tab == TabKind::Friends;
                 match tab {
@@ -548,14 +563,8 @@ impl WorkerState {
                 self.start_existing_game_job(slug, ExistingJobKind::Verify);
             }
             UiCommand::CancelActiveJob => {
-                if let Some(ref mut job) = self.active_job {
-                    if job.is_in_critical_phase() {
-                        return true;
-                    }
-                    if let Some(tx) = job.cancel_tx.take() {
-                        let _ = tx.send(());
-                        self.banner_ok("Cancelling active job...");
-                    }
+                if self.cancel_active_job() {
+                    self.banner_ok("Cancelling active job...");
                 }
             }
             UiCommand::DetectExistingDir { generation, path } => {
