@@ -131,12 +131,24 @@ async fn test_download_goes_back_to_a_server_that_recovers() {
 
 #[tokio::test(start_paused = true)]
 async fn test_download_keeps_trying_every_server_for_two_minutes() {
-    let started = tokio::time::Instant::now();
-    let (done, main, spare) = download("servers_all_down", DOWN, DOWN).await;
-    assert!(!done);
-    assert!(main > 10 && main.abs_diff(spare) <= 1, "{main}, {spare}");
-    let secs = started.elapsed().as_secs();
-    assert!((120..150).contains(&secs), "{secs}");
+    // The waits grow, also if a server says to come back at once.
+    let busy = Some(Answers("429 Too Many Requests\r\nRetry-After: 0"));
+    for (name, fault, asked) in [
+        ("servers_all_down", DOWN, (false, 16, 16)),
+        ("servers_all_busy", busy, (false, 15, 14)),
+    ] {
+        let started = tokio::time::Instant::now();
+        assert_eq!(download(name, fault, fault).await, asked, "{name}");
+        let secs = started.elapsed().as_secs();
+        assert!((120..150).contains(&secs), "{name}: {secs}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_download_tries_three_times_even_if_that_takes_longer() {
+    // Both servers drop their first request after two minutes, and then main answers 503.
+    let result = download("servers_slow", Some(Recovers), Some(Recovers)).await;
+    assert_eq!(result, (false, 2, 1));
 }
 
 #[tokio::test]

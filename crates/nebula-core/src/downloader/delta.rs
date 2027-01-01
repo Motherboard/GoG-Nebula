@@ -351,8 +351,8 @@ async fn download_and_decompress_chunk(
     let mut refreshed_after_auth_err = false;
     let mut attempt = 0usize;
     let mut last_gen = 0;
-    // What each server said that will not give us this chunk, by the chunk's URL there.
-    // A temporary failure clears this, as the server that failed may still have the chunk.
+    // The refusals (4xx) for this chunk, by URL. We give up when we are sent to one of these
+    // URLs again. A temporary failure clears them, so that every server gets another turn.
     let mut refusals = HashMap::new();
     let mut first_failure = None;
     let mut keep_trying = |attempt| {
@@ -412,6 +412,7 @@ async fn download_and_decompress_chunk(
                         .get(reqwest::header::RETRY_AFTER)
                         .and_then(|v| v.to_str().ok())
                         .and_then(|s| s.trim().parse::<u64>().ok())
+                        .filter(|secs| *secs > 0)
                         .map(|s| Duration::from_secs(s.min(5)))
                         .unwrap_or_else(|| Duration::from_millis(300 * attempt as u64))
                 } else {
@@ -422,9 +423,7 @@ async fn download_and_decompress_chunk(
                     status = status.as_u16(),
                     "CDN transient status; retrying chunk"
                 );
-                if !wait.is_zero() {
-                    tokio::time::sleep(wait).await;
-                }
+                tokio::time::sleep(wait).await;
                 continue;
             }
             return Err(NebulaError::Download(format!(

@@ -173,7 +173,7 @@ async fn test_downloader_refreshes_secure_link_on_403_and_rejects_corrupt_chunk(
         zlib_compress(b"corrupt!!"),
     );
 
-    let (base, sl_calls, _) = spawn_mock_cdn(map, true).await;
+    let (base, sl_calls, chunk_calls) = spawn_mock_cdn(map, true).await;
     let dir = unique_test_dir("refresh_corrupt");
     let http = reqwest::Client::new();
     let sl = SecureLinkCache::new(http.clone(), base, "bearer_tok".into());
@@ -236,6 +236,8 @@ async fn test_downloader_refreshes_secure_link_on_403_and_rejects_corrupt_chunk(
     .await
     .unwrap_err();
     assert!(matches!(err, NebulaError::ChecksumMismatch { .. }));
+    // Two for the good chunk, and three tries for the corrupt one.
+    assert_eq!(chunk_calls.load(Ordering::SeqCst), 5);
     let msg = err.to_string();
     assert!(!msg.contains("wsSecret"));
     assert!(!msg.contains("fresh_tok"));
