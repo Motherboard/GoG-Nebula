@@ -125,6 +125,7 @@ pub async fn estimate_update_size(
             download,
             growth: download,
             can_update_in_place: false,
+            is_downloaded: false,
         }));
     };
 

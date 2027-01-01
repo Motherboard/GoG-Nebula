@@ -41,6 +41,12 @@ impl Staging {
         packed.is_some_and(|packed| md5_hex(&packed) == chunk_name(chunk))
     }
 
+    /// The same without reading it: damage can go unnoticed.
+    pub(super) fn seems_to_have(&self, chunk: &DepotChunk) -> bool {
+        let meta = self.path(chunk).ok().and_then(|path| path.metadata().ok());
+        meta.is_some_and(|meta| meta.len() == chunk.compressed_size)
+    }
+
     pub(super) fn store(&self, chunk: &DepotChunk, packed: &[u8]) -> Result<(), NebulaError> {
         let path = self.path(chunk)?;
         fs::create_dir_all(&self.dir)?;

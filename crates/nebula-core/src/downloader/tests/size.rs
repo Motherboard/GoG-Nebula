@@ -28,7 +28,8 @@ async fn assert_size(what: &str, old: &Build, new: &Build, chunks: &[&[u8]], gro
         Some(UpdateSize {
             download,
             growth,
-            can_update_in_place: true
+            can_update_in_place: true,
+            is_downloaded: chunks.is_empty(),
         }),
         "{what}"
     );
@@ -308,6 +309,7 @@ async fn test_update_size_of_a_linux_installer() {
             // Room for the unpacked files, which are at least as large.
             growth: expected,
             can_update_in_place: false,
+            is_downloaded: false,
         })
     );
     assert_eq!(estimate(None).await, None);
@@ -334,6 +336,7 @@ fn test_room_for_an_update() {
         download: 12,
         growth: 2,
         can_update_in_place: true,
+        is_downloaded: false,
     };
     let in_place = |available| Room::OnlyInPlace { available };
     let too_little = |required, available| Room::TooLittle {
@@ -350,13 +353,21 @@ fn test_room_for_an_update() {
         // Deleting what is already downloaded makes room.
         (5, 1, in_place(1)),
         (1, 0, too_little(13, 0)),
-        // Nothing is left to download.
-        (12, 1, too_little(2, 1)),
+        // As much as the update, but from another one.
+        (12, 1, in_place(1)),
+        (13, 0, in_place(0)),
     ];
     for (staged, available, expected) in cases {
         let room = room_for(&size, staged, available);
         assert_eq!(room, expected, "{staged} staged, {available} free");
     }
+
+    // Updating in place would download it all again.
+    let downloaded = UpdateSize {
+        is_downloaded: true,
+        ..size
+    };
+    assert_eq!(room_for(&downloaded, 12, 1), too_little(2, 1));
 }
 
 #[test]
@@ -366,6 +377,7 @@ fn test_room_for_an_update_on_disk() {
         download: 12,
         growth: 2,
         can_update_in_place: true,
+        is_downloaded: false,
     };
     set_free_space(&dir, 9);
     let room = |can_update_in_place| {

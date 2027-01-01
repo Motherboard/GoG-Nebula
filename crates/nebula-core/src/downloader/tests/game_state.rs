@@ -179,6 +179,24 @@ async fn test_failing_to_install_over_another_version_is_unfinished() {
 }
 
 #[tokio::test]
+async fn test_installing_over_another_version_without_a_link_changes_nothing() {
+    let (old, new) = two_changed_files();
+    let gog = FakeGog::start(&[old.clone(), new]).await;
+    let link = format!("/products/{GAME}/secure_link");
+    gog.answer_path(&link, RouteAction::Status("403 Forbidden"));
+    let container = unique_test_dir("install_over_no_link");
+    let dir = container.join("drive_c/Games/Stub");
+    install_on_disk(&dir, &old);
+    let before = std::fs::read(dir.join("a.bin")).unwrap();
+
+    assert!(install(&gog, &container).await.is_err());
+
+    assert!(!update_is_unfinished(&dir));
+    assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), before);
+    let _ = std::fs::remove_dir_all(&container);
+}
+
+#[tokio::test]
 async fn test_failing_to_install_over_a_linux_game_is_unfinished() {
     let sh = build_fake_mojosetup_sh(&[
         ("data/noarch/start.sh", b"#!/bin/sh\n", 0o100755),
@@ -373,6 +391,7 @@ async fn test_downloaded_linux_installer_needs_room_only_to_unpack() {
         download: len,
         growth: len,
         can_update_in_place: false,
+        is_downloaded: false,
     };
     let server = spawn_mock_mojosetup_server(GAME, MockMojoOffer::new("2.0.0", sh.clone())).await;
     let dir = unique_test_dir("linux_downloaded");

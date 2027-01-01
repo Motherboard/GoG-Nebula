@@ -10,6 +10,7 @@ use super::fake_gog::*;
 use crate::auth::AuthClient;
 use crate::config::GameOs;
 use crate::downloader::fs_safety::set_free_space;
+use crate::downloader::staging::Staging;
 use crate::downloader::test_support::{make_chunk, unique_test_dir, RouteAction};
 use crate::downloader::{DownloadPhase, DownloadProgress, InstallSummary, UpdateSize};
 use crate::error::NebulaError;
@@ -419,6 +420,51 @@ async fn test_update_asks_before_it_reads_or_changes_anything() {
     assert_eq!(required, size.download + size.growth);
     assert_eq!(available, size.growth - 1);
     assert_installed(&dir, &old);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// They take up room until the next update deletes them, but are no part of it.
+#[tokio::test]
+async fn test_pieces_of_another_build_do_not_hide_the_question() {
+    // Text that zlib can't make smaller.
+    let noise = |seed: u32| -> Vec<u8> {
+        (0..40u32)
+            .flat_map(|i| make_chunk(&(seed + i).to_le_bytes()).0.md5.into_bytes())
+            .collect()
+    };
+    let (old, _) = old_and_new();
+    let second = build(
+        "200",
+        vec![
+            Item::File("game.bin", vec![noise(0), noise(100)]),
+            Item::File("last.bin", vec![b"last".to_vec()]),
+        ],
+    );
+    let third = build("300", vec![Item::File("game.bin", vec![noise(200)])]);
+    let dir = unique_test_dir("staging_other_pieces");
+    install_on_disk(&dir, &old);
+    let gog = FakeGog::start(&[old.clone(), second]).await;
+    update_cancelled_when(&gog, &dir, |p| p.chunks_completed == 2)
+        .await
+        .unwrap_err();
+    let staged = Staging::new(&dir).size();
+
+    let gog = FakeGog::start(&[old.clone(), third.clone()]).await;
+    let size = estimated(&gog, &dir).await;
+    assert!(staged > size.download);
+    // Too little for both the download and the larger game, once they are deleted.
+    let free = (size.download + size.growth - 1).saturating_sub(staged);
+    set_free_space(&dir, free);
+    let result = update(&gog, &dir).await;
+    assert!(
+        matches!(result, Err(NebulaError::NoRoomToDownloadFirst { .. })),
+        "{result:?}"
+    );
+    assert_installed(&dir, &old);
+
+    set_free_space(&dir, size.growth);
+    update_in_place(&gog, &dir).await.unwrap();
+    assert_installed(&dir, &third);
     let _ = fs::remove_dir_all(&dir);
 }
 
