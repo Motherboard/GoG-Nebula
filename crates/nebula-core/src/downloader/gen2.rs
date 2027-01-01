@@ -165,7 +165,7 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     };
 
     progress.phase(DownloadPhase::PlanningDelta);
-    let plan = plan_delta_async(&install_dir, depots, cancel).await?;
+    let plan = plan_delta_async(&install_dir, depots, options.os, cancel).await?;
     let prepare_dir = (options.os == GameOs::Windows).then_some(container);
     let final_prog = run_delta_plan(
         &install_dir,
@@ -254,7 +254,7 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     .await?;
 
     progress.phase(DownloadPhase::PlanningDelta);
-    let mut plan = plan_delta_async(install_dir, depots, cancel).await?;
+    let mut plan = plan_delta_async(install_dir, depots, os, cancel).await?;
     preserve_existing_goggame_info(install_dir, gog_id, &mut plan);
     let final_prog = run_delta_plan(
         install_dir,
@@ -353,7 +353,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
     .await?;
 
     progress.phase(DownloadPhase::PlanningDelta);
-    let mut plan = plan_delta_async(install_dir, depots, cancel).await?;
+    let mut plan = plan_delta_async(install_dir, depots, os, cancel).await?;
     preserve_existing_goggame_info(install_dir, gog_id, &mut plan);
     if !plan.chunks_to_download.is_empty() || !plan.small_files.is_empty() {
         ensure_product_owned(
