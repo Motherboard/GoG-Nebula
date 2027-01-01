@@ -27,14 +27,14 @@ pub(super) struct JobSpec {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ExistingJobKind {
-    Update,
+    Update { in_place: bool },
     Verify,
 }
 
 impl ExistingJobKind {
     fn as_job_kind(self) -> JobKind {
         match self {
-            ExistingJobKind::Update => JobKind::Update,
+            ExistingJobKind::Update { .. } => JobKind::Update,
             ExistingJobKind::Verify => JobKind::Verify,
         }
     }
@@ -68,14 +68,6 @@ impl ActiveJobHandle {
         });
         from_rx || !self.latest_view.can_cancel
     }
-
-    pub(super) fn cancel_leaves_unplayable(&self) -> bool {
-        let from_rx = self
-            .progress_rx
-            .as_ref()
-            .is_some_and(|rx| rx.borrow().cancel_leaves_unplayable);
-        from_rx || self.latest_view.cancel_leaves_unplayable
-    }
 }
 
 /// How a job ended. Cancellation is decided from the error type, never from the
@@ -84,7 +76,7 @@ impl ActiveJobHandle {
 pub(super) enum JobOutcome {
     Done(InstallSummary),
     Cancelled,
-    Failed(String),
+    Failed(NebulaError),
 }
 
 impl From<Result<InstallSummary, NebulaError>> for JobOutcome {
@@ -92,7 +84,7 @@ impl From<Result<InstallSummary, NebulaError>> for JobOutcome {
         match res {
             Ok(summary) => JobOutcome::Done(summary),
             Err(NebulaError::Cancelled) => JobOutcome::Cancelled,
-            Err(e) => JobOutcome::Failed(e.to_string()),
+            Err(e) => JobOutcome::Failed(e),
         }
     }
 }
@@ -111,6 +103,14 @@ impl WorkerState {
             .get(slug)
             .and_then(|g| g.gog_id.as_deref());
         self.is_job_on_game(slug, gog_id)
+    }
+
+    /// Returns `false` if there is nothing to cancel, or it is too late.
+    pub(super) fn cancel_active_job(&mut self) -> bool {
+        let job = self.active_job.as_mut();
+        let cancel = job.filter(|job| !job.is_in_critical_phase());
+        let cancel = cancel.and_then(|job| job.cancel_tx.take());
+        cancel.is_some_and(|cancel| cancel.send(()).is_ok())
     }
 
     pub(super) fn alloc_job_id(&mut self) -> u64 {
@@ -190,7 +190,7 @@ impl WorkerState {
         let kind = existing_kind.as_job_kind();
         let guards = self.session_guards_for_configured_slug(&slug);
         let allowed = match existing_kind {
-            ExistingJobKind::Update => guards.can_update,
+            ExistingJobKind::Update { .. } => guards.can_update,
             ExistingJobKind::Verify => guards.can_verify,
         };
         if !allowed {
@@ -235,7 +235,7 @@ impl WorkerState {
                     let _ = cancel_rx.await;
                 };
                 match existing_kind {
-                    ExistingJobKind::Update => {
+                    ExistingJobKind::Update { in_place } => {
                         update_game(
                             &cfg_clone,
                             &slug_clone,
@@ -243,7 +243,10 @@ impl WorkerState {
                             &owned_ids,
                             &tokens,
                             Some((&auth_client, Some(auth_path.as_path()))),
-                            UpdateOptions::default(),
+                            UpdateOptions {
+                                in_place,
+                                ..UpdateOptions::default()
+                            },
                             Some(prog_tx),
                             cancel,
                         )
@@ -299,7 +302,6 @@ pub(super) fn spawn_progress_forwarder(
         let mut last_emit: Option<tokio::time::Instant> = None;
         let mut last_phase = DownloadPhase::FetchingManifest;
         let mut last_in_critical = false;
-        let mut last_cancel_unplayable = false;
         let mut last_emitted_pct: i32 = -1;
         let mut speed_anchor_time = tokio::time::Instant::now();
         let mut speed_anchor_bytes = 0u64;
@@ -353,7 +355,8 @@ pub(super) fn spawn_progress_forwarder(
                     }
                     let snap = rx.borrow_and_update().clone();
                     let now = tokio::time::Instant::now();
-                    if snap.phase != DownloadPhase::Downloading {
+                    // What is there when the download begins was not downloaded now.
+                    if snap.phase != DownloadPhase::Downloading || snap.phase != last_phase {
                         current_bps = 0;
                         speed_anchor_time = now;
                         speed_anchor_bytes = snap.bytes_downloaded;
@@ -368,8 +371,7 @@ pub(super) fn spawn_progress_forwarder(
                         stall_tick.reset();
                     }
                     let phase_changed = snap.phase != last_phase
-                        || snap.in_critical_phase != last_in_critical
-                        || snap.cancel_leaves_unplayable != last_cancel_unplayable;
+                        || snap.in_critical_phase != last_in_critical;
                     let throttle_ok = last_emit.is_none_or(|prev| {
                         now.duration_since(prev) >= Duration::from_millis(PROGRESS_THROTTLE_MS)
                     });
@@ -377,7 +379,6 @@ pub(super) fn spawn_progress_forwarder(
                     if phase_changed || throttle_ok || snap.phase == DownloadPhase::Completed {
                         last_phase = snap.phase;
                         last_in_critical = snap.in_critical_phase;
-                        last_cancel_unplayable = snap.cancel_leaves_unplayable;
                         last_emit = Some(now);
                         let force_snapshot =
                             phase_changed || snap.phase == DownloadPhase::Completed;

@@ -17,7 +17,8 @@ use crate::downloader::test_support::{
     MockInstallerFault, MockMojoOffer, RouteAction,
 };
 use crate::downloader::{
-    install_game, update_game, verify_game, ConcurrencyMode, DownloadOptions, UpdateOptions,
+    estimate_update_size, install_game, update_game, verify_game, ConcurrencyMode, DownloadOptions,
+    UpdateOptions,
 };
 use crate::error::NebulaError;
 use crate::library::LibraryClient;
@@ -1065,7 +1066,11 @@ async fn test_failed_request_for_a_dlc_never_removes_it() {
     assert_eq!(read("dlc.dat").as_deref(), Some("1"), "installed");
     // With and without a new version of the game.
     for (version, status) in [("1", "503 Service Unavailable"), ("2", "403 Forbidden")] {
-        let result = update(game_with_dlc(version, status).await).await;
+        let client = game_with_dlc(version, status).await;
+        let tokens = mock_tokens();
+        let size = estimate_update_size(&cfg, "linux_quest", &client, &owned, Some(&tokens), None);
+        assert!(size.await.is_err(), "size of version {version}");
+        let result = update(client).await;
         assert_eq!(read("dlc.dat").as_deref(), Some("1"), "version {version}");
         assert_eq!(read("start.sh").as_deref(), Some("1"), "version {version}");
         assert!(result.is_err(), "version {version}");

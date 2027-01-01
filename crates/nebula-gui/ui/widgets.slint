@@ -525,13 +525,14 @@ export component ProgressCard inherits VerticalLayout {
     in property <string> speed-label;
     in property <string> eta-label;
     in property <string> concurrency-label;
+    in property <string> action-label: "Cancel";
     in property <bool> can-cancel: true;
     callback cancel-clicked();
 
     ProgressCardShell {
         heading: root.heading;
         fraction-milli: root.fraction-milli;
-        action-label: "Cancel";
+        action-label: root.action-label;
         action-enabled: root.can-cancel;
         action-clicked => { root.cancel-clicked(); }
 
@@ -565,12 +566,13 @@ export component LaunchProgressCard inherits VerticalLayout {
     in property <string> phase;
     in property <int> fraction-milli: 0;
     in property <string> percent;
+    in property <string> action-label: "Stop";
     callback stop-clicked();
 
     ProgressCardShell {
         heading: root.heading;
         fraction-milli: root.fraction-milli;
-        action-label: "Stop";
+        action-label: root.action-label;
         accent-border-color: Theme.accent;
         animate-fill: true;
         action-clicked => { root.stop-clicked(); }

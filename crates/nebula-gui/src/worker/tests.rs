@@ -21,7 +21,7 @@ use super::*;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn temp_dir(tag: &str) -> PathBuf {
+pub(crate) fn temp_dir(tag: &str) -> PathBuf {
     let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
         "nebula_gui_worker_{tag}_{}_{id}",
@@ -34,6 +34,7 @@ pub(super) fn temp_dir(tag: &str) -> PathBuf {
 #[derive(Default)]
 pub(super) struct MockSink {
     pub(super) snapshots: Mutex<Vec<UiSnapshot>>,
+    pub(super) plays: Mutex<Vec<PlayView>>,
     pub(super) proton: Mutex<Vec<Option<ProtonBannerView>>>,
     pub(super) social: Mutex<Vec<SocialSnapshot>>,
     jobs: Mutex<Vec<Option<JobView>>>,
@@ -41,9 +42,10 @@ pub(super) struct MockSink {
     drafts: Mutex<Vec<AddExistingDraft>>,
     launch_options: Mutex<Vec<LaunchOptionsDraft>>,
     pub(super) runner_settings: Mutex<Vec<RunnerSettingsDraft>>,
-    covers: Mutex<Vec<(u64, bool)>>,
+    pub(super) covers: Mutex<Vec<(u64, bool)>>,
     modal_errors: Mutex<Vec<(ModalKind, String)>>,
     modals_closed: Mutex<Vec<ModalKind>>,
+    in_place_questions: Mutex<Vec<InPlaceQuestion>>,
     confirm_close_count: Mutex<usize>,
     shutting_down: Mutex<bool>,
     pub(super) quit_ready: Mutex<bool>,
@@ -63,6 +65,10 @@ impl UiSink for MockSink {
     }
     fn push_snapshot(&self, snapshot: UiSnapshot) {
         self.snapshots.lock().unwrap().push(snapshot);
+        self.notify.notify_waiters();
+    }
+    fn push_play(&self, view: PlayView) {
+        self.plays.lock().unwrap().push(view);
         self.notify.notify_waiters();
     }
     fn shows_over_games(&self) -> bool {
@@ -115,6 +121,10 @@ impl UiSink for MockSink {
     fn push_login_busy(&self, _busy: bool) {
         self.notify.notify_waiters();
     }
+    fn push_in_place_question(&self, question: InPlaceQuestion) {
+        self.in_place_questions.lock().unwrap().push(question);
+        self.notify.notify_waiters();
+    }
     fn push_confirm_close(&self) {
         *self.confirm_close_count.lock().unwrap() += 1;
         self.notify.notify_waiters();
@@ -130,7 +140,8 @@ impl UiSink for MockSink {
 }
 
 pub(super) async fn wait_until<F: Fn() -> bool>(sink: &MockSink, pred: F) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    // Linux games count as running after 5 seconds.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while !pred() {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         assert!(
@@ -154,6 +165,9 @@ pub(super) fn services_nowhere() -> WorkerServices {
         proton_client: ProtonClient::with_api_url(nowhere).unwrap(),
         comm_addr: "127.0.0.1:0".parse().unwrap(),
         notifier: Arc::new(NoNotifier),
+        program: None,
+        data_home: "/nonexistent/data".into(),
+        default_config_dir: "/nonexistent/config".into(),
     }
 }
 
@@ -319,6 +333,9 @@ async fn test_worker_rapid_selection_discards_stale_cover_generation_and_guards_
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    let other_dir = cfg_dir.join("g2");
+    std::fs::create_dir(&other_dir).unwrap();
+
     let mut cfg = AppConfig::default_for_host();
     cfg.games.clear();
     cfg.updates.auto_check_updates = false;
@@ -332,7 +349,7 @@ async fn test_worker_rapid_selection_discards_stale_cover_generation_and_guards_
     cfg.add_game(
         "g2".into(),
         GameConfig {
-            install_dir: Some(cfg_dir.clone()),
+            install_dir: Some(other_dir),
             ..sample_game("Game Two", Some("1002"), GameOs::Linux, script)
         },
     );
@@ -602,6 +619,39 @@ async fn test_progress_forwarder_throttles_internal_events_to_integer_percent_ch
         vec![10, 11],
         "expected one snapshot-updating JobProgress event per integer percent, got: {events:?}"
     );
+}
+
+/// An update that goes on after a cancel starts with bytes it already has.
+#[tokio::test(start_paused = true)]
+async fn test_bytes_from_an_earlier_download_do_not_count_as_speed() {
+    let (prog_tx, prog_rx) = watch::channel(DownloadProgress::default());
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let _handle = spawn_progress_forwarder(
+        7,
+        "bg3".into(),
+        None,
+        "Baldur's Gate 3".into(),
+        JobKind::Update,
+        prog_rx,
+        ev_tx,
+    );
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(900)).await;
+
+    prog_tx
+        .send(DownloadProgress {
+            phase: DownloadPhase::Downloading,
+            bytes_downloaded: 500_000_000,
+            bytes_to_download: 1_000_000_000,
+            ..DownloadProgress::default()
+        })
+        .unwrap();
+    let Some(InternalEvent::JobProgress { view, .. }) = ev_rx.recv().await else {
+        panic!("no progress");
+    };
+
+    assert_eq!(view.progress_fraction_milli, 500);
+    assert_eq!(view.speed_label, "");
 }
 
 #[tokio::test]
@@ -1449,7 +1499,9 @@ async fn test_job_failure_mentioning_cancelled_shows_error_banner() {
             job_id: 1,
             kind: JobKind::Verify,
             slug: "bg3".into(),
-            outcome: JobOutcome::Failed("blocking task failed: task 12 was cancelled".into()),
+            outcome: JobOutcome::Failed(NebulaError::Download(
+                "blocking task failed: task 12 was cancelled".into(),
+            )),
         })
         .await;
     let last = sink.banners.lock().unwrap().last().cloned().unwrap();
@@ -1470,6 +1522,50 @@ async fn test_job_failure_mentioning_cancelled_shows_error_banner() {
     let last = sink.banners.lock().unwrap().last().cloned().unwrap();
     assert!(!last.is_error, "{last:?}");
     assert_eq!(last.text, "Verifying bg3 cancelled.");
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
+#[tokio::test]
+async fn test_no_room_asks_before_updating_in_place() {
+    let cfg_dir = temp_dir("in_place_question");
+    let sink = Arc::new(MockSink::default());
+    let mut state = test_state(&cfg_dir, sink.clone());
+    let mut config = AppConfig::default_for_host();
+    config.games.clear();
+    config.add_game(
+        "bg3".into(),
+        sample_game(
+            "Baldur's Gate 3",
+            Some("1456460669"),
+            GameOs::Windows,
+            cfg_dir.join("bg3.exe"),
+        ),
+    );
+    state.set_config(config);
+
+    let no_room = NebulaError::NoRoomToDownloadFirst {
+        slug: "bg3".into(),
+        download: 30,
+        available: 20,
+    };
+    state
+        .handle_internal(InternalEvent::JobFinished {
+            job_id: 1,
+            kind: JobKind::Update,
+            slug: "bg3".into(),
+            outcome: JobOutcome::from(Err(no_room)),
+        })
+        .await;
+
+    let question = InPlaceQuestion {
+        slug: "bg3".into(),
+        title: "Baldur's Gate 3".into(),
+        download: 30,
+        available: 20,
+    };
+    assert_eq!(*sink.in_place_questions.lock().unwrap(), [question]);
+    assert!(sink.banners.lock().unwrap().is_empty());
+    assert!(state.active_job.is_none(), "nothing starts without a yes");
     let _ = std::fs::remove_dir_all(&cfg_dir);
 }
 
@@ -3924,7 +4020,13 @@ async fn test_update_and_verify_refuse_without_library_cache() {
     wait_until(&sink, || !sink.snapshots.lock().unwrap().is_empty()).await;
 
     for (cmd, verb) in [
-        (UiCommand::UpdateGame { slug: "bg3".into() }, "updating"),
+        (
+            UiCommand::UpdateGame {
+                slug: "bg3".into(),
+                in_place: false,
+            },
+            "updating",
+        ),
         (UiCommand::VerifyGame { slug: "bg3".into() }, "verifying"),
     ] {
         sink.banners.lock().unwrap().clear();
@@ -3992,7 +4094,10 @@ async fn test_worker_save_added_game_stores_detected_install_dir_when_dir_empty(
 
 #[tokio::test]
 async fn test_worker_update_or_verify_cancels_inflight_update_check_for_same_game() {
-    for kind in [jobs::ExistingJobKind::Update, jobs::ExistingJobKind::Verify] {
+    for kind in [
+        jobs::ExistingJobKind::Update { in_place: false },
+        jobs::ExistingJobKind::Verify,
+    ] {
         let cfg_dir = temp_dir("job_cancels_update_check");
         let exe = cfg_dir.join("start.sh");
         std::fs::write(&exe, "#!/bin/sh\n").unwrap();
@@ -4114,7 +4219,6 @@ async fn test_worker_cancel_active_job_is_ignored_during_critical_phase() {
         &DownloadProgress {
             phase: DownloadPhase::Finalizing,
             in_critical_phase: true,
-            cancel_leaves_unplayable: true,
             ..DownloadProgress::default()
         },
         0,
@@ -4142,93 +4246,140 @@ async fn test_worker_cancel_active_job_is_ignored_during_critical_phase() {
 }
 
 #[tokio::test]
-async fn test_worker_cancelled_gen2_update_warns_game_unplayable() {
-    let cfg_dir = temp_dir("cancel_update_warns_unplayable");
+async fn test_cancelled_update_says_whether_the_game_can_be_played() {
+    let cfg_dir = temp_dir("cancelled_update");
+    let game_dir = cfg_dir.join("bg3");
+    std::fs::create_dir(&game_dir).unwrap();
     let sink = Arc::new(MockSink::default());
     let mut state = test_state(&cfg_dir, sink.clone());
-
-    let unplayable_view = JobView::from_progress(
+    let mut config = AppConfig::default_for_host();
+    config.games.clear();
+    config.add_game(
         "bg3".into(),
-        Some("1456460669".into()),
-        "Baldur's Gate 3".into(),
-        JobKind::Update,
-        &DownloadProgress {
-            phase: DownloadPhase::Downloading,
-            cancel_leaves_unplayable: true,
-            ..DownloadProgress::default()
+        GameConfig {
+            install_dir: Some(game_dir.clone()),
+            ..sample_game(
+                "Baldur's Gate 3",
+                Some("1456460669"),
+                GameOs::Windows,
+                game_dir.join("bg3.exe"),
+            )
         },
-        0,
     );
+    state.set_config(config);
+
+    let mut banner_after_cancel = async |job_id| {
+        state.active_job = Some(ActiveJobHandle {
+            id: job_id,
+            slug: "bg3".into(),
+            gog_id: Some("1456460669".into()),
+            kind: JobKind::Update,
+            cancel_tx: None,
+            progress_rx: None,
+            progress_task: tokio::spawn(async {}),
+            join: tokio::spawn(async {}),
+            latest_view: JobView::from_progress(
+                "bg3".into(),
+                Some("1456460669".into()),
+                "Baldur's Gate 3".into(),
+                JobKind::Update,
+                &DownloadProgress::default(),
+                0,
+            ),
+        });
+        state
+            .handle_internal(InternalEvent::JobFinished {
+                job_id,
+                kind: JobKind::Update,
+                slug: "bg3".into(),
+                outcome: JobOutcome::Cancelled,
+            })
+            .await;
+        sink.banners.lock().unwrap().last().cloned().unwrap()
+    };
+
+    let playable = banner_after_cancel(1).await;
+    assert!(!playable.is_error, "{playable:?}");
+    assert_eq!(
+        playable.text,
+        "Updating Baldur's Gate 3 cancelled. You can still play the installed version."
+    );
+
+    // An earlier update was interrupted while it changed the game.
+    std::fs::write(game_dir.join(".nebula-update-unfinished"), b"").unwrap();
+    let unplayable = banner_after_cancel(2).await;
+    assert!(unplayable.is_error, "{unplayable:?}");
+    assert_eq!(
+        unplayable.text,
+        "Updating Baldur's Gate 3 cancelled. Update it before you play."
+    );
+
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
+/// An update in place still downloads while it cannot be cancelled.
+#[tokio::test]
+async fn test_quitting_lets_a_critical_job_renew_the_sign_in() {
+    let cfg_dir = temp_dir("quit_critical_sign_in");
+    sign_in_owning(&cfg_dir, &[]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let gog = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut [0; 2048]).await;
+        let body =
+            r#"{"access_token":"new","refresh_token":"r2","expires_in":3600,"user_id":"111"}"#;
+        write_http(&mut stream, "200 OK", body).await;
+    });
+    let auth_client = AuthClient::with_base_urls(url.clone(), url).unwrap();
+    let sink = Arc::new(MockSink::default());
+    let mut state = WorkerState {
+        auth_client: auth_client.clone(),
+        ..test_state(&cfg_dir, sink.clone())
+    };
+
+    let progress = DownloadProgress {
+        phase: DownloadPhase::Downloading,
+        in_critical_phase: true,
+        ..DownloadProgress::default()
+    };
+    let (_progress_tx, progress_rx) = watch::channel(progress.clone());
+    let (renewed_tx, renewed) = oneshot::channel();
+    let (job_auth, auth_path) = (auth_client.clone(), auth_file_path(&cfg_dir));
+    let quit_sink = sink.clone();
+    let join = tokio::spawn(async move {
+        // Sent while quitting, after new sign-ins would have been stopped.
+        wait_until(&quit_sink, || !quit_sink.social.lock().unwrap().is_empty()).await;
+        let _ = renewed_tx.send(job_auth.ensure_fresh_tokens(&auth_path).await);
+    });
     state.active_job = Some(ActiveJobHandle {
         id: 1,
         slug: "bg3".into(),
         gog_id: Some("1456460669".into()),
         kind: JobKind::Update,
         cancel_tx: None,
-        progress_rx: None,
+        progress_rx: Some(progress_rx),
         progress_task: tokio::spawn(async {}),
-        join: tokio::spawn(async {}),
-        latest_view: unplayable_view,
+        join,
+        latest_view: JobView::from_progress(
+            "bg3".into(),
+            Some("1456460669".into()),
+            "Baldur's Gate 3".into(),
+            JobKind::Update,
+            &progress,
+            0,
+        ),
     });
 
-    state
-        .handle_internal(InternalEvent::JobFinished {
-            job_id: 1,
-            kind: JobKind::Update,
-            slug: "bg3".into(),
-            outcome: JobOutcome::Cancelled,
-        })
-        .await;
+    state.perform_quit().await;
 
-    let banner = sink.banners.lock().unwrap().last().cloned().unwrap();
-    assert!(
-        banner.is_error,
-        "cancelled Gen 2 update must show a warning/error banner: {banner:?}"
-    );
-    assert!(
-        banner
-            .text
-            .contains("will not be playable until the update is resumed and completed"),
-        "banner must warn that the game is unplayable until resumed: {banner:?}"
-    );
-    assert!(!banner.text.contains('`'), "{banner:?}");
-
-    // Safe cancel (e.g. Gen 1 Linux .part download or pre-write Gen 2) stays neutral.
-    let safe_view = JobView::from_progress(
-        "linux_game".into(),
-        Some("1234".into()),
-        "Linux Game".into(),
-        JobKind::Update,
-        &DownloadProgress {
-            phase: DownloadPhase::Downloading,
-            cancel_leaves_unplayable: false,
-            ..DownloadProgress::default()
-        },
-        0,
-    );
-    state.active_job = Some(ActiveJobHandle {
-        id: 2,
-        slug: "linux_game".into(),
-        gog_id: Some("1234".into()),
-        kind: JobKind::Update,
-        cancel_tx: None,
-        progress_rx: None,
-        progress_task: tokio::spawn(async {}),
-        join: tokio::spawn(async {}),
-        latest_view: safe_view,
-    });
-    state
-        .handle_internal(InternalEvent::JobFinished {
-            job_id: 2,
-            kind: JobKind::Update,
-            slug: "linux_game".into(),
-            outcome: JobOutcome::Cancelled,
-        })
-        .await;
-    let safe_banner = sink.banners.lock().unwrap().last().cloned().unwrap();
-    assert!(!safe_banner.is_error, "{safe_banner:?}");
-    assert_eq!(safe_banner.text, "Updating linux_game cancelled.");
-
+    assert_eq!(renewed.await.unwrap().unwrap().access_token, "new");
+    assert!(*sink.quit_ready.lock().unwrap());
+    sign_in_owning(&cfg_dir, &[]);
+    let auth_path = auth_file_path(&cfg_dir);
+    let refused = auth_client.ensure_fresh_tokens(&auth_path).await;
+    assert!(refused.is_err(), "nothing is renewed after quitting");
+    gog.await.unwrap();
     let _ = std::fs::remove_dir_all(&cfg_dir);
 }
 
@@ -4244,7 +4395,6 @@ async fn test_worker_perform_quit_waits_for_critical_phase_job_without_cancellin
     let critical_progress = DownloadProgress {
         phase: DownloadPhase::Finalizing,
         in_critical_phase: true,
-        cancel_leaves_unplayable: true,
         ..DownloadProgress::default()
     };
     let (_prog_tx, prog_rx) = watch::channel(critical_progress.clone());
@@ -4320,7 +4470,6 @@ async fn test_worker_perform_quit_waits_when_job_enters_critical_phase_during_qu
     let initial_progress = DownloadProgress {
         phase: DownloadPhase::Downloading,
         in_critical_phase: false,
-        cancel_leaves_unplayable: true,
         ..DownloadProgress::default()
     };
     let (prog_tx, prog_rx) = watch::channel(initial_progress.clone());
@@ -4823,10 +4972,17 @@ fn not_started() -> (bool, String) {
 async fn test_game_exit_with_lost_auth_reconciles_and_other_failures_do_not() {
     let failed = |auth_lost| InternalEvent::GameExited {
         slug: "g1".into(),
-        result: Err("some reason".into()),
-        auth_lost,
+        result: Err(if auth_lost {
+            NebulaError::NotLoggedIn
+        } else {
+            NebulaError::ProtonLocked
+        }),
+        was_running: false,
     };
-    let game_failed = [(true, "Game Game One failed: some reason".to_string())];
+    let game_failed = [(
+        true,
+        "Game Game One failed: Proton is already being installed".to_string(),
+    )];
 
     let dir = temp_dir("game_exit_auth");
     let (mut state, sink, _ev_rx) = state_of_alice(&dir, Some(&tokens_of("222", "bob")));

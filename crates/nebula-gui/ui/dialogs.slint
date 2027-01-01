@@ -651,7 +651,6 @@ export component RunnerSettingsModal inherits Rectangle {
 export component ConfirmCloseModal inherits Rectangle {
     in property <string> status-summary;
     in property <bool> in-critical-phase: false;
-    in property <bool> cancel-warns-unplayable: false;
     in property <bool> focus-active: true;
     callback keep-open();
     callback stop-and-quit();
@@ -661,9 +660,8 @@ export component ConfirmCloseModal inherits Rectangle {
         height: 100%;
         title: "Active Session Running";
         body-text: root.in-critical-phase
-            ? ("A critical installation or update step is finishing and cannot be cancelled safely. Please wait for it to finish before closing.\n\n" + root.status-summary)
+            ? ("An installation or update is running that can't be cancelled safely. Please wait until it is done before closing.\n\n" + root.status-summary)
             : ("Closing GoG-Nebula will stop active game sessions (including the local 127.0.0.1:9977 Galaxy service) and cancel any active download."
-                + (root.cancel-warns-unplayable ? "\n\nWarning: cancelling this update will leave the game unplayable until you resume and complete the update." : "")
                 + "\n\n" + root.status-summary);
         keep-label: "Keep Open";
         confirm-label: "Stop & Quit";
@@ -674,22 +672,25 @@ export component ConfirmCloseModal inherits Rectangle {
     }
 }
 
-export component ConfirmCancelUpdateModal inherits Rectangle {
-    in property <string> game-title;
+export component ConfirmInPlaceModal inherits Rectangle {
+    in property <string> game;
+    in property <string> size;
+    in property <string> free;
     in property <bool> focus-active: true;
-    callback keep-updating();
-    callback confirm-cancel();
+    callback keep();
+    callback confirm();
 
     ConfirmDialogShell {
         width: 100%;
         height: 100%;
-        title: "Cancel Update?";
-        body-text: "Cancelling the update for " + root.game-title + " will leave it unplayable until you resume and complete the update.";
-        keep-label: "Keep Updating";
-        confirm-label: "Cancel Update";
+        title: "Update Directly?";
+        body-text: "There is not enough free disk space to download this update first. It is about " + root.size + ", and " + root.free + " are free."
+            + "\n\n" + root.game + " can still be updated by changing its files directly. This can't be cancelled, and the game can't be played until the update is finished.";
+        keep-label: "Not Now";
+        confirm-label: "Update Directly";
         focus-active: root.focus-active;
-        keep-clicked => { root.keep-updating(); }
-        confirm-clicked => { root.confirm-cancel(); }
+        keep-clicked => { root.keep(); }
+        confirm-clicked => { root.confirm(); }
     }
 }
 

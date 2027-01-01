@@ -3,16 +3,23 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 
 use tokio::sync::watch;
+use tracing::warn;
 
 use crate::auth::{AuthClient, AuthTokens};
 use crate::config::{AppConfig, GameConfig, GameOs};
 use crate::error::NebulaError;
+use crate::fs_util::sync_disk_of;
+use crate::game_lock::GameLock;
 use crate::library::{LibraryCache, LibraryClient};
 use crate::manifest::{
     load_install_record, read_local_build_info, save_install_record_atomic,
-    update_goggame_info_build_id, InstallRecord, InstallSource,
+    update_goggame_info_build_id, BuildItem, InstallRecord, InstallSource,
 };
+use crate::update_marker::{clear_update_unfinished, update_is_unfinished};
 
+use super::gen2::{fetch_build_and_depots, installed_depots};
+use super::size::{update_size, UpdateSize};
+use super::staging::Staging;
 use super::{
     ensure_product_owned, gen2, mojosetup, until_cancelled, ConcurrencyMode, DownloadOptions,
     DownloadPhase, DownloadProgress, InstallSummary, ProgressReporter, UpdateOptions,
@@ -54,12 +61,105 @@ async fn persist_install_metadata_async(
     tokio::task::spawn_blocking(move || {
         save_install_record_atomic(&install_dir, &record)?;
         if let Some(gog_id) = gen2_gog_id {
-            let _ = update_goggame_info_build_id(&install_dir, &gog_id, &record.build_id)?;
+            // Nebula reads the record first, so the game is complete without this.
+            if let Err(e) = update_goggame_info_build_id(&install_dir, &gog_id, &record.build_id) {
+                warn!("could not update the build in goggame-{gog_id}.info: {e}");
+            }
         }
         Ok(())
     })
     .await
     .map_err(|e| NebulaError::Download(format!("metadata persistence task failed: {e}")))?
+}
+
+/// Without builds, a Linux game is updated with its installer.
+pub(super) async fn fetch_builds(
+    library_client: &LibraryClient,
+    gog_id: &str,
+    os: GameOs,
+) -> Result<Vec<BuildItem>, NebulaError> {
+    match library_client.fetch_builds(gog_id, os).await {
+        Err(_) if os == GameOs::Linux => Ok(Vec::new()),
+        builds => builds,
+    }
+}
+
+/// About how large an update is: files that were changed since the installation
+/// add to it. `None` if GOG does not say.
+pub async fn estimate_update_size(
+    config: &AppConfig,
+    slug: &str,
+    library_client: &LibraryClient,
+    owned_ids: &HashSet<u64>,
+    tokens: Option<&AuthTokens>,
+    auth_refresher: Option<(&AuthClient, Option<&Path>)>,
+) -> Result<Option<UpdateSize>, NebulaError> {
+    let game = config.get_game(slug)?;
+    let (Some(gog_id), Some(install_dir)) = (game.gog_id.as_deref(), game.resolve_install_dir())
+    else {
+        return Ok(None);
+    };
+    let is_owned = gog_id.parse().is_ok_and(|id| owned_ids.contains(&id));
+    let Some(local) = read_local_build_info(&install_dir, gog_id)?.filter(|_| is_owned) else {
+        return Ok(None);
+    };
+    let lang = local.language.as_deref().unwrap_or("en-US");
+    let include_dlcs = local.include_dlcs.unwrap_or(true);
+
+    let builds = fetch_builds(library_client, gog_id, game.os).await?;
+    let Some(latest) = LibraryClient::select_latest_public_build(&builds) else {
+        let Some(tokens) = tokens.filter(|_| game.os == GameOs::Linux) else {
+            return Ok(None);
+        };
+        let download = mojosetup::download_size(
+            library_client,
+            gog_id,
+            owned_ids,
+            lang,
+            include_dlcs,
+            tokens,
+            auth_refresher,
+        )
+        .await?;
+        return Ok(download.map(|download| UpdateSize {
+            download,
+            growth: download,
+            can_update_in_place: false,
+            is_downloaded: false,
+        }));
+    };
+
+    let (installed, (_, mut new, _)) = tokio::try_join!(
+        installed_depots(library_client, gog_id, &builds, &local, owned_ids),
+        fetch_build_and_depots(library_client, &latest.link, owned_ids, lang, include_dlcs),
+    )?;
+    let Some(mut installed) = installed else {
+        return Ok(None);
+    };
+    let (gog_id, os) = (gog_id.to_string(), game.os);
+    tokio::task::spawn_blocking(move || {
+        update_size(&install_dir, &gog_id, os, &mut installed, &mut new).map(Some)
+    })
+    .await
+    .map_err(|e| NebulaError::Download(format!("update size task failed: {e}")))?
+}
+
+/// Call this once the files and the install record belong to one version.
+async fn finish_update(install_dir: &Path) -> Result<(), NebulaError> {
+    let dir = install_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        if update_is_unfinished(&dir) {
+            // Else a power cut could leave old content in files without the mark.
+            sync_disk_of(&dir)?;
+            clear_update_unfinished(&dir)?;
+        }
+        if let Err(e) = Staging::new(&dir).clear() {
+            warn!("could not delete the downloaded update: {e}");
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| NebulaError::Download(format!("update cleanup task failed: {e}")))?
 }
 
 fn unresolved_install_dir_error(slug: &str, game: &GameConfig) -> NebulaError {
@@ -113,18 +213,11 @@ pub async fn install_game<F: Future<Output = ()>>(
     let progress = ProgressReporter::new(progress_tx);
 
     progress.phase(DownloadPhase::FetchingManifest);
-    let builds = match until_cancelled(
+    let builds = until_cancelled(
         &mut cancel,
-        library_client.fetch_builds(&product_id, options.os),
+        fetch_builds(library_client, &product_id, options.os),
     )
-    .await
-    {
-        Ok(b) => b,
-        // Checked before the Linux fallback, which would otherwise swallow it.
-        Err(NebulaError::Cancelled) => return Err(NebulaError::Cancelled),
-        Err(_) if options.os == GameOs::Linux => Vec::new(),
-        Err(e) => return Err(e),
-    };
+    .await?;
     let latest_opt = LibraryClient::select_latest_public_build(&builds);
 
     let outcome = if latest_opt.is_none() && options.os == GameOs::Linux {
@@ -153,6 +246,7 @@ pub async fn install_game<F: Future<Output = ()>>(
             library_client,
             &product_id,
             &owned.slug,
+            &owned.title,
             latest,
             &owned_ids,
             tokens,
@@ -173,6 +267,8 @@ pub async fn install_game<F: Future<Output = ()>>(
         gen2_gog_id,
     )
     .await?;
+    // The folder can hold an update that was interrupted.
+    finish_update(&outcome.install_dir).await?;
 
     let prefix = if options.os == GameOs::Windows {
         container
@@ -259,6 +355,7 @@ pub async fn update_game<F: Future<Output = ()>>(
         });
     }
     ensure_product_owned(slug, gog_id, owned_ids, "cannot update")?;
+    let _lock = GameLock::acquire_async(install_dir.clone(), game.name.clone()).await?;
 
     let prior_record = load_install_record(&install_dir)?;
     let local_info = read_local_build_info(&install_dir, gog_id)?;
@@ -274,13 +371,7 @@ pub async fn update_game<F: Future<Output = ()>>(
     let progress = ProgressReporter::new(progress_tx);
     progress.phase(DownloadPhase::FetchingManifest);
     let builds =
-        match until_cancelled(&mut cancel, library_client.fetch_builds(gog_id, game.os)).await {
-            Ok(b) => b,
-            // Checked before the Linux fallback, which would otherwise swallow it.
-            Err(NebulaError::Cancelled) => return Err(NebulaError::Cancelled),
-            Err(_) if game.os == GameOs::Linux => Vec::new(),
-            Err(e) => return Err(e),
-        };
+        until_cancelled(&mut cancel, fetch_builds(library_client, gog_id, game.os)).await?;
     let latest_opt = LibraryClient::select_latest_public_build(&builds);
 
     let outcome = if latest_opt.is_none() && game.os == GameOs::Linux {
@@ -308,15 +399,19 @@ pub async fn update_game<F: Future<Output = ()>>(
         })?;
         gen2::update(
             library_client,
+            slug,
             gog_id,
             game.os,
             &install_dir,
+            &builds,
             latest,
+            local_info.as_ref(),
             prior_record,
             owned_ids,
             effective_lang,
             effective_include_dlcs,
             options.concurrency,
+            options.in_place,
             tokens,
             auth_refresher,
             &progress,
@@ -348,6 +443,7 @@ pub async fn update_game<F: Future<Output = ()>>(
             )
         }
     };
+    finish_update(&install_dir).await?;
     progress.phase(DownloadPhase::Completed);
 
     Ok(InstallSummary {
@@ -390,6 +486,8 @@ pub async fn verify_game<F: Future<Output = ()>>(
             path: install_dir,
         });
     }
+
+    let _lock = GameLock::acquire_async(install_dir.clone(), game.name.clone()).await?;
 
     let prior_record = load_install_record(&install_dir)?;
     let local = read_local_build_info(&install_dir, gog_id)?.ok_or_else(|| {
@@ -436,6 +534,7 @@ pub async fn verify_game<F: Future<Output = ()>>(
         progress.enter_critical_phase(DownloadPhase::Finalizing);
         persist_install_metadata_async(install_dir.clone(), record, None).await?;
     }
+    finish_update(&install_dir).await?;
     progress.phase(DownloadPhase::Completed);
 
     Ok(InstallSummary {

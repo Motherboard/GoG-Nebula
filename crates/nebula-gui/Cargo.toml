@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25", default-features = false, features = ["ico", "jpeg", "png"] }
 nebula-core = { path = "../nebula-core" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 rfd = { version = "0.16", default-features = false, features = ["xdg-portal", "tokio"] }

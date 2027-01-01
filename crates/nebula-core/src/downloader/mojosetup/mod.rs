@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::auth::{refresh_and_persist, AuthClient, AuthTokens};
 use crate::config::GameOs;
 use crate::error::NebulaError;
+use crate::game_lock::GameLock;
 use crate::library::{
     installer_matches_local, installer_version_key, select_linux_installer, LibraryClient,
     ProductInstaller,
@@ -18,10 +19,13 @@ use crate::manifest::{
     detect_primary_executable_for_os, sanitize_depot_path, InstallRecord, InstallSource,
     LocalBuildInfo,
 };
+use crate::update_marker::{mark_update_unfinished_async, update_is_unfinished};
 
+pub(super) use download::downloaded_size;
 use download::{download_mojosetup_parts, extract_mojosetup_parts};
 #[cfg(test)]
 pub(super) use download::{installer_part_name, MAX_INSTALLER_TRANSIENT_RETRIES};
+use extract::check_mojosetup_parts_async;
 
 use super::blocking::run_blocking_cancellable;
 use super::fs_safety::{hash_file_md5, remove_obsolete_files};
@@ -130,6 +134,34 @@ async fn collect_mojosetup_installers(
     Ok((base_installer, dlc_installers, installed_dlcs))
 }
 
+/// How much an update downloads: all installers, whole. `None` if GOG gives no size.
+pub(super) async fn download_size(
+    library_client: &LibraryClient,
+    gog_id: &str,
+    owned_ids: &HashSet<u64>,
+    lang: &str,
+    include_dlcs: bool,
+    tokens: &AuthTokens,
+    auth_refresher: Option<(&AuthClient, Option<&Path>)>,
+) -> Result<Option<u64>, NebulaError> {
+    let (game, dlcs, _) = collect_mojosetup_installers(
+        library_client,
+        gog_id,
+        owned_ids,
+        lang,
+        include_dlcs,
+        &mut tokens.clone(),
+        auth_refresher,
+    )
+    .await?;
+    let mut sizes = std::iter::once(&game)
+        .chain(dlcs.iter().map(|(_, dlc)| dlc))
+        .map(|installer| installer.total_size);
+    Ok(sizes.try_fold(0u64, |sum, size| {
+        (size > 0).then(|| sum.saturating_add(size))
+    }))
+}
+
 fn verify_mojosetup_files_cancellable(
     install_dir: &Path,
     record: &InstallRecord,
@@ -196,8 +228,10 @@ fn same_install_prefs(
             == installed_dlcs.iter().collect::<BTreeSet<_>>()
 }
 
+/// Downloads and checks all installer parts. The game itself stays as it is, so
+/// this can be cancelled.
 #[allow(clippy::too_many_arguments)]
-async fn install_mojosetup_set<F: Future<Output = ()> + Unpin>(
+async fn download_mojosetup_set<F: Future<Output = ()> + Unpin>(
     library_client: &LibraryClient,
     base_installer: &ProductInstaller,
     dlc_installers: &[(String, ProductInstaller)],
@@ -206,9 +240,7 @@ async fn install_mojosetup_set<F: Future<Output = ()> + Unpin>(
     auth_refresher: Option<(&AuthClient, Option<&Path>)>,
     progress: &ProgressReporter,
     cancel: &mut F,
-) -> Result<(u64, u64, MojoSetupExtractResult), NebulaError> {
-    // Download & MD5-verify every installer `.part` file first while honoring
-    // cancellation so cancelling leaves the existing game directory untouched.
+) -> Result<(u64, u64, Vec<PathBuf>), NebulaError> {
     let mut retained_extract_headroom = 0u64;
     let (mut bytes_downloaded, mut bytes_reused, mut part_paths) = download_mojosetup_parts(
         library_client,
@@ -243,11 +275,20 @@ async fn install_mojosetup_set<F: Future<Output = ()> + Unpin>(
         part_paths.extend(dlc_parts);
     }
 
-    // Critical phase: all `.part` files are complete; extract them without
-    // honoring cancellation so files are never left half-overwritten.
-    let extracted = extract_mojosetup_parts(&part_paths, install_dir, progress).await?;
+    Ok((bytes_downloaded, bytes_reused, part_paths))
+}
 
-    Ok((bytes_downloaded, bytes_reused, extracted))
+/// Unpacking rewrites every file, also the intact ones. So the game counts as
+/// unfinished until the caller has recorded the version.
+async fn unpack_installers<F: Future<Output = ()> + Unpin>(
+    part_paths: &[PathBuf],
+    install_dir: &Path,
+    progress: &ProgressReporter,
+    cancel: &mut F,
+) -> Result<MojoSetupExtractResult, NebulaError> {
+    check_mojosetup_parts_async(part_paths, install_dir, cancel).await?;
+    mark_update_unfinished_async(install_dir).await?;
+    extract_mojosetup_parts(part_paths, install_dir, progress).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -278,7 +319,9 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     )
     .await?;
 
-    let (bytes_downloaded, bytes_reused, extracted) = install_mojosetup_set(
+    tokio::fs::create_dir_all(&install_dir).await?;
+    let lock = GameLock::acquire_async(install_dir.clone(), title.to_string()).await?;
+    let (bytes_downloaded, bytes_reused, part_paths) = download_mojosetup_set(
         library_client,
         &base_installer,
         &dlc_installers,
@@ -289,6 +332,8 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
         cancel,
     )
     .await?;
+
+    let extracted = unpack_installers(&part_paths, &install_dir, progress, cancel).await?;
 
     let rel_paths: Vec<PathBuf> = extracted.tracked_files.iter().map(PathBuf::from).collect();
     let empty_flags: Vec<String> = Vec::new();
@@ -331,6 +376,7 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
         working_dir,
         bytes_downloaded,
         bytes_reused,
+        _lock: lock,
     })
 }
 
@@ -369,14 +415,14 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     let same_prefs = prior_record.as_ref().is_some_and(|p| {
         same_install_prefs(p, &effective_lang, effective_include_dlcs, &installed_dlcs)
     });
-    if same_version && same_prefs {
+    if same_version && same_prefs && !update_is_unfinished(install_dir) {
         return Ok(UpdateOutcome::UpToDate {
             build_id: build_key,
             version_name,
         });
     }
 
-    let (bytes_downloaded, bytes_reused, extracted) = install_mojosetup_set(
+    let (bytes_downloaded, bytes_reused, part_paths) = download_mojosetup_set(
         library_client,
         &base_installer,
         &dlc_installers,
@@ -387,6 +433,8 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
         cancel,
     )
     .await?;
+
+    let extracted = unpack_installers(&part_paths, install_dir, progress, cancel).await?;
 
     progress.enter_critical_phase(DownloadPhase::Finalizing);
     let files_removed = match prior_record {
@@ -496,7 +544,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
         )));
     }
 
-    let (bytes_downloaded, bytes_reused, extracted) = install_mojosetup_set(
+    let (bytes_downloaded, bytes_reused, part_paths) = download_mojosetup_set(
         library_client,
         &base_installer,
         &dlc_installers,
@@ -507,6 +555,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
         cancel,
     )
     .await?;
+    let extracted = unpack_installers(&part_paths, install_dir, progress, cancel).await?;
 
     let record = InstallRecord {
         product_id: gog_id.to_string(),

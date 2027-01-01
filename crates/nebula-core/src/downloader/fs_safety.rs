@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -12,7 +12,22 @@ use md5::{Digest, Md5};
 use crate::error::NebulaError;
 use crate::manifest::{hex_encode, sanitize_depot_path};
 
-pub fn check_available_space(target_dir: &Path, required_bytes: u64) -> Result<(), NebulaError> {
+/// What [`available_space`] says about a folder in a test.
+#[cfg(test)]
+static FREE_SPACE: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+pub(super) fn set_free_space(dir: &Path, bytes: u64) {
+    FREE_SPACE.lock().unwrap().insert(dir.to_path_buf(), bytes);
+}
+
+/// Free bytes on the disk of this folder, which need not exist yet.
+pub fn available_space(target_dir: &Path) -> Result<u64, NebulaError> {
+    #[cfg(test)]
+    if let Some(bytes) = FREE_SPACE.lock().unwrap().get(target_dir) {
+        return Ok(*bytes);
+    }
     let abs_target = std::path::absolute(target_dir)?;
     let mut probe = abs_target.as_path();
     while !probe.exists() {
@@ -32,7 +47,27 @@ pub fn check_available_space(target_dir: &Path, required_bytes: u64) -> Result<(
     if rc != 0 {
         return Err(NebulaError::Io(std::io::Error::last_os_error()));
     }
-    let available = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
+    Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
+/// Opens a file of the game to write it, also if it is read-only: a player can have
+/// protected it.
+pub(super) fn open_to_write(path: &Path, options: &OpenOptions) -> std::io::Result<File> {
+    options.open(path).or_else(|e| {
+        let read_only = fs::metadata(path)
+            .ok()
+            .filter(|_| e.kind() == std::io::ErrorKind::PermissionDenied);
+        let Some(meta) = read_only else {
+            return Err(e);
+        };
+        let mode = meta.permissions().mode() | 0o200;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        options.open(path)
+    })
+}
+
+pub fn check_available_space(target_dir: &Path, required_bytes: u64) -> Result<(), NebulaError> {
+    let available = available_space(target_dir)?;
     if available < required_bytes {
         return Err(NebulaError::InsufficientSpace {
             required: required_bytes,
@@ -218,4 +253,12 @@ pub(super) fn hash_file_md5(
         hasher.update(&buf[..n]);
     }
     Ok(hex_encode(&hasher.finalize()))
+}
+
+/// How much larger the file at `path` gets. A link counts as no file.
+pub(super) fn growth_of(path: &Path, new_size: u64) -> u64 {
+    let now = fs::symlink_metadata(path)
+        .ok()
+        .filter(|meta| meta.is_file());
+    new_size.saturating_sub(now.map_or(0, |meta| meta.len()))
 }

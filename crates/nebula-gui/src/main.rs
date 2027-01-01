@@ -1,10 +1,17 @@
 mod covers;
+mod in_place_question;
 mod join_state;
 mod panel;
+mod play_state;
+mod play_window;
+mod program;
+mod shortcut;
 mod social_state;
 mod state;
 mod ui_model;
 mod ui_social;
+#[cfg(test)]
+mod ui_test;
 mod worker;
 
 use std::path::PathBuf;
@@ -12,7 +19,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use nebula_core::auth::authorization_url;
 use nebula_core::config::{default_cache_dir, default_config_dir, GameOs};
 use nebula_core::launcher::is_wayland_session;
@@ -24,6 +31,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::covers::DecodedCover;
 use crate::panel::PanelHandle;
+use crate::play_state::PlayView;
 use crate::social_state::SocialSnapshot;
 use crate::state::{
     wayland_mode_from_override, wayland_override_from_mode, AddDetection, AddExistingDraft,
@@ -32,7 +40,8 @@ use crate::state::{
 };
 use crate::ui_model::sync_vec_model;
 use crate::worker::{
-    spawn_worker, ModalKind, PickContext, PickerTarget, UiCommand, UiSink, UiSnapshot,
+    spawn_worker, InPlaceQuestion, ModalKind, PickContext, PickerTarget, UiCommand, UiSink,
+    UiSnapshot,
 };
 
 slint::include_modules!();
@@ -45,8 +54,20 @@ slint::include_modules!();
 )]
 struct GuiCli {
     /// Override configuration directory (defaults to $XDG_CONFIG_HOME/gog-nebula)
-    #[arg(long)]
+    #[arg(long, global = true)]
     config_dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Option<GuiCommand>,
+}
+
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+enum GuiCommand {
+    /// Play one game in a small window, which offers an update first
+    Play {
+        /// The game's name in config.toml, as shown by `gog-nebula games`
+        slug: String,
+    },
 }
 
 fn reconcile_install_dir_override(
@@ -253,6 +274,9 @@ impl SlintUiSink {
 }
 
 impl UiSink for SlintUiSink {
+    /// This window shows all games.
+    fn push_play(&self, _view: PlayView) {}
+
     fn push_social(&self, mut snapshot: SocialSnapshot) {
         let over_game = std::mem::take(&mut snapshot.over_game);
         if let Some(panel) = &self.panel {
@@ -443,7 +467,6 @@ impl UiSink for SlintUiSink {
                         j.kind.verb(),
                         j.title
                     )));
-                    ui.set_job_title(SharedString::from(j.title));
                     ui.set_job_phase(SharedString::from(j.phase_label));
                     ui.set_job_fraction_milli(j.progress_fraction_milli);
                     ui.set_job_bytes_label(SharedString::from(j.bytes_label));
@@ -451,16 +474,10 @@ impl UiSink for SlintUiSink {
                     ui.set_job_eta_label(SharedString::from(j.eta_label));
                     ui.set_job_concurrency_label(SharedString::from(j.concurrency_label));
                     ui.set_job_can_cancel(j.can_cancel);
-                    ui.set_job_cancel_warns_unplayable(j.cancel_leaves_unplayable);
-                    if !j.can_cancel {
-                        ui.set_confirm_cancel_update_open(false);
-                    }
                 }
                 None => {
                     ui.set_has_active_job(false);
                     ui.set_job_can_cancel(false);
-                    ui.set_job_cancel_warns_unplayable(false);
-                    ui.set_confirm_cancel_update_open(false);
                 }
             }
         });
@@ -686,6 +703,15 @@ impl UiSink for SlintUiSink {
         });
     }
 
+    fn push_in_place_question(&self, question: InPlaceQuestion) {
+        let weak = self.weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                in_place_question::show(&ui, &question);
+            }
+        });
+    }
+
     fn push_confirm_close(&self) {
         let weak = self.weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
@@ -725,6 +751,9 @@ fn main() {
     init_tracing();
     let cli = GuiCli::parse();
     let config_dir = cli.config_dir.unwrap_or_else(default_config_dir);
+    if let Some(GuiCommand::Play { slug }) = cli.command {
+        return play_window::run(config_dir, slug);
+    }
     let cache_dir = default_cache_dir();
 
     let ui = MainWindow::new().expect("failed to initialize Slint MainWindow");
@@ -865,7 +894,10 @@ fn main() {
             if let Some(u) = weak.upgrade() {
                 let slug = u.get_detail_slug().to_string();
                 if !slug.is_empty() {
-                    let _ = tx.send(UiCommand::UpdateGame { slug });
+                    let _ = tx.send(UiCommand::UpdateGame {
+                        slug,
+                        in_place: false,
+                    });
                 }
             }
         });
@@ -1161,6 +1193,16 @@ fn main() {
     {
         let tx = cmd_tx.clone();
         let weak = ui.as_weak();
+        ui.on_create_shortcut(move || {
+            if let Some(u) = weak.upgrade() {
+                let slug = u.get_detail_slug().to_string();
+                let _ = tx.send(UiCommand::CreateShortcut { slug });
+            }
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        let weak = ui.as_weak();
         ui.on_open_runner_settings(move || {
             if let Some(u) = weak.upgrade() {
                 if !should_open_base_modal(u.get_any_modal_open()) {
@@ -1212,6 +1254,7 @@ fn main() {
             }
         });
     }
+    in_place_question::bind(&ui, cmd_tx.clone());
     {
         let tx = cmd_tx.clone();
         let weak = ui.as_weak();
@@ -1262,14 +1305,43 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
     use nebula_core::config::GameOs;
 
     use super::{
         reconcile_add_draft, reconcile_install_dir_override, should_apply_add_draft,
-        should_apply_picked_path, should_open_base_modal, AddAutoFill, PickState,
+        should_apply_picked_path, should_open_base_modal, AddAutoFill, GuiCli, GuiCommand,
+        PickState,
     };
     use crate::state::{AddDetection, AddExistingDraft, DetectSource};
     use crate::worker::PickContext;
+
+    #[test]
+    fn test_play_command_line() {
+        let cases: &[(&[&str], Option<&str>, Option<&str>)] = &[
+            (&[], None, None),
+            (&["--config-dir", "/x"], Some("/x"), None),
+            (&["play", "bg3"], None, Some("bg3")),
+            (
+                &["--config-dir", "/x", "play", "bg3"],
+                Some("/x"),
+                Some("bg3"),
+            ),
+            (
+                &["play", "--config-dir", "/x", "bg3"],
+                Some("/x"),
+                Some("bg3"),
+            ),
+            (&["play", "--", "-odd"], None, Some("-odd")),
+        ];
+        for (args, config_dir, slug) in cases {
+            let cli = GuiCli::try_parse_from([&["gog-nebula-gui"], *args].concat());
+            let cli = cli.unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            assert_eq!(cli.config_dir, config_dir.map(Into::into), "{args:?}");
+            let slug = slug.map(|slug| GuiCommand::Play { slug: slug.into() });
+            assert_eq!(cli.command, slug, "{args:?}");
+        }
+    }
 
     #[test]
     fn test_reconcile_install_dir_override_updates_when_install_root_changes() {

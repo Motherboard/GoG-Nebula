@@ -40,6 +40,14 @@ pub fn notify_lobby(n: &dyn DesktopNotifier, game_title: &str) {
     );
 }
 
+/// Like [`notify_lobby`], where nothing can show friends.
+pub fn notify_lobby_needs_window(n: &dyn DesktopNotifier) {
+    n.notify(
+        "Invite friends".into(),
+        "To invite friends, start the game from the GoG-Nebula window.".into(),
+    );
+}
+
 fn known_sender(name: &str) -> &str {
     match name.trim() {
         "" => "A GOG friend",

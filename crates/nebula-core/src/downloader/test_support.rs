@@ -145,8 +145,9 @@ pub(super) enum RouteAction {
 /// (`http://127.0.0.1:<port>`) and returns a path -> body map (matched by exact
 /// path, path without query, or `"/secure_link"` fallback for `.../secure_link`).
 /// `on_request` runs synchronously on the request line before responding: return
-/// `RouteAction::Serve` to send the matched route (or 404), or `RouteAction::Stall`
-/// to hold the connection open without answering.
+/// `RouteAction::Serve` to send the matched route (or 404), `RouteAction::Status`
+/// to answer with another status in any case, or `RouteAction::Stall` to hold the connection open
+/// without answering.
 pub(super) async fn spawn_route_server<R, H>(routes_fn: R, on_request: H) -> String
 where
     R: FnOnce(&str) -> HashMap<String, Vec<u8>>,
@@ -292,6 +293,20 @@ pub(super) struct MockMojoOffer {
     pub(super) hide_size: bool,
     /// Fail the next N `/cdn/game.sh` requests this way.
     pub(super) fail_next_n_with: Option<(MockInstallerFault, usize)>,
+}
+
+impl MockMojoOffer {
+    pub(super) fn new(version: &str, sh: Vec<u8>) -> Self {
+        Self {
+            version: version.into(),
+            file_id: "en3installer0".into(),
+            sh: Arc::new(sh),
+            with_checksum: true,
+            truncate_next_full_download_at: None,
+            hide_size: false,
+            fail_next_n_with: None,
+        }
+    }
 }
 
 pub(super) struct MockMojoServer {

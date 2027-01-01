@@ -1,8 +1,12 @@
 mod cancel_metadata;
 mod delta;
+mod fake_gog;
+mod game_state;
 mod gen2;
 mod languages;
 mod mojosetup;
 mod path_case;
 mod servers;
+mod size;
 mod small_files;
+mod staging;
