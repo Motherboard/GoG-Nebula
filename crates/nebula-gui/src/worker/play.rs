@@ -2,7 +2,7 @@
 //! stays until the game ends.
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use std::process::Command;
 use std::time::Duration;

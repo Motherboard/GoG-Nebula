@@ -24,7 +24,7 @@ use crate::worker::tests::{
 };
 use crate::worker::{run_worker_loop_with_shutdown, UiCommand, WorkerServices, WorkerState};
 
-use super::{PlayEvent, Retry, Step};
+use super::{PlayEvent, PlayFlow, Retry, Step};
 
 use fake_gog::{file, Answer, Build, FakeGog, File, BUILDS, CHUNKS, GAME, LIBRARY, LISTS, SIGN_IN};
 
@@ -402,6 +402,19 @@ async fn state_of(
     config.save_atomic(&config_file_path(&dir)).unwrap();
     state.init_play(SLUG.into(), NO_LIMIT).await;
     (dir, sink, state)
+}
+
+/// The window for one game, which runs.
+pub(in crate::worker) fn playing(slug: &str) -> PlayFlow {
+    PlayFlow {
+        slug: slug.into(),
+        title: TITLE.into(),
+        check_limit: NO_LIMIT,
+        unfinished: false,
+        version: None,
+        step: Step::Playing { offline: false },
+        shown: None,
+    }
 }
 
 fn starts_online(state: &WorkerState) -> Option<bool> {
