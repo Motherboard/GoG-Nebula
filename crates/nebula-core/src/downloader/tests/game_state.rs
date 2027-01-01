@@ -284,6 +284,21 @@ async fn test_only_a_completed_verify_finishes_an_unfinished_update() {
 
 /// The `gameinfo` in the folder may already come from the new version.
 #[tokio::test]
+async fn test_a_failed_repair_does_not_make_the_game_unplayable() {
+    let (old, _) = two_changed_files();
+    let gog = FakeGog::start(std::slice::from_ref(&old)).await;
+    gog.answer_chunk(b"old b", RouteAction::Status("404 Not Found"));
+    let dir = unique_test_dir("failed_repair");
+    install_on_disk(&dir, &old);
+    std::fs::write(dir.join("b.bin"), b"damaged").unwrap();
+
+    assert!(verify(&gog, &dir).await.is_err());
+
+    assert!(!update_is_unfinished(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn test_unfinished_linux_update_is_not_taken_for_up_to_date() {
     let gameinfo = b"Stub Game\n2.0.0\n2000\nen-US\n7788\n";
     let server = spawn_mock_mojosetup_server(
