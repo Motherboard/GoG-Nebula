@@ -1093,6 +1093,7 @@ fn install_staged_update(
     let total = chunks.chain(containers).map(|c| c.size).sum();
     progress.installing(0, total);
 
+    // Else the mark could survive a power cut that the downloaded pieces do not.
     sync_disk_of(files.dir())?;
     // The download can have taken hours, and something else can have filled the disk.
     check_available_space(files.dir(), growth)?;

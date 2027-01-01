@@ -3,8 +3,8 @@
 //! 1. Lock the game ([`GameFiles::lock`]), so that nobody plays or changes it.
 //! 2. Get everything that can still fail, such as the download links.
 //! 3. Mark the game as unfinished ([`GameFiles::begin_change`]), so that it is not
-//!    started with files of two versions. A new installation or a repair needs no
-//!    mark ([`GameFiles::begin_unmarked_change`]).
+//!    started with files of two versions. A change that cannot break a game that
+//!    works needs no mark ([`GameFiles::begin_unmarked_change`]).
 //! 4. Change the files. What writes them needs the [`FileChange`] from step 3.
 //! 5. Record the version, wait until everything is on the disk, remove the mark and
 //!    delete the downloaded pieces ([`FileChange::finish`]).
@@ -37,6 +37,7 @@ pub(super) struct GameFiles {
 
 /// Permission to change the files of a game. To get one, the caller has to decide
 /// whether the game can still be played if the change is cut off.
+#[must_use = "the game can stay marked until it is finished"]
 pub(super) struct FileChange {
     files: GameFiles,
 }
