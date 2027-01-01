@@ -137,6 +137,8 @@ pub(super) async fn spawn_mock_cdn(
 pub(super) enum RouteAction {
     Serve,
     Stall,
+    /// Answer with this status and an empty body.
+    Status(&'static str),
 }
 
 /// Starts a mock HTTP route server. `routes_fn` receives the bound base URL
@@ -167,9 +169,16 @@ where
                 let n = stream.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]).into_owned();
                 let line = req.lines().next().unwrap_or("");
-                if on_request(line) == RouteAction::Stall {
-                    tokio::time::sleep(Duration::from_secs(120)).await;
-                    return;
+                match on_request(line) {
+                    RouteAction::Serve => {}
+                    RouteAction::Stall => {
+                        tokio::time::sleep(Duration::from_secs(120)).await;
+                        return;
+                    }
+                    RouteAction::Status(status) => {
+                        write_http(&mut stream, status, b"").await;
+                        return;
+                    }
                 }
                 let req_path = line.split_whitespace().nth(1).unwrap_or("");
                 let path_no_query = req_path.split('?').next().unwrap_or("");
@@ -529,7 +538,6 @@ pub(super) async fn run_offline_plan(
     execute_delta_plan(
         dir,
         &plan,
-        None,
         &sl,
         &http,
         ConcurrencyMode::Fixed(1),

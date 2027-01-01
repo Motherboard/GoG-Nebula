@@ -93,26 +93,21 @@ async fn test_downloader_full_install_delta_skip_and_sfc_extraction() {
                     }),
                 },
             ],
+            small_files_container: Some(SmallFilesContainer { chunks: vec![csfc] }),
         },
-    };
-    let sfc = SmallFilesContainer {
-        chunks: vec![csfc],
-        size: sfc_blob.len() as u64,
-        compressed_size: 0,
     };
 
     let dir = unique_test_dir("full_delta");
     let depots = vec![("100".to_string(), depot)];
     let plan = plan_delta(&dir, &depots).unwrap();
     assert_eq!(plan.chunks_to_download.len(), 3);
-    assert_eq!(plan.sfc_files_needed.len(), 2);
+    assert_eq!(plan.small_files[0].files.len(), 2);
 
     let http = reqwest::Client::new();
     let sl = SecureLinkCache::new(http.clone(), base, "bearer_tok".into());
     let progress = execute_delta_plan(
         &dir,
         &plan,
-        Some(("100", &sfc)),
         &sl,
         &http,
         ConcurrencyMode::Fixed(4),
@@ -136,7 +131,7 @@ async fn test_downloader_full_install_delta_skip_and_sfc_extraction() {
     // 2. Re-running plan_delta on intact install skips everything
     let plan2 = plan_delta(&dir, &depots).unwrap();
     assert!(plan2.chunks_to_download.is_empty());
-    assert!(plan2.sfc_files_needed.is_empty());
+    assert!(plan2.small_files.is_empty());
     assert!(plan2.bytes_reused >= full_data.len() as u64);
 
     // 3. Corrupt 1 byte inside chunk #2 -> only chunk #2 re-downloaded
@@ -150,7 +145,6 @@ async fn test_downloader_full_install_delta_skip_and_sfc_extraction() {
     execute_delta_plan(
         &dir,
         &plan3,
-        Some(("100", &sfc)),
         &sl,
         &http,
         ConcurrencyMode::Fixed(2),
@@ -179,7 +173,7 @@ async fn test_downloader_refreshes_secure_link_on_403_and_rejects_corrupt_chunk(
         zlib_compress(b"corrupt!!"),
     );
 
-    let (base, sl_calls, _) = spawn_mock_cdn(map, true).await;
+    let (base, sl_calls, chunk_calls) = spawn_mock_cdn(map, true).await;
     let dir = unique_test_dir("refresh_corrupt");
     let http = reqwest::Client::new();
     let sl = SecureLinkCache::new(http.clone(), base, "bearer_tok".into());
@@ -196,13 +190,13 @@ async fn test_downloader_refreshes_secure_link_on_403_and_rejects_corrupt_chunk(
                 sha256: None,
                 sfc_ref: None,
             }],
+            ..DepotBody::default()
         },
     };
     let plan_ok = plan_delta(&dir, &[("100".into(), depot_ok)]).unwrap();
     execute_delta_plan(
         &dir,
         &plan_ok,
-        None,
         &sl,
         &http,
         ConcurrencyMode::Fixed(2),
@@ -226,13 +220,13 @@ async fn test_downloader_refreshes_secure_link_on_403_and_rejects_corrupt_chunk(
                 sha256: None,
                 sfc_ref: None,
             }],
+            ..DepotBody::default()
         },
     };
     let plan_bad = plan_delta(&dir, &[("100".into(), depot_bad)]).unwrap();
     let err = execute_delta_plan(
         &dir,
         &plan_bad,
-        None,
         &sl,
         &http,
         ConcurrencyMode::Fixed(2),
@@ -242,6 +236,8 @@ async fn test_downloader_refreshes_secure_link_on_403_and_rejects_corrupt_chunk(
     .await
     .unwrap_err();
     assert!(matches!(err, NebulaError::ChecksumMismatch { .. }));
+    // Two for the good chunk, and three tries for the corrupt one.
+    assert_eq!(chunk_calls.load(Ordering::SeqCst), 5);
     let msg = err.to_string();
     assert!(!msg.contains("wsSecret"));
     assert!(!msg.contains("fresh_tok"));
@@ -275,6 +271,7 @@ async fn test_downloader_preflight_space_check_and_resume_skips_valid_chunks() {
                 sha256: None,
                 sfc_ref: None,
             }],
+            ..DepotBody::default()
         },
     };
 
@@ -290,7 +287,6 @@ async fn test_downloader_preflight_space_check_and_resume_skips_valid_chunks() {
     let err = execute_delta_plan(
         &dir,
         &plan,
-        None,
         &sl,
         &http,
         ConcurrencyMode::Fixed(2),
@@ -305,7 +301,6 @@ async fn test_downloader_preflight_space_check_and_resume_skips_valid_chunks() {
     execute_delta_plan(
         &dir,
         &plan,
-        None,
         &sl,
         &http,
         ConcurrencyMode::Fixed(2),
@@ -355,24 +350,23 @@ async fn test_sfc_extraction_handles_1500_files_without_emfile() {
 
     let depot = DepotManifestEnvelope {
         version: 2,
-        depot: DepotBody { items },
-    };
-    let sfc = SmallFilesContainer {
-        chunks: vec![c1, c2],
-        size: sfc_blob.len() as u64,
-        compressed_size: 0,
+        depot: DepotBody {
+            items,
+            small_files_container: Some(SmallFilesContainer {
+                chunks: vec![c1, c2],
+            }),
+        },
     };
 
     let dir = unique_test_dir("sfc_1500");
     let plan = plan_delta(&dir, &[("100".into(), depot)]).unwrap();
-    assert_eq!(plan.sfc_files_needed.len(), 1500);
+    assert_eq!(plan.small_files[0].files.len(), 1500);
 
     let http = reqwest::Client::new();
     let sl = SecureLinkCache::new(http.clone(), base, "bearer_tok".into());
     execute_delta_plan(
         &dir,
         &plan,
-        Some(("100", &sfc)),
         &sl,
         &http,
         ConcurrencyMode::Fixed(2),
@@ -422,6 +416,7 @@ async fn test_downloader_fails_fast_on_first_chunk_error() {
                 sha256: None,
                 sfc_ref: None,
             }],
+            ..DepotBody::default()
         },
     };
     let dir = unique_test_dir("failfast_chunks");
@@ -432,7 +427,6 @@ async fn test_downloader_fails_fast_on_first_chunk_error() {
     let err = execute_delta_plan(
         &dir,
         &plan,
-        None,
         &sl,
         &http,
         ConcurrencyMode::Fixed(2),
@@ -526,6 +520,7 @@ async fn test_downloader_adaptive_mode_handles_429_retry_and_completes_all_chunk
                 sha256: None,
                 sfc_ref: None,
             }],
+            ..DepotBody::default()
         },
     };
     let dir = unique_test_dir("adaptive_429");
@@ -538,7 +533,6 @@ async fn test_downloader_adaptive_mode_handles_429_retry_and_completes_all_chunk
         execute_delta_plan(
             &dir,
             &plan,
-            None,
             &sl,
             &http,
             ConcurrencyMode::Adaptive {
@@ -578,6 +572,7 @@ async fn test_delta_execute_succeeds_with_readonly_0444_intact_file() {
                 sha256: None,
                 sfc_ref: None,
             }],
+            ..DepotBody::default()
         },
     };
     let plan = plan_delta(&dir, &[("100".into(), depot)]).unwrap();
@@ -588,7 +583,6 @@ async fn test_delta_execute_succeeds_with_readonly_0444_intact_file() {
     let res = execute_delta_plan(
         &dir,
         &plan,
-        None,
         &sl,
         &http,
         ConcurrencyMode::Fixed(2),
@@ -672,6 +666,7 @@ async fn test_downloader_cancels_mid_chunk_download_and_exits_cleanly() {
                 sha256: None,
                 sfc_ref: None,
             }],
+            ..DepotBody::default()
         },
     };
     let dir = unique_test_dir("mid_download_cancel");
@@ -690,7 +685,6 @@ async fn test_downloader_cancels_mid_chunk_download_and_exits_cleanly() {
         execute_delta_plan(
             &dir,
             &plan,
-            None,
             &sl,
             &http,
             ConcurrencyMode::Adaptive {
@@ -792,6 +786,7 @@ async fn test_adaptive_adjuster_scales_up_workers_after_a_window_with_traffic() 
                 sha256: None,
                 sfc_ref: None,
             }],
+            ..DepotBody::default()
         },
     };
     let dir = unique_test_dir("adaptive_scale_up");
@@ -814,7 +809,6 @@ async fn test_adaptive_adjuster_scales_up_workers_after_a_window_with_traffic() 
         execute_delta_plan(
             &dir,
             &plan,
-            None,
             &sl,
             &http,
             ConcurrencyMode::Adaptive {

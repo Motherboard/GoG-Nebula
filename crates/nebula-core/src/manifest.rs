@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::GameOs;
 use crate::error::NebulaError;
 use crate::fs_util::write_file_atomic;
+use crate::path_case::PathSpelling;
 
 pub const INSTALL_RECORD_FILE: &str = "nebula-install.json";
 
@@ -49,12 +50,10 @@ pub struct BuildManifest {
     pub client_id: Option<String>,
     #[serde(default)]
     pub products: Vec<ManifestProduct>,
+    /// Without the build's `offlineDepot`: in the 188 Windows builds we looked at, it
+    /// only held a project file, and GOG returned 404 for each one we tried.
     #[serde(default)]
     pub depots: Vec<DepotRef>,
-    #[serde(default)]
-    pub offline_depot: Option<OfflineDepotRef>,
-    #[serde(default)]
-    pub small_files_container: Option<SmallFilesContainer>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,23 +78,11 @@ pub struct DepotRef {
     pub os_bitness: Vec<String>,
 }
 
+/// Holds the content of all files of a depot that have an `sfcRef`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OfflineDepotRef {
-    pub manifest: String,
-    #[serde(default)]
-    pub product_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct SmallFilesContainer {
     #[serde(default)]
     pub chunks: Vec<DepotChunk>,
-    #[serde(default)]
-    pub size: u64,
-    #[serde(default)]
-    pub compressed_size: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,10 +92,13 @@ pub struct DepotManifestEnvelope {
     pub depot: DepotBody,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DepotBody {
     #[serde(default)]
     pub items: Vec<DepotItem>,
+    #[serde(default)]
+    pub small_files_container: Option<SmallFilesContainer>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -458,18 +448,66 @@ pub fn update_goggame_info_build_id(
     Ok(true)
 }
 
+/// The full code of a language that GOG may also label with a short one: `en` and
+/// `en-US` are the same language, but `es-ES` and `es-MX` are not.
+fn full_language_code(label: &str) -> String {
+    let code = label.trim().to_ascii_lowercase().replace('_', "-");
+    let full = match code.as_str() {
+        "en" => "en-us",
+        "br" => "pt-br",
+        "cn" | "zh" => "zh-hans",
+        "cs" | "cz" => "cs-cz",
+        "da" => "da-dk",
+        "el" | "gk" => "el-gr",
+        "ja" | "jp" => "ja-jp",
+        "ko" => "ko-kr",
+        "no" => "nb-no",
+        "sv" => "sv-se",
+        "uk" => "uk-ua",
+        // Most others repeat the language as the country, like `de-DE`.
+        short if short.len() == 2 => return format!("{short}-{short}"),
+        _ => return code,
+    };
+    full.to_string()
+}
+
+/// An error when the game itself has parts for some languages, but none for this one.
+/// What is left without them is not a working game.
+pub fn ensure_language_offered(
+    manifest: &BuildManifest,
+    language: &str,
+) -> Result<(), NebulaError> {
+    let offered: BTreeSet<&str> = manifest
+        .depots
+        .iter()
+        .filter(|depot| depot.product_id == manifest.base_product_id)
+        .flat_map(|depot| &depot.languages)
+        .map(String::as_str)
+        .filter(|label| *label != "*")
+        .collect();
+    let wanted = full_language_code(language);
+    if offered.is_empty() || offered.iter().any(|l| full_language_code(l) == wanted) {
+        return Ok(());
+    }
+    let offered = offered.into_iter().collect::<Vec<_>>().join(", ");
+    Err(NebulaError::Download(format!(
+        "the game is not available in {language}, only in: {offered}"
+    )))
+}
+
 pub fn select_depots<'a>(
     manifest: &'a BuildManifest,
     owned_ids: &HashSet<u64>,
     language: &str,
     include_dlcs: bool,
 ) -> Vec<&'a DepotRef> {
+    let wanted = full_language_code(language);
     let lang_matches = |depot: &DepotRef| -> bool {
         depot.languages.is_empty()
             || depot
                 .languages
                 .iter()
-                .any(|l| l == "*" || l.eq_ignore_ascii_case(language))
+                .any(|l| l == "*" || full_language_code(l) == wanted)
     };
 
     let product_allowed = |product_id: &str| -> bool {
@@ -555,13 +593,16 @@ pub fn detect_primary_executable(
                 if let Some(task) = chosen {
                     if let Some(raw_path) = task.get("path").and_then(|v| v.as_str()) {
                         if let Ok(rel) = sanitize_depot_path(raw_path) {
+                            let on_disk = |rel: PathBuf| {
+                                install_dir.join(PathSpelling::new(install_dir).resolve(&rel))
+                            };
                             let wd = task
                                 .get("workingDir")
                                 .and_then(|v| v.as_str())
                                 .filter(|s| !s.is_empty())
                                 .and_then(|w| sanitize_depot_path(w).ok())
-                                .map(|w| install_dir.join(w));
-                            return Some((install_dir.join(rel), wd));
+                                .map(on_disk);
+                            return Some((on_disk(rel), wd));
                         }
                     }
                 }
@@ -997,6 +1038,69 @@ mod tests {
         }"#;
         let dep: DepotManifestEnvelope = decompress_zlib_json(&zlib_bytes(depot_json)).unwrap();
         assert_eq!(dep.depot.items.len(), 3);
+    }
+
+    #[test]
+    fn test_short_and_full_language_codes_select_the_same_depots() {
+        let selects = |wanted: &str, label: &str| {
+            let build = serde_json::json!({
+                "version": 2, "baseProductId": "1",
+                "depots": [{"manifest": "aa", "productId": "1", "languages": [label]}],
+            });
+            let build: BuildManifest = serde_json::from_value(build).unwrap();
+            !select_depots(&build, &HashSet::new(), wanted, false).is_empty()
+        };
+        for (short, full) in [
+            ("en", "en-US"),
+            ("de", "de-DE"),
+            ("es", "es-ES"),
+            ("pt", "pt-PT"),
+            ("br", "pt-BR"),
+            ("cs", "cs-CZ"),
+            ("cz", "cs-CZ"),
+            ("ja", "ja-JP"),
+            ("jp", "ja-JP"),
+            ("zh", "zh-Hans"),
+            ("cn", "zh-Hans"),
+            ("da", "da-DK"),
+            ("el", "el-GR"),
+            ("gk", "el-GR"),
+            ("ko", "ko-KR"),
+            ("no", "nb-NO"),
+            ("sv", "sv-SE"),
+            ("uk", "uk-UA"),
+            ("ar", "ar"),
+            ("en-us", "en_US"),
+        ] {
+            assert!(selects(full, short), "{full} should select {short}");
+            assert!(selects(short, full), "{short} should select {full}");
+        }
+        for (wanted, label) in [
+            ("en-US", "de"),
+            ("es", "es-MX"),
+            ("es-MX", "es"),
+            ("pt-BR", "pt"),
+            ("zh-Hans", "zh-Hant"),
+        ] {
+            assert!(!selects(wanted, label), "{wanted} selected {label}");
+        }
+    }
+
+    #[test]
+    fn test_language_of_a_dlc_does_not_count_for_the_game() {
+        let build = serde_json::json!({
+            "version": 2, "baseProductId": "1",
+            "depots": [
+                {"manifest": "aa", "productId": "1", "languages": ["fr-FR"]},
+                {"manifest": "bb", "productId": "2", "languages": ["en-US"]},
+            ],
+        });
+        let build: BuildManifest = serde_json::from_value(build).unwrap();
+
+        let refused = ensure_language_offered(&build, "en-US").unwrap_err();
+
+        let expected = "the game is not available in en-US, only in: fr-FR";
+        assert!(refused.to_string().ends_with(expected), "{refused}");
     }
 
     #[test]

@@ -548,7 +548,7 @@ export component RunnerSettingsModal inherits Rectangle {
 
         ModalScrollBody {
             umu-field := PathField {
-                label: "umu-run Executable Path";
+                label: "umu-run Path (umu-run finds the installed one)";
                 text <=> root.umu-path;
                 enabled: root.inputs-enabled;
                 browse => { root.browse-umu(); }

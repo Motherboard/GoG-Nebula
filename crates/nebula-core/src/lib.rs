@@ -11,6 +11,7 @@ pub mod launcher;
 pub mod library;
 pub mod manifest;
 pub mod notify;
+mod path_case;
 mod power;
 pub mod proton;
 pub mod pusher;
@@ -314,6 +315,11 @@ pub(crate) mod test_support {
                 .unwrap_or_default(),
             body: String::from_utf8_lossy(&raw[body_start..]).into_owned(),
         })
+    }
+
+    /// A Windows game that is not installed.
+    pub(crate) fn sample_game() -> crate::config::GameConfig {
+        toml::from_str("name = 'Sample'\nexe = '/nowhere/sample.exe'").unwrap()
     }
 }
 

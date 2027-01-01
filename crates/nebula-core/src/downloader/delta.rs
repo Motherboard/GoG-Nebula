@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom};
@@ -12,13 +12,15 @@ use flate2::read::ZlibDecoder;
 use md5::{Digest, Md5};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tracing::{debug, warn};
 
+use crate::config::GameOs;
 use crate::error::NebulaError;
 use crate::manifest::{
     hex_encode, md5_hex, sanitize_depot_path, DepotChunk, DepotItem, DepotManifestEnvelope, SfcRef,
-    SmallFilesContainer,
 };
+use crate::path_case::PathSpelling;
 
 use super::adaptive::{AdaptiveConcurrency, ADAPTIVE_WINDOW_SECS};
 use super::blocking::run_blocking_cancellable;
@@ -27,6 +29,8 @@ use super::secure_link::SecureLinkCache;
 use super::{ConcurrencyMode, DownloadPhase, DownloadProgress, ProgressReporter};
 
 const MAX_CHUNK_RETRIES: usize = 3;
+/// How long to go on trying GOG's servers in turn for a chunk while they are down.
+const CHUNK_RETRY_TIME: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone)]
 pub struct PlannedFile {
@@ -52,6 +56,14 @@ pub struct PlannedSfcFile {
     pub flags: Vec<String>,
 }
 
+/// Small files to write, and the container of their depot that holds them.
+#[derive(Debug, Clone)]
+pub struct PlannedSmallFiles {
+    pub product_id: String,
+    pub container: Vec<DepotChunk>,
+    pub files: Vec<PlannedSfcFile>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PlannedLink {
     pub rel_path: PathBuf,
@@ -64,7 +76,8 @@ pub struct DeltaPlan {
     pub files: Vec<PlannedFile>,
     pub links: Vec<PlannedLink>,
     pub chunks_to_download: Vec<PlannedChunk>,
-    pub sfc_files_needed: Vec<PlannedSfcFile>,
+    /// Only containers with files that are needed.
+    pub small_files: Vec<PlannedSmallFiles>,
     pub bytes_to_download: u64,
     pub bytes_reused: u64,
     pub total_installed_bytes: u64,
@@ -72,7 +85,8 @@ pub struct DeltaPlan {
 }
 
 struct FileSpec {
-    product_id: String,
+    /// Its place in the list of depots.
+    depot: usize,
     chunks: Vec<DepotChunk>,
     flags: Vec<String>,
     md5: Option<String>,
@@ -136,7 +150,7 @@ pub fn plan_delta_cancellable(
     let mut file_specs: BTreeMap<PathBuf, FileSpec> = BTreeMap::new();
     let mut link_specs: BTreeMap<PathBuf, String> = BTreeMap::new();
 
-    for (product_id, depot_env) in depots {
+    for (depot, (_, depot_env)) in depots.iter().enumerate() {
         if cancel_flag.load(Ordering::Relaxed) {
             return Err(NebulaError::Cancelled);
         }
@@ -160,7 +174,7 @@ pub fn plan_delta_cancellable(
                     file_specs.insert(
                         clean,
                         FileSpec {
-                            product_id: product_id.clone(),
+                            depot,
                             chunks: chunks.clone(),
                             flags: flags.clone(),
                             md5: md5.clone(),
@@ -180,7 +194,7 @@ pub fn plan_delta_cancellable(
 
     let mut files = Vec::with_capacity(file_specs.len());
     let mut chunks_to_download = Vec::new();
-    let mut sfc_files_needed = Vec::new();
+    let mut small_files: BTreeMap<usize, Vec<PlannedSfcFile>> = BTreeMap::new();
     let mut bytes_to_download = 0u64;
     let mut bytes_reused = 0u64;
     let mut total_installed_bytes = 0u64;
@@ -194,6 +208,12 @@ pub fn plan_delta_cancellable(
         let abs_path = install_dir.join(&rel_path);
 
         if let Some(sfc_ref) = spec.sfc_ref {
+            // GOG gives a small file no checksum of its own, but lists its whole
+            // content as one chunk.
+            let expected_md5 = spec.md5.or_else(|| match &spec.chunks[..] {
+                [whole] => Some(whole.md5.clone()),
+                _ => None,
+            });
             total_installed_bytes = total_installed_bytes.saturating_add(sfc_ref.size);
             files.push(PlannedFile {
                 rel_path: rel_path.clone(),
@@ -203,7 +223,7 @@ pub fn plan_delta_cancellable(
             });
 
             let already_valid = match fs::symlink_metadata(&abs_path) {
-                Ok(meta) if meta.is_file() && meta.len() == sfc_ref.size => match spec.md5 {
+                Ok(meta) if meta.is_file() && meta.len() == sfc_ref.size => match expected_md5 {
                     Some(ref expected) => file_md5_matches(&abs_path, expected, cancel_flag)?,
                     None => true,
                 },
@@ -213,12 +233,15 @@ pub fn plan_delta_cancellable(
             if already_valid {
                 bytes_reused = bytes_reused.saturating_add(sfc_ref.size);
             } else {
-                sfc_files_needed.push(PlannedSfcFile {
-                    rel_path,
-                    sfc_ref,
-                    expected_md5: spec.md5,
-                    flags: spec.flags,
-                });
+                small_files
+                    .entry(spec.depot)
+                    .or_default()
+                    .push(PlannedSfcFile {
+                        rel_path,
+                        sfc_ref,
+                        expected_md5,
+                        flags: spec.flags,
+                    });
             }
             continue;
         }
@@ -274,7 +297,7 @@ pub fn plan_delta_cancellable(
             } else {
                 bytes_to_download = bytes_to_download.saturating_add(chunk.compressed_size);
                 chunks_to_download.push(PlannedChunk {
-                    product_id: spec.product_id.clone(),
+                    product_id: depots[spec.depot].0.clone(),
                     rel_path: rel_path.clone(),
                     offset,
                     chunk,
@@ -291,12 +314,25 @@ pub fn plan_delta_cancellable(
     }
     tracked_relative_paths.sort();
 
+    let small_files = small_files.into_iter().map(|(depot, files)| {
+        let (product_id, depot) = &depots[depot];
+        let container = depot.depot.small_files_container.as_ref().ok_or_else(|| {
+            NebulaError::Download("a depot has small files, but no smallFilesContainer".into())
+        })?;
+        Ok(PlannedSmallFiles {
+            product_id: product_id.clone(),
+            container: container.chunks.clone(),
+            files,
+        })
+    });
+    let small_files = small_files.collect::<Result<_, NebulaError>>()?;
+
     Ok(DeltaPlan {
         directories: directories.into_iter().collect(),
         files,
         links,
         chunks_to_download,
-        sfc_files_needed,
+        small_files,
         bytes_to_download,
         bytes_reused,
         total_installed_bytes,
@@ -314,12 +350,26 @@ async fn download_and_decompress_chunk(
 ) -> Result<Vec<u8>, NebulaError> {
     let mut refreshed_after_auth_err = false;
     let mut attempt = 0usize;
+    let mut last_gen = 0;
+    // The refusals (4xx) for this chunk, by URL. We give up when we are sent to one of these
+    // URLs again. A temporary failure clears them, so that every server gets another turn.
+    let mut refusals = HashMap::new();
+    let mut first_failure = None;
+    let mut keep_trying = |attempt| {
+        let since = *first_failure.get_or_insert_with(Instant::now);
+        attempt < MAX_CHUNK_RETRIES || since.elapsed() < CHUNK_RETRY_TIME
+    };
 
     loop {
         attempt += 1;
+        secure_links.leave_server(product_id, last_gen).await;
         let (gen, url) = secure_links
             .chunk_url_with_gen(product_id, &chunk.compressed_md5)
             .await?;
+        last_gen = gen;
+        if let Some(refusal) = refusals.remove(&url) {
+            return Err(refusal);
+        }
         let resp_res = http.get(&url).send().await;
 
         let resp = match resp_res {
@@ -328,7 +378,8 @@ async fn download_and_decompress_chunk(
                 if let Some(counter) = transient_errors {
                     counter.fetch_add(1, Ordering::Relaxed);
                 }
-                if attempt < MAX_CHUNK_RETRIES {
+                if keep_trying(attempt) {
+                    refusals.clear();
                     warn!(attempt, "chunk HTTP transport error; retrying");
                     tokio::time::sleep(Duration::from_millis(200 * attempt as u64)).await;
                     continue;
@@ -354,12 +405,14 @@ async fn download_and_decompress_chunk(
             if let Some(counter) = transient_errors {
                 counter.fetch_add(1, Ordering::Relaxed);
             }
-            if attempt < MAX_CHUNK_RETRIES {
+            if keep_trying(attempt) {
+                refusals.clear();
                 let wait = if status.as_u16() == 429 {
                     resp.headers()
                         .get(reqwest::header::RETRY_AFTER)
                         .and_then(|v| v.to_str().ok())
                         .and_then(|s| s.trim().parse::<u64>().ok())
+                        .filter(|secs| *secs > 0)
                         .map(|s| Duration::from_secs(s.min(5)))
                         .unwrap_or_else(|| Duration::from_millis(300 * attempt as u64))
                 } else {
@@ -370,9 +423,7 @@ async fn download_and_decompress_chunk(
                     status = status.as_u16(),
                     "CDN transient status; retrying chunk"
                 );
-                if !wait.is_zero() {
-                    tokio::time::sleep(wait).await;
-                }
+                tokio::time::sleep(wait).await;
                 continue;
             }
             return Err(NebulaError::Download(format!(
@@ -383,11 +434,13 @@ async fn download_and_decompress_chunk(
         }
 
         if !status.is_success() {
-            return Err(NebulaError::Download(format!(
+            let refusal = NebulaError::Download(format!(
                 "CDN returned HTTP {} for chunk {}",
                 status.as_u16(),
                 chunk.compressed_md5
-            )));
+            ));
+            refusals.insert(url, refusal);
+            continue;
         }
 
         let comp_bytes = match resp.bytes().await {
@@ -396,7 +449,8 @@ async fn download_and_decompress_chunk(
                 if let Some(counter) = transient_errors {
                     counter.fetch_add(1, Ordering::Relaxed);
                 }
-                if attempt < MAX_CHUNK_RETRIES {
+                if keep_trying(attempt) {
+                    refusals.clear();
                     tokio::time::sleep(Duration::from_millis(200 * attempt as u64)).await;
                     continue;
                 }
@@ -462,21 +516,13 @@ struct ConcurrencyBounds {
     adaptive: Option<(usize, usize, usize)>,
 }
 
-fn download_totals(plan: &DeltaPlan, sfc: Option<(&str, &SmallFilesContainer)>) -> (usize, u64) {
-    let sfc_chunk_count = if !plan.sfc_files_needed.is_empty() {
-        sfc.map(|(_, c)| c.chunks.len()).unwrap_or(0)
-    } else {
-        0
-    };
-    let sfc_bytes: u64 = if !plan.sfc_files_needed.is_empty() {
-        sfc.map(|(_, c)| c.chunks.iter().map(|ch| ch.compressed_size).sum())
-            .unwrap_or(0)
-    } else {
-        0
-    };
+fn download_totals(plan: &DeltaPlan) -> (usize, u64) {
+    let containers = || plan.small_files.iter().flat_map(|group| &group.container);
     (
-        plan.chunks_to_download.len() + sfc_chunk_count,
-        plan.bytes_to_download.saturating_add(sfc_bytes),
+        plan.chunks_to_download.len() + containers().count(),
+        containers().fold(plan.bytes_to_download, |sum, chunk| {
+            sum.saturating_add(chunk.compressed_size)
+        }),
     )
 }
 
@@ -796,7 +842,6 @@ pub(super) enum DeltaExecutionMode {
 pub async fn execute_delta_plan<F: Future<Output = ()>>(
     install_dir: &Path,
     plan: &DeltaPlan,
-    sfc: Option<(&str, &SmallFilesContainer)>,
     secure_links: &SecureLinkCache,
     http: &reqwest::Client,
     concurrency_mode: ConcurrencyMode,
@@ -806,7 +851,6 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
     execute_delta_plan_with_mode(
         install_dir,
         plan,
-        sfc,
         secure_links,
         http,
         concurrency_mode,
@@ -821,7 +865,6 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
 pub(super) async fn execute_delta_plan_with_mode<F: Future<Output = ()>>(
     install_dir: &Path,
     plan: &DeltaPlan,
-    sfc: Option<(&str, &SmallFilesContainer)>,
     secure_links: &SecureLinkCache,
     http: &reqwest::Client,
     concurrency_mode: ConcurrencyMode,
@@ -853,7 +896,7 @@ pub(super) async fn execute_delta_plan_with_mode<F: Future<Output = ()>>(
         .await?;
     }
 
-    let (total_chunks, total_bytes_to_download) = download_totals(plan, sfc);
+    let (total_chunks, total_bytes_to_download) = download_totals(plan);
     let bounds = concurrency_bounds(concurrency_mode);
 
     let active_concurrency = Arc::new(AtomicUsize::new(bounds.initial_target));
@@ -865,7 +908,7 @@ pub(super) async fn execute_delta_plan_with_mode<F: Future<Output = ()>>(
     );
 
     if mode == DeltaExecutionMode::Update
-        && (!plan.chunks_to_download.is_empty() || !plan.sfc_files_needed.is_empty())
+        && (!plan.chunks_to_download.is_empty() || !plan.small_files.is_empty())
     {
         // Once Gen 2 update begins writing chunks/small files into install_dir,
         // cancelling leaves a mix of old and new build files until resumed.
@@ -896,22 +939,23 @@ pub(super) async fn execute_delta_plan_with_mode<F: Future<Output = ()>>(
     )
     .await?;
 
-    let extracted_sfc = download_and_extract_small_files(
-        install_dir,
-        &plan.sfc_files_needed,
-        sfc,
-        http,
-        secure_links,
-        &transfer,
-        &mut cancel,
-    )
-    .await?;
+    for group in &plan.small_files {
+        download_and_extract_small_files(
+            install_dir,
+            group,
+            http,
+            secure_links,
+            &transfer,
+            &mut cancel,
+        )
+        .await?;
+    }
+    let extracted = plan.small_files.iter().flat_map(|group| &group.files);
+    let extracted: Arc<Vec<_>> = Arc::new(extracted.cloned().collect());
 
     if mode == DeltaExecutionMode::Verify {
         finalize_file_sizes_and_modes(install_dir, &plan.files, &mut cancel).await?;
-        if let Some(needed) = extracted_sfc {
-            verify_small_files(install_dir, needed, &mut cancel).await?;
-        }
+        verify_small_files(install_dir, extracted, &mut cancel).await?;
     } else {
         // Critical finalization phase for Gen 2 install/update: all network
         // downloads have succeeded; ignore cancel while truncating files,
@@ -919,9 +963,7 @@ pub(super) async fn execute_delta_plan_with_mode<F: Future<Output = ()>>(
         progress.enter_critical_phase(DownloadPhase::Finalizing);
         let mut never_cancel = std::future::pending::<()>();
         finalize_file_sizes_and_modes(install_dir, &plan.files, &mut never_cancel).await?;
-        if let Some(needed) = extracted_sfc {
-            verify_small_files(install_dir, needed, &mut never_cancel).await?;
-        }
+        verify_small_files(install_dir, extracted, &mut never_cancel).await?;
     }
 
     // Create symlinks last, so no file of this plan is ever written through one of them
@@ -942,13 +984,35 @@ pub(super) async fn execute_delta_plan_with_mode<F: Future<Output = ()>>(
     Ok(final_progress)
 }
 
+/// Gives paths that differ only in case the same spelling, the installed one if any.
+fn unify_path_case(
+    install_dir: &Path,
+    depots: &mut [(String, DepotManifestEnvelope)],
+) -> Result<(), NebulaError> {
+    let mut spelling = PathSpelling::new(install_dir);
+    for item in depots.iter_mut().flat_map(|(_, env)| &mut env.depot.items) {
+        if let DepotItem::DepotFile { path, .. }
+        | DepotItem::DepotDirectory { path }
+        | DepotItem::DepotLink { path, .. } = item
+        {
+            let unified = spelling.resolve(&sanitize_depot_path(path)?);
+            *path = unified.to_string_lossy().into_owned();
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn plan_delta_async<F: Future<Output = ()> + Unpin>(
     install_dir: &Path,
-    depots: Vec<(String, DepotManifestEnvelope)>,
+    mut depots: Vec<(String, DepotManifestEnvelope)>,
+    os: GameOs,
     cancel: &mut F,
 ) -> Result<DeltaPlan, NebulaError> {
     let dir_owned = install_dir.to_path_buf();
     run_blocking_cancellable(cancel, "delta planning", move |flag| {
+        if os == GameOs::Windows {
+            unify_path_case(&dir_owned, &mut depots)?;
+        }
         plan_delta_cancellable(&dir_owned, &depots, flag)
     })
     .await
@@ -998,26 +1062,15 @@ fn finalize_file_sizes_and_modes_cancellable(
     Ok(())
 }
 
-/// Download and extract needed `smallFilesContainer` files without holding all FDs open (avoids EMFILE).
+/// Download and extract the needed files of one container without holding all FDs open (avoids EMFILE).
 async fn download_and_extract_small_files<F: Future<Output = ()> + Unpin>(
     install_dir: &Path,
-    sfc_files_needed: &[PlannedSfcFile],
-    sfc: Option<(&str, &SmallFilesContainer)>,
+    group: &PlannedSmallFiles,
     http: &reqwest::Client,
     secure_links: &SecureLinkCache,
     transfer: &DeltaTransfer,
     cancel: &mut F,
-) -> Result<Option<Arc<Vec<PlannedSfcFile>>>, NebulaError> {
-    if sfc_files_needed.is_empty() {
-        return Ok(None);
-    }
-
-    let Some((sfc_product_id, container)) = sfc else {
-        return Err(NebulaError::Download(
-            "depot references smallFilesContainer but build manifest has none".into(),
-        ));
-    };
-
+) -> Result<(), NebulaError> {
     transfer.progress.report(
         DownloadPhase::ExtractingSmallFiles,
         transfer.counters.downloaded_bytes.load(Ordering::Relaxed),
@@ -1025,7 +1078,7 @@ async fn download_and_extract_small_files<F: Future<Output = ()> + Unpin>(
         1,
     );
 
-    let mut needed = sfc_files_needed.to_vec();
+    let mut needed = group.files.clone();
     needed.sort_by_key(|sf| sf.sfc_ref.offset);
     let needed = Arc::new(needed);
     {
@@ -1049,14 +1102,14 @@ async fn download_and_extract_small_files<F: Future<Output = ()> + Unpin>(
     let created = Arc::new(std::sync::Mutex::new(vec![false; needed.len()]));
 
     let mut stream_offset = 0u64;
-    for chunk in &container.chunks {
+    for chunk in &group.container {
         let raw = tokio::select! {
             biased;
             _ = &mut *cancel => return Err(NebulaError::Cancelled),
             res = download_and_decompress_chunk(
                 http,
                 secure_links,
-                sfc_product_id,
+                &group.product_id,
                 chunk,
                 Path::new("smallFilesContainer"),
                 None,
@@ -1117,7 +1170,7 @@ async fn download_and_extract_small_files<F: Future<Output = ()> + Unpin>(
             .report(DownloadPhase::ExtractingSmallFiles, dl, done, 1);
     }
 
-    Ok(Some(needed))
+    Ok(())
 }
 
 async fn verify_small_files<F: Future<Output = ()> + Unpin>(
@@ -1243,6 +1296,7 @@ mod tests {
                     sha256: None,
                     sfc_ref: None,
                 }],
+                ..DepotBody::default()
             },
         };
         let flag = std::sync::atomic::AtomicBool::new(true);
@@ -1295,6 +1349,7 @@ mod tests {
                     sha256: None,
                     sfc_ref,
                 }],
+                ..DepotBody::default()
             },
         };
         let flag = Arc::new(AtomicBool::new(false));
@@ -1362,6 +1417,7 @@ mod tests {
                     sha256: None,
                     sfc_ref: None,
                 }],
+                ..DepotBody::default()
             },
         };
         let flag = Arc::new(AtomicBool::new(false));

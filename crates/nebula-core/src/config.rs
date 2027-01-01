@@ -64,6 +64,9 @@ pub fn default_install_root() -> PathBuf {
     home_dir().join("Games").join("gog")
 }
 
+/// As `umu_path`, it means the installed one, wherever it is.
+pub(crate) const UMU_RUN: &str = "umu-run";
+
 pub const DEFAULT_AUTO_CHECK_UPDATES: bool = true;
 pub const DEFAULT_MAX_PARALLEL_UPDATE_CHECKS: usize = 4;
 pub const MIN_PARALLEL_UPDATE_CHECKS: usize = 1;
@@ -186,6 +189,7 @@ fn default_performance_mode() -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunnerConfig {
+    /// A path, a name to look for in `PATH`, or `UMU_RUN`.
     pub umu_path: PathBuf,
     pub proton_path: String,
     #[serde(default = "default_install_root")]
@@ -318,7 +322,7 @@ pub fn library_cache_path(config_dir: &Path) -> PathBuf {
     config_dir.join("library_cache.json")
 }
 
-fn home_dir() -> PathBuf {
+pub(crate) fn home_dir() -> PathBuf {
     std::env::var("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/tmp"))
@@ -326,31 +330,9 @@ fn home_dir() -> PathBuf {
 
 impl AppConfig {
     pub fn default_for_host() -> Self {
-        let home = home_dir();
-        let bg3_prefix = home.join("Games/gog/baldurs-gate-3");
-        let bg3_bin_dir =
-            bg3_prefix.join("drive_c/Program Files (x86)/GOG Galaxy/Games/Baldurs Gate 3/bin");
-
-        let mut games = BTreeMap::new();
-        games.insert(
-            "bg3".to_string(),
-            GameConfig {
-                name: "Baldur's Gate 3".to_string(),
-                gog_id: Some("1456460669".to_string()),
-                os: GameOs::Windows,
-                exe: bg3_bin_dir.join("bg3_dx11.exe"),
-                prefix: bg3_prefix,
-                install_dir: None,
-                working_dir: Some(bg3_bin_dir),
-                use_wayland: None,
-                args: Vec::new(),
-                env: BTreeMap::new(),
-            },
-        );
-
         Self {
             runner: RunnerConfig {
-                umu_path: home.join(".local/share/lutris/runtime/umu/umu-run"),
+                umu_path: PathBuf::from(UMU_RUN),
                 proton_path: "GE-Proton".to_string(),
                 install_root: default_install_root(),
                 use_wayland: false,
@@ -360,7 +342,7 @@ impl AppConfig {
             updates: UpdateConfig::default(),
             social: SocialConfig::default(),
             network: NetworkConfig::default(),
-            games,
+            games: BTreeMap::new(),
         }
     }
 
@@ -465,8 +447,7 @@ impl AppConfig {
             });
         }
         if game.os == GameOs::Windows && !game.prefix.is_dir() {
-            return Err(NebulaError::InvalidPath {
-                field: "prefix",
+            return Err(NebulaError::PrefixNotFound {
                 path: game.prefix.clone(),
             });
         }
@@ -485,22 +466,21 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::unique_test_dir;
+    use crate::test_support::{sample_game, unique_test_dir};
 
     #[test]
-    fn test_load_or_init_creates_default_bg3_config_and_roundtrips() {
+    fn test_load_or_init_creates_a_config_without_games_and_roundtrips() {
         let dir = unique_test_dir("cfg_init");
         let path = config_file_path(&dir);
         let cfg = AppConfig::load_or_init(&path).unwrap();
         assert!(path.is_file());
         assert_eq!(cfg.runner.proton_path, "GE-Proton");
-        let bg3 = cfg.get_game("bg3").unwrap();
-        assert_eq!(bg3.name, "Baldur's Gate 3");
-        assert_eq!(bg3.gog_id.as_deref(), Some("1456460669"));
-        assert!(bg3.exe.ends_with("bin/bg3_dx11.exe"));
+        assert!(cfg.games.is_empty());
 
         let reloaded = AppConfig::load_or_init(&path).unwrap();
-        assert_eq!(reloaded.games.len(), cfg.games.len());
+        assert_eq!(reloaded.runner.umu_path, Path::new("umu-run"));
+        assert_eq!(reloaded.runner.proton_path, "GE-Proton");
+        assert!(reloaded.games.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -613,6 +593,10 @@ mod tests {
         let dir = unique_test_dir("cfg_add");
         let path = config_file_path(&dir);
         let mut cfg = AppConfig::load_or_init(&path).unwrap();
+        cfg.add_game("bg3".into(), sample_game());
+        cfg.save_atomic(&path).unwrap();
+
+        let mut cfg = AppConfig::load_or_init(&path).unwrap();
         cfg.add_game(
             "witcher3".into(),
             GameConfig {
@@ -689,10 +673,7 @@ mod tests {
         );
         assert!(matches!(
             cfg.validate_game("broken_prefix"),
-            Err(NebulaError::InvalidPath {
-                field: "prefix",
-                ..
-            })
+            Err(NebulaError::PrefixNotFound { .. })
         ));
 
         cfg.add_game(
@@ -763,6 +744,19 @@ mod tests {
     }
 
     #[test]
+    fn test_refused_prefix_says_what_to_choose() {
+        let message = |path: &str| NebulaError::PrefixNotFound { path: path.into() }.to_string();
+        assert_eq!(
+            message(""),
+            "A Windows game needs a Wine prefix. Choose an existing folder; an empty one becomes a new prefix"
+        );
+        assert_eq!(
+            message("/missing"),
+            "The Wine prefix /missing does not exist. Choose an existing folder; an empty one becomes a new prefix"
+        );
+    }
+
+    #[test]
     fn test_phase1_config_toml_deserializes_with_defaults_and_resolves_install_dir() {
         let dir = unique_test_dir("cfg_p2");
         let game_root = dir.join("Baldurs Gate 3");
@@ -807,8 +801,9 @@ prefix = "{}"
 
     #[test]
     fn test_wayland_config_defaults_and_per_game_override_roundtrip() {
-        let defaults = AppConfig::default_for_host();
+        let mut defaults = AppConfig::default_for_host();
         assert!(!defaults.runner.use_wayland);
+        defaults.add_game("bg3".into(), sample_game());
         assert_eq!(defaults.get_game("bg3").unwrap().use_wayland, None);
 
         let serialized_default = toml::to_string_pretty(&defaults).unwrap();
@@ -926,6 +921,7 @@ prefix = "{}"
         assert_eq!(covers_cache_dir(&dir), dir.join("covers"));
 
         let mut cfg = AppConfig::default_for_host();
+        cfg.add_game("bg3".into(), sample_game());
         let removed = cfg.remove_game("bg3");
         assert!(removed.is_some());
         assert!(cfg.remove_game("bg3").is_none());
