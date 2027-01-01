@@ -1,8 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -162,17 +163,36 @@ pub(super) fn remove_obsolete_files(
     new_files: &[String],
 ) -> usize {
     let new_set: HashSet<&str> = new_files.iter().map(String::as_str).collect();
+    let by_lowercase: HashMap<_, _> = new_files.iter().map(|p| (p.to_lowercase(), p)).collect();
     let mut files_removed = 0usize;
     for old_rel in prev_files {
-        if !new_set.contains(old_rel.as_str()) {
-            if let Ok(clean) = sanitize_depot_path(old_rel) {
-                let abs = install_dir.join(clean);
-                if fs::symlink_metadata(&abs)
-                    .map(|m| m.is_file() || m.file_type().is_symlink())
-                    .unwrap_or(false)
-                    && fs::remove_file(&abs).is_ok()
-                {
-                    files_removed += 1;
+        if new_set.contains(old_rel.as_str()) {
+            continue;
+        }
+        let Ok(clean) = sanitize_depot_path(old_rel) else {
+            continue;
+        };
+        let abs = install_dir.join(&clean);
+        let Ok(meta) = fs::symlink_metadata(&abs) else {
+            continue;
+        };
+        let respelled = by_lowercase.get(&old_rel.to_lowercase());
+        // Both spellings can lead to one file, through a linked folder or on a disk
+        // that ignores case.
+        let is_kept = respelled
+            .and_then(|new_rel| fs::symlink_metadata(install_dir.join(new_rel)).ok())
+            .is_some_and(|kept| (kept.dev(), kept.ino()) == (meta.dev(), meta.ino()));
+        if is_kept || !(meta.is_file() || meta.file_type().is_symlink()) {
+            continue;
+        }
+        if fs::remove_file(&abs).is_ok() {
+            files_removed += 1;
+            if respelled.is_some() {
+                // An empty folder with the old spelling could hide the one in use.
+                for folder in clean.ancestors().skip(1).filter(|f| *f != Path::new("")) {
+                    if fs::remove_dir(install_dir.join(folder)).is_err() {
+                        break;
+                    }
                 }
             }
         }

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::GameOs;
 use crate::error::NebulaError;
 use crate::fs_util::write_file_atomic;
+use crate::path_case::PathSpelling;
 
 pub const INSTALL_RECORD_FILE: &str = "nebula-install.json";
 
@@ -544,13 +545,16 @@ pub fn detect_primary_executable(
                 if let Some(task) = chosen {
                     if let Some(raw_path) = task.get("path").and_then(|v| v.as_str()) {
                         if let Ok(rel) = sanitize_depot_path(raw_path) {
+                            let on_disk = |rel: PathBuf| {
+                                install_dir.join(PathSpelling::new(install_dir).resolve(&rel))
+                            };
                             let wd = task
                                 .get("workingDir")
                                 .and_then(|v| v.as_str())
                                 .filter(|s| !s.is_empty())
                                 .and_then(|w| sanitize_depot_path(w).ok())
-                                .map(|w| install_dir.join(w));
-                            return Some((install_dir.join(rel), wd));
+                                .map(on_disk);
+                            return Some((on_disk(rel), wd));
                         }
                     }
                 }

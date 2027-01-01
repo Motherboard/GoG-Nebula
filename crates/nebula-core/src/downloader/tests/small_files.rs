@@ -20,15 +20,15 @@ use crate::error::NebulaError;
 use crate::library::LibraryClient;
 use crate::manifest::{md5_hex, DepotManifestEnvelope};
 
-const GAME: &str = "6001";
-const DLC: &str = "6002";
+pub(super) const GAME: &str = "6001";
+pub(super) const DLC: &str = "6002";
 const INFO: &str = "goggame-6001.info";
 
-type Routes = HashMap<String, Vec<u8>>;
+pub(super) type Routes = HashMap<String, Vec<u8>>;
 
 /// Adds a depot and returns its entry for the build. `container` is split into
 /// two chunks. Files are `(path, offset, content)`.
-fn add_depot(
+pub(super) fn add_depot(
     routes: &mut Routes,
     product: &str,
     container: &str,
@@ -76,7 +76,7 @@ fn add_depot_list(routes: &mut Routes, product: &str, depot: Value) -> Value {
     json!({"manifest": hash, "productId": product, "languages": ["*"]})
 }
 
-fn add_build(routes: &mut Routes, id: &str, depots: Vec<Value>) {
+pub(super) fn add_build(routes: &mut Routes, id: &str, depots: Vec<Value>) {
     // GOG lists the publisher's project file here, but does not serve it.
     let (project, _) = make_chunk(b"{}");
     let item = json!({"type": "DepotFile", "path": "project.json", "chunks": [project]});
@@ -92,7 +92,7 @@ fn add_build(routes: &mut Routes, id: &str, depots: Vec<Value>) {
 }
 
 /// A GOG that offers these builds, the newest first, and the requested lines.
-async fn fake_gog(
+pub(super) async fn fake_gog(
     mut routes: Routes,
     builds: &'static [&str],
 ) -> (LibraryClient, Arc<Mutex<Vec<String>>>) {
