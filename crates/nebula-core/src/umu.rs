@@ -1,7 +1,45 @@
-//! What the output of `umu-run` says about a launch.
+//! `umu-run`, which starts Windows games: where it is, and what its output says
+//! about a launch.
 
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
+use crate::config::{home_dir, UMU_RUN};
+use crate::error::NebulaError;
 use crate::launcher::{LaunchPhase, RuntimeStep};
 use crate::proton::proton_name;
+
+/// The program that `umu_path` of the settings stands for.
+pub(crate) fn find_umu(umu_path: &Path) -> Result<PathBuf, NebulaError> {
+    let path_var = std::env::var_os("PATH");
+    find_umu_in(umu_path, path_var.as_deref(), &home_dir()).ok_or_else(|| {
+        NebulaError::UmuNotFound {
+            path: umu_path.to_path_buf(),
+        }
+    })
+}
+
+fn find_umu_in(umu_path: &Path, path_var: Option<&OsStr>, home: &Path) -> Option<PathBuf> {
+    let on_path = |name: &Path| {
+        std::env::split_paths(path_var.unwrap_or_default())
+            .map(|dir| dir.join(name))
+            .find(|program| program.is_absolute() && program.is_file())
+    };
+    let of_lutris = home.join(".local/share/lutris/runtime/umu/umu-run");
+    let is_name = umu_path.components().count() == 1;
+    let mut found = if is_name {
+        on_path(umu_path)
+    } else {
+        umu_path.is_file().then(|| umu_path.to_path_buf())
+    };
+    // Older versions wrote the one of Lutris into new settings, installed or not.
+    if umu_path == Path::new(UMU_RUN) || umu_path == of_lutris {
+        found = found
+            .or_else(|| on_path(Path::new(UMU_RUN)))
+            .or_else(|| of_lutris.is_file().then_some(of_lutris));
+    }
+    found
+}
 
 fn classify_runtime_line(line: &str) -> Option<LaunchPhase> {
     if line.contains("ntsync:")
@@ -106,6 +144,7 @@ fn runtime_name(file: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::unique_test_dir;
 
     #[test]
     fn test_classify_runtime_line_recognizes_umu_and_proton_milestones() {
@@ -195,6 +234,45 @@ mod tests {
         ] {
             assert_eq!(step(line), RuntimeStep::Checking, "{line}");
         }
+    }
+
+    #[test]
+    fn test_find_umu_takes_the_installed_one_unless_the_settings_name_another() {
+        let dir = unique_test_dir("find_umu");
+        let (home, first, second) = (dir.join("home"), dir.join("first"), dir.join("second"));
+        let path_var = std::env::join_paths([&first, &second]).unwrap();
+        let find = |umu_path: &Path| find_umu_in(umu_path, Some(&path_var), &home);
+        let install = |umu: &Path| {
+            std::fs::create_dir_all(umu.parent().unwrap()).unwrap();
+            std::fs::write(umu, "").unwrap();
+        };
+        let any = Path::new("umu-run");
+        let of_lutris = home.join(".local/share/lutris/runtime/umu/umu-run");
+        let packaged = second.join("umu-run");
+        let own = dir.join("own/umu-run");
+
+        assert_eq!(find(any), None);
+        assert_eq!(find(&of_lutris), None);
+
+        install(&of_lutris);
+        assert_eq!(find(any), Some(of_lutris.clone()));
+
+        install(&packaged);
+        assert_eq!(find(any), Some(packaged.clone()));
+        assert_eq!(find(&of_lutris), Some(of_lutris.clone()));
+
+        // Settings of an older Nebula have the one of Lutris, installed or not.
+        std::fs::remove_file(&of_lutris).unwrap();
+        assert_eq!(find(&of_lutris), Some(packaged));
+
+        // The user's own choice is not replaced by another.
+        assert_eq!(find(&own), None);
+        assert_eq!(find(Path::new("my-umu")), None);
+        install(&own);
+        install(&first.join("my-umu"));
+        assert_eq!(find(&own), Some(own.clone()));
+        assert_eq!(find(Path::new("my-umu")), Some(first.join("my-umu")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

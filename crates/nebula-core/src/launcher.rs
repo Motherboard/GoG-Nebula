@@ -16,7 +16,7 @@ use crate::comm::{CommEvent, CommHandle, CommServer, DEFAULT_COMM_ADDR};
 use crate::config::{AppConfig, GameConfig, GameOs, RunnerConfig};
 use crate::error::NebulaError;
 use crate::redacted::RedactedString;
-use crate::umu::{RunnerOutput, UmuTooOld};
+use crate::umu::{find_umu, RunnerOutput, UmuTooOld};
 
 pub const CANCELLED_EXIT_CODE: i32 = 130;
 
@@ -323,14 +323,9 @@ async fn launch_game_inner<F: Future<Output = ()>>(
     }
 
     let game = config.validate_game(slug)?;
-    if game.os == GameOs::Windows
-        && config.runner.umu_path.components().count() > 1
-        && !config.runner.umu_path.is_file()
-    {
-        return Err(NebulaError::InvalidPath {
-            field: "runner.umu_path",
-            path: config.runner.umu_path.clone(),
-        });
+    let mut runner = config.runner.clone();
+    if game.os == GameOs::Windows {
+        runner.umu_path = find_umu(&runner.umu_path)?;
     }
 
     let mut comm_task = None;
@@ -404,7 +399,7 @@ async fn launch_game_inner<F: Future<Output = ()>>(
         _ = std::future::ready(()) => {}
     }
 
-    let mut cmd = build_launch_command(&config.runner, game);
+    let mut cmd = build_launch_command(&runner, game);
     if let Some(join) = &options.join {
         // As GOG documents it for a game that does not run yet. Telling the
         // game after its sign-in is too early while it still loads.
@@ -430,7 +425,7 @@ async fn launch_game_inner<F: Future<Output = ()>>(
     }
 
     debug!(
-        runner = %config.runner.umu_path.display(),
+        runner = %runner.umu_path.display(),
         exe = %game.exe.display(),
         prefix = %game.prefix.display(),
         "spawning game process"
@@ -471,12 +466,12 @@ async fn launch_game_inner<F: Future<Output = ()>>(
 
     let wait_res = tokio::select! {
         res = child.wait() => {
-            match failed_start(&config.runner.umu_path, progress_rx.as_ref(), &mut output_readers).await {
+            match failed_start(&runner.umu_path, progress_rx.as_ref(), &mut output_readers).await {
                 Some(failure) => Err(failure),
                 None => res.map(|status| status.code().unwrap_or(1)).map_err(NebulaError::Io),
             }
         }
-        Some(too_old) = too_old_umu(&config.runner.umu_path, &mut output_readers) => {
+        Some(too_old) = too_old_umu(&runner.umu_path, &mut output_readers) => {
             terminate_child_gracefully(&mut child).await;
             Err(too_old)
         }
@@ -1793,7 +1788,7 @@ mod tests {
             let message = result.expect_err("the game must not start").to_string();
             assert_eq!(
                 message,
-                "/bin/sh is version 1.3.0, which is too old. Nebula needs umu-run 1.4 or newer"
+                "/bin/sh is version 1.3.0, which is too old. Nebula needs umu-run 1.4 or newer: update it, or set the path of another one in the settings"
             );
             assert!(started.elapsed() < Duration::from_secs(10), "{name}");
             assert!(!seen.contains(&LaunchPhase::Running), "{seen:?}");
