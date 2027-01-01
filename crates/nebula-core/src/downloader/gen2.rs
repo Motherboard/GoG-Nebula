@@ -4,25 +4,36 @@ use std::path::{Path, PathBuf};
 
 use tokio::fs;
 
+use futures_util::future::try_join_all;
+
 use crate::auth::{AuthClient, AuthTokens};
 use crate::config::GameOs;
 use crate::error::NebulaError;
+use crate::game_lock::GameLock;
 use crate::library::LibraryClient;
 use crate::manifest::{
-    detect_primary_executable_for_os, ensure_language_offered, sanitize_depot_path, select_depots,
-    BuildItem, BuildManifest, DepotManifestEnvelope, InstallRecord, InstallSource, LocalBuildInfo,
+    detect_primary_executable_for_os, ensure_language_offered, kept_info_file,
+    read_local_build_info, sanitize_depot_path, select_depots, BuildItem, BuildManifest,
+    DepotManifestEnvelope, InstallRecord, InstallSource, LocalBuildInfo,
 };
+use crate::update_marker::{mark_update_unfinished_async, update_is_unfinished};
 
-use super::delta::{execute_delta_plan_with_mode, plan_delta_async, DeltaExecutionMode, DeltaPlan};
+use super::delta::{
+    execute_delta_plan_with_finishing, execute_staged_update, plan_delta_async,
+    prepare_staged_update, DeltaPlan, Finishing,
+};
 use super::fs_safety::{check_available_space, remove_obsolete_files};
-use super::secure_link::make_secure_link_cache;
+use super::secure_link::{make_secure_link_cache, SecureLinkCache};
+use super::size::{room_for_update, update_size, Room, UpdateSize};
+use super::staging::Staging;
 use super::{
     ensure_product_owned, product_ids_for_local, until_cancelled, ConcurrencyMode, DownloadOptions,
-    DownloadPhase, DownloadProgress, InstallOutcome, ProgressReporter, UpdateOutcome,
-    VerifyOutcome,
+    DownloadPhase, InstallOutcome, ProgressReporter, UpdateOutcome, VerifyOutcome,
 };
 
-async fn fetch_build_and_depots(
+const DEPOT_LISTS_AT_A_TIME: usize = 8;
+
+pub(super) async fn fetch_build_and_depots(
     library_client: &LibraryClient,
     build_link: &str,
     owned_ids: &HashSet<u64>,
@@ -60,25 +71,53 @@ async fn fetch_selected_depots(
     let mut depots = Vec::with_capacity(selected.len());
     let mut installed_dlcs = BTreeSet::new();
 
-    for dref in selected {
-        if dref.product_id != build_manifest.base_product_id {
-            installed_dlcs.insert(dref.product_id.clone());
+    for some in selected.chunks(DEPOT_LISTS_AT_A_TIME) {
+        let lists = some
+            .iter()
+            .map(|dref| library_client.fetch_depot_manifest(&dref.manifest));
+        for (dref, env) in some.iter().zip(try_join_all(lists).await?) {
+            if dref.product_id != build_manifest.base_product_id {
+                installed_dlcs.insert(dref.product_id.clone());
+            }
+            depots.push((dref.product_id.clone(), env));
         }
-        let env = library_client.fetch_depot_manifest(&dref.manifest).await?;
-        depots.push((dref.product_id.clone(), env));
     }
 
     Ok((depots, installed_dlcs.into_iter().collect()))
+}
+
+/// What the installed build consists of. `None` if GOG no longer lists it.
+pub(super) async fn installed_depots(
+    library_client: &LibraryClient,
+    gog_id: &str,
+    builds: &[BuildItem],
+    local: &LocalBuildInfo,
+    owned_ids: &HashSet<u64>,
+) -> Result<Option<Vec<(String, DepotManifestEnvelope)>>, NebulaError> {
+    let Some(build) = builds
+        .iter()
+        .find(|b| b.build_id == local.build_id && b.generation == 2)
+    else {
+        return Ok(None);
+    };
+    let (_, depots, _) = fetch_build_and_depots(
+        library_client,
+        &build.link,
+        &product_ids_for_local(gog_id, local, owned_ids),
+        local.language.as_deref().unwrap_or("en-US"),
+        local.include_dlcs.unwrap_or(true),
+    )
+    .await?;
+    Ok(Some(depots))
 }
 
 /// Keep an existing customized `goggame-<id>.info`
 /// (e.g., custom `playTasks` launching `bin/bg3_dx11.exe` directly) during update/verify,
 /// while keeping it in `tracked_relative_paths` so obsolete-file cleanup never removes it.
 fn preserve_existing_goggame_info(install_dir: &Path, gog_id: &str, plan: &mut DeltaPlan) {
-    let info_rel = PathBuf::from(format!("goggame-{gog_id}.info"));
-    if !install_dir.join(&info_rel).is_file() {
+    let Some(info_rel) = kept_info_file(install_dir, gog_id) else {
         return;
-    }
+    };
     let mut skipped_comp_bytes = 0u64;
     plan.chunks_to_download.retain(|c| {
         if c.rel_path == info_rel {
@@ -96,37 +135,9 @@ fn preserve_existing_goggame_info(install_dir: &Path, gog_id: &str, plan: &mut D
     plan.files.retain(|f| f.rel_path != info_rel);
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_delta_plan<F: Future<Output = ()> + Unpin>(
-    install_dir: &Path,
-    prepare_dir: Option<&Path>,
-    plan: &DeltaPlan,
-    library_client: &LibraryClient,
-    tokens: &AuthTokens,
-    auth_refresher: Option<(&AuthClient, Option<&Path>)>,
-    concurrency: ConcurrencyMode,
-    progress: &ProgressReporter,
-    mode: DeltaExecutionMode,
-    cancel: &mut F,
-) -> Result<DownloadProgress, NebulaError> {
-    let space_needed = plan.total_installed_bytes.saturating_sub(plan.bytes_reused);
-    check_available_space(install_dir, space_needed)?;
-    if let Some(dir) = prepare_dir {
-        fs::create_dir_all(dir).await?;
-    }
-
-    let secure_links = make_secure_link_cache(library_client, tokens, auth_refresher);
-    execute_delta_plan_with_mode(
-        install_dir,
-        plan,
-        &secure_links,
-        library_client.http_client(),
-        concurrency,
-        progress.sender(),
-        mode,
-        &mut *cancel,
-    )
-    .await
+fn check_room_for(install_dir: &Path, plan: &DeltaPlan) -> Result<(), NebulaError> {
+    let needed = plan.total_installed_bytes.saturating_sub(plan.bytes_reused);
+    check_available_space(install_dir, needed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -134,6 +145,7 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     library_client: &LibraryClient,
     product_id: &str,
     slug: &str,
+    title: &str,
     latest: &BuildItem,
     owned_ids: &HashSet<u64>,
     tokens: &AuthTokens,
@@ -164,19 +176,36 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
         GameOs::Linux => container.to_path_buf(),
     };
 
-    progress.phase(DownloadPhase::PlanningDelta);
-    let plan = plan_delta_async(&install_dir, depots, options.os, cancel).await?;
-    let prepare_dir = (options.os == GameOs::Windows).then_some(container);
-    let final_prog = run_delta_plan(
+    // Before the installed files are read, as that can take minutes.
+    let acquire = || GameLock::acquire_async(install_dir.clone(), title.to_string());
+    let held = match install_dir.is_dir() {
+        true => Some(acquire().await?),
+        false => None,
+    };
+    let plan = plan_delta_async(&install_dir, depots, options.os, progress, cancel).await?;
+    // Before the folders, so that a refused installation leaves none behind.
+    check_room_for(&install_dir, &plan)?;
+    fs::create_dir_all(container).await?;
+    fs::create_dir_all(&install_dir).await?;
+    let lock = match held {
+        Some(lock) => lock,
+        None => acquire().await?,
+    };
+    let secure_links = make_secure_link_cache(library_client, tokens, auth_refresher);
+    let installed = read_local_build_info(&install_dir, product_id);
+    if matches!(installed, Ok(Some(local)) if local.build_id != latest.build_id) {
+        until_cancelled(cancel, fetch_links(&plan, &secure_links)).await?;
+        // From here on the folder can hold files of two versions.
+        mark_update_unfinished_async(&install_dir).await?;
+    }
+    let final_prog = execute_delta_plan_with_finishing(
         &install_dir,
-        prepare_dir,
         &plan,
-        library_client,
-        tokens,
-        auth_refresher,
+        &secure_links,
+        library_client.http_client(),
         options.concurrency,
-        progress,
-        DeltaExecutionMode::Install,
+        progress.sender(),
+        Finishing::Uninterrupted,
         cancel,
     )
     .await?;
@@ -221,54 +250,154 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
         working_dir,
         bytes_downloaded: final_prog.bytes_downloaded,
         bytes_reused: final_prog.bytes_reused,
+        _lock: lock,
     })
+}
+
+/// Whether an update can only be made by changing the game's files directly. That
+/// is an error unless the user agreed to it, and also if even that has no room.
+fn must_update_in_place(
+    room: Room,
+    size: &UpdateSize,
+    slug: &str,
+    agreed: bool,
+) -> Result<bool, NebulaError> {
+    match room {
+        Room::Enough => Ok(false),
+        Room::OnlyInPlace { .. } if agreed => Ok(true),
+        Room::OnlyInPlace { available } => Err(NebulaError::NoRoomToDownloadFirst {
+            slug: slug.to_string(),
+            download: size.download,
+            available,
+        }),
+        Room::TooLittle {
+            required,
+            available,
+        } => Err(NebulaError::InsufficientSpace {
+            required,
+            available,
+        }),
+    }
+}
+
+/// Gets the links that the download needs, and keeps them in `links`, so that no
+/// file of an installed game is changed if GOG cannot be reached.
+async fn fetch_links(plan: &DeltaPlan, links: &SecureLinkCache) -> Result<(), NebulaError> {
+    let chunks = plan.chunks_to_download.iter();
+    let chunks = chunks.map(|planned| (&planned.product_id, &planned.chunk));
+    let small_files = plan.small_files.iter();
+    let containers = small_files.flat_map(|s| s.container.iter().map(|c| (&s.product_id, c)));
+    let one_of_each_product: BTreeMap<_, _> = chunks.chain(containers).collect();
+    for (product_id, chunk) in one_of_each_product {
+        links.chunk_url(product_id, &chunk.compressed_md5).await?;
+    }
+    Ok(())
+}
+
+/// From here on the update cannot be cancelled, and the game cannot be played until
+/// it is finished.
+async fn begin_update_in_place(
+    install_dir: &Path,
+    progress: &ProgressReporter,
+) -> Result<(), NebulaError> {
+    progress.enter_critical_phase(DownloadPhase::Downloading);
+    let staging = Staging::new(install_dir);
+    let cleared = tokio::task::spawn_blocking(move || staging.clear()).await;
+    cleared.map_err(|e| NebulaError::Download(format!("update cleanup task failed: {e}")))??;
+    mark_update_unfinished_async(install_dir).await
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     library_client: &LibraryClient,
+    slug: &str,
     gog_id: &str,
     os: GameOs,
     install_dir: &Path,
+    builds: &[BuildItem],
     latest: &BuildItem,
+    local: Option<&LocalBuildInfo>,
     prior_record: Option<InstallRecord>,
     owned_ids: &HashSet<u64>,
     effective_lang: String,
     effective_include_dlcs: bool,
     concurrency: ConcurrencyMode,
+    may_update_in_place: bool,
     tokens: &AuthTokens,
     auth_refresher: Option<(&AuthClient, Option<&Path>)>,
     progress: &ProgressReporter,
     cancel: &mut F,
 ) -> Result<UpdateOutcome, NebulaError> {
-    let (_, depots, installed_dlcs) = until_cancelled(
-        cancel,
-        fetch_build_and_depots(
+    // After an interrupted update the files are not as the list of that build says.
+    let local = local.filter(|_| !update_is_unfinished(install_dir));
+    let ((_, mut depots, installed_dlcs), installed) = until_cancelled(cancel, async {
+        let new = fetch_build_and_depots(
             library_client,
             &latest.link,
             owned_ids,
             &effective_lang,
             effective_include_dlcs,
-        ),
-    )
+        );
+        let installed = async {
+            let depots = installed_depots(library_client, gog_id, builds, local?, owned_ids);
+            depots.await.ok().flatten()
+        };
+        let (new, installed) = tokio::join!(new, installed);
+        Ok((new?, installed))
+    })
     .await?;
 
-    progress.phase(DownloadPhase::PlanningDelta);
-    let mut plan = plan_delta_async(install_dir, depots, os, cancel).await?;
+    // Ask now if possible, as reading the installed files can take minutes.
+    let (dir, id) = (install_dir.to_path_buf(), gog_id.to_string());
+    let (depots, estimate) = tokio::task::spawn_blocking(move || {
+        let size =
+            installed.and_then(|mut old| update_size(&dir, &id, os, &mut old, &mut depots).ok());
+        let estimate = size
+            .map(|size| room_for_update(&dir, &size).map(|room| (size, room)))
+            .transpose();
+        (depots, estimate)
+    })
+    .await
+    .map_err(|e| NebulaError::Download(format!("update size task failed: {e}")))?;
+    if let Some((size, room)) = estimate? {
+        must_update_in_place(room, &size, slug, may_update_in_place)?;
+    }
+
+    let mut plan = plan_delta_async(install_dir, depots, os, progress, cancel).await?;
     preserve_existing_goggame_info(install_dir, gog_id, &mut plan);
-    let final_prog = run_delta_plan(
-        install_dir,
-        None,
-        &plan,
-        library_client,
-        tokens,
-        auth_refresher,
-        concurrency,
-        progress,
-        DeltaExecutionMode::Update,
-        cancel,
-    )
-    .await?;
+    let staged = prepare_staged_update(install_dir, &plan, cancel).await?;
+    let in_place = must_update_in_place(staged.room, &staged.size, slug, may_update_in_place)?;
+
+    let secure_links = make_secure_link_cache(library_client, tokens, auth_refresher);
+    let http = library_client.http_client();
+    let sender = progress.sender();
+    let final_prog = if in_place {
+        until_cancelled(cancel, fetch_links(&plan, &secure_links)).await?;
+        begin_update_in_place(install_dir, progress).await?;
+        execute_delta_plan_with_finishing(
+            install_dir,
+            &plan,
+            &secure_links,
+            http,
+            concurrency,
+            sender,
+            Finishing::Uninterrupted,
+            std::future::pending(),
+        )
+        .await?
+    } else {
+        execute_staged_update(
+            install_dir,
+            &plan,
+            staged,
+            &secure_links,
+            http,
+            concurrency,
+            sender,
+            cancel,
+        )
+        .await?
+    };
 
     progress.enter_critical_phase(DownloadPhase::Finalizing);
     let files_removed = match prior_record {
@@ -352,8 +481,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
     )
     .await?;
 
-    progress.phase(DownloadPhase::PlanningDelta);
-    let mut plan = plan_delta_async(install_dir, depots, os, cancel).await?;
+    let mut plan = plan_delta_async(install_dir, depots, os, progress, cancel).await?;
     preserve_existing_goggame_info(install_dir, gog_id, &mut plan);
     if !plan.chunks_to_download.is_empty() || !plan.small_files.is_empty() {
         ensure_product_owned(
@@ -363,16 +491,15 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
             "local verification found missing/corrupt files that cannot be repaired without ownership",
         )?;
     }
-    let final_prog = run_delta_plan(
+    check_room_for(install_dir, &plan)?;
+    let final_prog = execute_delta_plan_with_finishing(
         install_dir,
-        None,
         &plan,
-        library_client,
-        tokens,
-        auth_refresher,
+        &make_secure_link_cache(library_client, tokens, auth_refresher),
+        library_client.http_client(),
         concurrency,
-        progress,
-        DeltaExecutionMode::Verify,
+        progress.sender(),
+        Finishing::Cancellable,
         cancel,
     )
     .await?;

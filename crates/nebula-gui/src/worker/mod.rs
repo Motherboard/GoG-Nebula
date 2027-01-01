@@ -2,12 +2,14 @@ mod auth;
 mod commands;
 mod events;
 mod jobs;
+mod play;
 mod proton;
+mod shortcuts;
 mod social;
 mod updates;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -19,7 +21,8 @@ use std::time::Duration;
 use nebula_core::auth::AuthClient;
 use nebula_core::comm::{CommHandle, DEFAULT_COMM_ADDR};
 use nebula_core::config::{
-    auth_file_path, config_file_path, covers_cache_dir, library_cache_path, AppConfig, GameOs,
+    auth_file_path, config_file_path, covers_cache_dir, default_config_dir, default_data_home,
+    library_cache_path, AppConfig, GameOs,
 };
 use nebula_core::downloader::DownloadPhase;
 use nebula_core::error::NebulaError;
@@ -36,6 +39,8 @@ use tracing::{debug, info, warn};
 
 use crate::covers::{load_or_fetch_cover, DecodedCover};
 use crate::join_state::GameRun;
+use crate::play_state::{PlayCommand, PlayView};
+use crate::program::own_program;
 use crate::social_state::{SocialSnapshot, SocialState};
 use crate::state::{
     compute_action_guards, launch_percent_label, launch_phase_label, project_detail, project_rows,
@@ -48,6 +53,7 @@ use self::events::InternalEvent;
 use self::jobs::ActiveJobHandle;
 #[cfg(test)]
 use self::jobs::{spawn_progress_forwarder, JobOutcome};
+use self::play::PlayFlow;
 use self::proton::ProtonState;
 pub use self::social::SocialCommand;
 use self::social::{Lobby, SocialRuntime};
@@ -131,6 +137,8 @@ pub struct UiSnapshot {
 
 pub trait UiSink: Send + Sync + 'static {
     fn push_snapshot(&self, snapshot: UiSnapshot);
+    /// The one game of [`UiCommand::InitPlay`]. Sent only when it changed.
+    fn push_play(&self, view: PlayView);
     /// Friends. Sent only when something about them changed.
     fn push_social(&self, snapshot: SocialSnapshot);
     /// Whether this desktop can show [`SocialSnapshot::over_game`].
@@ -149,14 +157,33 @@ pub trait UiSink: Send + Sync + 'static {
     fn push_modal_error(&self, modal: ModalKind, message: String);
     fn push_modal_closed(&self, modal: ModalKind);
     fn push_login_busy(&self, busy: bool);
+    /// An update found too little room to be downloaded first.
+    fn push_in_place_question(&self, question: InPlaceQuestion);
     fn push_confirm_close(&self);
     fn push_shutting_down(&self);
     fn push_quit_ready(&self);
 }
 
+/// Whether to update a game by changing its files directly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InPlaceQuestion {
+    pub slug: String,
+    pub title: String,
+    /// Bytes, as it is downloaded.
+    pub download: u64,
+    pub available: u64,
+}
+
 #[derive(Debug, Clone)]
 pub enum UiCommand {
     Init,
+    /// Instead of `Init`, to start this game only.
+    InitPlay {
+        slug: String,
+        /// How long the player waits for GOG at most.
+        check_limit: Duration,
+    },
+    Play(PlayCommand),
     SetTab(TabKind),
     SetSearch(String),
     SelectGame(GameKey),
@@ -191,6 +218,8 @@ pub enum UiCommand {
     },
     UpdateGame {
         slug: String,
+        /// The user agreed to change the files directly if there is too little room.
+        in_place: bool,
     },
     VerifyGame {
         slug: String,
@@ -208,6 +237,10 @@ pub enum UiCommand {
     OpenLaunchOptions(String),
     SaveLaunchOptions(LaunchOptionsDraft),
     RemoveGame {
+        slug: String,
+    },
+    /// An entry in the desktop's application menu that plays the game.
+    CreateShortcut {
         slug: String,
     },
     OpenRunnerSettings,
@@ -331,6 +364,12 @@ struct WorkerServices {
     /// Where games find us.
     comm_addr: SocketAddr,
     notifier: Arc<dyn DesktopNotifier>,
+    /// This program, to start it again.
+    program: Option<PathBuf>,
+    /// Where desktops look for menu entries.
+    data_home: PathBuf,
+    /// What this program uses if it is not told otherwise.
+    default_config_dir: PathBuf,
 }
 
 impl WorkerServices {
@@ -364,6 +403,9 @@ impl WorkerServices {
             proton_client,
             comm_addr: LaunchOptions::default().comm_addr,
             notifier: Arc::new(NotifySendNotifier::new()),
+            program: own_program().ok(),
+            data_home: default_data_home(),
+            default_config_dir: default_config_dir(),
         })
     }
 }
@@ -404,6 +446,11 @@ struct WorkerState {
     proton: ProtonState,
     comm_addr: SocketAddr,
     notifier: Arc<dyn DesktopNotifier>,
+    program: Option<PathBuf>,
+    data_home: PathBuf,
+    default_config_dir: PathBuf,
+    /// Only in the window for one game.
+    play: Option<PlayFlow>,
     social: SocialState,
     /// Runs while an account is signed in that GOG accepts.
     social_runtime: Option<SocialRuntime>,
@@ -452,6 +499,10 @@ impl WorkerState {
             proton: ProtonState::new(services.proton_client),
             comm_addr: services.comm_addr,
             notifier: services.notifier,
+            program: services.program,
+            data_home: services.data_home,
+            default_config_dir: services.default_config_dir,
+            play: None,
             social: SocialState::default(),
             social_runtime: None,
             last_social: None,
@@ -485,7 +536,7 @@ impl WorkerState {
             .config
             .games
             .iter()
-            .filter(|(_, game)| game.gog_id.is_some())
+            .filter(|(slug, game)| game.gog_id.is_some() && self.shows_game(slug))
             .map(|(slug, game)| (slug.clone(), game.clone()))
             .collect();
         let info = tokio::task::spawn_blocking(move || {
@@ -621,6 +672,11 @@ impl WorkerState {
     }
 
     fn push_snapshot_and_maybe_cover(&mut self) {
+        // The window for one game has no list.
+        if self.play.is_some() {
+            self.push_play();
+            return self.push_social();
+        }
         let running = self.running_status_map();
         let job_view = self.active_job.as_ref().map(|j| j.latest_view.clone());
         let rows = {
@@ -734,8 +790,13 @@ impl WorkerState {
     async fn perform_quit_with_timeout(&mut self, shutdown_timeout: Duration) {
         // Prevent any new refreshes (including ones from dying games/jobs
         // during teardown) from starting, while still waiting for any already
-        // in-flight refresh to persist its rotated token.
-        self.auth_client.begin_shutdown();
+        // in-flight refresh to persist its rotated token. An update in place
+        // still downloads in its critical phase, so it may need one.
+        let job = self.active_job.as_ref();
+        let job_was_critical = job.is_some_and(ActiveJobHandle::is_in_critical_phase);
+        if !job_was_critical {
+            self.auth_client.begin_shutdown();
+        }
         if let Some(h) = self.cover_task.take() {
             h.abort();
         }
@@ -755,11 +816,10 @@ impl WorkerState {
         // Handle active job separately so critical-phase extraction / Gen 2
         // finalization is never cancelled and never cut short by the quit
         // timeout (which would exit the process mid-write).
-        let (mut remaining_job_join, job_progress_rx, job_was_critical, _held_cancel_tx) =
+        let (mut remaining_job_join, job_progress_rx, _held_cancel_tx) =
             if let Some(mut job) = self.active_job.take() {
                 job.progress_task.abort();
-                let was_critical = job.is_in_critical_phase();
-                let held_cancel_tx = if was_critical {
+                let held_cancel_tx = if job_was_critical {
                     // Keep `cancel_tx` alive (unsent) until `job.join` finishes
                     // so `cancel_rx` does not resolve via sender drop.
                     job.cancel_tx.take()
@@ -769,14 +829,9 @@ impl WorkerState {
                     }
                     None
                 };
-                (
-                    Some(job.join),
-                    job.progress_rx,
-                    was_critical,
-                    held_cancel_tx,
-                )
+                (Some(job.join), job.progress_rx, held_cancel_tx)
             } else {
-                (None, None, false, None)
+                (None, None, None)
             };
 
         let social = self.social_runtime.take();
@@ -816,6 +871,7 @@ impl WorkerState {
                 let _ = j.await;
             }
         }
+        self.auth_client.begin_shutdown();
         let warm_task = self.token_warm_task.take();
         let auth_client = self.auth_client.clone();
         let _ = tokio::time::timeout(AuthClient::SHUTDOWN_WAIT_TIMEOUT, async {
@@ -936,10 +992,14 @@ async fn run_worker_loop_with_shutdown<F: Future<Output = ()>>(
                 }
             }
             _ = auto_update_tick.tick() => {
-                if state.config.updates.auto_check_updates {
+                if state.config.updates.auto_check_updates && state.play.is_none() {
                     state.enqueue_auto_update_checks();
                 }
             }
+        }
+        if state.play_is_over() {
+            state.perform_quit().await;
+            break;
         }
     }
 }

@@ -12,7 +12,7 @@ use crate::downloader::fs_safety::remove_obsolete_files;
 use crate::downloader::test_support::{mock_owned_cache, mock_tokens, unique_test_dir};
 use crate::downloader::{
     install_game, update_game, verify_game, ConcurrencyMode, DownloadOptions, InstallSummary,
-    UpdateOptions,
+    ProgressReporter, UpdateOptions,
 };
 use crate::library::LibraryClient;
 
@@ -44,7 +44,7 @@ async fn install(client: &LibraryClient, config: &mut AppConfig, dir: &Path) -> 
     done.await.unwrap()
 }
 
-/// Every file below `dir`, except the install record.
+/// Every file below `dir`, except Nebula's own.
 fn names(dir: &Path) -> Vec<String> {
     let mut names = Vec::new();
     for entry in fs::read_dir(dir).unwrap().map(Result::unwrap) {
@@ -55,7 +55,7 @@ fn names(dir: &Path) -> Vec<String> {
                     .iter()
                     .map(|n| format!("{name}/{n}")),
             );
-        } else if name != "nebula-install.json" {
+        } else if !["nebula-install.json", ".nebula.lock"].contains(&&*name) {
             names.push(name);
         }
     }
@@ -194,8 +194,9 @@ async fn test_linux_games_keep_names_that_differ_only_in_case() {
     let depot = serde_json::json!({"depot": {"items": [item("data/a"), item("Data/a")]}});
     let depots = vec![(GAME.to_string(), serde_json::from_value(depot).unwrap())];
     let mut never = std::future::pending();
+    let progress = ProgressReporter::default();
 
-    let plan = plan_delta_async(&dir, depots, GameOs::Linux, &mut never).await;
+    let plan = plan_delta_async(&dir, depots, GameOs::Linux, &progress, &mut never).await;
 
     assert_eq!(plan.unwrap().tracked_relative_paths, ["Data/a", "data/a"]);
 }
@@ -211,8 +212,9 @@ async fn test_folders_and_links_follow_the_spelling_of_the_files() {
     let depot = serde_json::from_value(serde_json::json!({"depot": {"items": items}}));
     let depots = vec![(GAME.to_string(), depot.unwrap())];
     let mut never = std::future::pending();
+    let progress = ProgressReporter::default();
 
-    let plan = plan_delta_async(&dir, depots, GameOs::Windows, &mut never).await;
+    let plan = plan_delta_async(&dir, depots, GameOs::Windows, &progress, &mut never).await;
 
     let plan = plan.unwrap();
     assert_eq!(plan.directories, [Path::new("Data/Sub")]);

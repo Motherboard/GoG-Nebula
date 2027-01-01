@@ -6,6 +6,7 @@ use super::joins::Game;
 use super::*;
 use crate::join_state::ActionView;
 use crate::social_state::PanelView;
+use crate::worker::play::tests::playing;
 use crate::worker::social::Lobby;
 
 const INVITE_BOB: &str = "POST /users/2/game_invitations";
@@ -248,6 +249,34 @@ async fn test_a_new_lobby_opens_friends_and_notifies_once() {
     rig.state.config.social.desktop_notifications = false;
     rig.lobby_opened("third").await;
     assert_eq!(rig.notified().len(), 2);
+}
+
+/// Its window has no friends, and is hidden while the game runs.
+#[tokio::test]
+async fn test_lobby_from_a_shortcut_points_to_the_window() {
+    let mut rig = Rig::with_bob("lobby_shortcut").await;
+    rig.run();
+    let _game = rig.sign_in().await;
+    rig.open_tab(TabKind::Installed).await;
+    rig.state.play = Some(playing("g1"));
+    rig.until("the game", |r| r.state.running_games["g1"].comm.is_some())
+        .await;
+    for _ in 0..2 {
+        rig.lobby_opened("lobby").await;
+        let once = ["To invite friends, start the game from the GoG-Nebula window."];
+        assert_eq!(rig.notified(), once);
+    }
+    // Friends on screen are asked about more often.
+    assert!(!rig.state.friends_open);
+    rig.state.config.social.desktop_notifications = false;
+    rig.lobby_opened("second").await;
+    assert_eq!(rig.notified().len(), 1);
+
+    rig.state.config.social.desktop_notifications = true;
+    rig.sink.shows_over_games.store(true, Relaxed);
+    rig.lobby_opened("third").await;
+    assert!(rig.panel().is_some());
+    assert_eq!(rig.notified().len(), 1);
 }
 
 #[tokio::test]

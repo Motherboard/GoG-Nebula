@@ -49,6 +49,22 @@ pub(in crate::downloader) fn installer_part_name(file_id: &str, version: &str) -
     )
 }
 
+/// How much of a game's installers is already downloaded, also of an older version:
+/// that is deleted before the new one is loaded.
+pub(in crate::downloader) fn downloaded_size(install_dir: &Path) -> u64 {
+    let is_part = |entry: &std::fs::DirEntry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        name.starts_with(".installer-") && name.ends_with(".sh.part")
+    };
+    let entries = std::fs::read_dir(install_dir).into_iter().flatten();
+    let parts = entries.flatten().filter(is_part);
+    parts
+        .flat_map(|part| part.metadata())
+        .map(|m| m.len())
+        .sum()
+}
+
 /// Remove leftover partial downloads of the same installer file from other versions (or from
 /// the older, version-less naming scheme) so they are never resumed or left behind.
 async fn remove_stale_installer_parts(install_dir: &Path, file_tag: &str, keep_name: &str) {
@@ -508,8 +524,9 @@ pub(super) async fn download_mojosetup_parts<F: Future<Output = ()> + Unpin>(
     Ok((total_downloaded, total_reused, part_paths))
 }
 
-/// Extracts all completely downloaded `.part` installer files in a non-cancellable
-/// critical phase and removes each `.part` file once extracted.
+/// Extracts all completely downloaded `.part` installer files and removes each once
+/// it is extracted. This is a critical phase: it does not honor cancellation, so that
+/// files are never left half-overwritten.
 pub(super) async fn extract_mojosetup_parts(
     part_paths: &[PathBuf],
     install_dir: &Path,
@@ -806,15 +823,10 @@ mod tests {
             tokio::sync::watch::channel(crate::downloader::DownloadProgress::default());
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
         let saw_critical = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let saw_unplayable = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let saw_critical_clone = saw_critical.clone();
-        let saw_unplayable_clone = saw_unplayable.clone();
         tokio::spawn(async move {
             loop {
                 let p = progress_rx.borrow().clone();
-                if p.cancel_leaves_unplayable {
-                    saw_unplayable_clone.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
                 if p.phase == DownloadPhase::ExtractingSmallFiles {
                     if p.in_critical_phase {
                         saw_critical_clone.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -850,10 +862,6 @@ mod tests {
         assert!(
             saw_critical.load(std::sync::atomic::Ordering::Relaxed),
             "MojoSetup extraction must enter critical phase"
-        );
-        assert!(
-            !saw_unplayable.load(std::sync::atomic::Ordering::Relaxed),
-            "MojoSetup must not set Gen 2 cancel_leaves_unplayable flag"
         );
         assert!(
             install_dir.join("start.sh").is_file(),

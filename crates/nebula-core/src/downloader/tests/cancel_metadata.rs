@@ -303,6 +303,7 @@ async fn update_with_cancel(
             lang: None,
             include_dlcs: None,
             concurrency: ConcurrencyMode::Fixed(1),
+            ..UpdateOptions::default()
         },
         None,
         server.cancel_on_stall(),

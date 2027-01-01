@@ -159,6 +159,24 @@ pub fn write_file_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_file_atomic_with_counter(path, bytes, "file", true, &ATOMIC_TMP_COUNTER)
 }
 
+/// Waits until everything written to the disk that holds `dir` is really on it.
+/// One call for many files is faster than syncing each of them.
+#[cfg(target_os = "linux")]
+pub(crate) fn sync_disk_of(dir: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let dir = fs::File::open(dir)?;
+    // SAFETY: `dir` holds a valid open descriptor during the call.
+    if unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn sync_disk_of(_dir: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 #[cfg(unix)]
 pub(crate) struct SiblingFileLock {
     _file: fs::File,

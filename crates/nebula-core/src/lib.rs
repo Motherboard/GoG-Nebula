@@ -4,6 +4,7 @@ pub mod config;
 pub mod downloader;
 pub mod error;
 pub mod fs_util;
+pub mod game_lock;
 pub mod gogpb;
 pub mod http;
 mod ip_order;
@@ -18,6 +19,7 @@ pub mod pusher;
 pub mod redacted;
 pub mod social;
 mod umu;
+pub mod update_marker;
 
 pub mod proto {
     pub mod pb {

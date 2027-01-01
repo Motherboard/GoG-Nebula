@@ -264,15 +264,12 @@ pub fn bind(ui: &MainWindow, commands: UnboundedSender<UiCommand>) {
 
 #[cfg(test)]
 mod tests {
-    use std::rc::Rc;
-
-    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-    use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
-    use slint::{LogicalPosition, LogicalSize, PlatformError, Rgb8Pixel};
+    use slint::LogicalSize;
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
     use crate::social_state::{FriendDetail, FriendRow, OverGame, SearchView};
+    use crate::ui_test::{click, draw, window_in_memory};
 
     fn snapshot() -> SocialSnapshot {
         SocialSnapshot {
@@ -349,39 +346,6 @@ mod tests {
         assert!(closes_remove_dialog(3, "1", &shown));
     }
 
-    /// Draws the window into memory.
-    struct InMemory(Rc<MinimalSoftwareWindow>);
-
-    impl Platform for InMemory {
-        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-            Ok(self.0.clone())
-        }
-    }
-
-    fn click(window: &MinimalSoftwareWindow, (x, y): (f32, f32)) {
-        let position = LogicalPosition::new(x, y);
-        let button = PointerEventButton::Left;
-        for event in [
-            WindowEvent::PointerMoved { position },
-            WindowEvent::PointerPressed { position, button },
-            WindowEvent::PointerReleased { position, button },
-        ] {
-            window.window().dispatch_event(event);
-        }
-        draw(window);
-    }
-
-    /// Also lays the window out, so that the next click finds its buttons.
-    fn draw(window: &MinimalSoftwareWindow) -> Vec<Rgb8Pixel> {
-        window.request_redraw();
-        let size = window.size();
-        let mut pixels = vec![Rgb8Pixel::default(); (size.width * size.height) as usize];
-        window.draw_if_needed(|renderer| {
-            renderer.render(&mut pixels, size.width as usize);
-        });
-        pixels
-    }
-
     fn held(key: u64) -> SocialSnapshot {
         let code = r"-logFile Z:\home\you\.bashrc".to_string().into();
         SocialSnapshot {
@@ -398,8 +362,7 @@ mod tests {
         const CANCEL_OPTIONS: (f32, f32) = (604.0, 483.0);
         // Slint needs a thread of its own.
         let test = || {
-            let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-            slint::platform::set_platform(Box::new(InMemory(window.clone()))).unwrap();
+            let window = window_in_memory();
             let ui = MainWindow::new().unwrap();
             let (commands, mut sent) = unbounded_channel();
             bind(&ui, commands);

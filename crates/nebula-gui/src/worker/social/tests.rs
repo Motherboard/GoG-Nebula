@@ -975,7 +975,7 @@ async fn test_a_game_gets_live_events_until_it_or_the_session_ends() {
         .handle_internal(InternalEvent::GameExited {
             slug: "g1".into(),
             result: Ok(0),
-            auth_lost: false,
+            was_running: true,
         })
         .await;
     assert!(bridge(&rig).is_none());

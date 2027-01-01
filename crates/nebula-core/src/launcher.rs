@@ -15,9 +15,11 @@ use crate::auth::AuthClient;
 use crate::comm::{CommEvent, CommHandle, CommServer, DEFAULT_COMM_ADDR};
 use crate::config::{AppConfig, GameConfig, GameOs, RunnerConfig};
 use crate::error::NebulaError;
+use crate::game_lock::GameLock;
 use crate::power::hold_performance;
 use crate::redacted::RedactedString;
 use crate::umu::{find_umu, RunnerOutput, UmuTooOld};
+use crate::update_marker::update_is_unfinished;
 
 pub const CANCELLED_EXIT_CODE: i32 = 130;
 
@@ -338,6 +340,27 @@ pub async fn launch_game_with_hooks<F: Future<Output = ()>>(
     .await
 }
 
+/// Makes sure that no update runs or was left half done, and keeps others from
+/// starting one. Nothing to lock if the game's folder is not known or missing.
+async fn lock_game(slug: &str, game: &GameConfig) -> Result<Option<GameLock>, NebulaError> {
+    let (slug, game) = (slug.to_string(), game.clone());
+    tokio::task::spawn_blocking(move || {
+        let Some(dir) = game.resolve_install_dir().filter(|dir| dir.is_dir()) else {
+            return Ok(None);
+        };
+        let lock = GameLock::acquire(&dir, &game.name)?;
+        if update_is_unfinished(&dir) {
+            return Err(NebulaError::UpdateUnfinished {
+                slug,
+                name: game.name,
+            });
+        }
+        Ok(Some(lock))
+    })
+    .await
+    .map_err(|e| NebulaError::Config(format!("game lock task failed: {e}")))?
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn launch_game_inner<F: Future<Output = ()>>(
     config: &AppConfig,
@@ -363,6 +386,8 @@ async fn launch_game_inner<F: Future<Output = ()>>(
     if game.os == GameOs::Windows {
         runner.umu_path = find_umu(&runner.umu_path)?;
     }
+
+    let _lock = lock_game(slug, game).await?;
 
     let mut comm_task = None;
     let mut comm_events_rx = None;
@@ -1374,6 +1399,76 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(code, 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_launch_is_refused_while_the_game_is_locked() {
+        let dir = unique_test_dir("launch_locked");
+        let script = dir.join("stub.sh");
+        std::fs::write(&script, format!("touch {}/started\n", dir.display())).unwrap();
+        let mut cfg = make_stub_config(script, dir.clone());
+        cfg.games.get_mut("stub").unwrap().install_dir = Some(dir.clone());
+        let auth_client = AuthClient::new().unwrap();
+        let launch = || {
+            launch_game(
+                &cfg,
+                "stub",
+                &auth_client,
+                &dir,
+                LaunchOptions {
+                    offline: true,
+                    ..LaunchOptions::default()
+                },
+                std::future::pending(),
+            )
+        };
+
+        let update = GameLock::acquire(&dir, "Stub Game").unwrap();
+        let refused = launch().await;
+        assert!(
+            matches!(&refused, Err(NebulaError::GameBusy { name }) if name == "Stub Game"),
+            "{refused:?}"
+        );
+        assert!(!dir.join("started").exists());
+
+        drop(update);
+        assert_eq!(launch().await.unwrap(), 0);
+        assert!(dir.join("started").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_launch_is_refused_after_an_unfinished_update() {
+        let dir = unique_test_dir("launch_unfinished");
+        let script = dir.join("stub.sh");
+        std::fs::write(&script, format!("touch {}/started\n", dir.display())).unwrap();
+        let mut cfg = make_stub_config(script, dir.clone());
+        cfg.games.get_mut("stub").unwrap().install_dir = Some(dir.clone());
+        crate::update_marker::mark_update_unfinished(&dir).unwrap();
+
+        let refused = launch_game(
+            &cfg,
+            "stub",
+            &AuthClient::new().unwrap(),
+            &dir,
+            LaunchOptions {
+                offline: true,
+                ..LaunchOptions::default()
+            },
+            std::future::pending(),
+        )
+        .await;
+
+        assert!(
+            matches!(
+                &refused,
+                Err(NebulaError::UpdateUnfinished { slug, name })
+                    if slug == "stub" && name == "Stub Game"
+            ),
+            "{refused:?}"
+        );
+        assert!(!dir.join("started").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
