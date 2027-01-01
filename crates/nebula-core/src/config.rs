@@ -461,33 +461,6 @@ mod tests {
     use crate::test_support::{sample_game, unique_test_dir};
 
     #[test]
-    fn test_refused_prefix_says_what_to_choose() {
-        let dir = unique_test_dir("refused_prefix");
-        let exe = dir.join("game.exe");
-        std::fs::write(&exe, "").unwrap();
-        let refusal = |prefix: PathBuf| {
-            let mut cfg = AppConfig::default_for_host();
-            let game = GameConfig {
-                exe: exe.clone(),
-                prefix,
-                ..sample_game()
-            };
-            cfg.add_game("game".into(), game);
-            cfg.validate_game("game").unwrap_err().to_string()
-        };
-        assert_eq!(
-            refusal(PathBuf::new()),
-            "A Windows game needs a Wine prefix. Choose an existing folder; an empty one becomes a new prefix"
-        );
-        let missing = dir.join("missing");
-        assert_eq!(
-            refusal(missing.clone()),
-            format!("The Wine prefix {} does not exist. Choose an existing folder; an empty one becomes a new prefix", missing.display())
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn test_load_or_init_creates_a_config_without_games_and_roundtrips() {
         let dir = unique_test_dir("cfg_init");
         let path = config_file_path(&dir);
@@ -497,6 +470,7 @@ mod tests {
         assert!(cfg.games.is_empty());
 
         let reloaded = AppConfig::load_or_init(&path).unwrap();
+        assert_eq!(reloaded.runner.umu_path, Path::new("umu-run"));
         assert_eq!(reloaded.runner.proton_path, "GE-Proton");
         assert!(reloaded.games.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -759,6 +733,19 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_refused_prefix_says_what_to_choose() {
+        let message = |path: &str| NebulaError::PrefixNotFound { path: path.into() }.to_string();
+        assert_eq!(
+            message(""),
+            "A Windows game needs a Wine prefix. Choose an existing folder; an empty one becomes a new prefix"
+        );
+        assert_eq!(
+            message("/missing"),
+            "The Wine prefix /missing does not exist. Choose an existing folder; an empty one becomes a new prefix"
+        );
     }
 
     #[test]

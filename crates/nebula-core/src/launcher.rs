@@ -1788,7 +1788,7 @@ mod tests {
             let message = result.expect_err("the game must not start").to_string();
             assert_eq!(
                 message,
-                "/bin/sh is version 1.3.0, which is too old. Nebula needs umu-run 1.4 or newer"
+                "/bin/sh is version 1.3.0, which is too old. Nebula needs umu-run 1.4 or newer: update it, or set the path of another one in the settings"
             );
             assert!(started.elapsed() < Duration::from_secs(10), "{name}");
             assert!(!seen.contains(&LaunchPhase::Running), "{seen:?}");

@@ -64,15 +64,15 @@ pub enum NebulaError {
     #[error("unknown game slug: {0}")]
     GameNotFound(String),
 
-    #[error("invalid path for {field}: {}", path.display())]
-    InvalidPath { field: &'static str, path: PathBuf },
-
     /// `path` is empty if none was chosen.
     #[error(
         "{}. Choose an existing folder; an empty one becomes a new prefix",
         refused_prefix(path)
     )]
     PrefixNotFound { path: PathBuf },
+
+    #[error("invalid path for {field}: {}", path.display())]
+    InvalidPath { field: &'static str, path: PathBuf },
 
     #[error("address {0} is already in use (is GOG Galaxy running?)")]
     PortInUse(SocketAddr),
@@ -141,7 +141,7 @@ pub enum NebulaError {
     #[error("{} was not found. It starts Windows games: install umu-launcher 1.4 or newer, or set its path in the settings", path.display())]
     UmuNotFound { path: PathBuf },
 
-    #[error("{} is version {version}, which is too old. Nebula needs umu-run 1.4 or newer", path.display())]
+    #[error("{} is version {version}, which is too old. Nebula needs umu-run 1.4 or newer: update it, or set the path of another one in the settings", path.display())]
     UmuTooOld { path: PathBuf, version: String },
 
     #[error("The download is damaged. Try again")]

@@ -22,7 +22,8 @@ GoG-Nebula replaces the heavy Wine/QtWebEngine GOG Galaxy client with a lightwei
   - Rust toolchain (`cargo`, `rustc`) and `protoc` (Protocol Buffers compiler)
   - A C compiler (`gcc` or `clang`), for the bundled TLS library
   - `pkg-config` and the fontconfig development files, for the GUI's fonts: `pkg-config` and `libfontconfig1-dev` on Debian/Ubuntu; `pkgconf` and `fontconfig` on Arch/Manjaro
-- `umu-run` 1.4 or newer, from your distribution's `umu-launcher` package or from Lutris, to launch Windows games, and `tar` to install `GE-Proton` from the window
+- `umu-run` 1.4 or newer, to launch Windows games: from your distribution's `umu-launcher` package, from [umu's releases](https://github.com/Open-Wine-Components/umu-launcher/releases) (packages for Debian, Ubuntu and Fedora), or from Lutris
+- `tar`, to install `GE-Proton` from the window
 - `notify-send` (optional), for desktop notifications: `libnotify-bin` on Debian/Ubuntu; `libnotify` on Arch/Manjaro
 
 ## Build & Install
