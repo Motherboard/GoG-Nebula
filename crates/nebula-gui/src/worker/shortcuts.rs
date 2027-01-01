@@ -28,6 +28,7 @@ impl WorkerState {
         let (data_home, program) = (self.data_home.clone(), self.program.clone());
         let config_dir = custom_dir(&self.config_dir, &self.default_config_dir);
         let (name, events) = (game.name.clone(), self.ev_tx.clone());
+        let created = slug.clone();
         let create = async move {
             let missing = || io::Error::new(io::ErrorKind::NotFound, "this program was not found");
             let (program, config_dir) = (program.ok_or_else(missing)?, config_dir?);
@@ -54,11 +55,25 @@ impl WorkerState {
         // The cover may have to be downloaded.
         tokio::spawn(async move {
             let result = create.await;
-            let _ = events.send(InternalEvent::ShortcutCreated { name, result });
+            let _ = events.send(InternalEvent::ShortcutCreated {
+                slug: created,
+                name,
+                result,
+            });
         });
     }
 
-    pub(super) fn shortcut_created(&self, name: &str, result: Result<PathBuf, ShortcutError>) {
+    pub(super) async fn shortcut_created(
+        &self,
+        slug: &str,
+        name: &str,
+        result: Result<PathBuf, ShortcutError>,
+    ) {
+        // The game was removed while this was waiting for the cover.
+        if !self.config.games.contains_key(slug) {
+            self.remove_shortcut(slug).await;
+            return;
+        }
         match result {
             Ok(entry) => {
                 info!("created {}", entry.display());
@@ -95,13 +110,15 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    use image::RgbImage;
+    use image::{DynamicImage, RgbImage};
     use nebula_core::config::{config_file_path, covers_cache_dir, AppConfig, GameConfig, GameOs};
     use tokio::sync::mpsc::UnboundedSender;
 
+    use crate::shortcut::{self, Shortcut};
     use crate::state::sample_game;
+    use crate::worker::events::InternalEvent;
     use crate::worker::tests::{
-        banners, services_nowhere, spawn_worker_with, temp_dir, wait_until, MockSink,
+        banners, services_nowhere, spawn_worker_with, temp_dir, test_state, wait_until, MockSink,
     };
     use crate::worker::{UiCommand, WorkerServices};
 
@@ -244,6 +261,35 @@ mod tests {
         let exec = format!("Exec=\"{PROGRAM}\" --config-dir \"{dir}\" play bg3");
         assert!(rig.lines("bg3").contains(&exec), "{:?}", rig.lines("bg3"));
         rig.close().await;
+    }
+
+    /// Its cover can take longer to come than the player to remove the game.
+    #[tokio::test]
+    async fn test_late_shortcut_of_a_removed_game_goes_again() {
+        let dir = temp_dir("shortcut_late");
+        let sink = Arc::new(MockSink::default());
+        let mut state = test_state(&dir, sink.clone());
+        state.config.games.clear();
+        state.data_home = dir.join("data");
+        let shortcut = Shortcut {
+            slug: "bg3",
+            name: "Baldur's Gate 3",
+            program: Path::new(PROGRAM),
+            config_dir: None,
+        };
+        let picture = DynamicImage::new_rgba8(8, 8);
+        let entry = shortcut::create(&state.data_home, &shortcut, Some(&picture)).unwrap();
+        let icon = dir.join("data/gog-nebula/icons/bg3.png");
+        assert!(entry.exists() && icon.exists());
+        let late = InternalEvent::ShortcutCreated {
+            slug: "bg3".into(),
+            name: "Baldur's Gate 3".into(),
+            result: Ok(entry.clone()),
+        };
+        state.handle_internal(late).await;
+        assert!(!entry.exists() && !icon.exists());
+        assert!(banners(&sink).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

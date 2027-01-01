@@ -65,7 +65,7 @@ struct GuiCli {
 enum GuiCommand {
     /// Play one game in a small window, which offers an update first
     Play {
-        /// The game's name in config.toml, as shown by `gog-nebula list`
+        /// The game's name in config.toml, as shown by `gog-nebula games`
         slug: String,
     },
 }

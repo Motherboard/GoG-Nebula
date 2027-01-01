@@ -86,6 +86,7 @@ pub(super) enum InternalEvent {
         result: Result<AddDetection, String>,
     },
     ShortcutCreated {
+        slug: String,
         name: String,
         result: Result<PathBuf, ShortcutError>,
     },
@@ -94,8 +95,8 @@ pub(super) enum InternalEvent {
 impl WorkerState {
     pub(super) async fn handle_internal(&mut self, ev: InternalEvent) {
         match ev {
-            InternalEvent::ShortcutCreated { name, result } => {
-                self.shortcut_created(&name, result);
+            InternalEvent::ShortcutCreated { slug, name, result } => {
+                self.shortcut_created(&slug, &name, result).await;
             }
             InternalEvent::Social {
                 social_generation,
