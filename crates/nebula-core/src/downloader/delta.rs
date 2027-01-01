@@ -18,7 +18,6 @@ use crate::config::GameOs;
 use crate::error::NebulaError;
 use crate::fs_util::sync_disk_of;
 use crate::manifest::{hex_encode, md5_hex, DepotChunk, DepotManifestEnvelope, SfcRef};
-use crate::update_marker::mark_update_unfinished;
 
 use super::adaptive::{AdaptiveConcurrency, ADAPTIVE_WINDOW_SECS};
 use super::blocking::run_blocking_cancellable;
@@ -29,6 +28,7 @@ use super::fs_safety::{
     check_available_space, growth_of, hash_file_md5, open_to_write, prepare_contained_parent,
     validate_relative_symlink_target,
 };
+use super::game_files::{FileChange, GameFiles};
 use super::secure_link::SecureLinkCache;
 use super::size::{room_for_update, Room, UpdateSize};
 use super::staging::{chunk_name, Staging};
@@ -822,8 +822,8 @@ pub(super) enum Finishing {
     Uninterrupted,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn execute_delta_plan<F: Future<Output = ()>>(
+#[cfg(test)]
+pub(crate) async fn execute_delta_plan<F: Future<Output = ()>>(
     install_dir: &Path,
     plan: &DeltaPlan,
     secure_links: &SecureLinkCache,
@@ -833,7 +833,7 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
     cancel: F,
 ) -> Result<DownloadProgress, NebulaError> {
     execute_delta_plan_with_finishing(
-        install_dir,
+        &FileChange::of_test_dir(install_dir),
         plan,
         secure_links,
         http,
@@ -847,7 +847,7 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_delta_plan_with_finishing<F: Future<Output = ()>>(
-    install_dir: &Path,
+    change: &FileChange,
     plan: &DeltaPlan,
     secure_links: &SecureLinkCache,
     http: &reqwest::Client,
@@ -856,6 +856,7 @@ pub(super) async fn execute_delta_plan_with_finishing<F: Future<Output = ()>>(
     finishing: Finishing,
     cancel: F,
 ) -> Result<DownloadProgress, NebulaError> {
+    let install_dir = change.dir();
     tokio::pin!(cancel);
 
     // Check if cancellation is already signalled before doing any I/O
@@ -1017,7 +1018,7 @@ pub(super) async fn prepare_staged_update<F: Future<Output = ()> + Unpin>(
 /// cancelled or fail, and the game is as before.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_staged_update<F: Future<Output = ()> + Unpin>(
-    install_dir: &Path,
+    files: &GameFiles,
     plan: &DeltaPlan,
     update: StagedUpdate,
     secure_links: &SecureLinkCache,
@@ -1025,7 +1026,7 @@ pub(super) async fn execute_staged_update<F: Future<Output = ()> + Unpin>(
     concurrency_mode: ConcurrencyMode,
     progress_tx: Option<watch::Sender<DownloadProgress>>,
     cancel: &mut F,
-) -> Result<DownloadProgress, NebulaError> {
+) -> Result<(DownloadProgress, FileChange), NebulaError> {
     let StagedUpdate {
         staging,
         missing,
@@ -1069,38 +1070,35 @@ pub(super) async fn execute_staged_update<F: Future<Output = ()> + Unpin>(
     )
     .await?;
 
-    let (dir, plan, progress) = (
-        install_dir.to_path_buf(),
-        plan.clone(),
-        transfer.progress.clone(),
-    );
-    tokio::task::spawn_blocking(move || {
-        install_staged_update(&dir, &plan, &staging, growth, &progress)
+    let (files, plan, progress) = (files.clone(), plan.clone(), transfer.progress.clone());
+    let change = tokio::task::spawn_blocking(move || {
+        install_staged_update(&files, &plan, &staging, growth, &progress)
     })
     .await
     .map_err(|e| NebulaError::Download(format!("update install task failed: {e}")))??;
-    Ok(transfer.completed())
+    Ok((transfer.completed(), change))
 }
 
 /// Changes the game, from staged chunks only. If this fails, the game stays marked
 /// as unfinished, and the next update goes on from the same chunks.
 fn install_staged_update(
-    install_dir: &Path,
+    files: &GameFiles,
     plan: &DeltaPlan,
     staging: &Staging,
     growth: u64,
     progress: &ProgressReporter,
-) -> Result<(), NebulaError> {
+) -> Result<FileChange, NebulaError> {
     let chunks = plan.chunks_to_download.iter().map(|c| &c.chunk);
     let containers = plan.small_files.iter().flat_map(|group| &group.container);
     let total = chunks.chain(containers).map(|c| c.size).sum();
     let mut installed = 0;
     progress.installing(installed, total);
 
-    sync_disk_of(install_dir)?;
+    sync_disk_of(files.dir())?;
     // The download can have taken hours, and something else can have filled the disk.
-    check_available_space(install_dir, growth)?;
-    mark_update_unfinished(install_dir)?;
+    check_available_space(files.dir(), growth)?;
+    let change = files.begin_change()?;
+    let install_dir = change.dir();
 
     let not_cancelled = AtomicBool::new(false);
     prepare_install_tree_cancellable(install_dir, &plan.directories, &plan.files, &not_cancelled)?;
@@ -1110,16 +1108,17 @@ fn install_staged_update(
         progress.installing(installed, total);
     }
     for group in &plan.small_files {
-        let mut files = SmallFilesWriter::new(install_dir, &group.files)?;
+        let mut small_files = SmallFilesWriter::new(install_dir, &group.files)?;
         for chunk in &group.container {
-            files.write_next(&staging.load(chunk)?)?;
+            small_files.write_next(&staging.load(chunk)?)?;
             installed += chunk.size;
             progress.installing(installed, total);
         }
     }
     finish_files(install_dir, plan, &not_cancelled)?;
     // Last, so that no file of this plan is ever written through one of them.
-    create_depot_links(install_dir, &plan.links)
+    create_depot_links(install_dir, &plan.links)?;
+    Ok(change)
 }
 
 pub(super) async fn plan_delta_async<F: Future<Output = ()> + Unpin>(

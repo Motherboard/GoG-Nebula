@@ -3,6 +3,7 @@ pub(crate) mod blocking;
 mod delta;
 mod depot;
 mod fs_safety;
+mod game_files;
 mod gen2;
 mod mojosetup;
 mod ops;
@@ -21,18 +22,21 @@ use tokio::sync::watch;
 
 use crate::config::GameOs;
 use crate::error::NebulaError;
-use crate::game_lock::GameLock;
 use crate::manifest::{InstallRecord, LocalBuildInfo};
 
 pub use adaptive::AdaptiveConcurrency;
+#[cfg(test)]
+pub(crate) use delta::execute_delta_plan;
 pub use delta::{
-    execute_delta_plan, plan_delta, plan_delta_cancellable, DeltaPlan, PlannedChunk, PlannedFile,
-    PlannedLink, PlannedSfcFile, PlannedSmallFiles,
+    plan_delta, plan_delta_cancellable, DeltaPlan, PlannedChunk, PlannedFile, PlannedLink,
+    PlannedSfcFile, PlannedSmallFiles,
 };
 pub use fs_safety::{available_space, check_available_space};
 pub use ops::{estimate_update_size, install_game, update_game, verify_game};
 pub use secure_link::SecureLinkCache;
 pub use size::{room_for, room_for_update, Room, UpdateSize};
+
+use game_files::GameFiles;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloadPhase {
@@ -150,15 +154,14 @@ pub struct InstallSummary {
     pub files_removed: usize,
 }
 
-pub(super) struct InstallOutcome {
+struct InstallOutcome {
+    /// Keeps the game locked until the installation is recorded.
+    pub(super) files: GameFiles,
     pub(super) record: InstallRecord,
-    pub(super) install_dir: PathBuf,
     pub(super) exe: PathBuf,
     pub(super) working_dir: Option<PathBuf>,
     pub(super) bytes_downloaded: u64,
     pub(super) bytes_reused: u64,
-    /// Held until the installation is recorded.
-    pub(super) _lock: GameLock,
 }
 
 pub(super) enum UpdateOutcome {

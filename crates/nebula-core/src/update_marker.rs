@@ -27,10 +27,3 @@ pub(crate) fn clear_update_unfinished(install_dir: &Path) -> Result<(), NebulaEr
         _ => Ok(()),
     }
 }
-
-pub(crate) async fn mark_update_unfinished_async(install_dir: &Path) -> Result<(), NebulaError> {
-    let dir = install_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || mark_update_unfinished(&dir))
-        .await
-        .map_err(|e| NebulaError::Download(format!("update marker task failed: {e}")))?
-}
