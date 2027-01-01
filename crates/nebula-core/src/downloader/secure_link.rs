@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -5,7 +6,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use tokio::sync::Mutex;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::auth::{current_unix_secs, refresh_and_persist, AuthClient, AuthTokens};
 use crate::error::NebulaError;
@@ -42,7 +43,7 @@ impl SecureLinkEntry {
             .get("path")
             .and_then(json_val_to_string)
             .unwrap_or_default();
-        let trimmed_path = base_path.trim_matches('/');
+        let trimmed_path = base_path.trim_end_matches('/');
         let chunk_subpath = if trimmed_path.is_empty() {
             format!(
                 "{}/{}/{}",
@@ -86,6 +87,9 @@ fn json_val_to_string(v: &serde_json::Value) -> Option<String> {
     }
 }
 
+/// The servers for a product, the one in use first. Never empty.
+type Servers = Vec<SecureLinkEntry>;
+
 #[derive(Clone)]
 struct TokenRefresher {
     auth_client: AuthClient,
@@ -99,7 +103,8 @@ pub struct SecureLinkCache {
     content_base_url: String,
     access_token: Arc<Mutex<String>>,
     refresher: Option<TokenRefresher>,
-    cache: Arc<Mutex<HashMap<String, (u64, SecureLinkEntry)>>>,
+    /// For each product, the generation of its link and its servers.
+    cache: Arc<Mutex<HashMap<String, (u64, Servers)>>>,
     refresh_lock: Arc<Mutex<()>>,
     next_gen: Arc<AtomicU64>,
 }
@@ -156,8 +161,8 @@ impl SecureLinkCache {
     ) -> Result<(u64, String), NebulaError> {
         {
             let guard = self.cache.lock().await;
-            if let Some((gen, entry)) = guard.get(product_id) {
-                return Ok((*gen, entry.format_chunk_url(compressed_md5)?));
+            if let Some((gen, servers)) = guard.get(product_id) {
+                return Ok((*gen, servers[0].format_chunk_url(compressed_md5)?));
             }
         }
 
@@ -165,17 +170,30 @@ impl SecureLinkCache {
         let _refresh_guard = self.refresh_lock.lock().await;
         {
             let guard = self.cache.lock().await;
-            if let Some((gen, entry)) = guard.get(product_id) {
-                return Ok((*gen, entry.format_chunk_url(compressed_md5)?));
+            if let Some((gen, servers)) = guard.get(product_id) {
+                return Ok((*gen, servers[0].format_chunk_url(compressed_md5)?));
             }
         }
 
-        let entry = self.fetch_entry(product_id).await?;
+        let servers = self.fetch_servers(product_id).await?;
         let gen = self.next_gen.fetch_add(1, Ordering::SeqCst);
-        let url = entry.format_chunk_url(compressed_md5)?;
+        let url = servers[0].format_chunk_url(compressed_md5)?;
         let mut guard = self.cache.lock().await;
-        guard.insert(product_id.to_string(), (gen, entry));
+        guard.insert(product_id.to_string(), (gen, servers));
         Ok((gen, url))
+    }
+
+    /// Uses GOG's next server for this product, and after the last one the first again,
+    /// unless another download already moved on from `failed_gen`.
+    pub(super) async fn leave_server(&self, product_id: &str, failed_gen: u64) {
+        let mut guard = self.cache.lock().await;
+        if let Some((gen, servers)) = guard.get_mut(product_id) {
+            if *gen == failed_gen && servers.len() > 1 {
+                servers.rotate_left(1);
+                *gen = self.next_gen.fetch_add(1, Ordering::SeqCst);
+                warn!(product_id, "GOG's server failed; using the next one");
+            }
+        }
     }
 
     pub async fn invalidate(&self, product_id: &str) {
@@ -213,7 +231,7 @@ impl SecureLinkCache {
         Ok(self.access_token.lock().await.clone())
     }
 
-    async fn fetch_entry(&self, product_id: &str) -> Result<SecureLinkEntry, NebulaError> {
+    async fn fetch_servers(&self, product_id: &str) -> Result<Servers, NebulaError> {
         let url = format!(
             "{}/products/{product_id}/secure_link?_version=2&generation=2&path=/",
             self.content_base_url
@@ -250,22 +268,18 @@ impl SecureLinkCache {
                 .await
                 .map_err(|e| NebulaError::Http(e.without_url()))?;
 
-            let gen2: Vec<SecureLinkEntry> = body
+            let mut servers: Servers = body
                 .urls
                 .into_iter()
                 .filter(|u| u.supports_generation.is_empty() || u.supports_generation.contains(&2))
                 .collect();
-
-            let primary = gen2
-                .iter()
-                .filter(|u| !u.fallback_only)
-                .max_by_key(|u| u.priority)
-                .cloned()
-                .or_else(|| gen2.into_iter().max_by_key(|u| u.priority));
-
-            return primary.ok_or_else(|| {
-                NebulaError::Download("no Gen 2 secure_link endpoint returned".into())
-            });
+            if servers.is_empty() {
+                return Err(NebulaError::Download(
+                    "no Gen 2 secure_link endpoint returned".into(),
+                ));
+            }
+            servers.sort_by_key(|u| (u.fallback_only, Reverse(u.priority)));
+            return Ok(servers);
         }
     }
 }
@@ -294,7 +308,9 @@ pub(super) fn make_secure_link_cache(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::downloader::test_support::{spawn_mock_cdn, unique_test_dir};
+    use crate::downloader::test_support::{
+        spawn_mock_cdn, spawn_route_server, unique_test_dir, RouteAction,
+    };
     use std::fs;
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
@@ -398,5 +414,58 @@ mod tests {
         }
         // Only ONE refresh should have occurred across all 6 concurrent workers
         assert_eq!(sl_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_chunk_urls_follow_the_pattern_of_each_server() {
+        let url = |server| {
+            let server: SecureLinkEntry = serde_json::from_value(server).unwrap();
+            server.format_chunk_url("abcdef").unwrap()
+        };
+        let gcore = serde_json::json!({
+            "url_format": "{base_url}/{path}?wsSecret={token}&wsTime={time}&prefix={prefix}",
+            "parameters": {
+                "base_url": "https://gcore", "path": "v2/store/1", "token": "secret",
+                "time": 7, "prefix": "/v2/store/1/",
+            },
+        });
+        let expected = "https://gcore/v2/store/1/ab/cd/abcdef?wsSecret=secret&wsTime=7";
+        assert_eq!(url(gcore), format!("{expected}&prefix=/v2/store/1/"));
+        // Here the path brings its own slash.
+        let fastly = serde_json::json!({
+            "url_format": "{base_url}/token=nva={expires_at}~dirs={dirs}~token={token}{path}",
+            "parameters": {
+                "base_url": "https://fastly", "path": "/v2/store/1", "token": "secret",
+                "expires_at": 7, "dirs": "4",
+            },
+        });
+        let expected = "https://fastly/token=nva=7~dirs=4~token=secret/v2/store/1/ab/cd/abcdef";
+        assert_eq!(url(fastly), expected);
+    }
+
+    #[tokio::test]
+    async fn test_servers_take_turns_in_gogs_order_and_move_once_for_downloads_that_fail_together()
+    {
+        let server = |host, priority, fallback_only, generation| {
+            serde_json::json!({
+                "url_format": format!("https://{host}/{{path}}"), "priority": priority,
+                "fallback_only": fallback_only, "supports_generation": [generation],
+            })
+        };
+        let link = serde_json::json!({"urls": [
+            server("spare", 20, true, 2), server("second", 5, false, 2),
+            server("old", 99, false, 1), server("main", 10, false, 2),
+        ]});
+        let routes = HashMap::from([("/secure_link".into(), link.to_string().into_bytes())]);
+        let base = spawn_route_server(|_| routes, |_| RouteAction::Serve).await;
+        let links = SecureLinkCache::new(reqwest::Client::new(), base, "token".into());
+
+        for host in ["main", "second", "spare", "main"] {
+            let (gen, url) = links.chunk_url_with_gen("100", "abcdef").await.unwrap();
+            assert_eq!(url, format!("https://{host}/ab/cd/abcdef"));
+            for _ in 0..2 {
+                links.leave_server("100", gen).await;
+            }
+        }
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom};
@@ -12,6 +12,7 @@ use flate2::read::ZlibDecoder;
 use md5::{Digest, Md5};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::config::GameOs;
@@ -28,6 +29,8 @@ use super::secure_link::SecureLinkCache;
 use super::{ConcurrencyMode, DownloadPhase, DownloadProgress, ProgressReporter};
 
 const MAX_CHUNK_RETRIES: usize = 3;
+/// How long to go on trying GOG's servers in turn for a chunk while they are down.
+const CHUNK_RETRY_TIME: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone)]
 pub struct PlannedFile {
@@ -347,12 +350,26 @@ async fn download_and_decompress_chunk(
 ) -> Result<Vec<u8>, NebulaError> {
     let mut refreshed_after_auth_err = false;
     let mut attempt = 0usize;
+    let mut last_gen = 0;
+    // The refusals (4xx) for this chunk, by URL. We give up when we are sent to one of these
+    // URLs again. A temporary failure clears them, so that every server gets another turn.
+    let mut refusals = HashMap::new();
+    let mut first_failure = None;
+    let mut keep_trying = |attempt| {
+        let since = *first_failure.get_or_insert_with(Instant::now);
+        attempt < MAX_CHUNK_RETRIES || since.elapsed() < CHUNK_RETRY_TIME
+    };
 
     loop {
         attempt += 1;
+        secure_links.leave_server(product_id, last_gen).await;
         let (gen, url) = secure_links
             .chunk_url_with_gen(product_id, &chunk.compressed_md5)
             .await?;
+        last_gen = gen;
+        if let Some(refusal) = refusals.remove(&url) {
+            return Err(refusal);
+        }
         let resp_res = http.get(&url).send().await;
 
         let resp = match resp_res {
@@ -361,7 +378,8 @@ async fn download_and_decompress_chunk(
                 if let Some(counter) = transient_errors {
                     counter.fetch_add(1, Ordering::Relaxed);
                 }
-                if attempt < MAX_CHUNK_RETRIES {
+                if keep_trying(attempt) {
+                    refusals.clear();
                     warn!(attempt, "chunk HTTP transport error; retrying");
                     tokio::time::sleep(Duration::from_millis(200 * attempt as u64)).await;
                     continue;
@@ -387,12 +405,14 @@ async fn download_and_decompress_chunk(
             if let Some(counter) = transient_errors {
                 counter.fetch_add(1, Ordering::Relaxed);
             }
-            if attempt < MAX_CHUNK_RETRIES {
+            if keep_trying(attempt) {
+                refusals.clear();
                 let wait = if status.as_u16() == 429 {
                     resp.headers()
                         .get(reqwest::header::RETRY_AFTER)
                         .and_then(|v| v.to_str().ok())
                         .and_then(|s| s.trim().parse::<u64>().ok())
+                        .filter(|secs| *secs > 0)
                         .map(|s| Duration::from_secs(s.min(5)))
                         .unwrap_or_else(|| Duration::from_millis(300 * attempt as u64))
                 } else {
@@ -403,9 +423,7 @@ async fn download_and_decompress_chunk(
                     status = status.as_u16(),
                     "CDN transient status; retrying chunk"
                 );
-                if !wait.is_zero() {
-                    tokio::time::sleep(wait).await;
-                }
+                tokio::time::sleep(wait).await;
                 continue;
             }
             return Err(NebulaError::Download(format!(
@@ -416,11 +434,13 @@ async fn download_and_decompress_chunk(
         }
 
         if !status.is_success() {
-            return Err(NebulaError::Download(format!(
+            let refusal = NebulaError::Download(format!(
                 "CDN returned HTTP {} for chunk {}",
                 status.as_u16(),
                 chunk.compressed_md5
-            )));
+            ));
+            refusals.insert(url, refusal);
+            continue;
         }
 
         let comp_bytes = match resp.bytes().await {
@@ -429,7 +449,8 @@ async fn download_and_decompress_chunk(
                 if let Some(counter) = transient_errors {
                     counter.fetch_add(1, Ordering::Relaxed);
                 }
-                if attempt < MAX_CHUNK_RETRIES {
+                if keep_trying(attempt) {
+                    refusals.clear();
                     tokio::time::sleep(Duration::from_millis(200 * attempt as u64)).await;
                     continue;
                 }
