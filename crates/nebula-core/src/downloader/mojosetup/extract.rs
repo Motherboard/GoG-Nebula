@@ -5,7 +5,7 @@ use std::future::Future;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use md5::{Digest, Md5};
 
@@ -101,25 +101,33 @@ fn open_installer(archive_path: &Path, install_dir: &Path) -> Result<Installer, 
 
 /// Finds out what would stop unpacking before it changes anything. Unpacking an
 /// installer asks for room for all its files, then deletes the installer.
-pub(super) async fn check_mojosetup_parts(
+fn check_mojosetup_parts(
+    part_paths: &[PathBuf],
+    install_dir: &Path,
+    cancelled: &AtomicBool,
+) -> Result<(), NebulaError> {
+    let (mut used, mut freed) = (0u64, 0u64);
+    for part in part_paths {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(NebulaError::Cancelled);
+        }
+        let installer = open_installer(part, install_dir)?;
+        let needed = used.saturating_add(installer.unpacked_size);
+        check_available_space(install_dir, needed.saturating_sub(freed))?;
+        used = used.saturating_add(installer.growth);
+        freed = freed.saturating_add(fs::metadata(part)?.len());
+    }
+    Ok(())
+}
+
+pub(super) async fn check_mojosetup_parts_async(
     part_paths: &[PathBuf],
     install_dir: &Path,
     cancel: &mut (impl Future<Output = ()> + Unpin),
 ) -> Result<(), NebulaError> {
     let (parts, dir) = (part_paths.to_vec(), install_dir.to_path_buf());
     run_blocking_cancellable(cancel, "installer check", move |cancelled| {
-        let (mut used, mut freed) = (0u64, 0u64);
-        for part in &parts {
-            if cancelled.load(Ordering::Relaxed) {
-                return Err(NebulaError::Cancelled);
-            }
-            let installer = open_installer(part, &dir)?;
-            let needed = used.saturating_add(installer.unpacked_size);
-            check_available_space(&dir, needed.saturating_sub(freed))?;
-            used = used.saturating_add(installer.growth);
-            freed = freed.saturating_add(fs::metadata(part)?.len());
-        }
-        Ok(())
+        check_mojosetup_parts(&parts, &dir, cancelled)
     })
     .await
 }
@@ -439,17 +447,17 @@ mod tests {
         let needed = (1 << 20) + 50 - parts[0].metadata().unwrap().len();
 
         set_free_space(&dir, needed - 1);
-        let result = check_mojosetup_parts(&parts, &dir, &mut pending()).await;
+        let result = check_mojosetup_parts_async(&parts, &dir, &mut pending()).await;
         assert!(
             matches!(result, Err(NebulaError::InsufficientSpace { required, .. }) if required == needed),
             "{result:?}"
         );
 
         set_free_space(&dir, needed);
-        check_mojosetup_parts(&parts, &dir, &mut pending())
+        check_mojosetup_parts_async(&parts, &dir, &mut pending())
             .await
             .unwrap();
-        let result = check_mojosetup_parts(&parts, &dir, &mut ready(())).await;
+        let result = check_mojosetup_parts_async(&parts, &dir, &mut ready(())).await;
         assert!(matches!(result, Err(NebulaError::Cancelled)), "{result:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
