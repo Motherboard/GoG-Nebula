@@ -517,6 +517,41 @@ async fn test_failed_update_in_place_is_marked() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The connection can be lost while the installed files are read.
+#[tokio::test]
+async fn test_update_in_place_without_a_link_leaves_the_game_as_it_was() {
+    let build = |id, game: &[u8], dlc| Build {
+        id,
+        depots: vec![
+            (GAME, vec![Item::File("game.bin", vec![game.to_vec()])]),
+            (DLC, vec![Item::Small("dlc.txt", dlc)]),
+        ],
+    };
+    let old = build("100", b"old game", b"old dlc");
+    let new = build("200", b"new game", b"new dlc");
+    let gog = FakeGog::start(&[old.clone(), new.clone()]).await;
+    let dir = unique_test_dir("staging_in_place_no_link");
+    install_on_disk(&dir, &old);
+    update_cancelled_when(&gog, &dir, |p| p.chunks_completed == 1)
+        .await
+        .unwrap_err();
+    set_free_space(&dir, 0);
+    let link = format!("/products/{DLC}/secure_link");
+    gog.answer_path(&link, RouteAction::Status("503 Service Unavailable"));
+
+    let result = update_in_place(&gog, &dir).await;
+
+    assert!(result.is_err(), "{result:?}");
+    assert_installed(&dir, &old);
+    assert!(!update_is_unfinished(&dir));
+    assert!(dir.join(STAGED).exists());
+
+    gog.answer_path(&link, RouteAction::Serve);
+    update_in_place(&gog, &dir).await.unwrap();
+    assert_installed(&dir, &new);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn test_in_place_is_not_used_when_there_is_room() {
     let (old, new) = old_and_new();

@@ -131,11 +131,8 @@ pub fn start_problem(name: &str, error: &NebulaError) -> Problem {
             Problem::new(text, &[TryAgain, PlayOffline])
         }
         // Their own texts are for the main window and for config.toml.
-        NebulaError::InvalidPath {
-            field: "runner.umu_path",
-            ..
-        } => {
-            let text = "umu-run, which starts Windows games, was not found. Choose it in the settings of GoG-Nebula.";
+        NebulaError::UmuNotFound { .. } => {
+            let text = "umu-run, which starts Windows games, was not found. Install umu-launcher 1.4 or newer, or set its path in the settings of GoG-Nebula.";
             Problem::new(text, &[TryAgain, OpenNebula])
         }
         NebulaError::RunnerGaveUp => {
@@ -183,9 +180,14 @@ fn problem_of_game(name: &str, error: &NebulaError) -> Option<Problem> {
         NebulaError::GameNotFound(_) => {
             Problem::new("This game is no longer in GoG-Nebula.", &[OpenNebula])
         }
+        // Said only if the game's program was found.
+        NebulaError::PrefixNotFound { .. } => Problem::new(
+            format!("The Wine prefix of {name} was not found. Choose a folder for it in the game's Launch Options in GoG-Nebula."),
+            &[OpenNebula],
+        ),
         NebulaError::InstallDirNotFound { .. }
         | NebulaError::InvalidPath {
-            field: "exe" | "prefix" | "working_dir" | "install_dir",
+            field: "exe" | "working_dir" | "install_dir",
             ..
         } => Problem::new(
             format!("The files of {name} were not found."),
@@ -321,12 +323,20 @@ mod tests {
             (busy(), is_busy, &[]),
             (NebulaError::GameNotFound(SLUG.into()), gone, &[OpenNebula]),
             (bad_path("exe"), missing, &[OpenNebula]),
-            (bad_path("prefix"), missing, &[OpenNebula]),
+            (
+                NebulaError::PrefixNotFound {
+                    path: "/gone".into(),
+                },
+                "The Wine prefix of Baldur's Gate 3 was not found. Choose a folder for it in the game's Launch Options in GoG-Nebula.",
+                &[OpenNebula],
+            ),
             (bad_path("working_dir"), missing, &[OpenNebula]),
             (no_folder(), missing, &[OpenNebula]),
             (
-                bad_path("runner.umu_path"),
-                "umu-run, which starts Windows games, was not found. Choose it in the settings of GoG-Nebula.",
+                NebulaError::UmuNotFound {
+                    path: "umu-run".into(),
+                },
+                "umu-run, which starts Windows games, was not found. Install umu-launcher 1.4 or newer, or set its path in the settings of GoG-Nebula.",
                 &[TryAgain, OpenNebula],
             ),
             (

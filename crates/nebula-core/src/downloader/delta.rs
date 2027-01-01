@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom};
@@ -11,11 +11,16 @@ use std::time::Duration;
 use md5::{Digest, Md5};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tracing::{debug, warn};
 
+use crate::config::GameOs;
 use crate::error::NebulaError;
 use crate::fs_util::sync_disk_of;
-use crate::manifest::{hex_encode, md5_hex, DepotChunk, DepotManifestEnvelope, SfcRef};
+use crate::manifest::{
+    hex_encode, md5_hex, sanitize_depot_path, DepotChunk, DepotItem, DepotManifestEnvelope, SfcRef,
+};
+use crate::path_case::PathSpelling;
 use crate::update_marker::mark_update_unfinished;
 
 use super::adaptive::{AdaptiveConcurrency, ADAPTIVE_WINDOW_SECS};
@@ -33,6 +38,8 @@ use super::{ConcurrencyMode, DownloadPhase, DownloadProgress, ProgressReporter};
 const MAX_CHUNK_RETRIES: usize = 3;
 /// Named in errors about the chunks that hold a depot's small files.
 const SMALL_FILES_CONTAINER: &str = "smallFilesContainer";
+/// How long to go on trying GOG's servers in turn for a chunk while they are down.
+const CHUNK_RETRY_TIME: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone)]
 pub struct PlannedFile {
@@ -328,12 +335,26 @@ async fn download_chunk(
 ) -> Result<(impl AsRef<[u8]> + Send + 'static, Vec<u8>), NebulaError> {
     let mut refreshed_after_auth_err = false;
     let mut attempt = 0usize;
+    let mut last_gen = 0;
+    // The refusals (4xx) for this chunk, by URL. We give up when we are sent to one of these
+    // URLs again. A temporary failure clears them, so that every server gets another turn.
+    let mut refusals = HashMap::new();
+    let mut first_failure = None;
+    let mut keep_trying = |attempt| {
+        let since = *first_failure.get_or_insert_with(Instant::now);
+        attempt < MAX_CHUNK_RETRIES || since.elapsed() < CHUNK_RETRY_TIME
+    };
 
     loop {
         attempt += 1;
+        secure_links.leave_server(product_id, last_gen).await;
         let (gen, url) = secure_links
             .chunk_url_with_gen(product_id, &chunk.compressed_md5)
             .await?;
+        last_gen = gen;
+        if let Some(refusal) = refusals.remove(&url) {
+            return Err(refusal);
+        }
         let resp_res = http.get(&url).send().await;
 
         let resp = match resp_res {
@@ -342,7 +363,8 @@ async fn download_chunk(
                 if let Some(counter) = transient_errors {
                     counter.fetch_add(1, Ordering::Relaxed);
                 }
-                if attempt < MAX_CHUNK_RETRIES {
+                if keep_trying(attempt) {
+                    refusals.clear();
                     warn!(attempt, "chunk HTTP transport error; retrying");
                     tokio::time::sleep(Duration::from_millis(200 * attempt as u64)).await;
                     continue;
@@ -368,12 +390,14 @@ async fn download_chunk(
             if let Some(counter) = transient_errors {
                 counter.fetch_add(1, Ordering::Relaxed);
             }
-            if attempt < MAX_CHUNK_RETRIES {
+            if keep_trying(attempt) {
+                refusals.clear();
                 let wait = if status.as_u16() == 429 {
                     resp.headers()
                         .get(reqwest::header::RETRY_AFTER)
                         .and_then(|v| v.to_str().ok())
                         .and_then(|s| s.trim().parse::<u64>().ok())
+                        .filter(|secs| *secs > 0)
                         .map(|s| Duration::from_secs(s.min(5)))
                         .unwrap_or_else(|| Duration::from_millis(300 * attempt as u64))
                 } else {
@@ -384,9 +408,7 @@ async fn download_chunk(
                     status = status.as_u16(),
                     "CDN transient status; retrying chunk"
                 );
-                if !wait.is_zero() {
-                    tokio::time::sleep(wait).await;
-                }
+                tokio::time::sleep(wait).await;
                 continue;
             }
             return Err(NebulaError::Download(format!(
@@ -397,11 +419,13 @@ async fn download_chunk(
         }
 
         if !status.is_success() {
-            return Err(NebulaError::Download(format!(
+            let refusal = NebulaError::Download(format!(
                 "CDN returned HTTP {} for chunk {}",
                 status.as_u16(),
                 chunk.compressed_md5
-            )));
+            ));
+            refusals.insert(url, refusal);
+            continue;
         }
 
         let comp_bytes = match resp.bytes().await {
@@ -410,7 +434,8 @@ async fn download_chunk(
                 if let Some(counter) = transient_errors {
                     counter.fetch_add(1, Ordering::Relaxed);
                 }
-                if attempt < MAX_CHUNK_RETRIES {
+                if keep_trying(attempt) {
+                    refusals.clear();
                     tokio::time::sleep(Duration::from_millis(200 * attempt as u64)).await;
                     continue;
                 }
@@ -1095,9 +1120,33 @@ fn install_staged_update(
     create_depot_links(install_dir, &plan.links)
 }
 
+/// Gives paths of a Windows game that differ only in case the same spelling, the
+/// installed one if any.
+pub(super) fn unify_path_case(
+    install_dir: &Path,
+    os: GameOs,
+    depots: &mut [(String, DepotManifestEnvelope)],
+) -> Result<(), NebulaError> {
+    if os != GameOs::Windows {
+        return Ok(());
+    }
+    let mut spelling = PathSpelling::new(install_dir);
+    for item in depots.iter_mut().flat_map(|(_, env)| &mut env.depot.items) {
+        if let DepotItem::DepotFile { path, .. }
+        | DepotItem::DepotDirectory { path }
+        | DepotItem::DepotLink { path, .. } = item
+        {
+            let unified = spelling.resolve(&sanitize_depot_path(path)?);
+            *path = unified.to_string_lossy().into_owned();
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn plan_delta_async<F: Future<Output = ()> + Unpin>(
     install_dir: &Path,
-    depots: Vec<(String, DepotManifestEnvelope)>,
+    mut depots: Vec<(String, DepotManifestEnvelope)>,
+    os: GameOs,
     progress: &ProgressReporter,
     cancel: &mut F,
 ) -> Result<DeltaPlan, NebulaError> {
@@ -1105,6 +1154,7 @@ pub(super) async fn plan_delta_async<F: Future<Output = ()> + Unpin>(
     let progress = progress.clone();
     progress.phase(DownloadPhase::PlanningDelta);
     run_blocking_cancellable(cancel, "delta planning", move |flag| {
+        unify_path_case(&dir_owned, os, &mut depots)?;
         plan_delta_cancellable(&dir_owned, &depots, flag, &mut |checked, total| {
             progress.checking(checked, total)
         })

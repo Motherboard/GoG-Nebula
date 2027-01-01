@@ -1,9 +1,10 @@
 //! The small window that starts one game, and goes away once the game runs.
 
 use std::cell::RefCell;
+use std::mem::discriminant;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nebula_core::config::default_cache_dir;
 use nebula_core::downloader::Room;
@@ -28,6 +29,9 @@ use crate::{PlayWindow, SlintPlayButton, SlintPlayCard, SlintPlayPage};
 
 /// How long the player waits for GOG at most.
 const CHECK_LIMIT: Duration = Duration::from_secs(5);
+
+/// How far apart the clicks of a double click are at most.
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 /// Returns when the game has ended, or the player does not want to play it.
 pub fn run(config_dir: PathBuf, slug: String) {
@@ -70,6 +74,8 @@ struct Screen {
     state: PlayStateView,
     /// Not while the game runs.
     window: Option<PlayWindow>,
+    /// Since when this kind of page is there.
+    since: Instant,
     /// The player is done with it. The rest ends without a window.
     left: bool,
 }
@@ -81,6 +87,7 @@ impl Screen {
             app_id: entry_id(slug),
             state: PlayStateView::Checking,
             window: None,
+            since: Instant::now(),
             left: false,
         }
     }
@@ -95,6 +102,9 @@ impl Screen {
             }
         } else if let Err(e) = self.show_window(&view) {
             warn!("cannot show the window: {e}");
+        }
+        if discriminant(&self.state) != discriminant(&view.state) {
+            self.since = Instant::now();
         }
         self.state = view.state;
     }
@@ -122,6 +132,11 @@ impl Screen {
         self.send(UiCommand::Play(command));
     }
 
+    /// Then a click was meant for the button that was there before.
+    fn is_new_page(&self) -> bool {
+        self.since.elapsed() < DOUBLE_CLICK
+    }
+
     fn leave(&mut self) {
         if self.left || !may_close(&self.state) {
             return;
@@ -139,12 +154,16 @@ fn new_window(app_id: &str) -> Result<PlayWindow, PlatformError> {
     let _ = slint::set_xdg_app_id(app_id);
     window.on_button_clicked(|index| {
         with_screen(|screen| {
+            if screen.is_new_page() {
+                return;
+            }
             let command = screen.state.commands().get(index as usize).copied();
             command.into_iter().for_each(|command| screen.play(command));
         });
     });
     window.on_card_clicked(|| {
         with_screen(|screen| match screen.state.commands().first() {
+            _ if screen.is_new_page() => {}
             Some(command) => screen.play(*command),
             None => screen.leave(),
         });
@@ -167,13 +186,6 @@ fn new_window(app_id: &str) -> Result<PlayWindow, PlatformError> {
 /// An update that changes the game's files has to end first.
 fn may_close(state: &PlayStateView) -> bool {
     !matches!(state, PlayStateView::Updating { job: Some(job), .. } if !job.can_cancel)
-}
-
-fn cancel_label(state: &PlayStateView) -> &'static str {
-    match state {
-        PlayStateView::Updating { can_play: true, .. } => "Cancel & Play",
-        _ => "Cancel",
-    }
 }
 
 /// What Enter does. Never what cannot be cancelled.
@@ -237,7 +249,7 @@ fn button_label(state: &PlayStateView, command: PlayCommand) -> &'static str {
         Update | UpdateInPlace if unfinished => "Finish Update & Play",
         Update => "Update & Play",
         UpdateInPlace => "Update Directly",
-        CancelAndPlay => cancel_label(state),
+        CancelAndPlay => "Cancel & Play",
         Action(PlayAction::TryAgain) => "Try Again",
         Action(PlayAction::PlayOffline) => "Play Offline",
         Action(PlayAction::PlayWithoutUpdate) => "Play Without It",
@@ -337,8 +349,10 @@ fn page(view: &PlayView) -> SlintPlayPage {
         },
     };
     if page.card != SlintPlayCard::None {
+        let command = state.commands().first().copied();
+        let label = command.map_or("Cancel", |command| button_label(state, command));
         return SlintPlayPage {
-            card_action: cancel_label(state).into(),
+            card_action: label.into(),
             ..page
         };
     }
@@ -408,13 +422,14 @@ impl UiSink for PlaySink {
 #[cfg(test)]
 mod tests {
     use nebula_core::downloader::{DownloadPhase, DownloadProgress};
+    use slint::platform::software_renderer::MinimalSoftwareWindow;
     use slint::platform::WindowEvent;
-    use slint::Model;
+    use slint::{LogicalSize, Model};
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
     use crate::state::JobKind;
-    use crate::ui_test::window_in_memory;
+    use crate::ui_test::{click, draw, window_in_memory};
 
     const NAME: &str = "Baldur's Gate 3";
     const MIB: u64 = 1 << 20;
@@ -497,17 +512,16 @@ mod tests {
     }
 
     #[test]
-    fn test_cancel_button() {
+    fn test_button_of_a_card() {
         for (state, label) in [
             (updating(false, true), "Cancel & Play"),
             (syncing(true), "Cancel & Play"),
             (updating(false, false), "Cancel"),
             (updating(true, false), "Cancel"),
-            (PlayStateView::Checking, "Cancel"),
-            (asking(None, None), "Cancel"),
             (starting(), "Cancel"),
         ] {
-            assert_eq!(cancel_label(&state), label, "{state:?}");
+            let page = page(&view(state.clone()));
+            assert_eq!(page.card_action, label, "{state:?}");
         }
     }
 
@@ -669,11 +683,17 @@ mod tests {
 
     /// Runs `test` with a screen of its own, which Slint has one of per thread.
     fn on_screen(test: impl FnOnce(&mut UnboundedReceiver<UiCommand>) + Send + 'static) {
+        on_drawn_screen(|_, sent| test(sent));
+    }
+
+    fn on_drawn_screen(
+        test: impl FnOnce(&MinimalSoftwareWindow, &mut UnboundedReceiver<UiCommand>) + Send + 'static,
+    ) {
         let run = || {
-            let _memory = window_in_memory();
+            let memory = window_in_memory();
             let (commands, mut sent) = unbounded_channel();
             SCREEN.set(Some(Screen::new(commands, "bg3")));
-            test(&mut sent);
+            test(&memory, &mut sent);
         };
         std::thread::spawn(run).join().unwrap();
     }
@@ -712,6 +732,7 @@ mod tests {
         use slint::platform::Key::Return;
         on_screen(|sent| {
             show_state(asking(None, None));
+            wait_a_moment();
             window().unwrap().invoke_button_clicked(0);
             assert_eq!(played(sent), Some(Action(PlayAction::PlayWithoutUpdate)));
             window().unwrap().invoke_button_clicked(1);
@@ -728,8 +749,116 @@ mod tests {
             show_state(updating(false, true));
             press(Return, false);
             assert_eq!(played(sent), None);
+        });
+    }
+
+    /// As if the page had been there for a while.
+    fn wait_a_moment() {
+        with_screen(|screen| screen.since -= Duration::from_secs(1));
+    }
+
+    #[test]
+    fn test_clicks_reach_the_buttons() {
+        const LEAVE: (f32, f32) = (52.0, 207.0);
+        const LEFT: (f32, f32) = (250.0, 207.0);
+        const RIGHT: (f32, f32) = (380.0, 207.0);
+        const ON_CARD: (f32, f32) = (400.0, 42.0);
+        let drawn = |memory: &MinimalSoftwareWindow, state| {
+            show_state(state);
+            wait_a_moment();
+            memory.set_size(LogicalSize::new(460.0, 240.0));
+            // Next to the button's text.
+            draw(memory)[460 * 42 + 376]
+        };
+        on_drawn_screen(move |memory, sent| {
+            drawn(memory, asking(None, Some(ONLY_IN_PLACE)));
+            click(memory, LEFT);
+            assert_eq!(played(sent), Some(Action(PlayAction::PlayWithoutUpdate)));
+            click(memory, RIGHT);
+            assert_eq!(played(sent), Some(UpdateInPlace));
+            let can_cancel = drawn(memory, updating(false, false));
+            assert_ne!(drawn(memory, updating(true, false)), can_cancel);
+            click(memory, ON_CARD);
+            assert!(sent.try_recv().is_err());
+            drawn(memory, updating(false, true));
+            click(memory, ON_CARD);
+            assert_eq!(played(sent), Some(CancelAndPlay));
+            drawn(memory, starting());
+            click(memory, ON_CARD);
+            assert!(!window().unwrap().window().is_visible());
+        });
+        on_drawn_screen(move |memory, _| {
+            drawn(memory, asking(None, None));
+            click(memory, LEAVE);
+            assert!(!window().unwrap().window().is_visible());
+        });
+    }
+
+    /// "Cancel" of the next card is where "Cancel & Play" was.
+    #[test]
+    fn test_double_click_does_not_cancel_the_game() {
+        on_screen(|sent| {
+            show_state(updating(false, true));
+            wait_a_moment();
             window().unwrap().invoke_card_clicked();
             assert_eq!(played(sent), Some(CancelAndPlay));
+            show_state(starting());
+            window().unwrap().invoke_card_clicked();
+            assert!(window().unwrap().window().is_visible());
+            assert!(sent.try_recv().is_err());
+
+            wait_a_moment();
+            // Progress is not a new page.
+            show_state(starting());
+            window().unwrap().invoke_card_clicked();
+            assert!(!window().unwrap().window().is_visible());
+        });
+    }
+
+    /// The last button of each page is in the same place.
+    #[test]
+    fn test_click_for_the_page_before_does_nothing() {
+        on_screen(|sent| {
+            show_state(asking(None, Some(TOO_LITTLE)));
+            wait_a_moment();
+            window().unwrap().invoke_button_clicked(1);
+            assert_eq!(played(sent), Some(Action(PlayAction::TryAgain)));
+            show_state(PlayStateView::Checking);
+            window().unwrap().invoke_button_clicked(0);
+            assert_eq!(played(sent), None, "Skip");
+            wait_a_moment();
+            show_state(asking(None, None));
+            window().unwrap().invoke_button_clicked(1);
+            assert_eq!(played(sent), None, "Update & Play");
+            wait_a_moment();
+            window().unwrap().invoke_button_clicked(1);
+            assert_eq!(played(sent), Some(Update));
+        });
+    }
+
+    #[test]
+    fn test_window_shows_the_size_and_the_warning() {
+        on_drawn_screen(|memory, _| {
+            let question = asking(Some(12 * 1024 * MIB), Some(ONLY_IN_PLACE));
+            show_state(question.clone());
+            memory.set_size(LogicalSize::new(460.0, 240.0));
+            let drawn = |page| {
+                window().unwrap().set_page(page);
+                draw(memory)
+            };
+            let whole = page(&view(question));
+            let picture = drawn(whole.clone());
+            assert!(drawn(whole.clone()) == picture);
+            let no_size = SlintPlayPage {
+                size: "".into(),
+                ..whole.clone()
+            };
+            assert!(drawn(no_size) != picture);
+            let no_warning = SlintPlayPage {
+                text: "".into(),
+                ..whole
+            };
+            assert!(drawn(no_warning) != picture);
         });
     }
 
@@ -745,6 +874,7 @@ mod tests {
 
             // This card has no other way out.
             show_state(starting());
+            wait_a_moment();
             window().unwrap().invoke_card_clicked();
             assert!(!window().unwrap().window().is_visible());
             let quit = sent.try_recv().unwrap();
