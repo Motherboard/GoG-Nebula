@@ -15,6 +15,7 @@ use crate::auth::AuthClient;
 use crate::comm::{CommEvent, CommHandle, CommServer, DEFAULT_COMM_ADDR};
 use crate::config::{AppConfig, GameConfig, GameOs, RunnerConfig};
 use crate::error::NebulaError;
+use crate::power::hold_performance;
 use crate::redacted::RedactedString;
 use crate::umu::{RunnerOutput, UmuTooOld};
 
@@ -224,6 +225,38 @@ pub fn build_launch_env(
     env
 }
 
+/// Without upscaler upgrades, GE-Proton still downloads the list of them at
+/// each start, which takes a second or two, and longer if the server is slow.
+/// This turns that step off, unless the user sets something about upscalers in
+/// `env` or outside of it, in the variables named `inherited`.
+fn skip_unused_upscalers(
+    env: &mut BTreeMap<String, String>,
+    inherited: impl Iterator<Item = String>,
+) {
+    let is_about_upscalers = |name: &str| {
+        name.ends_with("_UPGRADE")
+            || [
+                "PROTON_USE_OPTISCALER",
+                "STEAM_COMPAT_CONFIG",
+                "PROTONFIXES_DISABLE_UPSCALERS",
+            ]
+            .contains(&name)
+    };
+    if env
+        .keys()
+        .cloned()
+        .chain(inherited)
+        .any(|name| is_about_upscalers(&name))
+    {
+        return;
+    }
+    env.insert("PROTONFIXES_DISABLE_UPSCALERS".into(), "1".into());
+    // The step that is turned off would set these. Without them, some AMD
+    // cards upgrade to FSR 4 on their own.
+    env.insert("FSR4_UPGRADE".into(), "0".into());
+    env.insert("MLFG_UPGRADE".into(), "0".into());
+}
+
 pub fn build_launch_command(runner: &RunnerConfig, game: &GameConfig) -> Command {
     let resolved_exe = if game.exe.is_relative() {
         std::path::absolute(&game.exe).unwrap_or_else(|_| game.exe.clone())
@@ -236,7 +269,10 @@ pub fn build_launch_command(runner: &RunnerConfig, game: &GameConfig) -> Command
             let mut c = Command::new(&runner.umu_path);
             c.arg(&resolved_exe);
             c.args(&game.args);
-            c.envs(build_launch_env(runner, game, is_wayland_session()));
+            let mut env = build_launch_env(runner, game, is_wayland_session());
+            let inherited = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok());
+            skip_unused_upscalers(&mut env, inherited);
+            c.envs(env);
             c
         }
         GameOs::Linux => {
@@ -436,6 +472,9 @@ async fn launch_game_inner<F: Future<Output = ()>>(
         "spawning game process"
     );
 
+    if config.runner.performance_mode {
+        background.spawn(hold_performance(zbus::Connection::system()));
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -749,6 +788,7 @@ mod tests {
                 proton_path: "GE-Proton".into(),
                 install_root: PathBuf::from("/tmp"),
                 use_wayland: false,
+                performance_mode: false,
                 env: BTreeMap::new(),
             },
             updates: crate::config::UpdateConfig::default(),
@@ -783,6 +823,7 @@ mod tests {
             proton_path: "GE-Proton".into(),
             install_root: PathBuf::from("/games"),
             use_wayland: false,
+            performance_mode: false,
             env: runner_env,
         };
         let game = GameConfig {
@@ -823,6 +864,7 @@ mod tests {
             proton_path: "GE-Proton".into(),
             install_root: PathBuf::from("/games"),
             use_wayland: true,
+            performance_mode: false,
             env: BTreeMap::new(),
         };
         let base_game = GameConfig {
@@ -918,6 +960,65 @@ mod tests {
                 .map(String::as_str),
             Some("1")
         );
+    }
+
+    const UPSCALERS_SKIPPED: [(&str, &str); 3] = [
+        ("FSR4_UPGRADE", "0"),
+        ("MLFG_UPGRADE", "0"),
+        ("PROTONFIXES_DISABLE_UPSCALERS", "1"),
+    ];
+
+    fn added_to(set: &[(&str, &str)], inherited: &[&str]) -> Vec<(String, String)> {
+        let set: BTreeMap<String, String> = set
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let mut env = set.clone();
+        skip_unused_upscalers(&mut env, inherited.iter().map(ToString::to_string));
+        env.into_iter()
+            .filter(|(k, v)| set.get(k) != Some(v))
+            .collect()
+    }
+
+    #[test]
+    fn test_upscalers_are_skipped_when_nothing_asks_for_them() {
+        let added = added_to(&[("PROTON_ENABLE_WAYLAND", "1")], &["PATH", "PROTON_LOG"]);
+        let expected = UPSCALERS_SKIPPED.map(|(k, v)| (k.to_string(), v.to_string()));
+        assert_eq!(added, expected);
+    }
+
+    #[test]
+    fn test_upscalers_are_left_to_proton_when_the_user_sets_one() {
+        for name in [
+            "PROTON_DLSS_UPGRADE",
+            "PROTON_XESS_UPGRADE",
+            "PROTON_FSR4_UPGRADE",
+            "PROTON_FFX4_UPGRADE",
+            "PROTON_STREAMLINE_UPGRADE",
+            "PROTON_USE_OPTISCALER",
+            "STEAM_COMPAT_CONFIG",
+            "FSR4_UPGRADE",
+            "MLFG_UPGRADE",
+            "PROTONFIXES_DISABLE_UPSCALERS",
+        ] {
+            assert_eq!(added_to(&[(name, "1")], &[]), [], "{name} in the settings");
+            assert_eq!(added_to(&[], &[name]), [], "{name} exported");
+        }
+    }
+
+    #[test]
+    fn test_build_launch_command_skips_upscalers_for_windows_games_only() {
+        let mut config = make_stub_config(PathBuf::from("/usr/bin/umu-run"), "/games".into());
+        let mut game = config.games.pop_first().unwrap().1;
+        for (os, skipped) in [(GameOs::Windows, true), (GameOs::Linux, false)] {
+            game.os = os;
+            let cmd = build_launch_command(&config.runner, &game);
+            let set = cmd
+                .as_std()
+                .get_envs()
+                .any(|(k, v)| k == "PROTONFIXES_DISABLE_UPSCALERS" && v == Some("1".as_ref()));
+            assert_eq!(set, skipped, "{os:?}");
+        }
     }
 
     #[tokio::test]
@@ -1254,6 +1355,7 @@ mod tests {
                 proton_path: "GE-Proton".into(),
                 install_root: dir.clone(),
                 use_wayland: false,
+                performance_mode: false,
                 env: BTreeMap::new(),
             },
             updates: crate::config::UpdateConfig::default(),
@@ -1358,6 +1460,7 @@ mod tests {
             proton_path: "GE-Proton".into(),
             install_root: PathBuf::from("/games"),
             use_wayland: false,
+            performance_mode: false,
             env: BTreeMap::new(),
         };
 
@@ -1870,6 +1973,7 @@ mod tests {
             proton_path: "GE-Proton".into(),
             install_root: PathBuf::from("/games"),
             use_wayland: false,
+            performance_mode: false,
             env: BTreeMap::new(),
         };
 

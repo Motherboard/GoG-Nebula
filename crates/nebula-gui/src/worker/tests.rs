@@ -320,6 +320,7 @@ async fn test_worker_rapid_selection_discards_stale_cover_generation_and_guards_
     }
 
     let mut cfg = AppConfig::default_for_host();
+    cfg.runner.performance_mode = false;
     cfg.games.clear();
     cfg.updates.auto_check_updates = false;
     cfg.add_game(
@@ -615,6 +616,7 @@ async fn test_worker_launch_emits_launch_progress_and_transitions_to_running() {
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let mut cfg = AppConfig::default_for_host();
+    cfg.runner.performance_mode = false;
     cfg.games.clear();
     cfg.add_game(
         "demo".into(),
@@ -723,6 +725,7 @@ pub(super) fn config_with_mock_umu(name: &str, umu_script: &str) -> PathBuf {
     std::fs::write(&exe, "").unwrap();
 
     let mut cfg = AppConfig::default_for_host();
+    cfg.runner.performance_mode = false;
     cfg.runner.umu_path = umu;
     cfg.runner.env = [("UMU_FOLDERS_PATH".into(), cfg_dir.display().to_string())].into();
     cfg.games.clear();
@@ -854,6 +857,7 @@ async fn test_play_online_while_signed_out_shows_no_cli_hint() {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let mut cfg = AppConfig::default_for_host();
+    cfg.runner.performance_mode = false;
     cfg.games.clear();
     cfg.updates.auto_check_updates = false;
     cfg.add_game(
@@ -1895,6 +1899,7 @@ async fn test_worker_request_quit_while_busy_pushes_confirm_close() {
     }
 
     let mut cfg = AppConfig::default_for_host();
+    cfg.runner.performance_mode = false;
     cfg.games.clear();
     cfg.add_game(
         "g1".into(),
@@ -3610,6 +3615,7 @@ async fn test_worker_shutdown_signal_stops_running_game_and_exits() {
     }
 
     let mut cfg = AppConfig::default_for_host();
+    cfg.runner.performance_mode = false;
     cfg.games.clear();
     cfg.updates.auto_check_updates = false;
     cfg.add_game(

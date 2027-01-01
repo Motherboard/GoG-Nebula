@@ -27,9 +27,12 @@ toml = "1"
 tracing = "0.1"
 url = "2"
 webpki-root-certs = "1"
+# Already in the GUI, through its windowing libraries.
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
+zbus = { version = "5", default-features = false, features = ["p2p"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 
 [build-dependencies]

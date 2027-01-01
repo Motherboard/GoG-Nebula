@@ -142,6 +142,7 @@ umu_path = "/home/user/.local/share/lutris/runtime/umu/umu-run"
 proton_path = "GE-Proton"     # the newest one; the window plays with the newest installed one and offers newer releases. Or a certain one, by the name of its folder, such as "GE-Proton11-16-x86_64"
 install_root = "/home/user/Games/gog"
 use_wayland = false           # true sets PROTON_ENABLE_WAYLAND=1, false leaves it to Proton; a game can set its own `use_wayland`. Has no effect on X11
+performance_mode = true       # ask the system for its performance power profile while a game runs (needs power-profiles-daemon); false leaves the profile alone
 
 [social]
 appear_online = true          # show you as online to GOG friends while the GUI, `play` or `daemon` runs
