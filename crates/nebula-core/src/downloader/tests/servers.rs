@@ -17,9 +17,12 @@ use crate::library::LibraryClient;
 #[derive(Clone, Copy, PartialEq)]
 enum Fault {
     Answers(&'static str),
+    /// It drops its first request after two minutes, answers 503 to three more, and then
+    /// works.
+    Recovers,
     Unreachable,
 }
-use Fault::{Answers, Unreachable};
+use Fault::{Answers, Recovers, Unreachable};
 
 const DOWN: Option<Fault> = Some(Answers("503 Service Unavailable"));
 
@@ -61,10 +64,17 @@ async fn download(name: &str, main: Option<Fault>, spare: Option<Fault>) -> (boo
             routes
         },
         move |line| {
-            seen.lock().unwrap().push(line.to_string());
+            let mut seen = seen.lock().unwrap();
+            seen.push(line.to_string());
             let asked = [("/main/", main), ("/spare/", spare)];
-            match asked.into_iter().find(|(path, _)| line.contains(path)) {
+            let asked = asked.into_iter().find(|(path, _)| line.contains(path));
+            let count = |server| seen.iter().filter(|r| r.contains(server)).count();
+            match asked {
                 Some((_, Some(Answers(status)))) => RouteAction::Status(status),
+                Some((server, Some(Recovers))) if count(server) == 1 => RouteAction::Stall,
+                Some((server, Some(Recovers))) if count(server) <= 4 => {
+                    RouteAction::Status("503 Service Unavailable")
+                }
                 _ => RouteAction::Serve,
             }
         },
@@ -97,7 +107,7 @@ async fn test_fallback_server_is_not_used_while_the_main_one_works() {
 #[tokio::test]
 async fn test_download_moves_to_the_fallback_server_and_stays_there() {
     for (name, main, tries) in [
-        ("servers_down", DOWN, 2),
+        ("servers_down", DOWN, 1),
         ("servers_refused", Some(Answers("403 Forbidden")), 2),
         ("servers_missing", Some(Answers("404 Not Found")), 1),
         ("servers_unreachable", Some(Unreachable), 0),
@@ -108,10 +118,32 @@ async fn test_download_moves_to_the_fallback_server_and_stays_there() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn test_download_goes_back_to_a_server_that_recovers() {
+    for (name, spare, asked) in [
+        ("servers_recover", Unreachable, 0),
+        ("servers_recover_alone", Answers("404 Not Found"), 4),
+    ] {
+        let result = download(name, Some(Recovers), Some(spare)).await;
+        assert_eq!(result, (true, 4 + 3, asked), "{name}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_download_keeps_trying_every_server_for_two_minutes() {
+    let started = tokio::time::Instant::now();
+    let (done, main, spare) = download("servers_all_down", DOWN, DOWN).await;
+    assert!(!done);
+    assert!(main > 10 && main.abs_diff(spare) <= 1, "{main}, {spare}");
+    let secs = started.elapsed().as_secs();
+    assert!((120..150).contains(&secs), "{secs}");
+}
+
 #[tokio::test]
-async fn test_download_fails_when_every_server_is_down() {
-    let result = download("servers_all_down", DOWN, DOWN).await;
-    assert_eq!(result, (false, 2, 1));
+async fn test_download_asks_each_server_once_for_a_missing_file() {
+    let missing = Some(Answers("404 Not Found"));
+    let result = download("servers_all_missing", missing, missing).await;
+    assert_eq!(result, (false, 1, 1));
 }
 
 /// Reads the list of a build and two of its depots. If `servers_fail`, the main server

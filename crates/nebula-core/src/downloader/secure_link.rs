@@ -87,7 +87,7 @@ fn json_val_to_string(v: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// The servers left to try for a product, best first. Never empty.
+/// The servers for a product, the one in use first. Never empty.
 type Servers = Vec<SecureLinkEntry>;
 
 #[derive(Clone)]
@@ -183,22 +183,16 @@ impl SecureLinkCache {
         Ok((gen, url))
     }
 
-    /// Uses GOG's next server for this product until its link is renewed, unless another
-    /// download already moved on from `failed_gen`. Returns false if there is no other
-    /// server to try.
-    pub(super) async fn leave_server(&self, product_id: &str, failed_gen: u64) -> bool {
+    /// Uses GOG's next server for this product, and after the last one the first again,
+    /// unless another download already moved on from `failed_gen`.
+    pub(super) async fn leave_server(&self, product_id: &str, failed_gen: u64) {
         let mut guard = self.cache.lock().await;
-        match guard.get_mut(product_id) {
-            Some((gen, servers)) if *gen == failed_gen => {
-                if servers.len() < 2 {
-                    return false;
-                }
-                servers.remove(0);
+        if let Some((gen, servers)) = guard.get_mut(product_id) {
+            if *gen == failed_gen && servers.len() > 1 {
+                servers.rotate_left(1);
                 *gen = self.next_gen.fetch_add(1, Ordering::SeqCst);
                 warn!(product_id, "GOG's server failed; using the next one");
-                true
             }
-            _ => true,
         }
     }
 
@@ -450,7 +444,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_servers_are_left_in_gogs_order_and_once_by_downloads_that_fail_together() {
+    async fn test_servers_take_turns_in_gogs_order_and_move_once_for_downloads_that_fail_together()
+    {
         let server = |host, priority, fallback_only, generation| {
             serde_json::json!({
                 "url_format": format!("https://{host}/{{path}}"), "priority": priority,
@@ -465,14 +460,12 @@ mod tests {
         let base = spawn_route_server(|_| routes, |_| RouteAction::Serve).await;
         let links = SecureLinkCache::new(reqwest::Client::new(), base, "token".into());
 
-        for (host, has_next) in [("main", true), ("second", true), ("spare", false)] {
+        for host in ["main", "second", "spare", "main"] {
             let (gen, url) = links.chunk_url_with_gen("100", "abcdef").await.unwrap();
             assert_eq!(url, format!("https://{host}/ab/cd/abcdef"));
             for _ in 0..2 {
-                assert_eq!(links.leave_server("100", gen).await, has_next, "{host}");
+                links.leave_server("100", gen).await;
             }
         }
-        let url = links.chunk_url("100", "abcdef").await.unwrap();
-        assert_eq!(url, "https://spare/ab/cd/abcdef");
     }
 }
