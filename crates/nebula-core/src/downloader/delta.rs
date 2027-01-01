@@ -17,15 +17,14 @@ use tracing::{debug, warn};
 use crate::config::GameOs;
 use crate::error::NebulaError;
 use crate::fs_util::sync_disk_of;
-use crate::manifest::{
-    hex_encode, md5_hex, sanitize_depot_path, DepotChunk, DepotItem, DepotManifestEnvelope, SfcRef,
-};
-use crate::path_case::PathSpelling;
+use crate::manifest::{hex_encode, md5_hex, DepotChunk, DepotManifestEnvelope, SfcRef};
 use crate::update_marker::mark_update_unfinished;
 
 use super::adaptive::{AdaptiveConcurrency, ADAPTIVE_WINDOW_SECS};
 use super::blocking::run_blocking_cancellable;
-use super::depot::{merge_depots, small_files_container, unpack_chunk, FileSpec, MergedDepots};
+use super::depot::{
+    merge_depots, small_files_container, unify_path_case, unpack_chunk, FileSpec, MergedDepots,
+};
 use super::fs_safety::{
     check_available_space, growth_of, hash_file_md5, open_to_write, prepare_contained_parent,
     validate_relative_symlink_target,
@@ -815,10 +814,12 @@ async fn await_workers<F: Future<Output = ()> + Unpin>(
     }
     Ok(())
 }
+
+/// Whether a cancel still counts once everything is downloaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DeltaExecutionMode {
-    Install,
-    Verify,
+pub(super) enum Finishing {
+    Cancellable,
+    Uninterrupted,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -831,28 +832,28 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
     progress_tx: Option<watch::Sender<DownloadProgress>>,
     cancel: F,
 ) -> Result<DownloadProgress, NebulaError> {
-    execute_delta_plan_with_mode(
+    execute_delta_plan_with_finishing(
         install_dir,
         plan,
         secure_links,
         http,
         concurrency_mode,
         progress_tx,
-        DeltaExecutionMode::Verify,
+        Finishing::Cancellable,
         cancel,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn execute_delta_plan_with_mode<F: Future<Output = ()>>(
+pub(super) async fn execute_delta_plan_with_finishing<F: Future<Output = ()>>(
     install_dir: &Path,
     plan: &DeltaPlan,
     secure_links: &SecureLinkCache,
     http: &reqwest::Client,
     concurrency_mode: ConcurrencyMode,
     progress_tx: Option<watch::Sender<DownloadProgress>>,
-    mode: DeltaExecutionMode,
+    finishing: Finishing,
     cancel: F,
 ) -> Result<DownloadProgress, NebulaError> {
     tokio::pin!(cancel);
@@ -926,7 +927,7 @@ pub(super) async fn execute_delta_plan_with_mode<F: Future<Output = ()>>(
 
     let (dir, finished) = (install_dir.to_path_buf(), plan.clone());
     let finish = move |flag: &AtomicBool| finish_files(&dir, &finished, flag);
-    if mode == DeltaExecutionMode::Verify {
+    if finishing == Finishing::Cancellable {
         run_blocking_cancellable(&mut cancel, "file finishing", finish).await?;
     } else {
         // Critical finalization phase for Gen 2 installs: all network
@@ -998,6 +999,7 @@ pub(super) async fn prepare_staged_update<F: Future<Output = ()> + Unpin>(
                 .map(|file| growth_of(&dir.join(&file.rel_path), file.expected_size))
                 .fold(0, u64::saturating_add),
             can_update_in_place: true,
+            is_downloaded: missing.is_empty(),
         };
         let room = room_for_update(&dir, &size)?;
         Ok(StagedUpdate {
@@ -1118,29 +1120,6 @@ fn install_staged_update(
     finish_files(install_dir, plan, &not_cancelled)?;
     // Last, so that no file of this plan is ever written through one of them.
     create_depot_links(install_dir, &plan.links)
-}
-
-/// Gives paths of a Windows game that differ only in case the same spelling, the
-/// installed one if any.
-pub(super) fn unify_path_case(
-    install_dir: &Path,
-    os: GameOs,
-    depots: &mut [(String, DepotManifestEnvelope)],
-) -> Result<(), NebulaError> {
-    if os != GameOs::Windows {
-        return Ok(());
-    }
-    let mut spelling = PathSpelling::new(install_dir);
-    for item in depots.iter_mut().flat_map(|(_, env)| &mut env.depot.items) {
-        if let DepotItem::DepotFile { path, .. }
-        | DepotItem::DepotDirectory { path }
-        | DepotItem::DepotLink { path, .. } = item
-        {
-            let unified = spelling.resolve(&sanitize_depot_path(path)?);
-            *path = unified.to_string_lossy().into_owned();
-        }
-    }
-    Ok(())
 }
 
 pub(super) async fn plan_delta_async<F: Future<Output = ()> + Unpin>(

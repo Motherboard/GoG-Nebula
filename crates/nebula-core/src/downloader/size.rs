@@ -8,8 +8,7 @@ use crate::config::GameOs;
 use crate::error::NebulaError;
 use crate::manifest::{kept_info_file, DepotChunk, DepotManifestEnvelope};
 
-use super::delta::unify_path_case;
-use super::depot::{merge_depots, small_files_container, FileSpec};
+use super::depot::{merge_depots, small_files_container, unify_path_case, FileSpec};
 use super::fs_safety::{available_space, growth_of};
 use super::mojosetup::downloaded_size;
 use super::staging::{chunk_name, Staging};
@@ -24,6 +23,8 @@ pub struct UpdateSize {
     pub growth: u64,
     /// Linux installers must be downloaded first.
     pub can_update_in_place: bool,
+    /// Whether all of `download` is already there.
+    pub is_downloaded: bool,
 }
 
 /// Which ways to update a game the free disk space allows.
@@ -37,14 +38,15 @@ pub enum Room {
     TooLittle { required: u64, available: u64 },
 }
 
-/// `staged`: bytes that are already downloaded. Once that is everything, updating in
-/// place is not offered, because it would download it all again.
+/// `staged`: bytes on disk from this update or an earlier one, which all make room in
+/// the end. Once the update is downloaded, updating in place is not offered, because it
+/// would download it all again.
 pub fn room_for(size: &UpdateSize, staged: u64, available: u64) -> Room {
     let download_first = size.download.saturating_add(size.growth);
     let without_staged = available.saturating_add(staged);
     if without_staged >= download_first {
         Room::Enough
-    } else if size.can_update_in_place && staged < size.download && without_staged >= size.growth {
+    } else if size.can_update_in_place && !size.is_downloaded && without_staged >= size.growth {
         Room::OnlyInPlace { available }
     } else {
         Room::TooLittle {
@@ -85,11 +87,15 @@ pub(super) fn update_size(
         download: 0,
         growth: 0,
         can_update_in_place: true,
+        is_downloaded: true,
     };
+    let staging = Staging::new(install_dir);
     let mut counted = HashSet::new();
-    let mut count = |chunk: &DepotChunk| match counted.insert(chunk_name(chunk)) {
-        true => chunk.compressed_size,
-        false => 0,
+    let mut count = |chunk: &DepotChunk| {
+        if counted.insert(chunk_name(chunk)) {
+            size.download = size.download.saturating_add(chunk.compressed_size);
+            size.is_downloaded &= staging.seems_to_have(chunk);
+        }
     };
     let mut small_files_changed = BTreeSet::new();
     for (path, file) in &new_files {
@@ -112,13 +118,13 @@ pub(super) fn update_size(
         let chunks_before: HashSet<_> = before.into_iter().flat_map(chunks_at).collect();
         for (place, chunk) in chunks_at(file).zip(&file.chunks) {
             if !chunks_before.contains(&place) {
-                size.download = size.download.saturating_add(count(chunk));
+                count(chunk);
             }
         }
     }
     for depot in small_files_changed {
         for chunk in small_files_container(&new[depot].1)? {
-            size.download = size.download.saturating_add(count(chunk));
+            count(chunk);
         }
     }
     Ok(size)
