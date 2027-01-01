@@ -188,6 +188,10 @@ enum Commands {
         /// Fixed concurrent chunk worker count (defaults to adaptive 2..=16 auto-scaling)
         #[arg(long)]
         concurrency: Option<usize>,
+        /// If there is no room to download the update first, change the game's files directly.
+        /// This can't be cancelled, and the game can't be played until the update is finished
+        #[arg(long)]
+        in_place: bool,
     },
     /// Verify and repair an installed game against its currently installed build_id
     Verify {
@@ -512,6 +516,7 @@ async fn run(cli: Cli, writes_files: &Cell<bool>) -> Result<i32, NebulaError> {
             no_dlcs,
             with_dlcs,
             concurrency,
+            in_place,
         } => {
             let ctx =
                 download_context(&cfg_path, &auth_path, &cache_path, shutdown.as_mut()).await?;
@@ -528,9 +533,9 @@ async fn run(cli: Cli, writes_files: &Cell<bool>) -> Result<i32, NebulaError> {
                 lang,
                 include_dlcs,
                 concurrency: concurrency_mode(concurrency),
+                in_place,
             };
 
-            let progress_rx = ctx.progress_tx.subscribe();
             let res = update_game(
                 &ctx.cfg,
                 &game,
@@ -545,13 +550,6 @@ async fn run(cli: Cli, writes_files: &Cell<bool>) -> Result<i32, NebulaError> {
             .await;
             let _ = ctx.printer.await;
             finish_auth_shutdown(&ctx.auth_client).await;
-            if matches!(res, Err(NebulaError::Cancelled))
-                && progress_rx.borrow().cancel_leaves_unplayable
-            {
-                print_error(&format!(
-                    "Warning: `{game}` will not be playable until the update is resumed and completed (`gog-nebula update {game}`)."
-                ));
-            }
             let summary = res?;
 
             println!(
@@ -824,6 +822,18 @@ fn cli_error_hint(e: &NebulaError) -> Option<String> {
         NebulaError::NotOwned { .. } => {
             ". If you bought it recently, run `gog-nebula library --refresh` and try again.".into()
         }
+        NebulaError::UpdateUnfinished { slug, .. } => {
+            format!(" — run `gog-nebula update {slug}`")
+        }
+        NebulaError::NoRoomToDownloadFirst {
+            slug,
+            download,
+            available,
+        } => format!(
+            ". It is about {}, and {} are free. Run `gog-nebula update {slug} --in-place` to change the game's files directly. This can't be cancelled, and the game can't be played until the update is finished.",
+            format_bytes(*download),
+            format_bytes(*available)
+        ),
         _ => return None,
     })
 }
@@ -1041,7 +1051,11 @@ fn spawn_progress_printer(
             let p = rx.borrow().clone();
             let label = match p.phase {
                 DownloadPhase::FetchingManifest => "Fetching manifests...".to_string(),
-                DownloadPhase::PlanningDelta => "Planning delta...".to_string(),
+                DownloadPhase::PlanningDelta => format!(
+                    "Checking installed files: {}/{}",
+                    format_bytes(p.bytes_checked),
+                    format_bytes(p.bytes_to_check)
+                ),
                 DownloadPhase::Downloading => format!(
                     "Downloading: {}/{} ({}/{} chunks, {} workers, reused {})",
                     format_bytes(p.bytes_downloaded),
@@ -1055,11 +1069,16 @@ fn spawn_progress_printer(
                     "Extracting small files ({}/{} chunks)...",
                     p.chunks_completed, p.chunks_total
                 ),
+                DownloadPhase::Installing => format!(
+                    "Installing update: {}/{}",
+                    format_bytes(p.bytes_installed),
+                    format_bytes(p.bytes_to_install)
+                ),
                 DownloadPhase::Finalizing => "Finalizing metadata...".to_string(),
                 DownloadPhase::Completed => "Done.".to_string(),
             };
             let suffix = if p.in_critical_phase {
-                " (finishing critical step)"
+                " (can't be cancelled)"
             } else {
                 ""
             };
@@ -1179,6 +1198,13 @@ mod tests {
                 NebulaError::NotOwned { name: "Foo".into() },
                 "gog-nebula library --refresh",
             ),
+            (
+                NebulaError::UpdateUnfinished {
+                    slug: "foo".into(),
+                    name: "Foo".into(),
+                },
+                "gog-nebula update foo",
+            ),
         ];
         for (e, cmd) in cases {
             assert!(!e.to_string().contains("gog-nebula"), "{e}");
@@ -1239,6 +1265,30 @@ mod tests {
             let cli = Cli::try_parse_from(args).unwrap();
             assert_eq!(uses_social(&cli.command), social, "{line}");
         }
+    }
+
+    #[test]
+    fn test_no_room_names_the_in_place_option() {
+        let no_room = NebulaError::NoRoomToDownloadFirst {
+            slug: "bg3".into(),
+            download: 3 << 30,
+            available: 1 << 30,
+        };
+        assert_eq!(
+            format!("{no_room}{}", cli_error_hint(&no_room).unwrap_or_default()),
+            "There is not enough free disk space to download this update first. \
+             It is about 3.00 GiB, and 1.00 GiB are free. \
+             Run `gog-nebula update bg3 --in-place` to change the game's files directly. \
+             This can't be cancelled, and the game can't be played until the update is finished."
+        );
+        let Commands::Update { in_place, .. } =
+            Cli::try_parse_from(["gog-nebula", "update", "bg3", "--in-place"])
+                .unwrap()
+                .command
+        else {
+            panic!("another command");
+        };
+        assert!(in_place);
     }
 
     #[tokio::test]

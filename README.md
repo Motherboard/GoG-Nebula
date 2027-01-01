@@ -91,6 +91,9 @@ gog-nebula install <id-or-slug> [--os windows|linux] [--lang en-US] [--dir /path
 # Delta-update an installed game (preserves installed language, DLC preference, custom exe/args/playTasks & untracked mods/saves)
 gog-nebula update bg3 [--lang en-US] [--no-dlcs | --with-dlcs] [--concurrency <N>]
 
+# The same if there is no room to download the update first: changes the game's files directly (cannot be cancelled)
+gog-nebula update bg3 --in-place
+
 # Verify and repair an installed game against its currently installed build
 gog-nebula verify bg3 [--concurrency <N>]
 

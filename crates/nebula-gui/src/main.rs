@@ -1,10 +1,13 @@
 mod covers;
+mod in_place_question;
 mod join_state;
 mod panel;
 mod social_state;
 mod state;
 mod ui_model;
 mod ui_social;
+#[cfg(test)]
+mod ui_test;
 mod worker;
 
 use std::path::PathBuf;
@@ -32,7 +35,8 @@ use crate::state::{
 };
 use crate::ui_model::sync_vec_model;
 use crate::worker::{
-    spawn_worker, ModalKind, PickContext, PickerTarget, UiCommand, UiSink, UiSnapshot,
+    spawn_worker, InPlaceQuestion, ModalKind, PickContext, PickerTarget, UiCommand, UiSink,
+    UiSnapshot,
 };
 
 slint::include_modules!();
@@ -443,7 +447,6 @@ impl UiSink for SlintUiSink {
                         j.kind.verb(),
                         j.title
                     )));
-                    ui.set_job_title(SharedString::from(j.title));
                     ui.set_job_phase(SharedString::from(j.phase_label));
                     ui.set_job_fraction_milli(j.progress_fraction_milli);
                     ui.set_job_bytes_label(SharedString::from(j.bytes_label));
@@ -451,16 +454,10 @@ impl UiSink for SlintUiSink {
                     ui.set_job_eta_label(SharedString::from(j.eta_label));
                     ui.set_job_concurrency_label(SharedString::from(j.concurrency_label));
                     ui.set_job_can_cancel(j.can_cancel);
-                    ui.set_job_cancel_warns_unplayable(j.cancel_leaves_unplayable);
-                    if !j.can_cancel {
-                        ui.set_confirm_cancel_update_open(false);
-                    }
                 }
                 None => {
                     ui.set_has_active_job(false);
                     ui.set_job_can_cancel(false);
-                    ui.set_job_cancel_warns_unplayable(false);
-                    ui.set_confirm_cancel_update_open(false);
                 }
             }
         });
@@ -686,6 +683,15 @@ impl UiSink for SlintUiSink {
         });
     }
 
+    fn push_in_place_question(&self, question: InPlaceQuestion) {
+        let weak = self.weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                in_place_question::show(&ui, &question);
+            }
+        });
+    }
+
     fn push_confirm_close(&self) {
         let weak = self.weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
@@ -865,7 +871,10 @@ fn main() {
             if let Some(u) = weak.upgrade() {
                 let slug = u.get_detail_slug().to_string();
                 if !slug.is_empty() {
-                    let _ = tx.send(UiCommand::UpdateGame { slug });
+                    let _ = tx.send(UiCommand::UpdateGame {
+                        slug,
+                        in_place: false,
+                    });
                 }
             }
         });
@@ -1212,6 +1221,7 @@ fn main() {
             }
         });
     }
+    in_place_question::bind(&ui, cmd_tx.clone());
     {
         let tx = cmd_tx.clone();
         let weak = ui.as_weak();

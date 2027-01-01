@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom};
@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use flate2::read::ZlibDecoder;
 use md5::{Digest, Md5};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -17,18 +16,27 @@ use tracing::{debug, warn};
 
 use crate::config::GameOs;
 use crate::error::NebulaError;
-use crate::manifest::{
-    hex_encode, md5_hex, sanitize_depot_path, DepotChunk, DepotItem, DepotManifestEnvelope, SfcRef,
-};
-use crate::path_case::PathSpelling;
+use crate::fs_util::sync_disk_of;
+use crate::manifest::{hex_encode, md5_hex, DepotChunk, DepotManifestEnvelope, SfcRef};
+use crate::update_marker::mark_update_unfinished;
 
 use super::adaptive::{AdaptiveConcurrency, ADAPTIVE_WINDOW_SECS};
 use super::blocking::run_blocking_cancellable;
-use super::fs_safety::{hash_file_md5, prepare_contained_parent, validate_relative_symlink_target};
+use super::depot::{
+    merge_depots, small_files_container, unify_path_case, unpack_chunk, FileSpec, MergedDepots,
+};
+use super::fs_safety::{
+    check_available_space, growth_of, hash_file_md5, open_to_write, prepare_contained_parent,
+    validate_relative_symlink_target,
+};
 use super::secure_link::SecureLinkCache;
+use super::size::{room_for_update, Room, UpdateSize};
+use super::staging::{chunk_name, Staging};
 use super::{ConcurrencyMode, DownloadPhase, DownloadProgress, ProgressReporter};
 
 const MAX_CHUNK_RETRIES: usize = 3;
+/// Named in errors about the chunks that hold a depot's small files.
+const SMALL_FILES_CONTAINER: &str = "smallFilesContainer";
 /// How long to go on trying GOG's servers in turn for a chunk while they are down.
 const CHUNK_RETRY_TIME: Duration = Duration::from_secs(120);
 
@@ -53,7 +61,6 @@ pub struct PlannedSfcFile {
     pub rel_path: PathBuf,
     pub sfc_ref: SfcRef,
     pub expected_md5: Option<String>,
-    pub flags: Vec<String>,
 }
 
 /// Small files to write, and the container of their depot that holds them.
@@ -84,20 +91,12 @@ pub struct DeltaPlan {
     pub tracked_relative_paths: Vec<String>,
 }
 
-struct FileSpec {
-    /// Its place in the list of depots.
-    depot: usize,
-    chunks: Vec<DepotChunk>,
-    flags: Vec<String>,
-    md5: Option<String>,
-    sfc_ref: Option<SfcRef>,
-}
-
 fn streaming_range_md5(
     file: &mut File,
     offset: u64,
     len: u64,
     cancel_flag: &AtomicBool,
+    on_read: &mut dyn FnMut(u64),
 ) -> Result<String, NebulaError> {
     if cancel_flag.load(Ordering::Relaxed) {
         return Err(NebulaError::Cancelled);
@@ -114,6 +113,7 @@ fn streaming_range_md5(
         file.read_exact(&mut buf[..to_read])?;
         hasher.update(&buf[..to_read]);
         remaining -= to_read as u64;
+        on_read(len - remaining);
     }
     Ok(hex_encode(&hasher.finalize()))
 }
@@ -123,7 +123,39 @@ pub fn plan_delta(
     depots: &[(String, DepotManifestEnvelope)],
 ) -> Result<DeltaPlan, NebulaError> {
     let never_cancel = AtomicBool::new(false);
-    plan_delta_cancellable(install_dir, depots, &never_cancel)
+    plan_delta_cancellable(install_dir, depots, &never_cancel, &mut |_, _| {})
+}
+
+/// Bytes read between two reports.
+const CHECK_REPORT_STEP: u64 = 16 * 1024 * 1024;
+
+/// Reports how many of the game's bytes have been checked.
+struct CheckReports<'a> {
+    total: u64,
+    /// The end of the last file that was checked.
+    files_end: u64,
+    reported: u64,
+    report: &'a mut dyn FnMut(u64, u64),
+}
+
+impl CheckReports<'_> {
+    /// `position` counts from the beginning of the current file.
+    fn reading(&mut self, position: u64) {
+        let checked = self.files_end + position;
+        if checked - self.reported >= CHECK_REPORT_STEP {
+            self.send(checked);
+        }
+    }
+
+    fn file_done(&mut self, size: u64) {
+        self.files_end += size;
+        self.send(self.files_end);
+    }
+
+    fn send(&mut self, checked: u64) {
+        self.reported = checked;
+        (self.report)(checked, self.total);
+    }
 }
 
 /// Whether the whole-file MD5 of `path` equals `expected`. A read error counts
@@ -145,59 +177,29 @@ pub fn plan_delta_cancellable(
     install_dir: &Path,
     depots: &[(String, DepotManifestEnvelope)],
     cancel_flag: &AtomicBool,
+    report: &mut dyn FnMut(u64, u64),
 ) -> Result<DeltaPlan, NebulaError> {
-    let mut directories = BTreeSet::new();
-    let mut file_specs: BTreeMap<PathBuf, FileSpec> = BTreeMap::new();
-    let mut link_specs: BTreeMap<PathBuf, String> = BTreeMap::new();
-
-    for (depot, (_, depot_env)) in depots.iter().enumerate() {
-        if cancel_flag.load(Ordering::Relaxed) {
-            return Err(NebulaError::Cancelled);
-        }
-        for item in &depot_env.depot.items {
-            match item {
-                DepotItem::DepotDirectory { path } => {
-                    let clean = sanitize_depot_path(path)?;
-                    directories.insert(clean);
-                }
-                DepotItem::DepotFile {
-                    path,
-                    chunks,
-                    flags,
-                    md5,
-                    sfc_ref,
-                    ..
-                } => {
-                    let clean = sanitize_depot_path(path)?;
-                    // A later depot's entry for the same path wins, whatever its type
-                    link_specs.remove(&clean);
-                    file_specs.insert(
-                        clean,
-                        FileSpec {
-                            depot,
-                            chunks: chunks.clone(),
-                            flags: flags.clone(),
-                            md5: md5.clone(),
-                            sfc_ref: sfc_ref.clone(),
-                        },
-                    );
-                }
-                DepotItem::DepotLink { path, target } => {
-                    let clean = sanitize_depot_path(path)?;
-                    file_specs.remove(&clean);
-                    link_specs.insert(clean, target.clone());
-                }
-                DepotItem::Other => {}
-            }
-        }
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(NebulaError::Cancelled);
     }
+    let MergedDepots {
+        directories,
+        files: file_specs,
+        links: link_specs,
+    } = merge_depots(depots)?;
 
     let mut files = Vec::with_capacity(file_specs.len());
     let mut chunks_to_download = Vec::new();
     let mut small_files: BTreeMap<usize, Vec<PlannedSfcFile>> = BTreeMap::new();
     let mut bytes_to_download = 0u64;
     let mut bytes_reused = 0u64;
-    let mut total_installed_bytes = 0u64;
+    let total_installed_bytes = file_specs.values().map(FileSpec::size).sum();
+    let mut reports = CheckReports {
+        total: total_installed_bytes,
+        files_end: 0,
+        reported: 0,
+        report,
+    };
     let mut tracked_relative_paths = Vec::with_capacity(file_specs.len());
 
     for (rel_path, spec) in file_specs {
@@ -206,15 +208,9 @@ pub fn plan_delta_cancellable(
         }
         tracked_relative_paths.push(rel_path.to_string_lossy().into_owned());
         let abs_path = install_dir.join(&rel_path);
+        let expected_size = spec.size();
 
         if let Some(sfc_ref) = spec.sfc_ref {
-            // GOG gives a small file no checksum of its own, but lists its whole
-            // content as one chunk.
-            let expected_md5 = spec.md5.or_else(|| match &spec.chunks[..] {
-                [whole] => Some(whole.md5.clone()),
-                _ => None,
-            });
-            total_installed_bytes = total_installed_bytes.saturating_add(sfc_ref.size);
             files.push(PlannedFile {
                 rel_path: rel_path.clone(),
                 expected_size: sfc_ref.size,
@@ -223,7 +219,7 @@ pub fn plan_delta_cancellable(
             });
 
             let already_valid = match fs::symlink_metadata(&abs_path) {
-                Ok(meta) if meta.is_file() && meta.len() == sfc_ref.size => match expected_md5 {
+                Ok(meta) if meta.is_file() && meta.len() == sfc_ref.size => match spec.md5 {
                     Some(ref expected) => file_md5_matches(&abs_path, expected, cancel_flag)?,
                     None => true,
                 },
@@ -239,15 +235,13 @@ pub fn plan_delta_cancellable(
                     .push(PlannedSfcFile {
                         rel_path,
                         sfc_ref,
-                        expected_md5,
-                        flags: spec.flags,
+                        expected_md5: spec.md5,
                     });
             }
+            reports.file_done(expected_size);
             continue;
         }
 
-        let expected_size: u64 = spec.chunks.iter().map(|c| c.size).sum();
-        total_installed_bytes = total_installed_bytes.saturating_add(expected_size);
         files.push(PlannedFile {
             rel_path: rel_path.clone(),
             expected_size,
@@ -256,17 +250,6 @@ pub fn plan_delta_cancellable(
         });
 
         let existing_meta = fs::symlink_metadata(&abs_path).ok().filter(|m| m.is_file());
-        if let Some(ref meta) = existing_meta {
-            if meta.len() == expected_size {
-                if let Some(ref expected_md5) = spec.md5 {
-                    if file_md5_matches(&abs_path, expected_md5, cancel_flag)? {
-                        bytes_reused = bytes_reused.saturating_add(expected_size);
-                        continue;
-                    }
-                }
-            }
-        }
-
         let mut existing_file = existing_meta
             .as_ref()
             .and_then(|_| File::open(&abs_path).ok());
@@ -280,7 +263,9 @@ pub fn plan_delta_cancellable(
             let chunk_end = offset.saturating_add(chunk.size);
             let reused = if let Some(ref mut f) = existing_file {
                 if chunk_end <= existing_len {
-                    match streaming_range_md5(f, offset, chunk.size, cancel_flag) {
+                    match streaming_range_md5(f, offset, chunk.size, cancel_flag, &mut |read| {
+                        reports.reading(offset + read)
+                    }) {
                         Ok(actual) => actual.eq_ignore_ascii_case(&chunk.md5),
                         Err(NebulaError::Cancelled) => return Err(NebulaError::Cancelled),
                         Err(_) => false,
@@ -305,6 +290,7 @@ pub fn plan_delta_cancellable(
             }
             offset = chunk_end;
         }
+        reports.file_done(expected_size);
     }
 
     let mut links = Vec::with_capacity(link_specs.len());
@@ -316,12 +302,9 @@ pub fn plan_delta_cancellable(
 
     let small_files = small_files.into_iter().map(|(depot, files)| {
         let (product_id, depot) = &depots[depot];
-        let container = depot.depot.small_files_container.as_ref().ok_or_else(|| {
-            NebulaError::Download("a depot has small files, but no smallFilesContainer".into())
-        })?;
         Ok(PlannedSmallFiles {
             product_id: product_id.clone(),
-            container: container.chunks.clone(),
+            container: small_files_container(depot)?.to_vec(),
             files,
         })
     });
@@ -340,14 +323,15 @@ pub fn plan_delta_cancellable(
     })
 }
 
-async fn download_and_decompress_chunk(
+/// Returns the chunk as GOG sends it, and unpacked. Both are checked.
+async fn download_chunk(
     http: &reqwest::Client,
     secure_links: &SecureLinkCache,
     product_id: &str,
     chunk: &DepotChunk,
     rel_path: &Path,
     transient_errors: Option<&AtomicUsize>,
-) -> Result<Vec<u8>, NebulaError> {
+) -> Result<(impl AsRef<[u8]> + Send + 'static, Vec<u8>), NebulaError> {
     let mut refreshed_after_auth_err = false;
     let mut attempt = 0usize;
     let mut last_gen = 0;
@@ -471,41 +455,12 @@ async fn download_and_decompress_chunk(
             });
         }
 
-        let raw_bytes = decompress_chunk_bytes(&comp_bytes, chunk)?;
-        let actual_md5 = md5_hex(&raw_bytes);
-        if !actual_md5.eq_ignore_ascii_case(&chunk.md5) {
-            if attempt < MAX_CHUNK_RETRIES {
+        match unpack_chunk(&comp_bytes, chunk, rel_path) {
+            Ok(raw_bytes) => return Ok((comp_bytes, raw_bytes)),
+            Err(NebulaError::ChecksumMismatch { .. }) if attempt < MAX_CHUNK_RETRIES => {
                 warn!(attempt, "uncompressed chunk MD5 mismatch; retrying");
-                continue;
             }
-            return Err(NebulaError::ChecksumMismatch {
-                path: rel_path.to_path_buf(),
-                expected: chunk.md5.clone(),
-                actual: actual_md5,
-            });
-        }
-
-        return Ok(raw_bytes);
-    }
-}
-
-fn decompress_chunk_bytes(comp_bytes: &[u8], chunk: &DepotChunk) -> Result<Vec<u8>, NebulaError> {
-    let mut decoder = ZlibDecoder::new(comp_bytes);
-    let mut out = Vec::with_capacity(chunk.size as usize);
-    match decoder.read_to_end(&mut out) {
-        Ok(_) => Ok(out),
-        Err(e) => {
-            // Some GOG chunks are stored uncompressed when compressed_md5 == md5
-            if chunk.compressed_md5.eq_ignore_ascii_case(&chunk.md5)
-                && comp_bytes.len() as u64 == chunk.size
-            {
-                Ok(comp_bytes.to_vec())
-            } else {
-                Err(NebulaError::Download(format!(
-                    "failed to decompress chunk {}: {e}",
-                    chunk.compressed_md5
-                )))
-            }
+            Err(e) => return Err(e),
         }
     }
 }
@@ -562,6 +517,17 @@ struct DeltaTransfer {
     progress: ProgressReporter,
 }
 
+impl DeltaTransfer {
+    fn completed(&self) -> DownloadProgress {
+        self.progress.snapshot(
+            DownloadPhase::Completed,
+            self.counters.downloaded_bytes.load(Ordering::Relaxed),
+            self.counters.completed_chunks.load(Ordering::Relaxed),
+            self.counters.active_concurrency.load(Ordering::Relaxed),
+        )
+    }
+}
+
 #[derive(Clone)]
 struct ChunkRunState {
     chunks: Arc<Vec<PlannedChunk>>,
@@ -575,12 +541,38 @@ struct ChunkRunState {
     worker_pool_size: usize,
     http: reqwest::Client,
     secure_links: SecureLinkCache,
-    install_dir: PathBuf,
+    target: ChunkTarget,
     transfer: DeltaTransfer,
 }
 
+/// Where downloaded chunks go.
+#[derive(Clone)]
+enum ChunkTarget {
+    /// Into the files of the game in this folder.
+    Files(PathBuf),
+    Staging(Staging),
+}
+
+impl ChunkTarget {
+    fn write(&self, planned: &PlannedChunk, packed: &[u8], raw: &[u8]) -> Result<(), NebulaError> {
+        match self {
+            Self::Files(install_dir) => write_chunk(install_dir, planned, raw),
+            Self::Staging(staging) => staging.store(&planned.chunk, packed),
+        }
+    }
+}
+
+fn write_chunk(install_dir: &Path, planned: &PlannedChunk, raw: &[u8]) -> Result<(), NebulaError> {
+    let file = open_to_write(
+        &install_dir.join(&planned.rel_path),
+        OpenOptions::new().write(true).create(true).truncate(false),
+    )?;
+    file.write_all_at(raw, planned.offset)?;
+    Ok(())
+}
+
 async fn download_chunks<F: Future<Output = ()> + Unpin>(
-    install_dir: &Path,
+    target: ChunkTarget,
     chunks: &[PlannedChunk],
     bounds: ConcurrencyBounds,
     http: &reqwest::Client,
@@ -614,7 +606,7 @@ async fn download_chunks<F: Future<Output = ()> + Unpin>(
         worker_pool_size,
         http: http.clone(),
         secure_links: secure_links.clone(),
-        install_dir: install_dir.to_path_buf(),
+        target,
         transfer: transfer.clone(),
     };
 
@@ -663,10 +655,10 @@ async fn run_chunk_worker(worker_id: usize, mut state: ChunkRunState) -> Result<
             return Ok(());
         };
 
-        let raw = tokio::select! {
+        let (packed, raw) = tokio::select! {
             biased;
             _ = state.stop_rx.changed() => return Ok(()),
-            res = download_and_decompress_chunk(
+            res = download_chunk(
                 &state.http,
                 &state.secure_links,
                 &planned.product_id,
@@ -686,19 +678,11 @@ async fn run_chunk_worker(worker_id: usize, mut state: ChunkRunState) -> Result<
             return Ok(());
         }
 
-        let abs_path = state.install_dir.join(&planned.rel_path);
-        let offset = planned.offset;
-        let write_res = tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
-            let file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&abs_path)?;
-            file.write_all_at(&raw, offset)?;
-            Ok(())
-        })
-        .await
-        .map_err(|e| NebulaError::Download(format!("chunk write task failed: {e}")))?;
+        let (target, to_write) = (state.target.clone(), planned.clone());
+        let write_res =
+            tokio::task::spawn_blocking(move || target.write(&to_write, packed.as_ref(), &raw))
+                .await
+                .map_err(|e| NebulaError::Download(format!("chunk write task failed: {e}")))?;
 
         if let Err(e) = write_res {
             let _ = state.stop_tx.send(true);
@@ -831,11 +815,11 @@ async fn await_workers<F: Future<Output = ()> + Unpin>(
     Ok(())
 }
 
+/// Whether a cancel still counts once everything is downloaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DeltaExecutionMode {
-    Install,
-    Update,
-    Verify,
+pub(super) enum Finishing {
+    Cancellable,
+    Uninterrupted,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -848,28 +832,28 @@ pub async fn execute_delta_plan<F: Future<Output = ()>>(
     progress_tx: Option<watch::Sender<DownloadProgress>>,
     cancel: F,
 ) -> Result<DownloadProgress, NebulaError> {
-    execute_delta_plan_with_mode(
+    execute_delta_plan_with_finishing(
         install_dir,
         plan,
         secure_links,
         http,
         concurrency_mode,
         progress_tx,
-        DeltaExecutionMode::Verify,
+        Finishing::Cancellable,
         cancel,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn execute_delta_plan_with_mode<F: Future<Output = ()>>(
+pub(super) async fn execute_delta_plan_with_finishing<F: Future<Output = ()>>(
     install_dir: &Path,
     plan: &DeltaPlan,
     secure_links: &SecureLinkCache,
     http: &reqwest::Client,
     concurrency_mode: ConcurrencyMode,
     progress_tx: Option<watch::Sender<DownloadProgress>>,
-    mode: DeltaExecutionMode,
+    finishing: Finishing,
     cancel: F,
 ) -> Result<DownloadProgress, NebulaError> {
     tokio::pin!(cancel);
@@ -907,29 +891,19 @@ pub(super) async fn execute_delta_plan_with_mode<F: Future<Output = ()>>(
         plan.files.len(),
     );
 
-    if mode == DeltaExecutionMode::Update
-        && (!plan.chunks_to_download.is_empty() || !plan.small_files.is_empty())
-    {
-        // Once Gen 2 update begins writing chunks/small files into install_dir,
-        // cancelling leaves a mix of old and new build files until resumed.
-        progress.mark_cancel_leaves_unplayable();
-    }
-
     progress.downloading(0, 0, bounds.initial_target);
 
-    let downloaded_bytes = Arc::new(AtomicU64::new(0));
-    let completed_chunks = Arc::new(AtomicUsize::new(0));
     let transfer = DeltaTransfer {
         counters: TransferCounters {
-            downloaded_bytes: downloaded_bytes.clone(),
-            completed_chunks: completed_chunks.clone(),
-            active_concurrency: active_concurrency.clone(),
+            downloaded_bytes: Arc::new(AtomicU64::new(0)),
+            completed_chunks: Arc::new(AtomicUsize::new(0)),
+            active_concurrency,
         },
         progress: progress.clone(),
     };
 
     download_chunks(
-        install_dir,
+        ChunkTarget::Files(install_dir.to_path_buf()),
         &plan.chunks_to_download,
         bounds,
         http,
@@ -950,20 +924,18 @@ pub(super) async fn execute_delta_plan_with_mode<F: Future<Output = ()>>(
         )
         .await?;
     }
-    let extracted = plan.small_files.iter().flat_map(|group| &group.files);
-    let extracted: Arc<Vec<_>> = Arc::new(extracted.cloned().collect());
 
-    if mode == DeltaExecutionMode::Verify {
-        finalize_file_sizes_and_modes(install_dir, &plan.files, &mut cancel).await?;
-        verify_small_files(install_dir, extracted, &mut cancel).await?;
+    let (dir, finished) = (install_dir.to_path_buf(), plan.clone());
+    let finish = move |flag: &AtomicBool| finish_files(&dir, &finished, flag);
+    if finishing == Finishing::Cancellable {
+        run_blocking_cancellable(&mut cancel, "file finishing", finish).await?;
     } else {
-        // Critical finalization phase for Gen 2 install/update: all network
+        // Critical finalization phase for Gen 2 installs: all network
         // downloads have succeeded; ignore cancel while truncating files,
         // verifying extracted small files, and creating symlinks.
         progress.enter_critical_phase(DownloadPhase::Finalizing);
         let mut never_cancel = std::future::pending::<()>();
-        finalize_file_sizes_and_modes(install_dir, &plan.files, &mut never_cancel).await?;
-        verify_small_files(install_dir, extracted, &mut never_cancel).await?;
+        run_blocking_cancellable(&mut never_cancel, "file finishing", finish).await?;
     }
 
     // Create symlinks last, so no file of this plan is ever written through one of them
@@ -975,64 +947,215 @@ pub(super) async fn execute_delta_plan_with_mode<F: Future<Output = ()>>(
             .map_err(|e| NebulaError::Download(format!("symlink creation task failed: {e}")))??;
     }
 
-    let final_progress = progress.snapshot(
-        DownloadPhase::Completed,
-        downloaded_bytes.load(Ordering::Relaxed),
-        completed_chunks.load(Ordering::Relaxed),
-        active_concurrency.load(Ordering::Relaxed),
-    );
-    Ok(final_progress)
+    Ok(transfer.completed())
+}
+/// An update whose chunks can be downloaded now.
+pub(super) struct StagedUpdate {
+    staging: Staging,
+    missing: Vec<PlannedChunk>,
+    chunks_total: usize,
+    pub(super) size: UpdateSize,
+    pub(super) room: Room,
 }
 
-/// Gives paths that differ only in case the same spelling, the installed one if any.
-fn unify_path_case(
+/// Finds out what is still to download, and whether there is room for it.
+pub(super) async fn prepare_staged_update<F: Future<Output = ()> + Unpin>(
     install_dir: &Path,
-    depots: &mut [(String, DepotManifestEnvelope)],
+    plan: &DeltaPlan,
+    cancel: &mut F,
+) -> Result<StagedUpdate, NebulaError> {
+    let staging = Staging::new(install_dir);
+    let mut chunks = plan.chunks_to_download.clone();
+    for group in &plan.small_files {
+        chunks.extend(group.container.iter().map(|chunk| PlannedChunk {
+            product_id: group.product_id.clone(),
+            rel_path: SMALL_FILES_CONTAINER.into(),
+            offset: 0,
+            chunk: chunk.clone(),
+        }));
+    }
+    let mut names = HashSet::new();
+    chunks.retain(|planned| names.insert(chunk_name(&planned.chunk)));
+
+    let (dir, files) = (install_dir.to_path_buf(), plan.files.clone());
+    run_blocking_cancellable(cancel, "staged update check", move |flag| {
+        staging.keep_only(&names)?;
+        let chunks_total = chunks.len();
+        let mut download = 0u64;
+        let mut missing = Vec::new();
+        for planned in chunks {
+            if flag.load(Ordering::Relaxed) {
+                return Err(NebulaError::Cancelled);
+            }
+            download = download.saturating_add(planned.chunk.compressed_size);
+            if !staging.has(&planned.chunk) {
+                missing.push(planned);
+            }
+        }
+        let size = UpdateSize {
+            download,
+            growth: files
+                .iter()
+                .map(|file| growth_of(&dir.join(&file.rel_path), file.expected_size))
+                .fold(0, u64::saturating_add),
+            can_update_in_place: true,
+            is_downloaded: missing.is_empty(),
+        };
+        let room = room_for_update(&dir, &size)?;
+        Ok(StagedUpdate {
+            staging,
+            missing,
+            chunks_total,
+            size,
+            room,
+        })
+    })
+    .await
+}
+
+/// Downloads everything before it changes the game. Until then the update can be
+/// cancelled or fail, and the game is as before.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_staged_update<F: Future<Output = ()> + Unpin>(
+    install_dir: &Path,
+    plan: &DeltaPlan,
+    update: StagedUpdate,
+    secure_links: &SecureLinkCache,
+    http: &reqwest::Client,
+    concurrency_mode: ConcurrencyMode,
+    progress_tx: Option<watch::Sender<DownloadProgress>>,
+    cancel: &mut F,
+) -> Result<DownloadProgress, NebulaError> {
+    let StagedUpdate {
+        staging,
+        missing,
+        chunks_total,
+        size:
+            UpdateSize {
+                download: bytes_total,
+                growth,
+                ..
+            },
+        ..
+    } = update;
+    let bytes_missing = missing.iter().map(|c| c.chunk.compressed_size).sum::<u64>();
+    let bounds = concurrency_bounds(concurrency_mode);
+    let transfer = DeltaTransfer {
+        counters: TransferCounters {
+            downloaded_bytes: Arc::new(AtomicU64::new(bytes_total - bytes_missing)),
+            completed_chunks: Arc::new(AtomicUsize::new(chunks_total - missing.len())),
+            active_concurrency: Arc::new(AtomicUsize::new(bounds.initial_target)),
+        },
+        progress: ProgressReporter::new(progress_tx).with_totals(
+            bytes_total,
+            plan.bytes_reused,
+            chunks_total,
+            plan.files.len(),
+        ),
+    };
+    transfer.progress.downloading(
+        bytes_total - bytes_missing,
+        chunks_total - missing.len(),
+        bounds.initial_target,
+    );
+    download_chunks(
+        ChunkTarget::Staging(staging.clone()),
+        &missing,
+        bounds,
+        http,
+        secure_links,
+        &transfer,
+        &mut *cancel,
+    )
+    .await?;
+
+    let (dir, plan, progress) = (
+        install_dir.to_path_buf(),
+        plan.clone(),
+        transfer.progress.clone(),
+    );
+    tokio::task::spawn_blocking(move || {
+        install_staged_update(&dir, &plan, &staging, growth, &progress)
+    })
+    .await
+    .map_err(|e| NebulaError::Download(format!("update install task failed: {e}")))??;
+    Ok(transfer.completed())
+}
+
+/// Changes the game, from staged chunks only. If this fails, the game stays marked
+/// as unfinished, and the next update goes on from the same chunks.
+fn install_staged_update(
+    install_dir: &Path,
+    plan: &DeltaPlan,
+    staging: &Staging,
+    growth: u64,
+    progress: &ProgressReporter,
 ) -> Result<(), NebulaError> {
-    let mut spelling = PathSpelling::new(install_dir);
-    for item in depots.iter_mut().flat_map(|(_, env)| &mut env.depot.items) {
-        if let DepotItem::DepotFile { path, .. }
-        | DepotItem::DepotDirectory { path }
-        | DepotItem::DepotLink { path, .. } = item
-        {
-            let unified = spelling.resolve(&sanitize_depot_path(path)?);
-            *path = unified.to_string_lossy().into_owned();
+    let chunks = plan.chunks_to_download.iter().map(|c| &c.chunk);
+    let containers = plan.small_files.iter().flat_map(|group| &group.container);
+    let total = chunks.chain(containers).map(|c| c.size).sum();
+    let mut installed = 0;
+    progress.installing(installed, total);
+
+    sync_disk_of(install_dir)?;
+    // The download can have taken hours, and something else can have filled the disk.
+    check_available_space(install_dir, growth)?;
+    mark_update_unfinished(install_dir)?;
+
+    let not_cancelled = AtomicBool::new(false);
+    prepare_install_tree_cancellable(install_dir, &plan.directories, &plan.files, &not_cancelled)?;
+    for planned in &plan.chunks_to_download {
+        write_chunk(install_dir, planned, &staging.load(&planned.chunk)?)?;
+        installed += planned.chunk.size;
+        progress.installing(installed, total);
+    }
+    for group in &plan.small_files {
+        let mut files = SmallFilesWriter::new(install_dir, &group.files)?;
+        for chunk in &group.container {
+            files.write_next(&staging.load(chunk)?)?;
+            installed += chunk.size;
+            progress.installing(installed, total);
         }
     }
-    Ok(())
+    finish_files(install_dir, plan, &not_cancelled)?;
+    // Last, so that no file of this plan is ever written through one of them.
+    create_depot_links(install_dir, &plan.links)
 }
 
 pub(super) async fn plan_delta_async<F: Future<Output = ()> + Unpin>(
     install_dir: &Path,
     mut depots: Vec<(String, DepotManifestEnvelope)>,
     os: GameOs,
+    progress: &ProgressReporter,
     cancel: &mut F,
 ) -> Result<DeltaPlan, NebulaError> {
     let dir_owned = install_dir.to_path_buf();
+    let progress = progress.clone();
+    progress.phase(DownloadPhase::PlanningDelta);
     run_blocking_cancellable(cancel, "delta planning", move |flag| {
-        if os == GameOs::Windows {
-            unify_path_case(&dir_owned, &mut depots)?;
-        }
-        plan_delta_cancellable(&dir_owned, &depots, flag)
+        unify_path_case(&dir_owned, os, &mut depots)?;
+        plan_delta_cancellable(&dir_owned, &depots, flag, &mut |checked, total| {
+            progress.checking(checked, total)
+        })
     })
     .await
+}
+
+/// What is left to do for the files once all their content is written.
+fn finish_files(
+    install_dir: &Path,
+    plan: &DeltaPlan,
+    cancel_flag: &AtomicBool,
+) -> Result<(), NebulaError> {
+    finalize_file_sizes_and_modes_cancellable(install_dir, &plan.files, cancel_flag)?;
+    for group in &plan.small_files {
+        verify_small_files_cancellable(install_dir, &group.files, cancel_flag)?;
+    }
+    Ok(())
 }
 
 /// Truncate modified regular files to exact target size and ensure executable permissions
-/// without touching intact read-only (0444) files or blocking Tokio async worker threads.
-async fn finalize_file_sizes_and_modes<F: Future<Output = ()> + Unpin>(
-    install_dir: &Path,
-    files: &[PlannedFile],
-    cancel: &mut F,
-) -> Result<(), NebulaError> {
-    let install_dir_owned = install_dir.to_path_buf();
-    let files_owned = files.to_vec();
-    run_blocking_cancellable(cancel, "post-download finalize", move |flag| {
-        finalize_file_sizes_and_modes_cancellable(&install_dir_owned, &files_owned, flag)
-    })
-    .await
-}
-
+/// without touching intact read-only (0444) files.
 fn finalize_file_sizes_and_modes_cancellable(
     install_dir: &Path,
     files: &[PlannedFile],
@@ -1042,15 +1165,12 @@ fn finalize_file_sizes_and_modes_cancellable(
         if cancel_flag.load(Ordering::Relaxed) {
             return Err(NebulaError::Cancelled);
         }
-        if file.is_sfc {
-            continue;
-        }
         let abs = install_dir.join(&file.rel_path);
         let Ok(meta) = fs::metadata(&abs) else {
             continue;
         };
-        if meta.len() != file.expected_size {
-            let f = OpenOptions::new().write(true).open(&abs)?;
+        if !file.is_sfc && meta.len() != file.expected_size {
+            let f = open_to_write(&abs, OpenOptions::new().write(true))?;
             f.set_len(file.expected_size)?;
         }
         if file.flags.iter().any(|fl| fl == "executable")
@@ -1078,83 +1198,33 @@ async fn download_and_extract_small_files<F: Future<Output = ()> + Unpin>(
         1,
     );
 
-    let mut needed = group.files.clone();
-    needed.sort_by_key(|sf| sf.sfc_ref.offset);
-    let needed = Arc::new(needed);
-    {
-        let install_dir_owned = install_dir.to_path_buf();
-        let needed_prep = needed.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
-            for sf in needed_prep.iter() {
-                let abs = install_dir_owned.join(&sf.rel_path);
-                if let Some(parent) = abs.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                if sf.sfc_ref.size == 0 {
-                    File::create(&abs)?;
-                }
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|e| NebulaError::Download(format!("SFC directory prep failed: {e}")))??;
-    }
-    let created = Arc::new(std::sync::Mutex::new(vec![false; needed.len()]));
+    let mut writer = {
+        let (dir, needed) = (install_dir.to_path_buf(), group.files.clone());
+        tokio::task::spawn_blocking(move || SmallFilesWriter::new(&dir, &needed))
+            .await
+            .map_err(|e| NebulaError::Download(format!("SFC directory prep failed: {e}")))??
+    };
 
-    let mut stream_offset = 0u64;
     for chunk in &group.container {
-        let raw = tokio::select! {
+        let (_, raw) = tokio::select! {
             biased;
             _ = &mut *cancel => return Err(NebulaError::Cancelled),
-            res = download_and_decompress_chunk(
+            res = download_chunk(
                 http,
                 secure_links,
                 &group.product_id,
                 chunk,
-                Path::new("smallFilesContainer"),
+                Path::new(SMALL_FILES_CONTAINER),
                 None,
             ) => res?,
         };
-
-        let chunk_start = stream_offset;
-        let chunk_end = stream_offset.saturating_add(raw.len() as u64);
-
-        let install_dir_owned = install_dir.to_path_buf();
-        let needed_chunk = needed.clone();
-        let created_chunk = created.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), NebulaError> {
-            let mut created_guard = created_chunk.lock().unwrap();
-            for (idx, sf) in needed_chunk.iter().enumerate() {
-                let file_start = sf.sfc_ref.offset;
-                let file_end = file_start.saturating_add(sf.sfc_ref.size);
-                if file_start >= chunk_end {
-                    break;
-                }
-                let overlap_start = chunk_start.max(file_start);
-                let overlap_end = chunk_end.min(file_end);
-                if overlap_start < overlap_end {
-                    let src_start = (overlap_start - chunk_start) as usize;
-                    let src_end = (overlap_end - chunk_start) as usize;
-                    let abs = install_dir_owned.join(&sf.rel_path);
-                    let file = if !created_guard[idx] {
-                        created_guard[idx] = true;
-                        OpenOptions::new()
-                            .write(true)
-                            .create(true)
-                            .truncate(true)
-                            .open(&abs)?
-                    } else {
-                        OpenOptions::new().write(true).open(&abs)?
-                    };
-                    file.write_all_at(&raw[src_start..src_end], overlap_start - file_start)?;
-                }
-            }
-            Ok(())
+        writer = tokio::task::spawn_blocking(move || {
+            writer.write_next(&raw)?;
+            Ok::<_, NebulaError>(writer)
         })
         .await
         .map_err(|e| NebulaError::Download(format!("SFC write task failed: {e}")))??;
 
-        stream_offset = chunk_end;
         let dl = transfer
             .counters
             .downloaded_bytes
@@ -1173,39 +1243,89 @@ async fn download_and_extract_small_files<F: Future<Output = ()> + Unpin>(
     Ok(())
 }
 
-async fn verify_small_files<F: Future<Output = ()> + Unpin>(
-    install_dir: &Path,
-    needed: Arc<Vec<PlannedSfcFile>>,
-    cancel: &mut F,
-) -> Result<(), NebulaError> {
-    let install_dir_owned = install_dir.to_path_buf();
-    run_blocking_cancellable(
-        cancel,
-        "SFC verify",
-        move |flag| -> Result<(), NebulaError> {
-            for sf in needed.iter() {
-                if flag.load(Ordering::Relaxed) {
-                    return Err(NebulaError::Cancelled);
-                }
-                let abs = install_dir_owned.join(&sf.rel_path);
-                if let Some(ref expected) = sf.expected_md5 {
-                    let actual = hash_file_md5(&abs, Some(flag))?;
-                    if !actual.eq_ignore_ascii_case(expected) {
-                        return Err(NebulaError::ChecksumMismatch {
-                            path: sf.rel_path.clone(),
-                            expected: expected.clone(),
-                            actual,
-                        });
-                    }
-                }
-                if sf.flags.iter().any(|fl| fl == "executable") {
-                    fs::set_permissions(&abs, fs::Permissions::from_mode(0o755))?;
-                }
+/// Cuts the needed files out of the container, chunk by chunk.
+struct SmallFilesWriter {
+    install_dir: PathBuf,
+    /// In the order of the container.
+    needed: Vec<PlannedSfcFile>,
+    /// Where in the container the next chunk begins.
+    offset: u64,
+}
+
+impl SmallFilesWriter {
+    fn new(install_dir: &Path, needed: &[PlannedSfcFile]) -> Result<Self, NebulaError> {
+        let mut needed = needed.to_vec();
+        needed.sort_by_key(|sf| sf.sfc_ref.offset);
+        for sf in &needed {
+            let abs = install_dir.join(&sf.rel_path);
+            if let Some(parent) = abs.parent() {
+                fs::create_dir_all(parent)?;
             }
-            Ok(())
-        },
-    )
-    .await
+            if sf.sfc_ref.size == 0 {
+                open_to_write(
+                    &abs,
+                    OpenOptions::new().write(true).create(true).truncate(true),
+                )?;
+            }
+        }
+        Ok(Self {
+            install_dir: install_dir.to_path_buf(),
+            needed,
+            offset: 0,
+        })
+    }
+
+    fn write_next(&mut self, raw: &[u8]) -> Result<(), NebulaError> {
+        let chunk_start = self.offset;
+        let chunk_end = chunk_start.saturating_add(raw.len() as u64);
+        for sf in &self.needed {
+            let file_start = sf.sfc_ref.offset;
+            let file_end = file_start.saturating_add(sf.sfc_ref.size);
+            if file_start >= chunk_end {
+                break;
+            }
+            let overlap_start = chunk_start.max(file_start);
+            let overlap_end = chunk_end.min(file_end);
+            if overlap_start < overlap_end {
+                let part =
+                    (overlap_start - chunk_start) as usize..(overlap_end - chunk_start) as usize;
+                // Opened for each chunk: a build can have more small files than
+                // a program may keep open.
+                let first = overlap_start == file_start;
+                let file = open_to_write(
+                    &self.install_dir.join(&sf.rel_path),
+                    OpenOptions::new().write(true).create(first).truncate(first),
+                )?;
+                file.write_all_at(&raw[part], overlap_start - file_start)?;
+            }
+        }
+        self.offset = chunk_end;
+        Ok(())
+    }
+}
+
+fn verify_small_files_cancellable(
+    install_dir: &Path,
+    needed: &[PlannedSfcFile],
+    cancel_flag: &AtomicBool,
+) -> Result<(), NebulaError> {
+    for sf in needed {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(NebulaError::Cancelled);
+        }
+        let abs = install_dir.join(&sf.rel_path);
+        if let Some(ref expected) = sf.expected_md5 {
+            let actual = hash_file_md5(&abs, Some(cancel_flag))?;
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(NebulaError::ChecksumMismatch {
+                    path: sf.rel_path.clone(),
+                    expected: expected.clone(),
+                    actual,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn prepare_install_tree_cancellable(
@@ -1281,6 +1401,60 @@ mod tests {
     use crate::manifest::{DepotBody, DepotItem};
 
     #[test]
+    fn test_plan_delta_reports_checked_bytes() {
+        const MIB: usize = 1024 * 1024;
+        let dir = unique_test_dir("plan_reports");
+        let part = |fill: u8, mib: usize| vec![fill; mib * MIB];
+        let chunk = |raw: &[u8]| DepotChunk {
+            md5: md5_hex(raw),
+            size: raw.len() as u64,
+            compressed_md5: md5_hex(raw),
+            compressed_size: raw.len() as u64,
+        };
+        let file = |path: &str, parts: &[Vec<u8>]| DepotItem::DepotFile {
+            path: path.into(),
+            chunks: parts.iter().map(|raw| chunk(raw)).collect(),
+            flags: vec![],
+            md5: Some(md5_hex(&parts.concat())),
+            sha256: None,
+            sfc_ref: None,
+        };
+        let changed = [part(2, 20), part(3, 4)];
+        let items = vec![
+            file("intact.bin", &[part(1, 10)]),
+            file("large.bin", &changed),
+            file("missing.bin", &[part(4, 6)]),
+        ];
+        fs::write(dir.join("intact.bin"), part(1, 10)).unwrap();
+        fs::write(dir.join("large.bin"), [part(2, 20), part(9, 4)].concat()).unwrap();
+        let depot = DepotManifestEnvelope {
+            version: 2,
+            depot: DepotBody {
+                items,
+                ..DepotBody::default()
+            },
+        };
+
+        let mut reports = Vec::new();
+        let not_cancelled = AtomicBool::new(false);
+        let plan = plan_delta_cancellable(
+            &dir,
+            &[("100".into(), depot)],
+            &not_cancelled,
+            &mut |checked, total| reports.push((checked / MIB as u64, total / MIB as u64)),
+        )
+        .unwrap();
+
+        // After 16 MiB, after 32 MiB, and after each file. The changed file is
+        // read once, chunk by chunk.
+        assert_eq!(reports, [(10, 40), (26, 40), (34, 40), (40, 40)]);
+        let needed: Vec<_> = plan.chunks_to_download.iter().map(|c| c.offset).collect();
+        assert_eq!(needed, [20 * MIB as u64, 0]);
+        assert_eq!(plan.bytes_reused, 30 * MIB as u64);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_plan_delta_cancellable_stops_when_flag_set() {
         let raw = b"cancel-me";
         let (chunk, _) = make_chunk(raw);
@@ -1300,44 +1474,29 @@ mod tests {
             },
         };
         let flag = std::sync::atomic::AtomicBool::new(true);
-        let err = plan_delta_cancellable(&dir, &[("100".into(), depot)], &flag).unwrap_err();
+        let err = plan_delta_cancellable(&dir, &[("100".into(), depot)], &flag, &mut |_, _| {})
+            .unwrap_err();
         assert!(matches!(err, NebulaError::Cancelled));
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Plans one 2 GiB sparse file (no real disk or RAM use) whose MD5 doesn't
-    /// match, sets the cancel flag from a plain thread after 200 ms, and returns
-    /// the result and how long planning took.
-    fn plan_big_file_cancelled_after_200ms(
-        tag: &str,
-        sfc: bool,
-    ) -> (Result<DeltaPlan, NebulaError>, Duration) {
-        const SIZE: u64 = 2 * 1024 * 1024 * 1024;
+    const BIG: u64 = 2 * 1024 * 1024 * 1024;
+
+    fn cancel_after_200ms(flag: &Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+        let flag = flag.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            flag.store(true, Ordering::Relaxed);
+        })
+    }
+
+    /// Plans one sparse file of `BIG` bytes (no real disk or RAM use) whose MD5
+    /// does not match, and cancels after 200 ms. As it is the only file, the cancel
+    /// must come from the hash itself, not from the next loop check.
+    fn assert_cancel_interrupts_hash(tag: &str, chunks: Vec<DepotChunk>, sfc_ref: Option<SfcRef>) {
         let dir = unique_test_dir(tag);
-        File::create(dir.join("big.bin"))
-            .unwrap()
-            .set_len(SIZE)
-            .unwrap();
-        let zero = "00000000000000000000000000000000".to_string();
-        let (chunks, sfc_ref) = if sfc {
-            (
-                vec![],
-                Some(crate::manifest::SfcRef {
-                    offset: 0,
-                    size: SIZE,
-                }),
-            )
-        } else {
-            (
-                vec![DepotChunk {
-                    md5: zero.clone(),
-                    size: SIZE,
-                    compressed_md5: zero.clone(),
-                    compressed_size: 1,
-                }],
-                None,
-            )
-        };
+        let file = File::create(dir.join("big.bin")).unwrap();
+        file.set_len(BIG).unwrap();
         let depot = DepotManifestEnvelope {
             version: 2,
             depot: DepotBody {
@@ -1345,7 +1504,7 @@ mod tests {
                     path: "big.bin".into(),
                     chunks,
                     flags: vec![],
-                    md5: Some(zero),
+                    md5: Some("0".repeat(32)),
                     sha256: None,
                     sfc_ref,
                 }],
@@ -1353,22 +1512,12 @@ mod tests {
             },
         };
         let flag = Arc::new(AtomicBool::new(false));
-        let setter_flag = flag.clone();
-        let setter = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
-            setter_flag.store(true, Ordering::Relaxed);
-        });
+        let setter = cancel_after_200ms(&flag);
         let start = std::time::Instant::now();
-        let res = plan_delta_cancellable(&dir, &[("100".into(), depot)], &flag);
+        let res = plan_delta_cancellable(&dir, &[("100".into(), depot)], &flag, &mut |_, _| {});
         let elapsed = start.elapsed();
         setter.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
-        (res, elapsed)
-    }
-
-    #[test]
-    fn test_plan_delta_cancel_interrupts_whole_file_hash() {
-        let (res, elapsed) = plan_big_file_cancelled_after_200ms("plan_cancel_bigfile", false);
         assert!(
             matches!(res, Err(NebulaError::Cancelled)),
             "{:?}",
@@ -1379,64 +1528,22 @@ mod tests {
 
     #[test]
     fn test_plan_delta_cancel_interrupts_small_file_hash() {
-        // Small files (SFC) are hashed whole too; this one is also the last file,
-        // so the cancel must come from the hash itself, not the next loop check.
-        let (res, elapsed) = plan_big_file_cancelled_after_200ms("plan_cancel_sfc", true);
-        assert!(
-            matches!(res, Err(NebulaError::Cancelled)),
-            "{:?}",
-            res.err()
-        );
-        assert!(elapsed < Duration::from_secs(1), "cancel took {elapsed:?}");
+        let whole = SfcRef {
+            offset: 0,
+            size: BIG,
+        };
+        assert_cancel_interrupts_hash("plan_cancel_sfc", vec![], Some(whole));
     }
 
     #[test]
     fn test_plan_delta_cancel_interrupts_chunk_range_hash() {
-        // Without a whole-file MD5, plan_delta falls through to streaming_range_md5
-        // on the single chunk; cancel must interrupt it mid-chunk.
-        const SIZE: u64 = 2 * 1024 * 1024 * 1024;
-        let dir = unique_test_dir("plan_cancel_range_md5");
-        File::create(dir.join("big.bin"))
-            .unwrap()
-            .set_len(SIZE)
-            .unwrap();
-        let zero = "00000000000000000000000000000000".to_string();
-        let depot = DepotManifestEnvelope {
-            version: 2,
-            depot: DepotBody {
-                items: vec![DepotItem::DepotFile {
-                    path: "big.bin".into(),
-                    chunks: vec![DepotChunk {
-                        md5: zero.clone(),
-                        size: SIZE,
-                        compressed_md5: zero,
-                        compressed_size: 1,
-                    }],
-                    flags: vec![],
-                    md5: None,
-                    sha256: None,
-                    sfc_ref: None,
-                }],
-                ..DepotBody::default()
-            },
+        let chunk = DepotChunk {
+            md5: "0".repeat(32),
+            size: BIG,
+            compressed_md5: "0".repeat(32),
+            compressed_size: 1,
         };
-        let flag = Arc::new(AtomicBool::new(false));
-        let setter_flag = flag.clone();
-        let setter = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
-            setter_flag.store(true, Ordering::Relaxed);
-        });
-        let start = std::time::Instant::now();
-        let res = plan_delta_cancellable(&dir, &[("100".into(), depot)], &flag);
-        let elapsed = start.elapsed();
-        setter.join().unwrap();
-        let _ = fs::remove_dir_all(&dir);
-        assert!(
-            matches!(res, Err(NebulaError::Cancelled)),
-            "{:?}",
-            res.err()
-        );
-        assert!(elapsed < Duration::from_secs(1), "cancel took {elapsed:?}");
+        assert_cancel_interrupts_hash("plan_cancel_range_md5", vec![chunk], None);
     }
 
     #[test]
@@ -1457,35 +1564,61 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
-    async fn test_verify_small_files_cancel_interrupts_hash() {
-        const SIZE: u64 = 2 * 1024 * 1024 * 1024;
+    /// An interrupted download can leave it complete, but not yet executable.
+    #[test]
+    fn test_intact_small_file_becomes_executable() {
+        let dir = unique_test_dir("small_file_mode");
+        let path = dir.join("start.sh");
+        fs::write(&path, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let depot = DepotManifestEnvelope {
+            version: 2,
+            depot: DepotBody {
+                items: vec![DepotItem::DepotFile {
+                    path: "start.sh".into(),
+                    chunks: vec![],
+                    flags: vec!["executable".into()],
+                    md5: Some(md5_hex(b"#!/bin/sh\n")),
+                    sha256: None,
+                    sfc_ref: Some(SfcRef {
+                        offset: 0,
+                        size: 10,
+                    }),
+                }],
+                ..DepotBody::default()
+            },
+        };
+        let plan = plan_delta(&dir, &[("100".into(), depot)]).unwrap();
+        assert!(plan.small_files.is_empty());
+
+        finish_files(&dir, &plan, &AtomicBool::new(false)).unwrap();
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o111, 0o111);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_verify_small_files_cancel_interrupts_hash() {
         let dir = unique_test_dir("sfc_verify_cancel");
         File::create(dir.join("big_sfc.bin"))
             .unwrap()
-            .set_len(SIZE)
+            .set_len(BIG)
             .unwrap();
-        let needed = Arc::new(vec![PlannedSfcFile {
+        let needed = [PlannedSfcFile {
             rel_path: PathBuf::from("big_sfc.bin"),
             sfc_ref: crate::manifest::SfcRef {
                 offset: 0,
-                size: SIZE,
+                size: BIG,
             },
-            flags: vec![],
             expected_md5: Some("00000000000000000000000000000000".into()),
-        }]);
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let _ = tx.send(());
-        });
-        let cancel = async move {
-            let _ = rx.await;
-        };
-        tokio::pin!(cancel);
+        }];
+        let flag = Arc::new(AtomicBool::new(false));
+        let setter = cancel_after_200ms(&flag);
         let start = std::time::Instant::now();
-        let res = verify_small_files(&dir, needed, &mut cancel).await;
+        let res = verify_small_files_cancellable(&dir, &needed, &flag);
         let elapsed = start.elapsed();
+        setter.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
         assert!(
             matches!(res, Err(NebulaError::Cancelled)),

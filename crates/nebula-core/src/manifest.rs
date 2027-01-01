@@ -425,6 +425,12 @@ pub fn read_local_client_id(install_dir: &Path, gog_id: &str) -> Option<String> 
     })
 }
 
+/// The `goggame-<id>.info` that updates leave as it is, if there is one.
+pub(crate) fn kept_info_file(install_dir: &Path, gog_id: &str) -> Option<PathBuf> {
+    let info = PathBuf::from(format!("goggame-{gog_id}.info"));
+    install_dir.join(&info).is_file().then_some(info)
+}
+
 pub fn update_goggame_info_build_id(
     install_dir: &Path,
     gog_id: &str,

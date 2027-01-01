@@ -1,9 +1,11 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
+use std::future::Future;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use md5::{Digest, Md5};
 
@@ -11,8 +13,9 @@ use crate::error::NebulaError;
 use crate::manifest::{hex_encode, sanitize_depot_path};
 
 use super::MojoSetupExtractResult;
+use crate::downloader::blocking::run_blocking_cancellable;
 use crate::downloader::fs_safety::{
-    check_available_space, ensure_existing_ancestors_within, prepare_contained_parent,
+    check_available_space, ensure_existing_ancestors_within, growth_of, prepare_contained_parent,
     validate_relative_symlink_target,
 };
 
@@ -44,15 +47,21 @@ fn entry_name<'a, R: Read>(
         .map_err(|e| NebulaError::Download(format!("failed reading ZIP entry {index} name: {e}")))
 }
 
-fn extract_mojosetup_archive(
-    archive_path: &Path,
-    install_dir: &Path,
-) -> Result<MojoSetupExtractResult, NebulaError> {
+/// An installer whose list of files could be read.
+struct Installer {
+    archive: zip::ZipArchive<File>,
+    has_x86_64: bool,
+    unpacked_size: u64,
+    /// How much larger the installed files get.
+    growth: u64,
+}
+
+fn open_installer(archive_path: &Path, install_dir: &Path) -> Result<Installer, NebulaError> {
     let file = File::open(archive_path)?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| NebulaError::Download(format!("failed to open MojoSetup ZIP archive: {e}")))?;
 
-    // Pass 1: detect x86_64 presence and sum uncompressed size for preflight space check
+    // Pass 1: detect x86_64 presence and sum uncompressed size for the space check
     let mut has_x86_64 = false;
     for i in 0..archive.len() {
         let entry = archive
@@ -67,16 +76,73 @@ fn extract_mojosetup_archive(
         }
     }
 
-    let mut total_extracted_bytes = 0u64;
+    let (mut unpacked_size, mut growth) = (0u64, 0u64);
     for i in 0..archive.len() {
         let entry = archive
             .by_index(i)
             .map_err(|e| NebulaError::Download(format!("failed reading ZIP entry {i}: {e}")))?;
-        if strip_mojosetup_prefix(&entry_name(&entry, i)?, has_x86_64).is_some() {
-            total_extracted_bytes = total_extracted_bytes.saturating_add(entry.size());
+        let name = entry_name(&entry, i)?;
+        let Some(path) = strip_mojosetup_prefix(&name, has_x86_64) else {
+            continue;
+        };
+        unpacked_size = unpacked_size.saturating_add(entry.size());
+        if !entry.is_dir() {
+            let installed = install_dir.join(sanitize_depot_path(path)?);
+            growth = growth.saturating_add(growth_of(&installed, entry.size()));
         }
     }
-    check_available_space(install_dir, total_extracted_bytes)?;
+    Ok(Installer {
+        archive,
+        has_x86_64,
+        unpacked_size,
+        growth,
+    })
+}
+
+/// Finds out what would stop unpacking before it changes anything. Unpacking an
+/// installer asks for room for all its files, then deletes the installer.
+fn check_mojosetup_parts(
+    part_paths: &[PathBuf],
+    install_dir: &Path,
+    cancelled: &AtomicBool,
+) -> Result<(), NebulaError> {
+    let (mut used, mut freed) = (0u64, 0u64);
+    for part in part_paths {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(NebulaError::Cancelled);
+        }
+        let installer = open_installer(part, install_dir)?;
+        let needed = used.saturating_add(installer.unpacked_size);
+        check_available_space(install_dir, needed.saturating_sub(freed))?;
+        used = used.saturating_add(installer.growth);
+        freed = freed.saturating_add(fs::metadata(part)?.len());
+    }
+    Ok(())
+}
+
+pub(super) async fn check_mojosetup_parts_async(
+    part_paths: &[PathBuf],
+    install_dir: &Path,
+    cancel: &mut (impl Future<Output = ()> + Unpin),
+) -> Result<(), NebulaError> {
+    let (parts, dir) = (part_paths.to_vec(), install_dir.to_path_buf());
+    run_blocking_cancellable(cancel, "installer check", move |cancelled| {
+        check_mojosetup_parts(&parts, &dir, cancelled)
+    })
+    .await
+}
+
+fn extract_mojosetup_archive(
+    archive_path: &Path,
+    install_dir: &Path,
+) -> Result<MojoSetupExtractResult, NebulaError> {
+    let Installer {
+        mut archive,
+        has_x86_64,
+        unpacked_size,
+        ..
+    } = open_installer(archive_path, install_dir)?;
+    check_available_space(install_dir, unpacked_size)?;
     fs::create_dir_all(install_dir)?;
     let canon_root = fs::canonicalize(install_dir)?;
 
@@ -184,7 +250,9 @@ pub(super) async fn extract_mojosetup_archive_async(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::downloader::fs_safety::set_free_space;
     use crate::downloader::test_support::{build_fake_mojosetup_sh, unique_test_dir};
+    use std::future::{pending, ready};
 
     /// Clears the "names are UTF-8" flag (general purpose bit 11) in every local and
     /// central directory header, as older Linux zip tools write archives. Entries must
@@ -363,5 +431,34 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_room_is_checked_for_every_installer() {
+        let dir = unique_test_dir("installer_parts");
+        std::fs::write(dir.join("game.bin"), [0; 100]).unwrap();
+        let parts = [("game.bin", 150), ("dlc.bin", 1 << 20)].map(|(name, size)| {
+            let entry = (&*format!("data/noarch/{name}"), &*vec![0; size], 0o100644);
+            let part = dir.join(format!("{name}.part"));
+            std::fs::write(&part, build_fake_mojosetup_sh(&[entry])).unwrap();
+            part
+        });
+        // The game grows by 50 bytes, and its installer is deleted before the DLC.
+        let needed = (1 << 20) + 50 - parts[0].metadata().unwrap().len();
+
+        set_free_space(&dir, needed - 1);
+        let result = check_mojosetup_parts_async(&parts, &dir, &mut pending()).await;
+        assert!(
+            matches!(result, Err(NebulaError::InsufficientSpace { required, .. }) if required == needed),
+            "{result:?}"
+        );
+
+        set_free_space(&dir, needed);
+        check_mojosetup_parts_async(&parts, &dir, &mut pending())
+            .await
+            .unwrap();
+        let result = check_mojosetup_parts_async(&parts, &dir, &mut ready(())).await;
+        assert!(matches!(result, Err(NebulaError::Cancelled)), "{result:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

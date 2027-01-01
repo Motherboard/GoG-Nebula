@@ -1,7 +1,7 @@
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme, SlintGameRow } from "theme.slint";
 import { PillBadge, NebulaButton, DarkInput, NebulaCheckBox, OsToggle, FormField, PathField, ProgressCard, LaunchProgressCard, ProtonBanner, SlintProtonBanner } from "widgets.slint";
-import { LoginModal, AccountModal, SignOutModal, AddExistingModal, LaunchOptionsModal, RunnerSettingsModal, ConfirmCancelUpdateModal, ConfirmCloseModal, ReviewLaunchModal, ConfirmRemoveFriendModal, ShuttingDownOverlay } from "dialogs.slint";
+import { LoginModal, AccountModal, SignOutModal, AddExistingModal, LaunchOptionsModal, RunnerSettingsModal, ConfirmCloseModal, ReviewLaunchModal, ConfirmRemoveFriendModal, ConfirmInPlaceModal, ShuttingDownOverlay } from "dialogs.slint";
 import { FriendsTab, InviteBanner, HeldLaunchBanner, SocialBridge } from "friends.slint";
 
 import { InviteNotice, InvitePanel } from "panel.slint";
@@ -223,7 +223,6 @@ export component MainWindow inherits Window {
     // Active download/verify job
     in property <bool> has-active-job: false;
     in property <string> job-heading: "";
-    in property <string> job-title: "";
     in property <string> job-phase: "";
     in property <int> job-fraction-milli: 0;
     in property <string> job-bytes-label: "";
@@ -231,7 +230,6 @@ export component MainWindow inherits Window {
     in property <string> job-eta-label: "";
     in property <string> job-concurrency-label: "";
     in property <bool> job-can-cancel: true;
-    in property <bool> job-cancel-warns-unplayable: false;
 
     // Banner & footer
     in-out property <bool> banner-visible: false;
@@ -296,12 +294,19 @@ export component MainWindow inherits Window {
     in-out property <string> runner-error-text: "";
 
     in-out property <bool> confirm-close-open: false;
-    in-out property <bool> confirm-cancel-update-open: false;
+
+    // An update that has no room to be downloaded first.
+    in-out property <bool> in-place-open: false;
+    in property <string> in-place-slug;
+    in property <string> in-place-title;
+    in property <string> in-place-size;
+    in property <string> in-place-free;
 
     // Layer visibility for modal Tab-focus trapping (keeps keyboard focus inside the topmost modal).
-    property <bool> confirm-cancel-visible: root.confirm-cancel-update-open && root.has-active-job && root.job-can-cancel && !root.shutting-down;
     property <bool> confirm-close-visible: root.confirm-close-open && !root.shutting-down;
-    property <bool> overlay-above-modals: root.confirm-cancel-visible || root.confirm-close-visible || root.shutting-down;
+    property <bool> overlay-above-in-place: root.confirm-close-visible || root.shutting-down;
+    // The question can come while another modal is open.
+    property <bool> overlay-above-modals: root.in-place-open || root.overlay-above-in-place;
     out property <bool> any-modal-open:
         root.login-modal-open
         || root.account-modal-open
@@ -329,6 +334,7 @@ export component MainWindow inherits Window {
     callback play-game(bool);
     callback stop-game();
     callback update-game();
+    callback update-in-place();
     callback verify-game();
     callback install-game();
     callback cancel-job();
@@ -920,13 +926,7 @@ export component MainWindow inherits Window {
                                 eta-label: root.job-eta-label;
                                 concurrency-label: root.job-concurrency-label;
                                 can-cancel: root.job-can-cancel;
-                                cancel-clicked => {
-                                    if (root.job-cancel-warns-unplayable) {
-                                        root.confirm-cancel-update-open = true;
-                                    } else {
-                                        root.cancel-job();
-                                    }
-                                }
+                                cancel-clicked => { root.cancel-job(); }
                             }
                         }
                     }
@@ -1151,15 +1151,17 @@ export component MainWindow inherits Window {
         }
     }
 
-    if root.confirm-cancel-visible: ConfirmCancelUpdateModal {
+    if root.in-place-open: ConfirmInPlaceModal {
         width: 100%;
         height: 100%;
-        game-title: root.job-title;
-        focus-active: !root.confirm-close-visible && !root.shutting-down;
-        keep-updating => { root.confirm-cancel-update-open = false; }
-        confirm-cancel => {
-            root.confirm-cancel-update-open = false;
-            root.cancel-job();
+        game: root.in-place-title;
+        size: root.in-place-size;
+        free: root.in-place-free;
+        focus-active: !root.overlay-above-in-place;
+        keep => { root.in-place-open = false; }
+        confirm => {
+            root.in-place-open = false;
+            root.update-in-place();
         }
     }
 
@@ -1168,7 +1170,6 @@ export component MainWindow inherits Window {
         height: 100%;
         status-summary: root.footer-status;
         in-critical-phase: root.has-active-job && !root.job-can-cancel;
-        cancel-warns-unplayable: root.has-active-job && root.job-can-cancel && root.job-cancel-warns-unplayable;
         focus-active: !root.shutting-down;
         keep-open => { root.confirm-close-open = false; }
         stop-and-quit => {
