@@ -156,10 +156,17 @@ impl WorkerState {
                     retry: Retry::Update { in_place },
                     ..
                 } => self.begin_update(in_place),
-                _ => {
+                // Only the update itself knows which files it has already changed.
+                Step::Asking { .. } if flow.unfinished => self.begin_update(false),
+                Step::Asking { .. } => {
                     self.wait_for_gog();
                     self.measure_update();
                 }
+                Step::Checking(_)
+                | Step::Syncing { .. }
+                | Step::Updating { .. }
+                | Step::Playing { .. }
+                | Step::Over => {}
             },
         }
     }
