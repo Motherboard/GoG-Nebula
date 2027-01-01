@@ -166,6 +166,8 @@ pub(super) fn services_nowhere() -> WorkerServices {
         comm_addr: "127.0.0.1:0".parse().unwrap(),
         notifier: Arc::new(NoNotifier),
         program: None,
+        data_home: "/nonexistent/data".into(),
+        default_config_dir: "/nonexistent/config".into(),
     }
 }
 

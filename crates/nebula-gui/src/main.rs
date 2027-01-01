@@ -5,7 +5,6 @@ mod panel;
 mod play_state;
 mod play_window;
 mod program;
-#[expect(dead_code, reason = "its button comes next")]
 mod shortcut;
 mod social_state;
 mod state;
@@ -1187,6 +1186,16 @@ fn main() {
                 if !slug.is_empty() {
                     let _ = tx.send(UiCommand::RemoveGame { slug });
                 }
+            }
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        let weak = ui.as_weak();
+        ui.on_create_shortcut(move || {
+            if let Some(u) = weak.upgrade() {
+                let slug = u.get_detail_slug().to_string();
+                let _ = tx.send(UiCommand::CreateShortcut { slug });
             }
         });
     }

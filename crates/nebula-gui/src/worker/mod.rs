@@ -4,6 +4,7 @@ mod events;
 mod jobs;
 mod play;
 mod proton;
+mod shortcuts;
 mod social;
 mod updates;
 
@@ -20,7 +21,8 @@ use std::time::Duration;
 use nebula_core::auth::AuthClient;
 use nebula_core::comm::{CommHandle, DEFAULT_COMM_ADDR};
 use nebula_core::config::{
-    auth_file_path, config_file_path, covers_cache_dir, library_cache_path, AppConfig, GameOs,
+    auth_file_path, config_file_path, covers_cache_dir, default_config_dir, default_data_home,
+    library_cache_path, AppConfig, GameOs,
 };
 use nebula_core::downloader::DownloadPhase;
 use nebula_core::error::NebulaError;
@@ -237,6 +239,10 @@ pub enum UiCommand {
     RemoveGame {
         slug: String,
     },
+    /// An entry in the desktop's application menu that plays the game.
+    CreateShortcut {
+        slug: String,
+    },
     OpenRunnerSettings,
     SaveRunnerSettings(RunnerSettingsDraft),
     PickPath {
@@ -358,8 +364,12 @@ struct WorkerServices {
     /// Where games find us.
     comm_addr: SocketAddr,
     notifier: Arc<dyn DesktopNotifier>,
-    /// This program, to open the main window.
+    /// This program, to start it again.
     program: Option<PathBuf>,
+    /// Where desktops look for menu entries.
+    data_home: PathBuf,
+    /// What this program uses if it is not told otherwise.
+    default_config_dir: PathBuf,
 }
 
 impl WorkerServices {
@@ -394,6 +404,8 @@ impl WorkerServices {
             comm_addr: LaunchOptions::default().comm_addr,
             notifier: Arc::new(NotifySendNotifier::new()),
             program: own_program().ok(),
+            data_home: default_data_home(),
+            default_config_dir: default_config_dir(),
         })
     }
 }
@@ -435,6 +447,8 @@ struct WorkerState {
     comm_addr: SocketAddr,
     notifier: Arc<dyn DesktopNotifier>,
     program: Option<PathBuf>,
+    data_home: PathBuf,
+    default_config_dir: PathBuf,
     /// Only in the window for one game.
     play: Option<PlayFlow>,
     social: SocialState,
@@ -486,6 +500,8 @@ impl WorkerState {
             comm_addr: services.comm_addr,
             notifier: services.notifier,
             program: services.program,
+            data_home: services.data_home,
+            default_config_dir: services.default_config_dir,
             play: None,
             social: SocialState::default(),
             social_runtime: None,

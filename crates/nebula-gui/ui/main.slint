@@ -353,6 +353,7 @@ export component MainWindow inherits Window {
     callback browse-launch-working-dir();
     callback save-launch-options();
     callback remove-game();
+    callback create-shortcut();
     callback open-runner-settings();
     callback browse-runner-umu();
     callback browse-runner-install-root();
@@ -793,6 +794,10 @@ export component MainWindow inherits Window {
                                             label: "Launch Options";
                                             enabled: root.can-edit-launch-options;
                                             clicked => { root.open-launch-options(); }
+                                        }
+                                        NebulaButton {
+                                            label: "Create Shortcut";
+                                            clicked => { root.create-shortcut(); }
                                         }
                                     }
 

@@ -655,7 +655,7 @@ fn find_configured_by_gog_id<'a>(
         .map(|(s, g)| (s.as_str(), g))
 }
 
-fn find_owned_by_gog_id<'a>(
+pub fn find_owned_by_gog_id<'a>(
     cache: Option<&'a LibraryCache>,
     gog_id: &str,
 ) -> Option<&'a OwnedGame> {
