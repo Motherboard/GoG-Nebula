@@ -1099,11 +1099,16 @@ fn install_staged_update(
     create_depot_links(install_dir, &plan.links)
 }
 
-/// Gives paths that differ only in case the same spelling, the installed one if any.
-fn unify_path_case(
+/// Gives paths of a Windows game that differ only in case the same spelling, the
+/// installed one if any.
+pub(super) fn unify_path_case(
     install_dir: &Path,
+    os: GameOs,
     depots: &mut [(String, DepotManifestEnvelope)],
 ) -> Result<(), NebulaError> {
+    if os != GameOs::Windows {
+        return Ok(());
+    }
     let mut spelling = PathSpelling::new(install_dir);
     for item in depots.iter_mut().flat_map(|(_, env)| &mut env.depot.items) {
         if let DepotItem::DepotFile { path, .. }
@@ -1128,9 +1133,7 @@ pub(super) async fn plan_delta_async<F: Future<Output = ()> + Unpin>(
     let progress = progress.clone();
     progress.phase(DownloadPhase::PlanningDelta);
     run_blocking_cancellable(cancel, "delta planning", move |flag| {
-        if os == GameOs::Windows {
-            unify_path_case(&dir_owned, &mut depots)?;
-        }
+        unify_path_case(&dir_owned, os, &mut depots)?;
         plan_delta_cancellable(&dir_owned, &depots, flag, &mut |checked, total| {
             progress.checking(checked, total)
         })

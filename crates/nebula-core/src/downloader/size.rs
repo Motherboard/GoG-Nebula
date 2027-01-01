@@ -4,9 +4,11 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
+use crate::config::GameOs;
 use crate::error::NebulaError;
 use crate::manifest::{kept_info_file, DepotChunk, DepotManifestEnvelope};
 
+use super::delta::unify_path_case;
 use super::depot::{merge_depots, small_files_container, FileSpec};
 use super::fs_safety::{available_space, growth_of};
 use super::mojosetup::downloaded_size;
@@ -69,9 +71,12 @@ pub fn room_for_update(install_dir: &Path, size: &UpdateSize) -> Result<Room, Ne
 pub(super) fn update_size(
     install_dir: &Path,
     gog_id: &str,
-    old: &[(String, DepotManifestEnvelope)],
-    new: &[(String, DepotManifestEnvelope)],
+    os: GameOs,
+    old: &mut [(String, DepotManifestEnvelope)],
+    new: &mut [(String, DepotManifestEnvelope)],
 ) -> Result<UpdateSize, NebulaError> {
+    unify_path_case(install_dir, os, old)?;
+    unify_path_case(install_dir, os, new)?;
     let kept = kept_info_file(install_dir, gog_id);
     let old = merge_depots(old)?.files;
     let new_files = merge_depots(new)?.files;

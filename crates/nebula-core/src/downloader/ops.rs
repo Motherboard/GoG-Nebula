@@ -128,16 +128,16 @@ pub async fn estimate_update_size(
         }));
     };
 
-    let (installed, (_, new, _)) = tokio::try_join!(
+    let (installed, (_, mut new, _)) = tokio::try_join!(
         installed_depots(library_client, gog_id, &builds, &local, owned_ids),
         fetch_build_and_depots(library_client, &latest.link, owned_ids, lang, include_dlcs),
     )?;
-    let Some(installed) = installed else {
+    let Some(mut installed) = installed else {
         return Ok(None);
     };
-    let gog_id = gog_id.to_string();
+    let (gog_id, os) = (gog_id.to_string(), game.os);
     tokio::task::spawn_blocking(move || {
-        update_size(&install_dir, &gog_id, &installed, &new).map(Some)
+        update_size(&install_dir, &gog_id, os, &mut installed, &mut new).map(Some)
     })
     .await
     .map_err(|e| NebulaError::Download(format!("update size task failed: {e}")))?

@@ -130,6 +130,33 @@ async fn test_update_size_counts_the_later_of_two_depots() {
     assert_size("two depots", &old, &new, &[b"SEEN!"], 1).await;
 }
 
+/// GOG may spell a path differently in each build, and in each part of a build.
+#[tokio::test]
+async fn test_update_size_ignores_case_in_paths() {
+    let two_parts = |id, game: Item, dlc: Item| Build {
+        id,
+        depots: vec![(GAME, vec![game]), (DLC, vec![dlc])],
+    };
+    let old = two_parts(
+        "100",
+        file("Bin/Game.exe", &[b"exe"]),
+        file("Bin/a", &[b"one"]),
+    );
+    let new = two_parts(
+        "200",
+        file("bin/game.exe", &[b"exe"]),
+        file("BIN/a", &[b"two!"]),
+    );
+    assert_size("respelled", &old, &new, &[b"two!"], 1).await;
+
+    let new = two_parts(
+        "200",
+        file("Bin/b", &[b"hidden"]),
+        file("bin/B", &[b"seen"]),
+    );
+    assert_size("twice in one build", &old, &new, &[b"seen"], 4).await;
+}
+
 /// Each depot has its own container, which is downloaded as a whole.
 #[tokio::test]
 async fn test_update_size_counts_the_containers_of_changed_small_files() {

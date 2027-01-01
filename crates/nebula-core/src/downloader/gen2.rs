@@ -342,7 +342,7 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
 ) -> Result<UpdateOutcome, NebulaError> {
     // After an interrupted update the files are not as the list of that build says.
     let local = local.filter(|_| !update_is_unfinished(install_dir));
-    let ((_, depots, installed_dlcs), installed) = until_cancelled(cancel, async {
+    let ((_, mut depots, installed_dlcs), installed) = until_cancelled(cancel, async {
         let new = fetch_build_and_depots(
             library_client,
             &latest.link,
@@ -362,7 +362,8 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     // Ask now if possible, as reading the installed files can take minutes.
     let (dir, id) = (install_dir.to_path_buf(), gog_id.to_string());
     let (depots, estimate) = tokio::task::spawn_blocking(move || {
-        let size = installed.and_then(|old| update_size(&dir, &id, &old, &depots).ok());
+        let size =
+            installed.and_then(|mut old| update_size(&dir, &id, os, &mut old, &mut depots).ok());
         let estimate = size
             .map(|size| room_for_update(&dir, &size).map(|room| (size, room)))
             .transpose();
