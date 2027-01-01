@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -67,6 +67,13 @@ pub enum NebulaError {
     #[error("invalid path for {field}: {}", path.display())]
     InvalidPath { field: &'static str, path: PathBuf },
 
+    /// `path` is empty if none was chosen.
+    #[error(
+        "{}. Choose an existing folder; an empty one becomes a new prefix",
+        refused_prefix(path)
+    )]
+    PrefixNotFound { path: PathBuf },
+
     #[error("address {0} is already in use (is GOG Galaxy running?)")]
     PortInUse(SocketAddr),
 
@@ -131,6 +138,9 @@ pub enum NebulaError {
     #[error("umu-run stopped before the game started. If Proton or the Steam Runtime is not installed yet, connect to the internet, press Updates to download GE-Proton, and try again. Otherwise check the Proton version in the settings")]
     RunnerGaveUp,
 
+    #[error("{} was not found. It starts Windows games: install umu-launcher 1.4 or newer, or set its path in the settings", path.display())]
+    UmuNotFound { path: PathBuf },
+
     #[error("{} is version {version}, which is too old. Nebula needs umu-run 1.4 or newer", path.display())]
     UmuTooOld { path: PathBuf, version: String },
 
@@ -143,6 +153,14 @@ pub enum NebulaError {
 
     #[error("download error: {0}")]
     Download(String),
+}
+
+fn refused_prefix(path: &Path) -> String {
+    if path.as_os_str().is_empty() {
+        "A Windows game needs a Wine prefix".into()
+    } else {
+        format!("The Wine prefix {} does not exist", path.display())
+    }
 }
 
 /// Reasons GOG's social services give for refusing a request.
