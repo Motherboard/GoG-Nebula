@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 
 use flate2::read::ZlibDecoder;
 
+use crate::config::GameOs;
 use crate::error::NebulaError;
 use crate::manifest::{
     md5_hex, sanitize_depot_path, DepotChunk, DepotItem, DepotManifestEnvelope, SfcRef,
 };
+use crate::path_case::PathSpelling;
 
 pub(super) struct FileSpec {
     /// Its place in the list of depots.
@@ -27,6 +29,29 @@ impl FileSpec {
             None => self.chunks.iter().map(|chunk| chunk.size).sum(),
         }
     }
+}
+
+/// Gives paths of a Windows game that differ only in case the same spelling, the
+/// installed one if any.
+pub(super) fn unify_path_case(
+    install_dir: &Path,
+    os: GameOs,
+    depots: &mut [(String, DepotManifestEnvelope)],
+) -> Result<(), NebulaError> {
+    if os != GameOs::Windows {
+        return Ok(());
+    }
+    let mut spelling = PathSpelling::new(install_dir);
+    for item in depots.iter_mut().flat_map(|(_, env)| &mut env.depot.items) {
+        if let DepotItem::DepotFile { path, .. }
+        | DepotItem::DepotDirectory { path }
+        | DepotItem::DepotLink { path, .. } = item
+        {
+            let unified = spelling.resolve(&sanitize_depot_path(path)?);
+            *path = unified.to_string_lossy().into_owned();
+        }
+    }
+    Ok(())
 }
 
 /// What a build consists of.

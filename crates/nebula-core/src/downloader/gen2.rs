@@ -19,8 +19,8 @@ use crate::manifest::{
 use crate::update_marker::{mark_update_unfinished_async, update_is_unfinished};
 
 use super::delta::{
-    execute_delta_plan_with_mode, execute_staged_update, plan_delta_async, prepare_staged_update,
-    DeltaExecutionMode, DeltaPlan,
+    execute_delta_plan_with_finishing, execute_staged_update, plan_delta_async,
+    prepare_staged_update, DeltaPlan, Finishing,
 };
 use super::fs_safety::{check_available_space, remove_obsolete_files};
 use super::secure_link::{make_secure_link_cache, SecureLinkCache};
@@ -28,8 +28,7 @@ use super::size::{room_for_update, update_size, Room, UpdateSize};
 use super::staging::Staging;
 use super::{
     ensure_product_owned, product_ids_for_local, until_cancelled, ConcurrencyMode, DownloadOptions,
-    DownloadPhase, DownloadProgress, InstallOutcome, ProgressReporter, UpdateOutcome,
-    VerifyOutcome,
+    DownloadPhase, InstallOutcome, ProgressReporter, UpdateOutcome, VerifyOutcome,
 };
 
 const DEPOT_LISTS_AT_A_TIME: usize = 8;
@@ -142,32 +141,6 @@ fn check_room_for(install_dir: &Path, plan: &DeltaPlan) -> Result<(), NebulaErro
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_delta_plan<F: Future<Output = ()> + Unpin>(
-    install_dir: &Path,
-    plan: &DeltaPlan,
-    library_client: &LibraryClient,
-    tokens: &AuthTokens,
-    auth_refresher: Option<(&AuthClient, Option<&Path>)>,
-    concurrency: ConcurrencyMode,
-    progress: &ProgressReporter,
-    mode: DeltaExecutionMode,
-    cancel: &mut F,
-) -> Result<DownloadProgress, NebulaError> {
-    let secure_links = make_secure_link_cache(library_client, tokens, auth_refresher);
-    execute_delta_plan_with_mode(
-        install_dir,
-        plan,
-        &secure_links,
-        library_client.http_client(),
-        concurrency,
-        progress.sender(),
-        mode,
-        &mut *cancel,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     library_client: &LibraryClient,
     product_id: &str,
@@ -218,20 +191,21 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
         Some(lock) => lock,
         None => acquire().await?,
     };
-    // From here on the folder can hold files of two versions.
+    let secure_links = make_secure_link_cache(library_client, tokens, auth_refresher);
     let installed = read_local_build_info(&install_dir, product_id);
     if matches!(installed, Ok(Some(local)) if local.build_id != latest.build_id) {
+        until_cancelled(cancel, fetch_links(&plan, &secure_links)).await?;
+        // From here on the folder can hold files of two versions.
         mark_update_unfinished_async(&install_dir).await?;
     }
-    let final_prog = run_delta_plan(
+    let final_prog = execute_delta_plan_with_finishing(
         &install_dir,
         &plan,
-        library_client,
-        tokens,
-        auth_refresher,
+        &secure_links,
+        library_client.http_client(),
         options.concurrency,
-        progress,
-        DeltaExecutionMode::Install,
+        progress.sender(),
+        Finishing::Uninterrupted,
         cancel,
     )
     .await?;
@@ -306,8 +280,8 @@ fn must_update_in_place(
     }
 }
 
-/// Gets the links that the download needs, and keeps them in `links`, so that an
-/// update in place does not start if GOG cannot be reached.
+/// Gets the links that the download needs, and keeps them in `links`, so that no
+/// file of an installed game is changed if GOG cannot be reached.
 async fn fetch_links(plan: &DeltaPlan, links: &SecureLinkCache) -> Result<(), NebulaError> {
     let chunks = plan.chunks_to_download.iter();
     let chunks = chunks.map(|planned| (&planned.product_id, &planned.chunk));
@@ -400,14 +374,14 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     let final_prog = if in_place {
         until_cancelled(cancel, fetch_links(&plan, &secure_links)).await?;
         begin_update_in_place(install_dir, progress).await?;
-        execute_delta_plan_with_mode(
+        execute_delta_plan_with_finishing(
             install_dir,
             &plan,
             &secure_links,
             http,
             concurrency,
             sender,
-            DeltaExecutionMode::Install,
+            Finishing::Uninterrupted,
             std::future::pending(),
         )
         .await?
@@ -518,15 +492,14 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
         )?;
     }
     check_room_for(install_dir, &plan)?;
-    let final_prog = run_delta_plan(
+    let final_prog = execute_delta_plan_with_finishing(
         install_dir,
         &plan,
-        library_client,
-        tokens,
-        auth_refresher,
+        &make_secure_link_cache(library_client, tokens, auth_refresher),
+        library_client.http_client(),
         concurrency,
-        progress,
-        DeltaExecutionMode::Verify,
+        progress.sender(),
+        Finishing::Cancellable,
         cancel,
     )
     .await?;
