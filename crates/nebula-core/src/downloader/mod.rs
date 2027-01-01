@@ -36,7 +36,7 @@ pub use ops::{estimate_update_size, install_game, update_game, verify_game};
 pub use secure_link::SecureLinkCache;
 pub use size::{room_for, room_for_update, Room, UpdateSize};
 
-use game_files::GameFiles;
+use game_files::FileChange;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloadPhase {
@@ -155,8 +155,7 @@ pub struct InstallSummary {
 }
 
 struct InstallOutcome {
-    /// Keeps the game locked until the installation is recorded.
-    pub(super) files: GameFiles,
+    pub(super) change: FileChange,
     pub(super) record: InstallRecord,
     pub(super) exe: PathBuf,
     pub(super) working_dir: Option<PathBuf>,
@@ -164,12 +163,14 @@ struct InstallOutcome {
     pub(super) bytes_reused: u64,
 }
 
-pub(super) enum UpdateOutcome {
+enum UpdateOutcome {
     UpToDate {
+        change: FileChange,
         build_id: String,
         version_name: String,
     },
     Updated {
+        change: FileChange,
         record: InstallRecord,
         bytes_downloaded: u64,
         bytes_reused: u64,
@@ -177,7 +178,8 @@ pub(super) enum UpdateOutcome {
     },
 }
 
-pub(super) struct VerifyOutcome {
+struct VerifyOutcome {
+    pub(super) change: FileChange,
     pub(super) build_id: String,
     pub(super) version_name: String,
     pub(super) record: Option<InstallRecord>,

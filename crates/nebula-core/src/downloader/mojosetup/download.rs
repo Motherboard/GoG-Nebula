@@ -538,7 +538,7 @@ pub(super) async fn extract_mojosetup_parts(
     let mut merged_md5s = BTreeMap::new();
 
     for part_path in part_paths {
-        let extracted = extract_mojosetup_archive_async(part_path, change.dir()).await?;
+        let extracted = extract_mojosetup_archive_async(part_path, change).await?;
         let _ = fs::remove_file(part_path).await;
         merged_files.extend(extracted.tracked_files);
         merged_md5s.extend(extracted.file_md5s);
@@ -583,7 +583,7 @@ pub(in crate::downloader) async fn download_and_extract_mojosetup_installer<
         cancel,
     )
     .await?;
-    let change = FileChange::of_test_dir(install_dir);
+    let change = FileChange::of_test_dir(install_dir).await;
     let extracted = extract_mojosetup_parts(&part_paths, &change, progress).await?;
     Ok((total_downloaded, total_reused, extracted))
 }

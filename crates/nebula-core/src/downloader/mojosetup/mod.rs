@@ -333,7 +333,7 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     )
     .await?;
 
-    let (extracted, _) = unpack_installers(&part_paths, &files, progress, cancel).await?;
+    let (extracted, change) = unpack_installers(&part_paths, &files, progress, cancel).await?;
 
     let rel_paths: Vec<PathBuf> = extracted.tracked_files.iter().map(PathBuf::from).collect();
     let empty_flags: Vec<String> = Vec::new();
@@ -370,7 +370,7 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     };
 
     Ok(InstallOutcome {
-        files,
+        change,
         record,
         exe,
         working_dir,
@@ -417,6 +417,7 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     });
     if same_version && same_prefs && !files.is_unfinished() {
         return Ok(UpdateOutcome::UpToDate {
+            change: files.begin_unmarked_change(),
             build_id: build_key,
             version_name,
         });
@@ -456,6 +457,7 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     };
 
     Ok(UpdateOutcome::Updated {
+        change,
         record,
         bytes_downloaded,
         bytes_reused,
@@ -486,6 +488,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
             verify_mojosetup_files_async(install_dir, rec, cancel).await?;
         if intact {
             return Ok(VerifyOutcome {
+                change: files.begin_unmarked_change(),
                 build_id: rec.build_id.clone(),
                 version_name: rec.version_name.clone(),
                 record: None,
@@ -547,7 +550,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
         cancel,
     )
     .await?;
-    let (extracted, _) = unpack_installers(&part_paths, files, progress, cancel).await?;
+    let (extracted, change) = unpack_installers(&part_paths, files, progress, cancel).await?;
 
     let record = InstallRecord {
         product_id: gog_id.to_string(),
@@ -564,6 +567,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
     };
 
     Ok(VerifyOutcome {
+        change,
         build_id: build_key,
         version_name,
         record: Some(record),

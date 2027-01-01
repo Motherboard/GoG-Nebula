@@ -1,7 +1,7 @@
 //! Keeps two programs from working on the same game at once, such as updating it
 //! in the window while it runs from a shortcut.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 #[cfg(unix)]
 use std::time::Duration;
 
@@ -54,15 +54,6 @@ impl GameLock {
     #[cfg(not(unix))]
     pub(crate) fn acquire(_install_dir: &Path, _name: &str) -> Result<Self, NebulaError> {
         Ok(Self {})
-    }
-
-    pub(crate) async fn acquire_async(
-        install_dir: PathBuf,
-        name: String,
-    ) -> Result<Self, NebulaError> {
-        tokio::task::spawn_blocking(move || Self::acquire(&install_dir, &name))
-            .await
-            .map_err(|e| NebulaError::Download(format!("game lock task failed: {e}")))?
     }
 }
 

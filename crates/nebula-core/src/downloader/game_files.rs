@@ -3,12 +3,14 @@
 //! 1. Lock the game ([`GameFiles::lock`]), so that nobody plays or changes it.
 //! 2. Get everything that can still fail, such as the download links.
 //! 3. Mark the game as unfinished ([`GameFiles::begin_change`]), so that it is not
-//!    started with files of two versions.
-//! 4. Change the files. What writes them needs a [`FileChange`].
-//! 5. Record the new version and remove the mark ([`GameFiles::finish`]).
+//!    started with files of two versions. A new installation or a repair needs no
+//!    mark ([`GameFiles::begin_unmarked_change`]).
+//! 4. Change the files. What writes them needs the [`FileChange`] from step 3.
+//! 5. Record the version, wait until everything is on the disk, remove the mark and
+//!    delete the downloaded pieces ([`FileChange::finish`]).
 //!
-//! If a step fails, the mark stays until a later update, installation or Verify
-//! gets to the end.
+//! If step 4 or 5 fails, the mark stays until a later update, installation or
+//! Verify gets to the end.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -42,11 +44,13 @@ pub(super) struct FileChange {
 impl GameFiles {
     /// Fails at once if the game is in use.
     pub(super) async fn lock(dir: PathBuf, name: &str) -> Result<Self, NebulaError> {
-        let lock = GameLock::acquire_async(dir.clone(), name.to_string()).await?;
-        Ok(Self {
-            dir,
-            _lock: Arc::new(lock),
+        let name = name.to_string();
+        tokio::task::spawn_blocking(move || {
+            let _lock = Arc::new(GameLock::acquire(&dir, &name)?);
+            Ok(Self { dir, _lock })
         })
+        .await
+        .map_err(|e| NebulaError::Download(format!("game lock task failed: {e}")))?
     }
 
     pub(super) fn dir(&self) -> &Path {
@@ -59,7 +63,7 @@ impl GameFiles {
     }
 
     /// Call this as late as possible: from here on the game cannot be played until
-    /// [`GameFiles::finish`] has succeeded.
+    /// [`FileChange::finish`] has succeeded.
     pub(super) fn begin_change(&self) -> Result<FileChange, NebulaError> {
         mark_update_unfinished(&self.dir)?;
         Ok(self.begin_unmarked_change())
@@ -78,29 +82,6 @@ impl GameFiles {
         FileChange {
             files: self.clone(),
         }
-    }
-
-    /// Call this once the files belong to one version. `record` describes it, unless
-    /// it is the one that is already recorded.
-    pub(super) async fn finish(&self, record: Option<&InstallRecord>) -> Result<(), NebulaError> {
-        let (files, record) = (self.clone(), record.cloned());
-        tokio::task::spawn_blocking(move || {
-            let dir = files.dir();
-            if let Some(record) = &record {
-                save_record(dir, record)?;
-            }
-            if files.is_unfinished() {
-                // Else a power cut could leave old content in files without the mark.
-                sync_disk_of(dir)?;
-                clear_update_unfinished(dir)?;
-            }
-            if let Err(e) = Staging::new(dir).clear() {
-                warn!("could not delete the downloaded update: {e}");
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|e| NebulaError::Download(format!("update cleanup task failed: {e}")))?
     }
 }
 
@@ -136,15 +117,38 @@ impl FileChange {
             .map_err(|e| NebulaError::Download(format!("obsolete cleanup task failed: {e}")))
     }
 
+    /// Call this once the files belong to one version. `record` describes it, unless
+    /// it is the one that is already recorded. The game stays locked as long as the
+    /// result exists.
+    pub(super) async fn finish(
+        self,
+        record: Option<&InstallRecord>,
+    ) -> Result<GameFiles, NebulaError> {
+        let record = record.cloned();
+        tokio::task::spawn_blocking(move || {
+            let dir = self.dir();
+            if let Some(record) = &record {
+                save_record(dir, record)?;
+            }
+            if self.files.is_unfinished() {
+                // Else a power cut could leave old content in files without the mark.
+                sync_disk_of(dir)?;
+                clear_update_unfinished(dir)?;
+            }
+            if let Err(e) = Staging::new(dir).clear() {
+                warn!("could not delete the downloaded update: {e}");
+            }
+            Ok(self.files)
+        })
+        .await
+        .map_err(|e| NebulaError::Download(format!("update cleanup task failed: {e}")))?
+    }
+
     /// For tests of single steps in a folder that is not a whole game.
     #[cfg(test)]
-    pub(super) fn of_test_dir(dir: &Path) -> Self {
-        let lock = GameLock::acquire(dir, "Test Folder").unwrap();
-        let files = GameFiles {
-            dir: dir.to_path_buf(),
-            _lock: Arc::new(lock),
-        };
-        files.begin_unmarked_change()
+    pub(super) async fn of_test_dir(dir: &Path) -> Self {
+        let files = GameFiles::lock(dir.to_path_buf(), "Test Folder").await;
+        files.unwrap().begin_unmarked_change()
     }
 }
 
@@ -181,16 +185,17 @@ mod tests {
         let staging = Staging::new(&dir);
         let (chunk, packed) = make_chunk(b"content");
         staging.store(&chunk, &packed).unwrap();
-        files.begin_change_async().await.unwrap();
+        let change = files.begin_change_async().await.unwrap();
         // A folder in its place keeps the record from being written.
         std::fs::create_dir(dir.join(INSTALL_RECORD_FILE)).unwrap();
 
-        assert!(files.finish(Some(&record())).await.is_err());
+        assert!(change.finish(Some(&record())).await.is_err());
         assert!(files.is_unfinished());
         assert!(staging.has(&chunk));
 
         std::fs::remove_dir(dir.join(INSTALL_RECORD_FILE)).unwrap();
-        files.finish(Some(&record())).await.unwrap();
+        let change = files.begin_change().unwrap();
+        change.finish(Some(&record())).await.unwrap();
         assert!(!files.is_unfinished());
         assert!(!staging.has(&chunk));
         let recorded = load_install_record(&dir).unwrap().unwrap();
@@ -207,7 +212,9 @@ mod tests {
 
         drop(files);
         assert!(ensure_game_is_free(&dir, "Stub Game").is_err());
-        drop(change);
+        let files = change.finish(None).await.unwrap();
+        assert!(ensure_game_is_free(&dir, "Stub Game").is_err());
+        drop(files);
         ensure_game_is_free(&dir, "Stub Game").unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -833,7 +833,7 @@ pub(crate) async fn execute_delta_plan<F: Future<Output = ()>>(
     cancel: F,
 ) -> Result<DownloadProgress, NebulaError> {
     execute_delta_plan_with_finishing(
-        &FileChange::of_test_dir(install_dir),
+        &FileChange::of_test_dir(install_dir).await,
         plan,
         secure_links,
         http,
@@ -1079,8 +1079,8 @@ pub(super) async fn execute_staged_update<F: Future<Output = ()> + Unpin>(
     Ok((transfer.completed(), change))
 }
 
-/// Changes the game, from staged chunks only. If this fails, the game stays marked
-/// as unfinished, and the next update goes on from the same chunks.
+/// Changes the game, from staged chunks only. If this fails, the next update goes on
+/// from the same chunks.
 fn install_staged_update(
     files: &GameFiles,
     plan: &DeltaPlan,
@@ -1091,15 +1091,25 @@ fn install_staged_update(
     let chunks = plan.chunks_to_download.iter().map(|c| &c.chunk);
     let containers = plan.small_files.iter().flat_map(|group| &group.container);
     let total = chunks.chain(containers).map(|c| c.size).sum();
-    let mut installed = 0;
-    progress.installing(installed, total);
+    progress.installing(0, total);
 
     sync_disk_of(files.dir())?;
     // The download can have taken hours, and something else can have filled the disk.
     check_available_space(files.dir(), growth)?;
     let change = files.begin_change()?;
-    let install_dir = change.dir();
+    write_staged_update(&change, plan, staging, total, progress)?;
+    Ok(change)
+}
 
+fn write_staged_update(
+    change: &FileChange,
+    plan: &DeltaPlan,
+    staging: &Staging,
+    total: u64,
+    progress: &ProgressReporter,
+) -> Result<(), NebulaError> {
+    let install_dir = change.dir();
+    let mut installed = 0;
     let not_cancelled = AtomicBool::new(false);
     prepare_install_tree_cancellable(install_dir, &plan.directories, &plan.files, &not_cancelled)?;
     for planned in &plan.chunks_to_download {
@@ -1108,17 +1118,16 @@ fn install_staged_update(
         progress.installing(installed, total);
     }
     for group in &plan.small_files {
-        let mut small_files = SmallFilesWriter::new(install_dir, &group.files)?;
+        let mut files = SmallFilesWriter::new(install_dir, &group.files)?;
         for chunk in &group.container {
-            small_files.write_next(&staging.load(chunk)?)?;
+            files.write_next(&staging.load(chunk)?)?;
             installed += chunk.size;
             progress.installing(installed, total);
         }
     }
     finish_files(install_dir, plan, &not_cancelled)?;
     // Last, so that no file of this plan is ever written through one of them.
-    create_depot_links(install_dir, &plan.links)?;
-    Ok(change)
+    create_depot_links(install_dir, &plan.links)
 }
 
 pub(super) async fn plan_delta_async<F: Future<Output = ()> + Unpin>(

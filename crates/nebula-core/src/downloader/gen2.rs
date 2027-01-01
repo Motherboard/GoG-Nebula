@@ -244,7 +244,7 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     };
 
     Ok(InstallOutcome {
-        files,
+        change,
         record,
         exe,
         working_dir,
@@ -420,6 +420,7 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     };
 
     Ok(UpdateOutcome::Updated {
+        change,
         record,
         bytes_downloaded: final_prog.bytes_downloaded,
         bytes_reused: final_prog.bytes_reused,
@@ -485,8 +486,9 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
         )?;
     }
     check_room_for(install_dir, &plan)?;
+    let change = files.begin_unmarked_change();
     let final_prog = execute_delta_plan_with_finishing(
-        &files.begin_unmarked_change(),
+        &change,
         &plan,
         &make_secure_link_cache(library_client, tokens, auth_refresher),
         library_client.http_client(),
@@ -498,6 +500,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
     .await?;
 
     Ok(VerifyOutcome {
+        change,
         build_id: target_build.build_id.clone(),
         version_name: target_build.version_name.clone(),
         record: None,

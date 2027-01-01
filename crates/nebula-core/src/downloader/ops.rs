@@ -214,8 +214,9 @@ pub async fn install_game<F: Future<Output = ()>>(
     };
 
     progress.enter_critical_phase(DownloadPhase::Finalizing);
-    outcome.files.finish(Some(&outcome.record)).await?;
-    let install_dir = outcome.files.dir().to_path_buf();
+    // Keeps the game locked until it is in the configuration.
+    let files = outcome.change.finish(Some(&outcome.record)).await?;
+    let install_dir = files.dir().to_path_buf();
 
     let prefix = if options.os == GameOs::Windows {
         container
@@ -369,19 +370,21 @@ pub async fn update_game<F: Future<Output = ()>>(
 
     let (build_id, version_name, bytes_downloaded, bytes_reused, files_removed) = match outcome {
         UpdateOutcome::UpToDate {
+            change,
             build_id,
             version_name,
         } => {
-            files.finish(None).await?;
+            change.finish(None).await?;
             (build_id, version_name, 0, 0, 0)
         }
         UpdateOutcome::Updated {
+            change,
             record,
             bytes_downloaded,
             bytes_reused,
             files_removed,
         } => {
-            files.finish(Some(&record)).await?;
+            change.finish(Some(&record)).await?;
             (
                 record.build_id,
                 record.version_name,
@@ -480,7 +483,7 @@ pub async fn verify_game<F: Future<Output = ()>>(
     if outcome.record.is_some() {
         progress.enter_critical_phase(DownloadPhase::Finalizing);
     }
-    files.finish(outcome.record.as_ref()).await?;
+    outcome.change.finish(outcome.record.as_ref()).await?;
     progress.phase(DownloadPhase::Completed);
 
     Ok(InstallSummary {
