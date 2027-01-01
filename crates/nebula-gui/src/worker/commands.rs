@@ -760,6 +760,7 @@ impl WorkerState {
                 else {
                     return true;
                 };
+                self.remove_shortcut(&slug).await;
                 self.banner_ok(format!(
                     "Removed {} from Nebula (game files on disk were not deleted).",
                     removed.name
@@ -767,6 +768,7 @@ impl WorkerState {
                 self.invalidate_update_state_for_slug(&slug);
                 self.push_snapshot_and_maybe_cover();
             }
+            UiCommand::CreateShortcut { slug } => self.create_shortcut(slug),
             UiCommand::OpenRunnerSettings => {
                 let fresh = match self.load_fresh_config_for_open().await {
                     Ok(cfg) => cfg,

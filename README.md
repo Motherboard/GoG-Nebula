@@ -6,7 +6,7 @@ GoG-Nebula replaces the heavy Wine/QtWebEngine GOG Galaxy client with a lightwei
 
 ## Features
 
-- **Lightweight native desktop GUI (`gog-nebula-gui`)**: built with Slint's `renderer-software` (native Wayland & X11, zero OpenGL/Vulkan/WebView overhead), compact searchable Installed/Library sidebar, Friends tab (who is online, friend requests, adding and removing friends), joining friends' games from an invite or their status, inviting friends to your game, desktop notifications for invites and friend requests, lazy disk-cached cover banner for the selected game (`$XDG_CACHE_HOME/gog-nebula/covers/`), live download/update/verify progress & cancellation, auto-detecting Add Existing dialog, per-game Launch Options, and Runner Settings.
+- **Lightweight native desktop GUI (`gog-nebula-gui`)**: built with Slint's `renderer-software` (native Wayland & X11, zero OpenGL/Vulkan/WebView overhead), compact searchable Installed/Library sidebar, Friends tab (who is online, friend requests, adding and removing friends), joining friends' games from an invite or their status, inviting friends to your game, desktop notifications for invites and friend requests, lazy disk-cached cover banner for the selected game (`$XDG_CACHE_HOME/gog-nebula/covers/`), live download/update/verify progress & cancellation, auto-detecting Add Existing dialog, per-game Launch Options, shortcuts that put a game in your application menu, and Runner Settings.
 - **GOG OAuth2 authentication** with automatic token refresh and atomic `0600` credential storage (`~/.config/gog-nebula/auth.json`).
 - **Native `127.0.0.1:9977` Galaxy Communication Service** implementing GOG's protobuf wire framing (`AuthInfo`, `StartGameSession`, `LibraryInfo`, and `Webbroker` topic subscriptions) with zero Wine `GalaxyCommunication.exe` dependency.
 - **Direct Proton & Linux-native launching**: launches Windows games directly via `umu-run` + `GE-Proton` (bypassing third-party launchers such as Larian's launcher) and Linux-native games directly, with fail-fast online checks and an `--offline` mode.
@@ -49,14 +49,23 @@ gog-nebula-gui
 
 # Optional: use an isolated configuration directory
 gog-nebula-gui --config-dir /path/to/config
+
+# Play one game in a small window, without the main one
+gog-nebula-gui play <slug>
 ```
+
+### Shortcuts
+
+**Create Shortcut**, on the page of an installed game, puts the game in your desktop's application menu. Starting it from there opens a small window that looks for an update first. It asks before it updates, with the size of the download, and you can play without the update or cancel it and play right away. If there is too little free disk space to download the update first, it can change the game's files directly instead. That can't be cancelled, so it asks for it separately. The window goes away when the game starts, and Nebula ends with the game.
+
+The shortcut starts the `gog-nebula-gui` program that created it. After you move that program, press **Create Shortcut** again. Removing a game from Nebula in the window also removes its shortcut.
 
 ### Friends and game invites
 
 While it runs, the window **shows you as online to your GOG friends** and notifies you of game invites and friend requests. The settings (the gear button) turn each of these off.
 
-- **Join a friend:** an invite appears at the top of the window, and a friend whose game session is open has **Join Game** on their page in the Friends tab. If the game is not running, the button is **Launch & Join**, which starts the game with your friend's session. What a friend sends then becomes launch options of the game, so if it is more than a lobby's ID, the window shows you the options and asks before it starts the game. A Linux game started through GOG's `start.sh` may not get them, because the script can drop launch options; the game then opens without joining. While you play a game started from the window, a new invite also appears over it for 20 seconds, if desktop notifications are on and the desktop is one of those named below. An invite stays for 15 minutes or until you dismiss it, so if a game was not ready for it, click **Join Game** again at its main menu. The game must be installed and configured in GoG-Nebula.
-- **Invite a friend:** start the game online from the window, open a multiplayer lobby and click the game's own invite button. Your friends then appear over the game, next to the mouse, each with an **Invite** button. This needs a Wayland desktop with the layer shell, such as KDE Plasma, Sway or Hyprland; on others, such as GNOME and X11 desktops, the window's Friends tab opens instead, with **Invite to Game** on each friend's page. Only the game can say which lobby is yours, so nobody can be invited until you have clicked invite in the game, and games started with `gog-nebula play` cannot invite.
+- **Join a friend:** an invite appears at the top of the window, and a friend whose game session is open has **Join Game** on their page in the Friends tab. If the game is not running, the button is **Launch & Join**, which starts the game with your friend's session. What a friend sends then becomes launch options of the game, so if it is more than a lobby's ID, the window shows you the options and asks before it starts the game. A Linux game started through GOG's `start.sh` may not get them, because the script can drop launch options; the game then opens without joining. While you play a game started from the window or a shortcut, a new invite also appears over it for 20 seconds, if desktop notifications are on and the desktop is one of those named below. An invite stays for 15 minutes or until you dismiss it, so if a game was not ready for it, click **Join Game** again at its main menu. The game must be installed and configured in GoG-Nebula.
+- **Invite a friend:** start the game online from the window, open a multiplayer lobby and click the game's own invite button. Your friends then appear over the game, next to the mouse, each with an **Invite** button. This needs a Wayland desktop with the layer shell, such as KDE Plasma, Sway or Hyprland; on others, such as GNOME and X11 desktops, the window's Friends tab opens instead, with **Invite to Game** on each friend's page. Only the game can say which lobby is yours, so nobody can be invited until you have clicked invite in the game. Games started from a shortcut can invite as well, but only where your friends can appear over the game. Games started with `gog-nebula play` cannot invite.
 
 ## CLI Usage
 

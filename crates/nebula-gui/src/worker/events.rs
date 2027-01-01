@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use nebula_core::auth::{is_terminal_auth_error, AuthTokens};
 use nebula_core::comm::CommHandle;
 use nebula_core::config::AppConfig;
@@ -8,6 +10,7 @@ use nebula_core::update_marker::update_is_unfinished;
 use tracing::{debug, info, warn};
 
 use crate::covers::DecodedCover;
+use crate::shortcut::ShortcutError;
 use crate::state::{
     format_bytes, AddDetection, GameKey, GameTab, JobKind, JobView, UpdateCheckRecord,
 };
@@ -82,11 +85,19 @@ pub(super) enum InternalEvent {
         generation: u64,
         result: Result<AddDetection, String>,
     },
+    ShortcutCreated {
+        slug: String,
+        name: String,
+        result: Result<PathBuf, ShortcutError>,
+    },
 }
 
 impl WorkerState {
     pub(super) async fn handle_internal(&mut self, ev: InternalEvent) {
         match ev {
+            InternalEvent::ShortcutCreated { slug, name, result } => {
+                self.shortcut_created(&slug, &name, result).await;
+            }
             InternalEvent::Social {
                 social_generation,
                 event,

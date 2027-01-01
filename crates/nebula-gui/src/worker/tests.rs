@@ -21,7 +21,7 @@ use super::*;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn temp_dir(tag: &str) -> PathBuf {
+pub(crate) fn temp_dir(tag: &str) -> PathBuf {
     let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
         "nebula_gui_worker_{tag}_{}_{id}",
@@ -166,6 +166,8 @@ pub(super) fn services_nowhere() -> WorkerServices {
         comm_addr: "127.0.0.1:0".parse().unwrap(),
         notifier: Arc::new(NoNotifier),
         program: None,
+        data_home: "/nonexistent/data".into(),
+        default_config_dir: "/nonexistent/config".into(),
     }
 }
 

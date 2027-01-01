@@ -1193,6 +1193,16 @@ fn main() {
     {
         let tx = cmd_tx.clone();
         let weak = ui.as_weak();
+        ui.on_create_shortcut(move || {
+            if let Some(u) = weak.upgrade() {
+                let slug = u.get_detail_slug().to_string();
+                let _ = tx.send(UiCommand::CreateShortcut { slug });
+            }
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        let weak = ui.as_weak();
         ui.on_open_runner_settings(move || {
             if let Some(u) = weak.upgrade() {
                 if !should_open_base_modal(u.get_any_modal_open()) {
