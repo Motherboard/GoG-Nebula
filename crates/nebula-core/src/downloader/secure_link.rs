@@ -3,14 +3,19 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Deserialize;
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::auth::{current_unix_secs, refresh_and_persist, AuthClient, AuthTokens};
 use crate::error::NebulaError;
 use crate::library::LibraryClient;
+
+/// How long to go on asking for a link after the first temporary failure.
+const LINK_RETRY_TIME: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Deserialize)]
 struct SecureLinkResponse {
@@ -175,7 +180,8 @@ impl SecureLinkCache {
             }
         }
 
-        let servers = self.fetch_servers(product_id).await?;
+        // The lock is held while this retries, so that all workers wait together.
+        let servers = self.fetch_servers_with_retry(product_id).await?;
         let gen = self.next_gen.fetch_add(1, Ordering::SeqCst);
         let url = servers[0].format_chunk_url(compressed_md5)?;
         let mut guard = self.cache.lock().await;
@@ -231,6 +237,24 @@ impl SecureLinkCache {
         Ok(self.access_token.lock().await.clone())
     }
 
+    async fn fetch_servers_with_retry(&self, product_id: &str) -> Result<Servers, NebulaError> {
+        let mut first_failure = None;
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let error = match self.fetch_servers(product_id).await {
+                Err(error) if is_temporary(&error) => error,
+                result => return result,
+            };
+            let since = *first_failure.get_or_insert_with(Instant::now);
+            if since.elapsed() >= LINK_RETRY_TIME {
+                return Err(error);
+            }
+            warn!(product_id, attempt, %error, "GOG gave no download link; retrying");
+            tokio::time::sleep(Duration::from_millis(250 * attempt)).await;
+        }
+    }
+
     async fn fetch_servers(&self, product_id: &str) -> Result<Servers, NebulaError> {
         let url = format!(
             "{}/products/{product_id}/secure_link?_version=2&generation=2&path=/",
@@ -282,6 +306,18 @@ impl SecureLinkCache {
             return Ok(servers);
         }
     }
+}
+
+/// Whether asking GOG again can help: the network failed, or GOG is busy or down.
+fn is_temporary(error: &NebulaError) -> bool {
+    matches!(
+        error,
+        NebulaError::Http(_)
+            | NebulaError::AuthHttp {
+                status: 429 | 500..=599,
+                ..
+            }
+    )
 }
 
 pub(super) fn make_secure_link_cache(
