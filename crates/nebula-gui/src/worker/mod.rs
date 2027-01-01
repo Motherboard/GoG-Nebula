@@ -8,7 +8,7 @@ mod social;
 mod updates;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::HashMap;
 use std::future::Future;

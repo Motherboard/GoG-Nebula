@@ -5,6 +5,7 @@ mod panel;
 mod play_state;
 mod play_window;
 mod program;
+#[expect(dead_code, reason = "its button comes next")]
 mod shortcut;
 mod social_state;
 mod state;

@@ -21,7 +21,7 @@ use super::*;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn temp_dir(tag: &str) -> PathBuf {
+pub(crate) fn temp_dir(tag: &str) -> PathBuf {
     let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
         "nebula_gui_worker_{tag}_{}_{id}",

@@ -295,6 +295,19 @@ pub fn default_cache_dir() -> PathBuf {
     home_dir().join(".cache").join("gog-nebula")
 }
 
+/// Where desktops look for the files of programs.
+pub fn default_data_home() -> PathBuf {
+    data_home(
+        std::env::var_os("XDG_DATA_HOME").map(Into::into),
+        home_dir(),
+    )
+}
+
+fn data_home(xdg: Option<PathBuf>, home: PathBuf) -> PathBuf {
+    xdg.filter(|dir| dir.is_absolute())
+        .unwrap_or_else(|| home.join(".local/share"))
+}
+
 pub fn covers_cache_dir(cache_dir: &Path) -> PathBuf {
     cache_dir.join("covers")
 }
@@ -457,6 +470,16 @@ impl AppConfig {
 mod tests {
     use super::*;
     use crate::test_support::{sample_game, unique_test_dir};
+
+    #[test]
+    fn test_data_home() {
+        let of = |xdg: Option<&str>| data_home(xdg.map(Into::into), "/home/a".into());
+        assert_eq!(of(Some("/data")), Path::new("/data"));
+        // The specification says to ignore these.
+        for xdg in [None, Some(""), Some("data")] {
+            assert_eq!(of(xdg), Path::new("/home/a/.local/share"));
+        }
+    }
 
     #[test]
     fn test_load_or_init_creates_a_config_without_games_and_roundtrips() {

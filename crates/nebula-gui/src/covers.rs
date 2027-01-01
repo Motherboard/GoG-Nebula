@@ -3,7 +3,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use image::imageops::FilterType;
-use image::{ImageReader, Limits};
+use image::{DynamicImage, ImageReader, Limits};
 use nebula_core::fs_util::write_file_atomic;
 use nebula_core::library::cover_image_urls;
 
@@ -31,7 +31,8 @@ fn cache_file_path(covers_dir: &Path, gog_id: &str) -> Option<PathBuf> {
     Some(covers_dir.join(format!("{clean}.jpg")))
 }
 
-fn decode_bytes(raw: &[u8]) -> Option<DecodedCover> {
+/// Refuses pictures that would need too much memory.
+pub fn decode_image(raw: &[u8]) -> Option<DynamicImage> {
     let mut reader = ImageReader::new(Cursor::new(raw))
         .with_guessed_format()
         .ok()?;
@@ -40,7 +41,11 @@ fn decode_bytes(raw: &[u8]) -> Option<DecodedCover> {
     limits.max_image_height = Some(MAX_DECODE_DIMENSION);
     limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
     reader.limits(limits);
-    let img = reader.decode().ok()?;
+    reader.decode().ok()
+}
+
+fn decode_bytes(raw: &[u8]) -> Option<DecodedCover> {
+    let img = decode_image(raw)?;
     let img = if img.width() > MAX_COVER_WIDTH && img.width() > 0 {
         let new_h =
             ((img.height() as u64 * MAX_COVER_WIDTH as u64) / img.width() as u64).max(1) as u32;
