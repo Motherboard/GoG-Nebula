@@ -130,6 +130,7 @@ impl Rig {
         };
         let mut config = AppConfig::default_for_host();
         config.games.clear();
+        config.runner.performance_mode = false;
         config.add_game(SLUG.into(), game);
         config.save_atomic(&config_file_path(&rig.dir)).unwrap();
         save_user(&rig.dir, &tokens_of("111", "alice"));

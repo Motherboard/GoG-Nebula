@@ -124,6 +124,7 @@ impl Rig {
         let exe = self.dir.join("game.sh");
         std::fs::write(&exe, "#!/bin/sh\n").unwrap();
         let game = sample_game("Game One", Some("900"), GameOs::Linux, exe);
+        self.state.config.runner.performance_mode = false;
         self.state.config.add_game("g1".into(), game);
     }
 

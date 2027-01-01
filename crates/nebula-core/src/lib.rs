@@ -13,6 +13,7 @@ pub mod library;
 pub mod manifest;
 pub mod notify;
 mod path_case;
+mod power;
 pub mod proton;
 pub mod pusher;
 pub mod redacted;
