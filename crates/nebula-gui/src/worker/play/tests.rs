@@ -746,6 +746,55 @@ async fn test_too_little_space_for_either() {
     rig.close().await;
 }
 
+/// The estimate does not know which files the update has already changed, so it can
+/// offer what the update then refuses.
+#[tokio::test]
+async fn test_try_again_goes_on_with_an_unfinished_update() {
+    let mut rig = Rig::unfinished("finish_space", update_too_large()).await;
+    rig.open();
+    let too_little = |s: &PlayStateView| {
+        let PlayStateView::Unfinished { room, .. } = s else {
+            return false;
+        };
+        matches!(room, Some(Room::TooLittle { required, .. }) if *required > HUGE)
+    };
+    assert!(too_little(&rig.asks_to_finish().await));
+
+    rig.send(Action(TryAgain));
+    rig.updates().await;
+    rig.wait_for("question about space", too_little).await;
+    assert_eq!((rig.installed(), rig.starts()), (OLD.map(String::from), 0));
+
+    // As if the player had made room.
+    rig.gog.set_builds(update());
+    rig.send(Action(TryAgain));
+    rig.starts_game().await;
+    assert_eq!(rig.installed(), NEW);
+    rig.close().await;
+}
+
+/// What changes the game's files for good has its own question.
+#[tokio::test]
+async fn test_try_again_does_not_update_in_place_unasked() {
+    let mut rig = Rig::unfinished("finish_in_place", update_too_large()).await;
+    rig.open();
+    rig.asks_to_finish().await;
+    rig.gog.set_builds(update_for_in_place());
+    rig.send(Action(TryAgain));
+    let in_place = |s: &PlayStateView| {
+        let PlayStateView::Unfinished { room, .. } = s else {
+            return false;
+        };
+        matches!(room, Some(Room::OnlyInPlace { .. }))
+    };
+    rig.wait_for("question about updating in place", in_place)
+        .await;
+    rig.nothing_happens().await;
+    assert_eq!(rig.gog.requests(CHUNKS), 0);
+    assert_eq!(rig.installed(), OLD);
+    rig.close().await;
+}
+
 #[tokio::test]
 async fn test_space_found_short_after_the_question() {
     for unfinished in [false, true] {
