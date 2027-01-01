@@ -583,7 +583,7 @@ async fn test_update_in_place_without_a_link_leaves_the_game_as_it_was() {
         .unwrap_err();
     set_free_space(&dir, 0);
     let link = format!("/products/{DLC}/secure_link");
-    gog.answer_path(&link, RouteAction::Status("503 Service Unavailable"));
+    gog.answer_path(&link, RouteAction::Status("403 Forbidden"));
 
     let result = update_in_place(&gog, &dir).await;
 
