@@ -66,8 +66,8 @@ pub fn room_for_update(install_dir: &Path, size: &UpdateSize) -> Result<Room, Ne
     Ok(room_for(size, staged, available))
 }
 
-/// Counts what the updater downloads if the files are as `old` says: a chunk is
-/// reused only at its own place in its own file.
+/// Counts what the updater downloads if the files that are there are as `old` says: a
+/// chunk is reused only at its own place in its own file.
 pub(super) fn update_size(
     install_dir: &Path,
     gog_id: &str,
@@ -96,8 +96,11 @@ pub(super) fn update_size(
         if kept.as_ref() == Some(path) {
             continue;
         }
-        let before = old.get(path);
-        let growth = growth_of(&install_dir.join(path), file.size());
+        let on_disk = install_dir.join(path);
+        // The updater reuses only what is in a file at this path.
+        let is_there = on_disk.symlink_metadata().is_ok_and(|meta| meta.is_file());
+        let before = old.get(path).filter(|_| is_there);
+        let growth = growth_of(&on_disk, file.size());
         size.growth = size.growth.saturating_add(growth);
         if before.is_some_and(|before| same_content(before, file)) {
             continue;
