@@ -64,6 +64,9 @@ pub fn default_install_root() -> PathBuf {
     home_dir().join("Games").join("gog")
 }
 
+/// As `umu_path`, it means the installed one, wherever it is.
+pub(crate) const UMU_RUN: &str = "umu-run";
+
 pub const DEFAULT_AUTO_CHECK_UPDATES: bool = true;
 pub const DEFAULT_MAX_PARALLEL_UPDATE_CHECKS: usize = 4;
 pub const MIN_PARALLEL_UPDATE_CHECKS: usize = 1;
@@ -182,6 +185,7 @@ fn load_section<T: Default + DeserializeOwned>(path: &Path, name: &str) -> Resul
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunnerConfig {
+    /// A path, a name to look for in `PATH`, or `UMU_RUN`.
     pub umu_path: PathBuf,
     pub proton_path: String,
     #[serde(default = "default_install_root")]
@@ -324,7 +328,7 @@ pub fn library_cache_path(config_dir: &Path) -> PathBuf {
     config_dir.join("library_cache.json")
 }
 
-fn home_dir() -> PathBuf {
+pub(crate) fn home_dir() -> PathBuf {
     std::env::var("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/tmp"))
@@ -332,10 +336,9 @@ fn home_dir() -> PathBuf {
 
 impl AppConfig {
     pub fn default_for_host() -> Self {
-        let home = home_dir();
         Self {
             runner: RunnerConfig {
-                umu_path: home.join(".local/share/lutris/runtime/umu/umu-run"),
+                umu_path: PathBuf::from(UMU_RUN),
                 proton_path: "GE-Proton".to_string(),
                 install_root: default_install_root(),
                 use_wayland: false,
@@ -449,8 +452,7 @@ impl AppConfig {
             });
         }
         if game.os == GameOs::Windows && !game.prefix.is_dir() {
-            return Err(NebulaError::InvalidPath {
-                field: "prefix",
+            return Err(NebulaError::PrefixNotFound {
                 path: game.prefix.clone(),
             });
         }
@@ -491,6 +493,7 @@ mod tests {
         assert!(cfg.games.is_empty());
 
         let reloaded = AppConfig::load_or_init(&path).unwrap();
+        assert_eq!(reloaded.runner.umu_path, Path::new("umu-run"));
         assert_eq!(reloaded.runner.proton_path, "GE-Proton");
         assert!(reloaded.games.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -685,10 +688,7 @@ mod tests {
         );
         assert!(matches!(
             cfg.validate_game("broken_prefix"),
-            Err(NebulaError::InvalidPath {
-                field: "prefix",
-                ..
-            })
+            Err(NebulaError::PrefixNotFound { .. })
         ));
 
         cfg.add_game(
@@ -756,6 +756,19 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_refused_prefix_says_what_to_choose() {
+        let message = |path: &str| NebulaError::PrefixNotFound { path: path.into() }.to_string();
+        assert_eq!(
+            message(""),
+            "A Windows game needs a Wine prefix. Choose an existing folder; an empty one becomes a new prefix"
+        );
+        assert_eq!(
+            message("/missing"),
+            "The Wine prefix /missing does not exist. Choose an existing folder; an empty one becomes a new prefix"
+        );
     }
 
     #[test]

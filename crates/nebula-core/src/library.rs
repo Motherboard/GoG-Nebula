@@ -1,8 +1,11 @@
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::auth::{current_unix_secs, AuthTokens};
 use crate::config::{GameConfig, GameOs};
@@ -16,6 +19,7 @@ use crate::manifest::{
 const DEFAULT_EMBED_BASE_URL: &str = "https://embed.gog.com";
 const DEFAULT_CONTENT_BASE_URL: &str = "https://content-system.gog.com";
 const DEFAULT_CDN_BASE_URL: &str = "https://gog-cdn-fastly.gog.com";
+const FALLBACK_CDN_BASE_URL: &str = "https://gog-cdn.gcdn.co";
 const DEFAULT_API_BASE_URL: &str = "https://api.gog.com";
 const HTTP_CONNECT_TIMEOUT_SECS: u64 = 15;
 const HTTP_READ_TIMEOUT_SECS: u64 = 30;
@@ -380,7 +384,10 @@ pub struct LibraryClient {
     client: reqwest::Client,
     embed_base_url: String,
     content_base_url: String,
-    cdn_base_url: String,
+    /// GOG's servers for file lists. Each has all of them, under the same path.
+    cdn_base_urls: Vec<String>,
+    /// The one of them to ask first: the last one we moved to.
+    cdn_in_use: Arc<AtomicUsize>,
     api_base_url: String,
 }
 
@@ -391,6 +398,7 @@ impl LibraryClient {
             DEFAULT_CONTENT_BASE_URL.to_string(),
             DEFAULT_CDN_BASE_URL.to_string(),
         )
+        .map(|client| client.with_fallback_cdn(FALLBACK_CDN_BASE_URL.to_string()))
     }
 
     pub fn with_base_urls(
@@ -406,9 +414,15 @@ impl LibraryClient {
             client,
             embed_base_url: embed_base_url.trim_end_matches('/').to_string(),
             content_base_url: content_base_url.trim_end_matches('/').to_string(),
-            cdn_base_url: cdn_base_url.trim_end_matches('/').to_string(),
+            cdn_base_urls: vec![cdn_base_url],
+            cdn_in_use: Arc::default(),
             api_base_url: DEFAULT_API_BASE_URL.to_string(),
         })
+    }
+
+    pub(crate) fn with_fallback_cdn(mut self, cdn_base_url: String) -> Self {
+        self.cdn_base_urls.push(cdn_base_url);
+        self
     }
 
     pub fn with_api_base_url(mut self, api_base_url: String) -> Self {
@@ -509,7 +523,13 @@ impl LibraryClient {
         &self,
         build_link: &str,
     ) -> Result<BuildManifest, NebulaError> {
-        let bytes = self.get_bytes(build_link).await?;
+        let bytes = match (
+            self.get_bytes(build_link).await,
+            build_link.rsplit_once('/'),
+        ) {
+            (Err(_), Some((_, hash))) => self.get_list(hash).await?,
+            (result, _) => result?,
+        };
         decompress_zlib_json(&bytes)
     }
 
@@ -517,9 +537,23 @@ impl LibraryClient {
         &self,
         manifest_hash: &str,
     ) -> Result<DepotManifestEnvelope, NebulaError> {
-        let url = meta_url(&self.cdn_base_url, manifest_hash)?;
-        let bytes = self.get_bytes(&url).await?;
+        let bytes = self.get_list(manifest_hash).await?;
         decompress_zlib_json(&bytes)
+    }
+
+    /// A list of files, from the first of GOG's servers that has it.
+    async fn get_list(&self, manifest_hash: &str) -> Result<Vec<u8>, NebulaError> {
+        let count = self.cdn_base_urls.len();
+        let url = |server: usize| meta_url(&self.cdn_base_urls[server % count], manifest_hash);
+        let first = self.cdn_in_use.load(Ordering::Relaxed);
+        let mut result = self.get_bytes(&url(first)?).await;
+        for server in first + 1..first + count {
+            let Err(error) = &result else { break };
+            warn!(%error, "GOG's server failed; using the next one");
+            self.cdn_in_use.store(server % count, Ordering::Relaxed);
+            result = self.get_bytes(&url(server)?).await;
+        }
+        result
     }
 
     pub async fn fetch_product_downloads(

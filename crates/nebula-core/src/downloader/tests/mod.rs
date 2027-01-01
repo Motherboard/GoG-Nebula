@@ -6,6 +6,7 @@ mod gen2;
 mod languages;
 mod mojosetup;
 mod path_case;
+mod servers;
 mod size;
 mod small_files;
 mod staging;

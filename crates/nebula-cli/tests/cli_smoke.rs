@@ -161,6 +161,57 @@ fn test_cli_games_add_status_and_offline_play() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn test_cli_plays_with_the_installed_umu_or_says_that_it_is_missing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = unique_test_dir("installed_umu");
+    let exe = dir.join("game.exe");
+    std::fs::write(&exe, "").unwrap();
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let run = |args: &[&str]| {
+        cli()
+            .env("PATH", &bin)
+            .env("HOME", &dir)
+            .args(["--config-dir", dir.to_str().unwrap()])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    // The first start writes new settings.
+    assert!(run(&["games"]).status.success());
+    let cfg_path = dir.join("config.toml");
+    let mut settings = std::fs::read_to_string(&cfg_path).unwrap();
+    settings.push_str(&format!(
+        "\n[games.stub]\nname = 'Stub'\nos = 'windows'\nexe = '{}'\nprefix = '{}'\n",
+        exe.display(),
+        dir.display()
+    ));
+    std::fs::write(&cfg_path, settings).unwrap();
+
+    let out = run(&["play", "stub", "--offline"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("umu-run was not found. It starts Windows games: install umu-launcher 1.4 or newer, or set its path in the settings"),
+        "stderr: {stderr}"
+    );
+
+    let umu = bin.join("umu-run");
+    std::fs::write(&umu, "#!/bin/sh\necho \"umu got $1\"\n").unwrap();
+    std::fs::set_permissions(&umu, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = run(&["play", "stub", "--offline"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!("umu got {}", exe.display())),
+        "stdout: {stdout}, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn test_cli_add_rejects_missing_exe_and_prefix_without_mutating_config() {
     let dir = unique_test_dir("add_validate");
