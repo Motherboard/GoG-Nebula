@@ -1,8 +1,10 @@
 //! GOG offers several download servers for a product, and marks some as fallback only.
-//! The lists of a game's files are on all of them, too.
+//! The lists of a game's files are on all of them, too. Another server gives the link to them.
 
 use std::fs;
+use std::future::{pending, Future};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::json;
 
@@ -11,6 +13,7 @@ use crate::downloader::test_support::{
     make_chunk, spawn_route_server, unique_test_dir, zlib_compress, RouteAction,
 };
 use crate::downloader::{execute_delta_plan, plan_delta, ConcurrencyMode, SecureLinkCache};
+use crate::error::NebulaError;
 use crate::library::LibraryClient;
 
 /// How a server fails.
@@ -29,6 +32,18 @@ const DOWN: Option<Fault> = Some(Answers("503 Service Unavailable"));
 /// Downloads a file of three chunks while the servers have these faults. Returns
 /// whether that worked, and the requests that reached the main and fallback server.
 async fn download(name: &str, main: Option<Fault>, spare: Option<Fault>) -> (bool, usize, usize) {
+    let (done, [main, spare, _]) = download_with(name, [main, spare, None], 1, pending()).await;
+    (done.is_ok(), main, spare)
+}
+
+/// Like `download`, with up to `workers` chunks at once, and with a fault of the server
+/// that gives the link as the third. Its requests are the third number.
+async fn download_with(
+    name: &str,
+    [main, spare, link]: [Option<Fault>; 3],
+    workers: usize,
+    cancel: impl Future<Output = ()>,
+) -> (Result<(), NebulaError>, [usize; 3]) {
     let mut routes = Routes::new();
     let mut chunks = Vec::new();
     for raw in ["one,", "two,", "three"] {
@@ -66,7 +81,7 @@ async fn download(name: &str, main: Option<Fault>, spare: Option<Fault>) -> (boo
         move |line| {
             let mut seen = seen.lock().unwrap();
             seen.push(line.to_string());
-            let asked = [("/main/", main), ("/spare/", spare)];
+            let asked = [("/main/", main), ("/spare/", spare), ("/secure_link", link)];
             let asked = asked.into_iter().find(|(path, _)| line.contains(path));
             let count = |server| seen.iter().filter(|r| r.contains(server)).count();
             match asked {
@@ -86,17 +101,18 @@ async fn download(name: &str, main: Option<Fault>, spare: Option<Fault>) -> (boo
     let plan = plan_delta(&dir, &[("100".into(), depot)]).unwrap();
     let http = reqwest::Client::new();
     let links = SecureLinkCache::new(http.clone(), base, "token".into());
-    let (one_by_one, never) = (ConcurrencyMode::Fixed(1), std::future::pending());
+    let workers = ConcurrencyMode::Fixed(workers);
 
-    let done = execute_delta_plan(&dir, &plan, &links, &http, one_by_one, None, never).await;
+    let done = execute_delta_plan(&dir, &plan, &links, &http, workers, None, cancel).await;
 
     if done.is_ok() {
         assert_eq!(fs::read(dir.join("game.exe")).unwrap(), b"one,two,three");
     }
     let _ = fs::remove_dir_all(&dir);
     let requests = requests.lock().unwrap();
-    let count = |server| requests.iter().filter(|r| r.contains(server)).count();
-    (done.is_ok(), count("/main/"), count("/spare/"))
+    let asked = ["/main/", "/spare/", "/secure_link"]
+        .map(|server| requests.iter().filter(|r| r.contains(server)).count());
+    (done.map(drop), asked)
 }
 
 #[tokio::test]
@@ -156,6 +172,53 @@ async fn test_download_asks_each_server_once_for_a_missing_file() {
     let missing = Some(Answers("404 Not Found"));
     let result = download("servers_all_missing", missing, missing).await;
     assert_eq!(result, (false, 1, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_download_waits_for_a_link_that_fails_for_a_while() {
+    let faults = [None, None, Some(Recovers)];
+    let (done, asked) = download_with("link_recovers", faults, 1, pending()).await;
+    done.unwrap();
+    assert_eq!(asked, [3, 0, 4 + 1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_download_asks_for_the_link_for_two_minutes() {
+    // All workers together, not one after another.
+    for (name, workers) in [("link_down", 1), ("link_down_for_all", 3)] {
+        let started = tokio::time::Instant::now();
+        let (done, asked) = download_with(name, [None, None, DOWN], workers, pending()).await;
+        let secs = started.elapsed().as_secs();
+        let error = done.unwrap_err();
+        assert!(
+            matches!(error, NebulaError::AuthHttp { status: 503, .. }),
+            "{name}: {error}"
+        );
+        assert!((120..150).contains(&secs), "{name}: {secs}");
+        // The waits grow.
+        assert!((10..40).contains(&asked[2]), "{name}: {asked:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_download_asks_once_for_a_link_that_is_refused() {
+    let refused = Some(Answers("403 Forbidden"));
+    let (done, asked) = download_with("link_refused", [None, None, refused], 1, pending()).await;
+    let error = done.unwrap_err();
+    assert!(
+        matches!(error, NebulaError::AuthHttp { status: 403, .. }),
+        "{error}"
+    );
+    assert_eq!(asked, [0, 0, 1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_cancel_does_not_wait_for_the_link() {
+    let started = tokio::time::Instant::now();
+    let cancel = tokio::time::sleep(Duration::from_secs(60));
+    let (done, _) = download_with("link_cancel", [None, None, DOWN], 3, cancel).await;
+    assert!(matches!(done, Err(NebulaError::Cancelled)), "{done:?}");
+    assert_eq!(started.elapsed().as_secs(), 60);
 }
 
 /// Reads the list of a build and two of its depots. If `servers_fail`, the main server
