@@ -132,6 +132,11 @@ impl Screen {
         self.send(UiCommand::Play(command));
     }
 
+    /// Then a click was meant for the button that was there before.
+    fn is_new_page(&self) -> bool {
+        self.since.elapsed() < DOUBLE_CLICK
+    }
+
     fn leave(&mut self) {
         if self.left || !may_close(&self.state) {
             return;
@@ -149,14 +154,16 @@ fn new_window(app_id: &str) -> Result<PlayWindow, PlatformError> {
     let _ = slint::set_xdg_app_id(app_id);
     window.on_button_clicked(|index| {
         with_screen(|screen| {
+            if screen.is_new_page() {
+                return;
+            }
             let command = screen.state.commands().get(index as usize).copied();
             command.into_iter().for_each(|command| screen.play(command));
         });
     });
     window.on_card_clicked(|| {
         with_screen(|screen| match screen.state.commands().first() {
-            // Meant for the button that was there before.
-            _ if screen.since.elapsed() < DOUBLE_CLICK => {}
+            _ if screen.is_new_page() => {}
             Some(command) => screen.play(*command),
             None => screen.leave(),
         });
@@ -725,6 +732,7 @@ mod tests {
         use slint::platform::Key::Return;
         on_screen(|sent| {
             show_state(asking(None, None));
+            wait_a_moment();
             window().unwrap().invoke_button_clicked(0);
             assert_eq!(played(sent), Some(Action(PlayAction::PlayWithoutUpdate)));
             window().unwrap().invoke_button_clicked(1);
@@ -804,6 +812,53 @@ mod tests {
             show_state(starting());
             window().unwrap().invoke_card_clicked();
             assert!(!window().unwrap().window().is_visible());
+        });
+    }
+
+    /// The last button of each page is in the same place.
+    #[test]
+    fn test_click_for_the_page_before_does_nothing() {
+        on_screen(|sent| {
+            show_state(asking(None, Some(TOO_LITTLE)));
+            wait_a_moment();
+            window().unwrap().invoke_button_clicked(1);
+            assert_eq!(played(sent), Some(Action(PlayAction::TryAgain)));
+            show_state(PlayStateView::Checking);
+            window().unwrap().invoke_button_clicked(0);
+            assert_eq!(played(sent), None, "Skip");
+            wait_a_moment();
+            show_state(asking(None, None));
+            window().unwrap().invoke_button_clicked(1);
+            assert_eq!(played(sent), None, "Update & Play");
+            wait_a_moment();
+            window().unwrap().invoke_button_clicked(1);
+            assert_eq!(played(sent), Some(Update));
+        });
+    }
+
+    #[test]
+    fn test_window_shows_the_size_and_the_warning() {
+        on_drawn_screen(|memory, _| {
+            let question = asking(Some(12 * 1024 * MIB), Some(ONLY_IN_PLACE));
+            show_state(question.clone());
+            memory.set_size(LogicalSize::new(460.0, 240.0));
+            let drawn = |page| {
+                window().unwrap().set_page(page);
+                draw(memory)
+            };
+            let whole = page(&view(question));
+            let picture = drawn(whole.clone());
+            assert!(drawn(whole.clone()) == picture);
+            let no_size = SlintPlayPage {
+                size: "".into(),
+                ..whole.clone()
+            };
+            assert!(drawn(no_size) != picture);
+            let no_warning = SlintPlayPage {
+                text: "".into(),
+                ..whole
+            };
+            assert!(drawn(no_warning) != picture);
         });
     }
 
