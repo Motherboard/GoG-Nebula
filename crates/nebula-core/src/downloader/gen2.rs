@@ -23,7 +23,7 @@ use super::delta::{
     DeltaExecutionMode, DeltaPlan,
 };
 use super::fs_safety::{check_available_space, remove_obsolete_files};
-use super::secure_link::make_secure_link_cache;
+use super::secure_link::{make_secure_link_cache, SecureLinkCache};
 use super::size::{room_for_update, update_size, Room, UpdateSize};
 use super::staging::Staging;
 use super::{
@@ -306,6 +306,20 @@ fn must_update_in_place(
     }
 }
 
+/// Gets the links that the download needs, and keeps them in `links`, so that an
+/// update in place does not start if GOG cannot be reached.
+async fn fetch_links(plan: &DeltaPlan, links: &SecureLinkCache) -> Result<(), NebulaError> {
+    let chunks = plan.chunks_to_download.iter();
+    let chunks = chunks.map(|planned| (&planned.product_id, &planned.chunk));
+    let small_files = plan.small_files.iter();
+    let containers = small_files.flat_map(|s| s.container.iter().map(|c| (&s.product_id, c)));
+    let one_of_each_product: BTreeMap<_, _> = chunks.chain(containers).collect();
+    for (product_id, chunk) in one_of_each_product {
+        links.chunk_url(product_id, &chunk.compressed_md5).await?;
+    }
+    Ok(())
+}
+
 /// From here on the update cannot be cancelled, and the game cannot be played until
 /// it is finished.
 async fn begin_update_in_place(
@@ -384,7 +398,7 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     let http = library_client.http_client();
     let sender = progress.sender();
     let final_prog = if in_place {
-        until_cancelled(cancel, std::future::ready(Ok(()))).await?;
+        until_cancelled(cancel, fetch_links(&plan, &secure_links)).await?;
         begin_update_in_place(install_dir, progress).await?;
         execute_delta_plan_with_mode(
             install_dir,
