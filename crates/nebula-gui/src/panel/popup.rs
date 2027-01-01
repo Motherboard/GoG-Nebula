@@ -4,6 +4,7 @@ use std::error::Error;
 use std::time::{Duration, Instant};
 
 use slint::platform::WindowEvent;
+use smithay_client_toolkit::compositor::FrameCallbackData;
 use smithay_client_toolkit::reexports::client::protocol::wl_callback::WlCallback;
 use smithay_client_toolkit::reexports::client::protocol::wl_shm;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
@@ -203,7 +204,7 @@ impl Popup {
         requests: &QueueHandle<State>,
     ) -> Result<(), Box<dyn Error>>
     where
-        State: Dispatch<WlCallback, WlSurface> + 'static,
+        State: Dispatch<WlCallback, FrameCallbackData> + 'static,
     {
         let Some(shown) = self.shown.as_ref().filter(|_| self.is_ready()) else {
             return Ok(());
@@ -222,7 +223,7 @@ impl Popup {
         buffer.attach_to(surface)?;
         if self.canvas.is_animating() {
             // Wakes the loop for the next picture.
-            surface.frame(requests, surface.clone());
+            surface.frame(requests, FrameCallbackData(surface.clone()));
         }
         shown.layer.commit();
         Ok(())

@@ -4,7 +4,7 @@ use nebula_core::config::AppConfig;
 use nebula_core::error::NebulaError;
 use nebula_core::launcher::LaunchPhase;
 use nebula_core::library::{save_library_cache_atomic, LibraryCache, UpdateCheckStatus};
-use nebula_core::manifest::update_is_unfinished;
+use nebula_core::update_marker::update_is_unfinished;
 use tracing::{debug, info, warn};
 
 use crate::covers::DecodedCover;

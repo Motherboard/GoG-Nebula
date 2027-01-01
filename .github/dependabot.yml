@@ -3,7 +3,8 @@
 #
 # Patch and minor updates are grouped into one PR per ecosystem, which
 # .github/workflows/dependabot-auto-merge.yml merges once CI passes.
-# Major updates are left out of the groups, so each gets its own PR for review.
+# Breaking updates (major ones, and those of crates like 0.20 to 0.21) are left
+# out of the groups, so each gets its own PR for review.
 
 version: 2
 updates:

@@ -49,6 +49,22 @@ pub(in crate::downloader) fn installer_part_name(file_id: &str, version: &str) -
     )
 }
 
+/// How much of a game's installers is already downloaded, also of an older version:
+/// that is deleted before the new one is loaded.
+pub(in crate::downloader) fn downloaded_size(install_dir: &Path) -> u64 {
+    let is_part = |entry: &std::fs::DirEntry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        name.starts_with(".installer-") && name.ends_with(".sh.part")
+    };
+    let entries = std::fs::read_dir(install_dir).into_iter().flatten();
+    let parts = entries.flatten().filter(is_part);
+    parts
+        .flat_map(|part| part.metadata())
+        .map(|m| m.len())
+        .sum()
+}
+
 /// Remove leftover partial downloads of the same installer file from other versions (or from
 /// the older, version-less naming scheme) so they are never resumed or left behind.
 async fn remove_stale_installer_parts(install_dir: &Path, file_tag: &str, keep_name: &str) {

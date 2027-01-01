@@ -2,8 +2,8 @@
 
 use super::fake_gog::*;
 use crate::config::GameOs;
+use crate::downloader::fs_safety::growth_of;
 use crate::downloader::fs_safety::set_free_space;
-use crate::downloader::size::growth_of;
 use crate::downloader::test_support::{
     make_chunk, mock_tokens, mojo_v, spawn_mock_mojosetup_server, unique_test_dir, MockMojoOffer,
     RouteAction,
@@ -23,8 +23,18 @@ async fn assert_size(what: &str, old: &Build, new: &Build, chunks: &[&[u8]], gro
 
     let size = estimate(&gog, &dir).await.unwrap();
     let download = packed_size(chunks);
-    assert_eq!(size, Some(UpdateSize { download, growth }), "{what}");
+    assert_eq!(
+        size,
+        Some(UpdateSize {
+            download,
+            growth,
+            can_update_in_place: true
+        }),
+        "{what}"
+    );
 
+    // Just enough, so the updater must not expect more.
+    set_free_space(&dir, download + growth);
     let updated = update(&gog, &dir).await.unwrap();
     assert_eq!(updated.bytes_downloaded, download, "updater: {what}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -122,6 +132,87 @@ async fn test_update_size_counts_the_later_of_two_depots() {
     assert_size("two depots", &old, &new, &[b"SEEN!"], 1).await;
 }
 
+/// GOG may spell a path differently in each build, and in each part of a build.
+#[tokio::test]
+async fn test_update_size_ignores_case_in_paths() {
+    let two_parts = |id, game: Item, dlc: Item| Build {
+        id,
+        depots: vec![(GAME, vec![game]), (DLC, vec![dlc])],
+    };
+    let old = two_parts(
+        "100",
+        file("Bin/Game.exe", &[b"exe"]),
+        file("Bin/a", &[b"one"]),
+    );
+    let new = two_parts(
+        "200",
+        file("bin/game.exe", &[b"exe"]),
+        file("BIN/a", &[b"two!"]),
+    );
+    assert_size("respelled", &old, &new, &[b"two!"], 1).await;
+
+    let new = two_parts(
+        "200",
+        file("Bin/b", &[b"hidden"]),
+        file("bin/B", &[b"seen"]),
+    );
+    assert_size("twice in one build", &old, &new, &[b"seen"], 4).await;
+
+    // As older versions of Nebula installed it. The updater looks in one folder only.
+    let old = two_parts("100", file("Data/a", &[b"one"]), file("data/b", &[b"more"]));
+    let new = Build {
+        id: "200",
+        ..old.clone()
+    };
+    assert_size("both on disk", &old, &new, &[b"more"], 4).await;
+}
+
+#[tokio::test]
+async fn test_update_size_counts_files_that_are_gone() {
+    let items = || {
+        vec![
+            file("a", &[b"one", b"two"]),
+            file("b", &[b"b"]),
+            Item::Small("s", b"small"),
+            Item::Small("t", b"same"),
+        ]
+    };
+    let (old, new) = (build("100", items()), build("200", items()));
+    let gog = FakeGog::start(&[old.clone(), new]).await;
+    let dir = unique_test_dir("update_size_gone");
+    install_on_disk(&dir, &old);
+    for gone in ["a", "s"] {
+        std::fs::remove_file(dir.join(gone)).unwrap();
+    }
+
+    let size = estimate(&gog, &dir).await.unwrap().unwrap();
+
+    assert_eq!(size.download, packed_size(&[b"one", b"two", b"smallsame"]));
+    let updated = update(&gog, &dir).await.unwrap();
+    assert_eq!(updated.bytes_downloaded, size.download);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Each depot has its own container, which is downloaded as a whole.
+#[tokio::test]
+async fn test_update_size_counts_the_containers_of_changed_small_files() {
+    let depots = |id, game: &'static [u8], dlc: &'static [u8]| Build {
+        id,
+        depots: vec![
+            (
+                GAME,
+                vec![Item::Small("s", game), Item::Small("t", b"same")],
+            ),
+            (DLC, vec![Item::Small("u", dlc), Item::Small("v", b"too")]),
+        ],
+    };
+    let old = depots("100", b"game", b"dlc");
+    let game_changed = depots("200", b"GAME", b"dlc");
+    assert_size("one", &old, &game_changed, &[b"GAMEsame"], 0).await;
+    let both_changed = depots("200", b"GAME", b"DLC");
+    assert_size("two", &old, &both_changed, &[b"GAMEsame", b"DLCtoo"], 0).await;
+}
+
 #[tokio::test]
 async fn test_update_size_leaves_out_dlcs_that_are_not_owned() {
     let with_dlc = |id, game: &[u8], dlc: &[u8]| Build {
@@ -176,7 +267,7 @@ async fn test_no_update_size_when_gog_does_not_say() {
 
     let gog = FakeGog::start(&[old, new]).await;
     assert!(estimate(&gog, &dir).await.unwrap().is_some());
-    gog.answer_path("/meta/100", RouteAction::NotFound);
+    gog.answer_path("/meta/100", RouteAction::Status("404 Not Found"));
     assert!(estimate(&gog, &dir).await.is_err());
 
     let not_owned = estimate_for(&gog, &dir, &Default::default()).await;
@@ -214,7 +305,9 @@ async fn test_update_size_of_a_linux_installer() {
         size,
         Some(UpdateSize {
             download: expected,
-            growth: 0
+            // Room for the unpacked files, which are at least as large.
+            growth: expected,
+            can_update_in_place: false,
         })
     );
     assert_eq!(estimate(None).await, None);
@@ -240,6 +333,7 @@ fn test_room_for_an_update() {
     let size = UpdateSize {
         download: 12,
         growth: 2,
+        can_update_in_place: true,
     };
     let in_place = |available| Room::OnlyInPlace { available };
     let too_little = |required, available| Room::TooLittle {
@@ -260,7 +354,7 @@ fn test_room_for_an_update() {
         (12, 1, too_little(2, 1)),
     ];
     for (staged, available, expected) in cases {
-        let room = room_for(&size, staged, available, true);
+        let room = room_for(&size, staged, available);
         assert_eq!(room, expected, "{staged} staged, {available} free");
     }
 }
@@ -271,15 +365,27 @@ fn test_room_for_an_update_on_disk() {
     let size = UpdateSize {
         download: 12,
         growth: 2,
+        can_update_in_place: true,
     };
     set_free_space(&dir, 9);
-    let room = |in_place| room_for_update(&dir, &size, in_place).unwrap();
+    let room = |can_update_in_place| {
+        let size = UpdateSize {
+            can_update_in_place,
+            ..size
+        };
+        room_for_update(&dir, &size).unwrap()
+    };
     assert_eq!(room(true), Room::OnlyInPlace { available: 9 });
     let too_little = Room::TooLittle {
         required: 14,
         available: 9,
     };
     assert_eq!(room(false), too_little);
+
+    // Each way continues only its own downloads.
+    std::fs::write(dir.join(".installer-x.v2.sh.part"), b"12345").unwrap();
+    assert_eq!(room(false), Room::Enough);
+    assert_eq!(room(true), Room::OnlyInPlace { available: 9 });
 
     let staged = dir.join(".nebula-update");
     std::fs::create_dir(&staged).unwrap();

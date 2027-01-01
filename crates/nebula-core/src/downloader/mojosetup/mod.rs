@@ -16,17 +16,19 @@ use crate::library::{
     ProductInstaller,
 };
 use crate::manifest::{
-    detect_primary_executable_for_os, sanitize_depot_path, update_is_unfinished, InstallRecord,
-    InstallSource, LocalBuildInfo,
+    detect_primary_executable_for_os, sanitize_depot_path, InstallRecord, InstallSource,
+    LocalBuildInfo,
 };
+use crate::update_marker::{mark_update_unfinished_async, update_is_unfinished};
 
+pub(super) use download::downloaded_size;
 use download::{download_mojosetup_parts, extract_mojosetup_parts};
 #[cfg(test)]
 pub(super) use download::{installer_part_name, MAX_INSTALLER_TRANSIENT_RETRIES};
 use extract::check_mojosetup_parts;
 
 use super::blocking::run_blocking_cancellable;
-use super::fs_safety::{hash_file_md5, mark_update_unfinished_async, remove_obsolete_files};
+use super::fs_safety::{hash_file_md5, remove_obsolete_files};
 use super::{
     ensure_product_owned, product_ids_for_local, until_cancelled, DownloadOptions, DownloadPhase,
     InstallOutcome, ProgressReporter, UpdateOutcome, VerifyOutcome,
@@ -106,7 +108,7 @@ async fn collect_mojosetup_installers(
                 continue;
             }
             let dlc_str = dlc_id.to_string();
-            if let Ok(dlc_dl) = fetch_product_downloads_with_refresh(
+            let dlc_dl = match fetch_product_downloads_with_refresh(
                 library_client,
                 &dlc_str,
                 tokens,
@@ -114,10 +116,15 @@ async fn collect_mojosetup_installers(
             )
             .await
             {
-                if let Some(inst) = select_linux_installer(&dlc_dl.installers, lang) {
-                    dlc_installers.push((dlc_str.clone(), inst.clone()));
-                    installed_dlcs.push(dlc_str);
-                }
+                Ok(dl) => dl,
+                // GOG still lists some DLCs that it does not offer any more.
+                Err(NebulaError::AuthHttp { status: 404, .. }) => continue,
+                // Going on without the DLC would make an update remove its files.
+                Err(e) => return Err(e),
+            };
+            if let Some(inst) = select_linux_installer(&dlc_dl.installers, lang) {
+                dlc_installers.push((dlc_str.clone(), inst.clone()));
+                installed_dlcs.push(dlc_str);
             }
         }
     }

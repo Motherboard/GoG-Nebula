@@ -29,10 +29,7 @@ use smithay_client_toolkit::shell::wlr_layer::{
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
-use smithay_client_toolkit::{
-    delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry,
-    delegate_seat, delegate_shm, registry_handlers,
-};
+use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, warn};
 
@@ -361,7 +358,7 @@ impl SeatHandler for Surface {
             let (shm, theme) = (self.shm.wl_shm(), ThemeSpec::System);
             let pointer = self
                 .seats
-                .get_pointer_with_theme(requests, &seat, shm, cursor, theme);
+                .get_pointer_with_theme::<_, ()>(requests, &seat, shm, cursor, theme);
             self.pointer = pointer
                 .inspect_err(|e| debug!("no pointer over the game: {e}"))
                 .ok();
@@ -409,12 +406,7 @@ impl ProvidesRegistryState for Surface {
     registry_handlers![OutputState, SeatState];
 }
 
-delegate_compositor!(Surface);
-delegate_output!(Surface);
-delegate_shm!(Surface);
-delegate_seat!(Surface);
-delegate_pointer!(Surface);
-delegate_layer!(Surface);
+delegate_dispatch2!(Surface);
 delegate_registry!(Surface);
 
 #[cfg(test)]

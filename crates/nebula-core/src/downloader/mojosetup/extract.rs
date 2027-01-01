@@ -15,10 +15,9 @@ use crate::manifest::{hex_encode, sanitize_depot_path};
 use super::MojoSetupExtractResult;
 use crate::downloader::blocking::run_blocking_cancellable;
 use crate::downloader::fs_safety::{
-    check_available_space, ensure_existing_ancestors_within, prepare_contained_parent,
+    check_available_space, ensure_existing_ancestors_within, growth_of, prepare_contained_parent,
     validate_relative_symlink_target,
 };
-use crate::downloader::size::growth_of;
 
 fn strip_mojosetup_prefix(name: &str, has_x86_64: bool) -> Option<&str> {
     let normalized = name.trim_start_matches("./");

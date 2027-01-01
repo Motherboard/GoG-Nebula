@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::error::NebulaError;
 use crate::manifest::{md5_hex, DepotChunk};
 
-use super::delta::unpack_chunk;
+use super::depot::unpack_chunk;
 
 const STAGING_DIR: &str = ".nebula-update";
 

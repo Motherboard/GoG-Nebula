@@ -6,21 +6,20 @@ use std::path::Path;
 use super::fake_gog::*;
 use crate::config::GameOs;
 use crate::downloader::fs_safety::set_free_space;
+use crate::downloader::mojosetup::installer_part_name;
 use crate::downloader::test_support::{
     build_fake_mojosetup_sh, mock_owned_cache, mock_tokens, spawn_mock_mojosetup_server,
     unique_test_dir, MockMojoOffer, MockMojoServer, RouteAction,
 };
 use crate::downloader::{
-    install_game, update_game, verify_game, ConcurrencyMode, DownloadOptions, InstallSummary,
-    UpdateOptions,
+    install_game, room_for_update, update_game, verify_game, ConcurrencyMode, DownloadOptions,
+    InstallSummary, Room, UpdateOptions, UpdateSize,
 };
 use crate::error::NebulaError;
 use crate::game_lock::GameLock;
 use crate::library::LibraryClient;
-use crate::manifest::{
-    mark_update_unfinished, save_install_record_atomic, update_is_unfinished, InstallRecord,
-    InstallSource,
-};
+use crate::manifest::{save_install_record_atomic, InstallRecord, InstallSource};
+use crate::update_marker::{mark_update_unfinished, update_is_unfinished};
 
 async fn install_from(
     client: LibraryClient,
@@ -164,7 +163,7 @@ async fn test_installing_again_finishes_an_unfinished_update() {
 async fn test_failing_to_install_over_another_version_is_unfinished() {
     let (old, new) = two_changed_files();
     let gog = FakeGog::start(&[old.clone(), new.clone()]).await;
-    gog.answer_chunk(b"new b", RouteAction::NotFound);
+    gog.answer_chunk(b"new b", RouteAction::Status("404 Not Found"));
     // Installing the same version again changes no file that is intact.
     for (installed, unfinished) in [(&old, true), (&new, false)] {
         let container = unique_test_dir("install_over");
@@ -362,6 +361,44 @@ async fn test_linux_update_without_room_to_unpack_changes_nothing() {
     );
     assert_eq!(std::fs::read(dir.join("game.bin")).unwrap(), b"old");
     assert!(!update_is_unfinished(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// As after a power cut while the installer was unpacked.
+#[tokio::test]
+async fn test_downloaded_linux_installer_needs_room_only_to_unpack() {
+    let sh = build_fake_mojosetup_sh(&[("data/noarch/game.bin", b"new", 0o100644)]);
+    let len = sh.len() as u64;
+    let size = UpdateSize {
+        download: len,
+        growth: len,
+        can_update_in_place: false,
+    };
+    let server = spawn_mock_mojosetup_server(GAME, MockMojoOffer::new("2.0.0", sh.clone())).await;
+    let dir = unique_test_dir("linux_downloaded");
+    let gameinfo = "Stub Game\n1.0.0\n1000\nen-US\n7788\n";
+    std::fs::write(dir.join("gameinfo"), gameinfo).unwrap();
+    std::fs::write(dir.join("game.bin"), b"old").unwrap();
+    std::fs::write(dir.join(installer_part_name("en3installer0", "2.0.0")), sh).unwrap();
+    mark_update_unfinished(&dir).unwrap();
+
+    let (required, available) = (len, len - 1);
+    set_free_space(&dir, available);
+    let too_little = Room::TooLittle {
+        required,
+        available,
+    };
+    assert_eq!(room_for_update(&dir, &size).unwrap(), too_little);
+    let result = update_linux(&server, &dir).await;
+    assert!(
+        matches!(result, Err(NebulaError::InsufficientSpace { required, .. }) if required == len),
+        "{result:?}"
+    );
+
+    set_free_space(&dir, len);
+    assert_eq!(room_for_update(&dir, &size).unwrap(), Room::Enough);
+    update_linux(&server, &dir).await.unwrap();
+    assert_eq!(std::fs::read(dir.join("game.bin")).unwrap(), b"new");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

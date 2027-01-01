@@ -12,11 +12,13 @@ use crate::fs_util::sync_disk_of;
 use crate::game_lock::GameLock;
 use crate::library::{LibraryCache, LibraryClient};
 use crate::manifest::{
-    clear_update_unfinished, load_install_record, read_local_build_info,
-    save_install_record_atomic, update_goggame_info_build_id, update_is_unfinished, BuildItem,
-    InstallRecord, InstallSource,
+    load_install_record, read_local_build_info, save_install_record_atomic,
+    update_goggame_info_build_id, BuildItem, InstallRecord, InstallSource,
 };
+use crate::update_marker::{clear_update_unfinished, update_is_unfinished};
 
+use super::gen2::{fetch_build_and_depots, installed_depots};
+use super::size::{update_size, UpdateSize};
 use super::staging::Staging;
 use super::{
     ensure_product_owned, gen2, mojosetup, until_cancelled, ConcurrencyMode, DownloadOptions,
@@ -80,6 +82,65 @@ pub(super) async fn fetch_builds(
         Err(_) if os == GameOs::Linux => Ok(Vec::new()),
         builds => builds,
     }
+}
+
+/// About how large an update is: files that were changed since the installation
+/// add to it. `None` if GOG does not say.
+pub async fn estimate_update_size(
+    config: &AppConfig,
+    slug: &str,
+    library_client: &LibraryClient,
+    owned_ids: &HashSet<u64>,
+    tokens: Option<&AuthTokens>,
+    auth_refresher: Option<(&AuthClient, Option<&Path>)>,
+) -> Result<Option<UpdateSize>, NebulaError> {
+    let game = config.get_game(slug)?;
+    let (Some(gog_id), Some(install_dir)) = (game.gog_id.as_deref(), game.resolve_install_dir())
+    else {
+        return Ok(None);
+    };
+    let is_owned = gog_id.parse().is_ok_and(|id| owned_ids.contains(&id));
+    let Some(local) = read_local_build_info(&install_dir, gog_id)?.filter(|_| is_owned) else {
+        return Ok(None);
+    };
+    let lang = local.language.as_deref().unwrap_or("en-US");
+    let include_dlcs = local.include_dlcs.unwrap_or(true);
+
+    let builds = fetch_builds(library_client, gog_id, game.os).await?;
+    let Some(latest) = LibraryClient::select_latest_public_build(&builds) else {
+        let Some(tokens) = tokens.filter(|_| game.os == GameOs::Linux) else {
+            return Ok(None);
+        };
+        let download = mojosetup::download_size(
+            library_client,
+            gog_id,
+            owned_ids,
+            lang,
+            include_dlcs,
+            tokens,
+            auth_refresher,
+        )
+        .await?;
+        return Ok(download.map(|download| UpdateSize {
+            download,
+            growth: download,
+            can_update_in_place: false,
+        }));
+    };
+
+    let (installed, (_, mut new, _)) = tokio::try_join!(
+        installed_depots(library_client, gog_id, &builds, &local, owned_ids),
+        fetch_build_and_depots(library_client, &latest.link, owned_ids, lang, include_dlcs),
+    )?;
+    let Some(mut installed) = installed else {
+        return Ok(None);
+    };
+    let (gog_id, os) = (gog_id.to_string(), game.os);
+    tokio::task::spawn_blocking(move || {
+        update_size(&install_dir, &gog_id, os, &mut installed, &mut new).map(Some)
+    })
+    .await
+    .map_err(|e| NebulaError::Download(format!("update size task failed: {e}")))?
 }
 
 /// Call this once the files and the install record belong to one version.

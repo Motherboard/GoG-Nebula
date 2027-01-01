@@ -4,7 +4,7 @@ pub mod config;
 pub mod downloader;
 pub mod error;
 pub mod fs_util;
-mod game_lock;
+pub mod game_lock;
 pub mod gogpb;
 pub mod http;
 mod ip_order;
@@ -12,11 +12,13 @@ pub mod launcher;
 pub mod library;
 pub mod manifest;
 pub mod notify;
+mod path_case;
 pub mod proton;
 pub mod pusher;
 pub mod redacted;
 pub mod social;
 mod umu;
+pub mod update_marker;
 
 pub mod proto {
     pub mod pb {
@@ -314,6 +316,11 @@ pub(crate) mod test_support {
                 .unwrap_or_default(),
             body: String::from_utf8_lossy(&raw[body_start..]).into_owned(),
         })
+    }
+
+    /// A Windows game that is not installed.
+    pub(crate) fn sample_game() -> crate::config::GameConfig {
+        toml::from_str("name = 'Sample'\nexe = '/nowhere/sample.exe'").unwrap()
     }
 }
 

@@ -66,6 +66,11 @@ impl GameLock {
     }
 }
 
+/// Fails with [`NebulaError::GameBusy`] if the game in this folder is in use now.
+pub fn ensure_game_is_free(install_dir: &Path, name: &str) -> Result<(), NebulaError> {
+    GameLock::acquire(install_dir, name).map(drop)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::process::CommandExt;
@@ -76,8 +81,8 @@ mod tests {
     use crate::test_support::unique_test_dir;
 
     fn is_busy(dir: &Path) -> bool {
-        match GameLock::acquire(dir, "Stub Game") {
-            Ok(_) => false,
+        match ensure_game_is_free(dir, "Stub Game") {
+            Ok(()) => false,
             Err(NebulaError::GameBusy { name }) => {
                 assert_eq!(name, "Stub Game");
                 true
