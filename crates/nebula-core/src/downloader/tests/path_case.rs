@@ -11,7 +11,8 @@ use crate::downloader::delta::plan_delta_async;
 use crate::downloader::fs_safety::remove_obsolete_files;
 use crate::downloader::test_support::{mock_owned_cache, mock_tokens, unique_test_dir};
 use crate::downloader::{
-    install_game, update_game, ConcurrencyMode, DownloadOptions, InstallSummary, UpdateOptions,
+    install_game, update_game, verify_game, ConcurrencyMode, DownloadOptions, InstallSummary,
+    UpdateOptions,
 };
 use crate::library::LibraryClient;
 
@@ -43,7 +44,7 @@ async fn install(client: &LibraryClient, config: &mut AppConfig, dir: &Path) -> 
     done.await.unwrap()
 }
 
-/// Every file and folder below `dir`.
+/// Every file below `dir`, except the install record.
 fn names(dir: &Path) -> Vec<String> {
     let mut names = Vec::new();
     for entry in fs::read_dir(dir).unwrap().map(Result::unwrap) {
@@ -115,6 +116,14 @@ async fn test_update_keeps_the_spelling_that_is_installed() {
     // The saved launch path still works, and starts the new version.
     assert_eq!(fs::read(&game.exe).unwrap(), b"new");
     assert_eq!((done.files_removed, done.bytes_reused), (0, 4));
+
+    // Verify knows these files too, and downloads no second copy.
+    let (never, mode) = (std::future::pending(), ConcurrencyMode::Fixed(1));
+    let checked = verify_game(
+        &config, "stub", &after, &owned, &tokens, None, mode, None, never,
+    );
+    assert_eq!(checked.await.unwrap().bytes_downloaded, 0);
+    assert_eq!(names(&game.install_dir), expected);
 }
 
 #[tokio::test]
@@ -189,4 +198,23 @@ async fn test_linux_games_keep_names_that_differ_only_in_case() {
     let plan = plan_delta_async(&dir, depots, GameOs::Linux, &mut never).await;
 
     assert_eq!(plan.unwrap().tracked_relative_paths, ["Data/a", "data/a"]);
+}
+
+#[tokio::test]
+async fn test_folders_and_links_follow_the_spelling_of_the_files() {
+    let dir = unique_test_dir("case_items");
+    let items = serde_json::json!([
+        {"type": "DepotFile", "path": "Data/a"},
+        {"type": "DepotDirectory", "path": "data/Sub"},
+        {"type": "DepotLink", "path": "data/l", "target": "a"},
+    ]);
+    let depot = serde_json::from_value(serde_json::json!({"depot": {"items": items}}));
+    let depots = vec![(GAME.to_string(), depot.unwrap())];
+    let mut never = std::future::pending();
+
+    let plan = plan_delta_async(&dir, depots, GameOs::Windows, &mut never).await;
+
+    let plan = plan.unwrap();
+    assert_eq!(plan.directories, [Path::new("Data/Sub")]);
+    assert_eq!(plan.tracked_relative_paths, ["Data/a", "Data/l"]);
 }
