@@ -771,7 +771,7 @@ mod tests {
     fn stub_game(dir: &Path) -> AppConfig {
         let config = dir.join("play.toml");
         let game = format!(
-            "[runner]\numu_path = \"/bin/sh\"\nproton_path = \"p\"\ninstall_root = \"/tmp\"\n\
+            "[runner]\nperformance_mode = false\numu_path = \"/bin/sh\"\nproton_path = \"p\"\ninstall_root = \"/tmp\"\n\
              [games.stub]\nname = \"Stub\"\nos = \"windows\"\nexe = \"{}\"\nprefix = \"{}\"\n",
             dir.join("game.sh").display(),
             dir.display()

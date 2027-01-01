@@ -1107,6 +1107,7 @@ fn signal_during_renewal(
         .args(["--config-dir", dir.to_str().unwrap()])
         .args(line.split(' '))
         .env("HTTPS_PROXY", proxy)
+        .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")
         .env_remove("NO_PROXY")
         .env_remove("no_proxy")
         .stdin(Stdio::null())
