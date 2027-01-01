@@ -9,8 +9,8 @@ use crate::config::GameOs;
 use crate::error::NebulaError;
 use crate::library::LibraryClient;
 use crate::manifest::{
-    detect_primary_executable_for_os, sanitize_depot_path, select_depots, BuildItem, BuildManifest,
-    DepotManifestEnvelope, InstallRecord, InstallSource, LocalBuildInfo,
+    detect_primary_executable_for_os, ensure_language_offered, sanitize_depot_path, select_depots,
+    BuildItem, BuildManifest, DepotManifestEnvelope, InstallRecord, InstallSource, LocalBuildInfo,
 };
 
 use super::delta::{execute_delta_plan_with_mode, plan_delta_async, DeltaExecutionMode, DeltaPlan};
@@ -55,6 +55,7 @@ async fn fetch_selected_depots(
     language: &str,
     include_dlcs: bool,
 ) -> Result<(Vec<(String, DepotManifestEnvelope)>, Vec<String>), NebulaError> {
+    ensure_language_offered(build_manifest, language)?;
     let selected = select_depots(build_manifest, owned_ids, language, include_dlcs);
     let mut depots = Vec::with_capacity(selected.len());
     let mut installed_dlcs = BTreeSet::new();
