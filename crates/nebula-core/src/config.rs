@@ -183,6 +183,10 @@ fn load_section<T: Default + DeserializeOwned>(path: &Path, name: &str) -> Resul
     }
 }
 
+fn default_performance_mode() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunnerConfig {
     /// A path, a name to look for in `PATH`, or `UMU_RUN`.
@@ -193,6 +197,9 @@ pub struct RunnerConfig {
     /// Ask Proton for native Wayland. When off, Proton decides.
     #[serde(default)]
     pub use_wayland: bool,
+    /// Ask the system for its performance power profile while a game runs.
+    #[serde(default = "default_performance_mode")]
+    pub performance_mode: bool,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
 }
@@ -342,6 +349,7 @@ impl AppConfig {
                 proton_path: "GE-Proton".to_string(),
                 install_root: default_install_root(),
                 use_wayland: false,
+                performance_mode: default_performance_mode(),
                 env: BTreeMap::new(),
             },
             updates: UpdateConfig::default(),

@@ -42,7 +42,10 @@ fn sign_in_owning(dir: &Path, owned: &[u64]) {
 }
 
 fn cli() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_gog-nebula"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gog-nebula"));
+    // The tests must not change the power profile of this computer.
+    command.env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent");
+    command
 }
 
 #[test]
@@ -1104,6 +1107,7 @@ fn signal_during_renewal(
         .args(["--config-dir", dir.to_str().unwrap()])
         .args(line.split(' '))
         .env("HTTPS_PROXY", proxy)
+        .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")
         .env_remove("NO_PROXY")
         .env_remove("no_proxy")
         .stdin(Stdio::null())
@@ -1301,5 +1305,44 @@ fn test_play_asks_proton_for_wayland_only_on_a_wayland_desktop() {
         let got = std::fs::read_to_string(&seen).unwrap();
         assert_eq!(got.trim(), expected, "{display:?}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The system bus of this test accepts connections and never answers, which
+/// must not hold up the game either.
+#[cfg(unix)]
+#[test]
+fn test_play_asks_for_the_performance_profile_unless_told_not_to() {
+    let dir = unique_test_dir("play_power");
+    let bus = std::os::unix::net::UnixListener::bind(dir.join("bus")).unwrap();
+    bus.set_nonblocking(true).unwrap();
+    let asked = dir.join("asked");
+    let play = || {
+        let bus_address = format!("unix:path={}", dir.join("bus").display());
+        cli()
+            .args(["--config-dir", dir.to_str().unwrap()])
+            .args(["play", "stub", "--offline"])
+            .env("DBUS_SYSTEM_BUS_ADDRESS", bus_address)
+            .spawn()
+            .unwrap()
+    };
+
+    let script = format!("until [ -e '{}' ]; do sleep 0.05; done", asked.display());
+    write_stub_game(&dir, &format!(r#"["-c", "{script}"]"#));
+    let game = play();
+    let connected = (0..500).find_map(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        bus.accept().ok()
+    });
+    std::fs::write(&asked, "").unwrap();
+    assert_eq!(ends_soon(game), Some(0));
+    assert!(connected.is_some(), "did not ask while the game ran");
+
+    let path = dir.join("config.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    let off = config.replace("[runner]", "[runner]\nperformance_mode = false");
+    std::fs::write(&path, off).unwrap();
+    assert_eq!(ends_soon(play()), Some(0));
+    assert!(bus.accept().is_err(), "asked although it is turned off");
     let _ = std::fs::remove_dir_all(&dir);
 }

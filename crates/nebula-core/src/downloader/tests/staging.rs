@@ -103,6 +103,7 @@ async fn test_cancelled_update_leaves_the_game_as_it_was() {
 
     let mut config = config_with_game(&dir, GameOs::Windows);
     config.runner.umu_path = "/bin/sh".into();
+    config.runner.performance_mode = false;
     let exit_code = launch_game_with_hooks(
         &config,
         SLUG,
