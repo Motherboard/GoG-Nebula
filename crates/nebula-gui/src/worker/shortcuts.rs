@@ -3,7 +3,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use nebula_core::config::covers_cache_dir;
+use image::DynamicImage;
+use nebula_core::config::{covers_cache_dir, GameConfig};
 use tokio::task::spawn_blocking;
 use tracing::{info, warn};
 
@@ -14,52 +15,80 @@ use crate::state::find_owned_by_gog_id;
 use super::events::InternalEvent;
 use super::WorkerState;
 
+/// All it takes to create an entry, without the worker.
+struct NewShortcut {
+    slug: String,
+    game: GameConfig,
+    cover_url: Option<String>,
+    http: reqwest::Client,
+    covers_dir: PathBuf,
+    data_home: PathBuf,
+    program: Option<PathBuf>,
+    config_dir: io::Result<Option<PathBuf>>,
+}
+
+impl NewShortcut {
+    async fn create(self) -> Result<PathBuf, ShortcutError> {
+        let missing = || io::Error::new(io::ErrorKind::NotFound, "this program was not found");
+        let (program, config_dir) = (self.program.ok_or_else(missing)?, self.config_dir?);
+        let cover_url = self.cover_url.as_deref();
+        let icon = find_icon(&self.game, &self.http, &self.covers_dir, cover_url).await;
+        let write = move || {
+            let shortcut = Shortcut {
+                slug: &self.slug,
+                name: &self.game.name,
+                program: &program,
+                config_dir: config_dir.as_deref(),
+            };
+            shortcut::create(&self.data_home, &shortcut, icon.as_ref())
+        };
+        spawn_blocking(write).await.map_err(io::Error::other)?
+    }
+}
+
+/// The game's own, or else its cover.
+async fn find_icon(
+    game: &GameConfig,
+    http: &reqwest::Client,
+    covers_dir: &Path,
+    cover_url: Option<&str>,
+) -> Option<DynamicImage> {
+    let installed = game.clone();
+    let look = move || {
+        let dir = installed.resolve_install_dir()?;
+        icon::from_game(&dir, installed.gog_id.as_deref())
+    };
+    let own = spawn_blocking(look).await.ok().flatten();
+    if own.is_some() {
+        return own;
+    }
+    let id = game.gog_id.as_deref()?;
+    icon::from_cover(load_or_fetch_cover(http, covers_dir, id, cover_url).await?)
+}
+
 impl WorkerState {
     /// A banner says how it went.
     pub(super) fn create_shortcut(&mut self, slug: String) {
         let Some(game) = self.config.games.get(&slug).cloned() else {
             return;
         };
-        let cache = self.library_cache.as_ref();
-        let id = game.gog_id.clone();
-        let owned = id.as_deref().and_then(|id| find_owned_by_gog_id(cache, id));
-        let cover_url = owned.and_then(|owned| owned.image.clone());
-        let (http, covers) = (self.cover_http.clone(), covers_cache_dir(&self.cache_dir));
-        let (data_home, program) = (self.data_home.clone(), self.program.clone());
-        let config_dir = custom_dir(&self.config_dir, &self.default_config_dir);
-        let (name, events) = (game.name.clone(), self.ev_tx.clone());
-        let created = slug.clone();
-        let create = async move {
-            let missing = || io::Error::new(io::ErrorKind::NotFound, "this program was not found");
-            let (program, config_dir) = (program.ok_or_else(missing)?, config_dir?);
-            let look = {
-                let (game, id) = (game.clone(), id.clone());
-                move || icon::from_game(&game.resolve_install_dir()?, id.as_deref())
-            };
-            let mut picture = spawn_blocking(look).await.ok().flatten();
-            if let (None, Some(id)) = (&picture, &id) {
-                let cover = load_or_fetch_cover(&http, &covers, id, cover_url.as_deref());
-                picture = cover.await.map(|cover| icon::from_cover(&cover));
-            }
-            let write = move || {
-                let shortcut = Shortcut {
-                    slug: &slug,
-                    name: &game.name,
-                    program: &program,
-                    config_dir: config_dir.as_deref(),
-                };
-                shortcut::create(&data_home, &shortcut, picture.as_ref())
-            };
-            spawn_blocking(write).await.map_err(io::Error::other)?
+        let (cache, id) = (self.library_cache.as_ref(), game.gog_id.as_deref());
+        let owned = id.and_then(|id| find_owned_by_gog_id(cache, id));
+        let new = NewShortcut {
+            slug: slug.clone(),
+            cover_url: owned.and_then(|owned| owned.image.clone()),
+            http: self.cover_http.clone(),
+            covers_dir: covers_cache_dir(&self.cache_dir),
+            data_home: self.data_home.clone(),
+            program: self.program.clone(),
+            config_dir: custom_dir(&self.config_dir, &self.default_config_dir),
+            game,
         };
+        let (name, events) = (new.game.name.clone(), self.ev_tx.clone());
         // The cover may have to be downloaded.
         tokio::spawn(async move {
-            let result = create.await;
-            let _ = events.send(InternalEvent::ShortcutCreated {
-                slug: created,
-                name,
-                result,
-            });
+            let result = new.create().await;
+            let _ = events.send(InternalEvent::ShortcutCreated { slug, name, result });
         });
     }
 
@@ -69,7 +98,8 @@ impl WorkerState {
         name: &str,
         result: Result<PathBuf, ShortcutError>,
     ) {
-        // The game was removed while this was waiting for the cover.
+        // The game was removed while this was waiting for the cover. A failure
+        // can leave an icon too.
         if !self.config.games.contains_key(slug) {
             self.remove_shortcut(slug).await;
             return;

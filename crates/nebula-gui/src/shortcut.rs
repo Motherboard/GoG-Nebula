@@ -3,10 +3,10 @@
 pub mod icon;
 
 use std::fs;
-use std::io::{self, Cursor};
+use std::io;
 use std::path::{Path, PathBuf};
 
-use image::{DynamicImage, ImageFormat};
+use image::DynamicImage;
 use nebula_core::fs_util::write_file_atomic;
 
 /// Names the game an entry is for, and so the entries that are ours.
@@ -63,15 +63,15 @@ impl Files {
         }
     }
 
-    /// Whether the entry is for this game, or `None` if there is no entry.
-    fn is_entry_of(&self, slug: &str) -> io::Result<Option<bool>> {
+    /// Whether there is an entry that is not for this game.
+    fn is_taken(&self, slug: &str) -> io::Result<bool> {
         match fs::read(&self.entry) {
             Ok(entry) => {
                 let line = format!("{GAME_KEY}={}", escaped(slug));
                 let mut lines = entry.split(|byte| *byte == b'\n');
-                Ok(Some(lines.any(|l| l == line.as_bytes())))
+                Ok(lines.all(|l| l != line.as_bytes()))
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
         }
     }
@@ -84,7 +84,7 @@ pub fn create(
     icon: Option<&DynamicImage>,
 ) -> Result<PathBuf, ShortcutError> {
     let files = Files::of(data_home, shortcut.slug);
-    if files.is_entry_of(shortcut.slug)? == Some(false) {
+    if files.is_taken(shortcut.slug)? {
         return Err(ShortcutError::NameTaken);
     }
     let entry = match icon {
@@ -93,10 +93,7 @@ pub fn create(
         None => desktop_entry(shortcut, "applications-games")?,
     };
     if let Some(icon) = icon {
-        let mut png = Cursor::new(Vec::new());
-        let encoded = icon.write_to(&mut png, ImageFormat::Png);
-        encoded.map_err(io::Error::other)?;
-        write_file_atomic(&files.icon, png.get_ref())?;
+        write_file_atomic(&files.icon, &icon::as_png(icon)?)?;
     }
     write_file_atomic(&files.entry, entry.as_bytes())?;
     Ok(files.entry)
@@ -105,7 +102,7 @@ pub fn create(
 /// Removes what [`create`] wrote for this game.
 pub fn remove(data_home: &Path, slug: &str) -> io::Result<()> {
     let files = Files::of(data_home, slug);
-    if files.is_entry_of(slug)? == Some(false) {
+    if files.is_taken(slug)? {
         return Ok(());
     }
     for file in [files.entry, files.icon] {

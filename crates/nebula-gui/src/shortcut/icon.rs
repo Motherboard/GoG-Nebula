@@ -1,10 +1,10 @@
-//! Finds a picture for a game.
+//! Finds a picture for a game, and makes it an icon.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Cursor, Read};
 use std::path::Path;
 
-use image::{DynamicImage, RgbaImage};
+use image::{DynamicImage, ImageFormat, RgbaImage};
 
 use crate::covers::{decode_image, DecodedCover, MAX_COVER_BYTES};
 
@@ -34,11 +34,19 @@ fn read(path: &Path) -> Option<DynamicImage> {
 }
 
 /// Its middle, because icons are square.
-pub fn from_cover(cover: &DecodedCover) -> DynamicImage {
+pub fn from_cover(cover: DecodedCover) -> Option<DynamicImage> {
     let (width, height) = (cover.width, cover.height);
     let side = width.min(height);
-    let pixels = RgbaImage::from_raw(width, height, cover.rgba.clone()).unwrap_or_default();
-    DynamicImage::from(pixels).crop_imm((width - side) / 2, (height - side) / 2, side, side)
+    let pixels = RgbaImage::from_raw(width, height, cover.rgba)?;
+    let (x, y) = ((width - side) / 2, (height - side) / 2);
+    Some(DynamicImage::from(pixels).crop_imm(x, y, side, side))
+}
+
+pub fn as_png(icon: &DynamicImage) -> io::Result<Vec<u8>> {
+    let mut png = Cursor::new(Vec::new());
+    let encoded = icon.write_to(&mut png, ImageFormat::Png);
+    encoded.map_err(io::Error::other)?;
+    Ok(png.into_inner())
 }
 
 #[cfg(test)]
@@ -99,10 +107,16 @@ mod tests {
                 height,
                 rgba: RgbaImage::from_fn(width, height, pixel).into_raw(),
             };
-            let icon = from_cover(&cover);
+            let icon = from_cover(cover).unwrap();
             assert_eq!(icon.dimensions(), (600, 600));
             assert_eq!(icon.get_pixel(0, 0), pixel(x, y));
             assert_eq!(icon.get_pixel(599, 599), pixel(x + 599, y + 599));
         }
+        let cut_off = DecodedCover {
+            width: 600,
+            height: 800,
+            rgba: vec![0; 4],
+        };
+        assert!(from_cover(cut_off).is_none());
     }
 }
