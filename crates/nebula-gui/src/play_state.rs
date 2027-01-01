@@ -180,8 +180,12 @@ fn problem_of_game(name: &str, error: &NebulaError) -> Option<Problem> {
         NebulaError::GameNotFound(_) => {
             Problem::new("This game is no longer in GoG-Nebula.", &[OpenNebula])
         }
+        // Said only if the game's program was found.
+        NebulaError::PrefixNotFound { .. } => Problem::new(
+            format!("The Wine prefix of {name} was not found. Choose a folder for it in the game's Launch Options in GoG-Nebula."),
+            &[OpenNebula],
+        ),
         NebulaError::InstallDirNotFound { .. }
-        | NebulaError::PrefixNotFound { .. }
         | NebulaError::InvalidPath {
             field: "exe" | "working_dir" | "install_dir",
             ..
@@ -323,7 +327,7 @@ mod tests {
                 NebulaError::PrefixNotFound {
                     path: "/gone".into(),
                 },
-                missing,
+                "The Wine prefix of Baldur's Gate 3 was not found. Choose a folder for it in the game's Launch Options in GoG-Nebula.",
                 &[OpenNebula],
             ),
             (bad_path("working_dir"), missing, &[OpenNebula]),
