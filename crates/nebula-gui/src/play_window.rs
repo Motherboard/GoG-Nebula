@@ -759,7 +759,8 @@ mod tests {
             show_state(state);
             wait_a_moment();
             memory.set_size(LogicalSize::new(460.0, 240.0));
-            draw(memory);
+            // Next to the button's text.
+            draw(memory)[460 * 42 + 376]
         };
         on_drawn_screen(move |memory, sent| {
             drawn(memory, asking(None, Some(ONLY_IN_PLACE)));
@@ -767,7 +768,8 @@ mod tests {
             assert_eq!(played(sent), Some(Action(PlayAction::PlayWithoutUpdate)));
             click(memory, RIGHT);
             assert_eq!(played(sent), Some(UpdateInPlace));
-            drawn(memory, updating(true, false));
+            let can_cancel = drawn(memory, updating(false, false));
+            assert_ne!(drawn(memory, updating(true, false)), can_cancel);
             click(memory, ON_CARD);
             assert!(sent.try_recv().is_err());
             drawn(memory, updating(false, true));
