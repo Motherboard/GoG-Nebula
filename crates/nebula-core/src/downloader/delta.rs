@@ -347,12 +347,17 @@ async fn download_and_decompress_chunk(
 ) -> Result<Vec<u8>, NebulaError> {
     let mut refreshed_after_auth_err = false;
     let mut attempt = 0usize;
+    let mut last_gen = 0;
 
     loop {
         attempt += 1;
+        if attempt == MAX_CHUNK_RETRIES {
+            secure_links.leave_server(product_id, last_gen).await;
+        }
         let (gen, url) = secure_links
             .chunk_url_with_gen(product_id, &chunk.compressed_md5)
             .await?;
+        last_gen = gen;
         let resp_res = http.get(&url).send().await;
 
         let resp = match resp_res {
@@ -416,6 +421,9 @@ async fn download_and_decompress_chunk(
         }
 
         if !status.is_success() {
+            if secure_links.leave_server(product_id, gen).await {
+                continue;
+            }
             return Err(NebulaError::Download(format!(
                 "CDN returned HTTP {} for chunk {}",
                 status.as_u16(),

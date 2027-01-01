@@ -1,0 +1,170 @@
+//! GOG offers several download servers for a product, and marks some as fallback only.
+//! The lists of a game's files are on all of them, too.
+
+use std::fs;
+use std::sync::{Arc, Mutex};
+
+use serde_json::json;
+
+use super::small_files::Routes;
+use crate::downloader::test_support::{
+    make_chunk, spawn_route_server, unique_test_dir, zlib_compress, RouteAction,
+};
+use crate::downloader::{execute_delta_plan, plan_delta, ConcurrencyMode, SecureLinkCache};
+use crate::library::LibraryClient;
+
+/// How a server fails.
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    Answers(&'static str),
+    Unreachable,
+}
+use Fault::{Answers, Unreachable};
+
+const DOWN: Option<Fault> = Some(Answers("503 Service Unavailable"));
+
+/// Downloads a file of three chunks while the servers have these faults. Returns
+/// whether that worked, and the requests that reached the main and fallback server.
+async fn download(name: &str, main: Option<Fault>, spare: Option<Fault>) -> (bool, usize, usize) {
+    let mut routes = Routes::new();
+    let mut chunks = Vec::new();
+    for raw in ["one,", "two,", "three"] {
+        let (chunk, packed) = make_chunk(raw.as_bytes());
+        let md5 = &chunk.compressed_md5;
+        for server in ["main", "spare"] {
+            let path = format!("/{server}/{}/{}/{md5}", &md5[0..2], &md5[2..4]);
+            routes.insert(path, packed.clone());
+        }
+        chunks.push(chunk);
+    }
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let base = spawn_route_server(
+        move |base| {
+            let server = |name, priority, fallback_only, fault| {
+                // Nothing listens on port 1.
+                let unreachable = fault == Some(Unreachable);
+                let base = if unreachable {
+                    "http://127.0.0.1:1"
+                } else {
+                    base
+                };
+                json!({
+                    "url_format": format!("{base}/{{path}}"), "parameters": {"path": name},
+                    "priority": priority, "fallback_only": fallback_only,
+                })
+            };
+            let link = json!({"urls": [
+                server("spare", 20, true, spare), server("main", 10, false, main),
+            ]});
+            routes.insert("/secure_link".into(), link.to_string().into_bytes());
+            routes
+        },
+        move |line| {
+            seen.lock().unwrap().push(line.to_string());
+            let asked = [("/main/", main), ("/spare/", spare)];
+            match asked.into_iter().find(|(path, _)| line.contains(path)) {
+                Some((_, Some(Answers(status)))) => RouteAction::Status(status),
+                _ => RouteAction::Serve,
+            }
+        },
+    )
+    .await;
+    let item = json!({"type": "DepotFile", "path": "game.exe", "chunks": chunks});
+    let depot = serde_json::from_value(json!({"depot": {"items": [item]}})).unwrap();
+    let dir = unique_test_dir(name);
+    let plan = plan_delta(&dir, &[("100".into(), depot)]).unwrap();
+    let http = reqwest::Client::new();
+    let links = SecureLinkCache::new(http.clone(), base, "token".into());
+    let (one_by_one, never) = (ConcurrencyMode::Fixed(1), std::future::pending());
+
+    let done = execute_delta_plan(&dir, &plan, &links, &http, one_by_one, None, never).await;
+
+    if done.is_ok() {
+        assert_eq!(fs::read(dir.join("game.exe")).unwrap(), b"one,two,three");
+    }
+    let _ = fs::remove_dir_all(&dir);
+    let requests = requests.lock().unwrap();
+    let count = |server| requests.iter().filter(|r| r.contains(server)).count();
+    (done.is_ok(), count("/main/"), count("/spare/"))
+}
+
+#[tokio::test]
+async fn test_fallback_server_is_not_used_while_the_main_one_works() {
+    assert_eq!(download("servers_ok", None, None).await, (true, 3, 0));
+}
+
+#[tokio::test]
+async fn test_download_moves_to_the_fallback_server_and_stays_there() {
+    for (name, main, tries) in [
+        ("servers_down", DOWN, 2),
+        ("servers_refused", Some(Answers("403 Forbidden")), 2),
+        ("servers_missing", Some(Answers("404 Not Found")), 1),
+        ("servers_unreachable", Some(Unreachable), 0),
+    ] {
+        // Only the first chunk tries the server that fails.
+        let result = download(name, main, None).await;
+        assert_eq!(result, (true, tries, 3), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn test_download_fails_when_every_server_is_down() {
+    let result = download("servers_all_down", DOWN, DOWN).await;
+    assert_eq!(result, (false, 2, 1));
+}
+
+/// Reads the list of a build and two of its depots. If `servers_fail`, the main server
+/// fails for the first two lists, and the fallback server for the last. Returns the
+/// requests to the main and fallback server.
+async fn read_lists(servers_fail: bool) -> (usize, usize) {
+    const LISTS: [&str; 3] = ["aabb01", "ccdd02", "ccdd03"];
+    let path = |hash: &str| {
+        format!(
+            "/content-system/v2/meta/{}/{}/{hash}",
+            &hash[..2],
+            &hash[2..4]
+        )
+    };
+    let list = json!({"version": 2, "baseProductId": "100", "depot": {"items": []}});
+    let list = zlib_compress(list.to_string().as_bytes());
+    let on = |server| LISTS.map(|hash| (format!("/{server}{}", path(hash)), list.clone()));
+    let routes = Routes::from_iter(on("main").into_iter().chain(on("spare")));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let base = spawn_route_server(
+        |_| routes,
+        move |line| {
+            seen.lock().unwrap().push(line.to_string());
+            let last = line.contains(LISTS[2]);
+            let failing = if last { "/spare/" } else { "/main/" };
+            if servers_fail && line.contains(failing) {
+                return RouteAction::Status("503 Service Unavailable");
+            }
+            RouteAction::Serve
+        },
+    )
+    .await;
+    let (main, spare) = (format!("{base}/main"), format!("{base}/spare"));
+    let client = LibraryClient::with_base_urls(base.clone(), base, main.clone());
+    let client = client.unwrap().with_fallback_cdn(spare);
+
+    let build = format!("{main}{}", path(LISTS[0]));
+    let build = client.fetch_build_manifest(&build).await.unwrap();
+    assert_eq!(build.base_product_id, "100");
+    for depot in &LISTS[1..] {
+        client.fetch_depot_manifest(depot).await.unwrap();
+    }
+
+    let requests = requests.lock().unwrap();
+    let count = |server| requests.iter().filter(|r| r.contains(server)).count();
+    (count("/main/"), count("/spare/"))
+}
+
+#[tokio::test]
+async fn test_file_lists_come_from_the_fallback_server_when_the_main_one_fails() {
+    assert_eq!(read_lists(false).await, (3, 0));
+    // The build names its server, so that one is tried before the servers we know.
+    // After that, the server that worked is asked first, until it fails too.
+    assert_eq!(read_lists(true).await, (3, 3));
+}
