@@ -42,10 +42,11 @@ use crate::play_state::{PlayCommand, PlayView};
 use crate::program::own_program;
 use crate::social_state::{SocialSnapshot, SocialState};
 use crate::state::{
-    compute_action_guards, launch_percent_label, launch_phase_label, project_detail, project_rows,
-    ActionGuards, AddDetection, AddExistingDraft, AuthView, BannerMessage, DetectSource,
-    GameDetailView, GameKey, GameRowView, GameTab, JobView, LaunchOptionsDraft, ProjectionContext,
-    ProtonBannerView, RunnerSettingsDraft, RunningGameStatus, TabKind, UpdateCheckRecord,
+    compute_action_guards, find_owned_by_gog_id, launch_percent_label, launch_phase_label,
+    project_detail, project_rows, ActionGuards, AddDetection, AddExistingDraft, AuthView,
+    BannerMessage, DetectSource, GameDetailView, GameKey, GameRowView, GameTab, JobView,
+    LaunchOptionsDraft, ProjectionContext, ProtonBannerView, RunnerSettingsDraft,
+    RunningGameStatus, TabKind, UpdateCheckRecord,
 };
 
 use self::events::InternalEvent;
@@ -642,25 +643,13 @@ impl WorkerState {
         }
     }
 
-    fn ensure_valid_selection(&mut self, rows: &[GameRowView]) {
-        if let Some(ref sel) = self.selected_key {
-            let exists = match sel {
-                GameKey::Installed(s) => self.config.games.contains_key(s),
-                GameKey::Library(id) => self
-                    .library_cache
-                    .as_ref()
-                    .and_then(|c| {
-                        id.parse::<u64>()
-                            .ok()
-                            .map(|n| c.games.iter().any(|g| g.id == n))
-                    })
-                    .unwrap_or(false),
-            };
-            if exists {
-                return;
-            }
-        }
-        self.selected_key = rows.first().map(|r| r.key.clone());
+    /// What is selected, or the first row if that is gone.
+    fn valid_selection(&self, rows: &[GameRowView]) -> Option<GameKey> {
+        let selected = self.selected_key.as_ref().filter(|key| match key {
+            GameKey::Installed(slug) => self.config.games.contains_key(slug),
+            GameKey::Library(id) => find_owned_by_gog_id(self.library_cache.as_ref(), id).is_some(),
+        });
+        selected.or(rows.first().map(|row| &row.key)).cloned()
     }
 
     fn push_snapshot_and_maybe_cover(&mut self) {
@@ -671,23 +660,6 @@ impl WorkerState {
         }
         let running = self.running_status_map();
         let job_view = self.active_job.as_ref().map(|j| j.latest_view.clone());
-        let rows = {
-            let ctx = ProjectionContext {
-                config: &self.config,
-                cache: self.library_cache.as_ref(),
-                updates: &self.updates,
-                running: &running,
-                active_job: job_view.as_ref(),
-                logged_in: self.auth_view.logged_in,
-            };
-            project_rows(self.tab, &self.search, &ctx)
-        };
-        self.ensure_valid_selection(&rows);
-
-        let local_build = self.selected_key.as_ref().and_then(|k| match k {
-            GameKey::Installed(slug) => self.local_builds.get(slug),
-            GameKey::Library(_) => None,
-        });
         let ctx = ProjectionContext {
             config: &self.config,
             cache: self.library_cache.as_ref(),
@@ -696,6 +668,13 @@ impl WorkerState {
             active_job: job_view.as_ref(),
             logged_in: self.auth_view.logged_in,
         };
+        let rows = project_rows(self.tab, &self.search, &ctx);
+        self.selected_key = self.valid_selection(&rows);
+
+        let local_build = self.selected_key.as_ref().and_then(|k| match k {
+            GameKey::Installed(slug) => self.local_builds.get(slug),
+            GameKey::Library(_) => None,
+        });
         let detail = project_detail(self.selected_key.as_ref(), local_build, &ctx);
 
         let cover_target = detail

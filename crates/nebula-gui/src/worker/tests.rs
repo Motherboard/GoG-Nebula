@@ -4665,6 +4665,24 @@ async fn test_quitting_stops_new_renewals_of_the_sign_in() {
     let _ = std::fs::remove_dir_all(&cfg_dir);
 }
 
+#[test]
+fn test_update_scheduler_queues_a_game_once_and_remembers_that_it_was_asked_for() {
+    use UpdatePriority::{High, Low};
+    for (first, second, runs_as) in [(Low, High, High), (High, Low, High), (Low, Low, Low)] {
+        for (first_manual, second_manual) in [(true, false), (false, true), (false, false)] {
+            let mut sched = UpdateScheduler::default();
+            sched.enqueue("g1".into(), first, first_manual);
+            sched.enqueue("g1".into(), second, second_manual);
+
+            let (check, priority) = sched.pop_next_runnable(1).unwrap();
+
+            assert_eq!(priority, runs_as);
+            assert_eq!(check.manual, first_manual || second_manual);
+            assert!(!sched.is_busy());
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_update_scheduler_grants_express_slot_when_limit_lowered_below_active() {
     let mut sched = UpdateScheduler::default();

@@ -185,9 +185,8 @@ impl WorkerState {
                     return;
                 };
                 if !self.config.games.contains_key(&slug) {
-                    if let Some(finished) = self.update_scheduler.remove_from_batch(&slug) {
-                        self.report_finished_batch(finished);
-                    }
+                    let finished = self.update_scheduler.remove_from_batch(&slug);
+                    self.report_finished_batch(finished);
                     self.drain_update_queue();
                     self.push_snapshot_and_maybe_cover();
                     return;
@@ -208,9 +207,7 @@ impl WorkerState {
                 // Batch summary reporting for manual bulk `↑ Updates`
                 let (handled_by_batch, finished_batch) =
                     self.update_scheduler.record_batch_result(&slug, &result);
-                if let Some(finished) = finished_batch {
-                    self.report_finished_batch(finished);
-                }
+                self.report_finished_batch(finished_batch);
 
                 // Single-game manual Check Update reports immediately via banner;
                 // automatic background checks stay completely silent (badge only).
