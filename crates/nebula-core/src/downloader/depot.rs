@@ -83,10 +83,10 @@ pub(super) fn merge_depots(
                     ..
                 } => {
                     let clean = sanitize_depot_path(path)?;
-                    // GOG gives a small file no checksum of its own, but lists its
-                    // whole content as one chunk.
+                    // GOG gives a file of one chunk no checksum of its own. It lists the
+                    // whole content of a small file as one chunk, too.
                     let whole = match &chunks[..] {
-                        [whole] if sfc_ref.is_some() => Some(&whole.md5),
+                        [whole] => Some(&whole.md5),
                         _ => None,
                     };
                     links.remove(&clean);

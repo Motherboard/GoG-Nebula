@@ -408,6 +408,7 @@ async fn test_downloaded_linux_installer_needs_room_only_to_unpack() {
     let size = UpdateSize {
         download: len,
         growth: len,
+        patching: 0,
         can_update_in_place: false,
         is_downloaded: false,
     };

@@ -28,6 +28,7 @@ async fn assert_size(what: &str, old: &Build, new: &Build, chunks: &[&[u8]], gro
         Some(UpdateSize {
             download,
             growth,
+            patching: 0,
             can_update_in_place: true,
             is_downloaded: chunks.is_empty(),
         }),
@@ -308,6 +309,7 @@ async fn test_update_size_of_a_linux_installer() {
             download: expected,
             // Room for the unpacked files, which are at least as large.
             growth: expected,
+            patching: 0,
             can_update_in_place: false,
             is_downloaded: false,
         })
@@ -335,6 +337,7 @@ fn test_room_for_an_update() {
     let size = UpdateSize {
         download: 12,
         growth: 2,
+        patching: 0,
         can_update_in_place: true,
         is_downloaded: false,
     };
@@ -376,6 +379,7 @@ fn test_room_for_an_update_on_disk() {
     let size = UpdateSize {
         download: 12,
         growth: 2,
+        patching: 0,
         can_update_in_place: true,
         is_downloaded: false,
     };

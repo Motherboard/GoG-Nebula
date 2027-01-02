@@ -9,6 +9,7 @@ use super::small_files::{add_build, add_depot, fake_gog, Routes, DLC, GAME};
 use crate::config::{AppConfig, GameOs};
 use crate::downloader::delta::plan_delta_async;
 use crate::downloader::fs_safety::remove_obsolete_files;
+use crate::downloader::patch::Patches;
 use crate::downloader::test_support::{mock_owned_cache, mock_tokens, unique_test_dir};
 use crate::downloader::{
     install_game, update_game, verify_game, ConcurrencyMode, DownloadOptions, InstallSummary,
@@ -196,7 +197,15 @@ async fn test_linux_games_keep_names_that_differ_only_in_case() {
     let mut never = std::future::pending();
     let progress = ProgressReporter::default();
 
-    let plan = plan_delta_async(&dir, depots, GameOs::Linux, &progress, &mut never).await;
+    let plan = plan_delta_async(
+        &dir,
+        depots,
+        GameOs::Linux,
+        Patches::default(),
+        &progress,
+        &mut never,
+    )
+    .await;
 
     assert_eq!(plan.unwrap().tracked_relative_paths, ["Data/a", "data/a"]);
 }
@@ -214,7 +223,15 @@ async fn test_folders_and_links_follow_the_spelling_of_the_files() {
     let mut never = std::future::pending();
     let progress = ProgressReporter::default();
 
-    let plan = plan_delta_async(&dir, depots, GameOs::Windows, &progress, &mut never).await;
+    let plan = plan_delta_async(
+        &dir,
+        depots,
+        GameOs::Windows,
+        Patches::default(),
+        &progress,
+        &mut never,
+    )
+    .await;
 
     let plan = plan.unwrap();
     assert_eq!(plan.directories, [Path::new("Data/Sub")]);

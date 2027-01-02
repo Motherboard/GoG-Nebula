@@ -7,6 +7,7 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use oxidelta::compress::encoder::{encode_all, CompressOptions};
 use serde_json::json;
 use tokio::sync::watch;
 
@@ -66,6 +67,37 @@ fn small_files(items: &[Item]) -> Vec<u8> {
         .collect()
 }
 
+/// What GOG offers to turn a file of one build into the one of another.
+#[derive(Clone)]
+pub(super) struct Patch {
+    pub(super) from: &'static str,
+    pub(super) to: &'static str,
+    pub(super) old: Vec<u8>,
+    pub(super) new: Vec<u8>,
+    /// In pieces, as it is downloaded.
+    pub(super) delta: Vec<Vec<u8>>,
+}
+
+pub(super) fn patch(from: &'static str, to: &'static str, old: &[u8], new: &[u8]) -> Patch {
+    let mut delta = Vec::new();
+    encode_all(&mut delta, old, new, CompressOptions::default()).unwrap();
+    let middle = delta.len() / 2;
+    Patch {
+        from,
+        to,
+        old: old.to_vec(),
+        new: new.to_vec(),
+        delta: vec![delta[..middle].to_vec(), delta[middle..].to_vec()],
+    }
+}
+
+impl Patch {
+    pub(super) fn packed_size(&self) -> u64 {
+        let chunks = self.delta.iter().map(|raw| make_chunk(raw).0);
+        chunks.map(|chunk| chunk.compressed_size).sum()
+    }
+}
+
 type OnChunk = Box<dyn Fn() + Send>;
 
 pub(super) struct FakeGog {
@@ -76,24 +108,42 @@ pub(super) struct FakeGog {
 }
 
 fn chunk_path(chunk: &DepotChunk) -> String {
-    let md5 = &chunk.compressed_md5;
-    format!("/cdn/chunks/{}/{}/{md5}", &md5[0..2], &md5[2..4])
+    path_in("chunks", &chunk.compressed_md5)
+}
+
+fn patch_chunk_path(chunk: &DepotChunk) -> String {
+    path_in("patches", &chunk.compressed_md5)
+}
+
+fn path_in(store: &str, md5: &str) -> String {
+    format!("/cdn/{store}/{}/{}/{md5}", &md5[0..2], &md5[2..4])
 }
 
 impl FakeGog {
     /// The last build is the newest one.
     pub(super) async fn start(builds: &[Build]) -> Self {
+        Self::start_with_patches(builds, &[]).await
+    }
+
+    pub(super) async fn start_with_patches(builds: &[Build], patches: &[Patch]) -> Self {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let actions = Arc::new(Mutex::new(HashMap::new()));
         let on_chunk = Arc::new(Mutex::new(None::<OnChunk>));
         let (seen, answers, called) = (requests.clone(), actions.clone(), on_chunk.clone());
-        let builds = builds.to_vec();
+        let (builds, patches) = (builds.to_vec(), patches.to_vec());
         let base = spawn_route_server(
-            move |base| routes(base, &builds),
+            move |base| {
+                let mut routes = routes(base, &builds);
+                add_patches(&mut routes, base, &patches);
+                routes
+            },
             move |line| {
-                let path = line.split_whitespace().nth(1).unwrap_or_default();
-                let path = path.split('?').next().unwrap_or_default().to_string();
-                let action = answers.lock().unwrap().get(&path).copied();
+                let target = line.split_whitespace().nth(1).unwrap_or_default();
+                let path = target.split('?').next().unwrap_or_default().to_string();
+                let action = {
+                    let answers = answers.lock().unwrap();
+                    answers.get(target).or_else(|| answers.get(&path)).copied()
+                };
                 if let Some(call) = called.lock().unwrap().as_ref() {
                     if path.starts_with("/cdn/chunks/") {
                         call();
@@ -130,6 +180,7 @@ impl FakeGog {
         *self.on_chunk.lock().unwrap() = Some(Box::new(call));
     }
 
+    /// For a path without its query, or with all of it.
     pub(super) fn answer_path(&self, path: &str, action: RouteAction) {
         self.actions.lock().unwrap().insert(path.into(), action);
     }
@@ -138,6 +189,23 @@ impl FakeGog {
         let requests = self.requests.lock().unwrap();
         let chunks = requests.iter().filter(|p| p.starts_with("/cdn/chunks/"));
         chunks.cloned().collect()
+    }
+
+    pub(super) fn answer_patch(&self, patch: &Patch, action: RouteAction) {
+        for raw in &patch.delta {
+            self.answer_path(&patch_chunk_path(&make_chunk(raw).0), action);
+        }
+    }
+
+    pub(super) fn requests_for_path(&self, path: &str) -> usize {
+        let requests = self.requests.lock().unwrap();
+        requests.iter().filter(|p| *p == path).count()
+    }
+
+    pub(super) fn patch_requests(&self) -> usize {
+        let requests = self.requests.lock().unwrap();
+        let chunks = requests.iter().filter(|p| p.starts_with("/cdn/patches/"));
+        chunks.count()
     }
 
     /// Whether a link to download content of this product was asked for.
@@ -234,6 +302,72 @@ fn routes(base: &str, builds: &[Build]) -> HashMap<String, Vec<u8>> {
         );
     }
     routes
+}
+
+pub(super) fn patch_link_path() -> String {
+    format!("/products/{GAME}/secure_link?_version=2&generation=2&path=/&root=/patches/store")
+}
+
+/// The answer to the lookup and both lists are as GOG's were on 2027-01-02, for
+/// Stardew Valley. The link to the chunks was checked with Haven Park.
+fn add_patches(routes: &mut HashMap<String, Vec<u8>>, base: &str, patches: &[Patch]) {
+    let link = json!({"urls": [{"url_format": format!("{base}/cdn/{{path}}"), "parameters": {"path": "patches"}}]});
+    routes.insert(patch_link_path(), link.to_string().into_bytes());
+    let mut by_builds = BTreeMap::<_, Vec<_>>::new();
+    for patch in patches {
+        by_builds
+            .entry((patch.from, patch.to))
+            .or_default()
+            .push(patch);
+    }
+    for ((from, to), patches) in by_builds {
+        let mut items = Vec::new();
+        for patch in patches {
+            let chunks: Vec<_> = patch.delta.iter().map(|raw| make_chunk(raw)).collect();
+            for (chunk, packed) in &chunks {
+                routes.insert(patch_chunk_path(chunk), packed.clone());
+            }
+            let chunks: Vec<_> = chunks.into_iter().map(|(chunk, _)| chunk).collect();
+            items.push(json!({
+                "type": "DepotDiff", "path_source": "a", "path_target": "a",
+                "md5": md5_hex(&patch.delta.concat()),
+                "md5_source": md5_hex(&patch.old), "md5_target": md5_hex(&patch.new),
+                "chunks": chunks,
+            }));
+        }
+        let mut list = |body: serde_json::Value| {
+            let body = body.to_string();
+            let hash = md5_hex(body.as_bytes());
+            let path = format!(
+                "/content-system/v2/patches/meta/{}/{}/{hash}",
+                &hash[0..2],
+                &hash[2..4]
+            );
+            routes.insert(path.clone(), zlib_compress(body.as_bytes()));
+            (hash, path)
+        };
+        let (hash, _) = list(json!({"version": 2, "depot": {"items": items}}));
+        let (_, path) = list(json!({
+            "baseProductId": GAME, "algorithm": "xdelta3",
+            "buildId_source": from, "buildId_target": to,
+            "depots": [{"productId": GAME, "manifest": hash, "languages": ["en-US"]}],
+        }));
+        let patch = json!({
+            "id": "1", "from_build_id": from, "to_build_id": to, "link": format!("{base}{path}"),
+        });
+        routes.insert(
+            format!(
+                "{}?_version=4&from_build_id={from}&to_build_id={to}",
+                patches_path()
+            ),
+            patch.to_string().into_bytes(),
+        );
+    }
+}
+
+/// Where the updater asks for patches.
+pub(super) fn patches_path() -> String {
+    format!("/products/{GAME}/patches")
 }
 
 /// Puts the build's files into `dir`, as Nebula would have installed them.

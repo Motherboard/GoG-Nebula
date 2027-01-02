@@ -5,6 +5,7 @@ mod game_state;
 mod gen2;
 mod languages;
 mod mojosetup;
+mod patches;
 mod path_case;
 mod servers;
 mod size;

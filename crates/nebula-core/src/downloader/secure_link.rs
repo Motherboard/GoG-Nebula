@@ -14,6 +14,8 @@ use crate::auth::{current_unix_secs, refresh_and_persist, AuthClient, AuthTokens
 use crate::error::NebulaError;
 use crate::library::LibraryClient;
 
+/// Where GOG keeps the chunks of patches.
+const PATCH_STORE: &str = "/patches/store";
 /// How long to go on asking for a link after the first temporary failure.
 const LINK_RETRY_TIME: Duration = Duration::from_secs(120);
 
@@ -112,6 +114,8 @@ pub struct SecureLinkCache {
     cache: Arc<Mutex<HashMap<String, (u64, Servers)>>>,
     refresh_lock: Arc<Mutex<()>>,
     next_gen: Arc<AtomicU64>,
+    /// The links lead there instead of to the chunks of builds.
+    store: Option<&'static str>,
 }
 
 impl SecureLinkCache {
@@ -124,6 +128,7 @@ impl SecureLinkCache {
             cache: Arc::new(Mutex::new(HashMap::new())),
             refresh_lock: Arc::new(Mutex::new(())),
             next_gen: Arc::new(AtomicU64::new(1)),
+            store: None,
         }
     }
 
@@ -147,6 +152,17 @@ impl SecureLinkCache {
             cache: Arc::new(Mutex::new(HashMap::new())),
             refresh_lock: Arc::new(Mutex::new(())),
             next_gen: Arc::new(AtomicU64::new(1)),
+            store: None,
+        }
+    }
+
+    /// Links to chunks of patches, for the same account.
+    pub(super) fn for_patches(&self) -> Self {
+        Self {
+            cache: Arc::default(),
+            refresh_lock: Arc::default(),
+            store: Some(PATCH_STORE),
+            ..self.clone()
         }
     }
 
@@ -256,10 +272,14 @@ impl SecureLinkCache {
     }
 
     async fn fetch_servers(&self, product_id: &str) -> Result<Servers, NebulaError> {
-        let url = format!(
+        let mut url = format!(
             "{}/products/{product_id}/secure_link?_version=2&generation=2&path=/",
             self.content_base_url
         );
+        if let Some(store) = self.store {
+            url.push_str("&root=");
+            url.push_str(store);
+        }
         let mut refreshed_oauth = false;
 
         loop {

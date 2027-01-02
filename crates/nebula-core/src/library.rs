@@ -12,14 +12,18 @@ use crate::config::{GameConfig, GameOs};
 use crate::error::NebulaError;
 use crate::fs_util::write_file_atomic;
 use crate::manifest::{
-    decompress_zlib_json, meta_url, read_local_build_info, BuildItem, BuildManifest,
-    BuildsResponse, DepotManifestEnvelope, LocalBuildInfo,
+    decompress_zlib_json, list_url, read_local_build_info, BuildItem, BuildManifest,
+    BuildsResponse, DepotManifestEnvelope, LocalBuildInfo, PatchList, PatchListEnvelope,
+    PatchManifest,
 };
 
 const DEFAULT_EMBED_BASE_URL: &str = "https://embed.gog.com";
 const DEFAULT_CONTENT_BASE_URL: &str = "https://content-system.gog.com";
 const DEFAULT_CDN_BASE_URL: &str = "https://gog-cdn-fastly.gog.com";
 const FALLBACK_CDN_BASE_URL: &str = "https://gog-cdn.gcdn.co";
+/// The folders with the file lists of builds and of patches.
+const BUILD_LISTS: &str = "meta";
+const PATCH_LISTS: &str = "patches/meta";
 const DEFAULT_API_BASE_URL: &str = "https://api.gog.com";
 const HTTP_CONNECT_TIMEOUT_SECS: u64 = 15;
 const HTTP_READ_TIMEOUT_SECS: u64 = 30;
@@ -523,28 +527,75 @@ impl LibraryClient {
         &self,
         build_link: &str,
     ) -> Result<BuildManifest, NebulaError> {
-        let bytes = match (
-            self.get_bytes(build_link).await,
-            build_link.rsplit_once('/'),
-        ) {
-            (Err(_), Some((_, hash))) => self.get_list(hash).await?,
-            (result, _) => result?,
-        };
+        let bytes = self.get_linked_list(build_link, BUILD_LISTS).await?;
         decompress_zlib_json(&bytes)
+    }
+
+    /// What GOG's patches from one build to another consist of. `None` if it has none.
+    pub(crate) async fn fetch_patch_manifest(
+        &self,
+        product_id: &str,
+        from_build: &str,
+        to_build: &str,
+    ) -> Result<Option<PatchManifest>, NebulaError> {
+        #[derive(Deserialize)]
+        struct Patch {
+            link: String,
+        }
+        let url = format!(
+            "{}/products/{product_id}/patches?_version=4&from_build_id={from_build}&to_build_id={to_build}",
+            self.content_base_url
+        );
+        let resp = self.client.get(&url).send().await;
+        let resp = resp.map_err(|e| NebulaError::Http(e.without_url()))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(NebulaError::Download(format!(
+                "GOG patches API returned HTTP {}",
+                status.as_u16()
+            )));
+        }
+        let patch: Patch = resp
+            .json()
+            .await
+            .map_err(|e| NebulaError::Http(e.without_url()))?;
+        let bytes = self.get_linked_list(&patch.link, PATCH_LISTS).await?;
+        decompress_zlib_json(&bytes).map(Some)
+    }
+
+    pub(crate) async fn fetch_patch_list(
+        &self,
+        manifest_hash: &str,
+    ) -> Result<PatchList, NebulaError> {
+        let bytes = self.get_list(PATCH_LISTS, manifest_hash).await?;
+        let envelope: PatchListEnvelope = decompress_zlib_json(&bytes)?;
+        Ok(envelope.depot)
+    }
+
+    /// If the link fails, GOG's other servers can still have the list.
+    async fn get_linked_list(&self, link: &str, folder: &str) -> Result<Vec<u8>, NebulaError> {
+        match (self.get_bytes(link).await, link.rsplit_once('/')) {
+            (Err(_), Some((_, hash))) => self.get_list(folder, hash).await,
+            (result, _) => result,
+        }
     }
 
     pub async fn fetch_depot_manifest(
         &self,
         manifest_hash: &str,
     ) -> Result<DepotManifestEnvelope, NebulaError> {
-        let bytes = self.get_list(manifest_hash).await?;
+        let bytes = self.get_list(BUILD_LISTS, manifest_hash).await?;
         decompress_zlib_json(&bytes)
     }
 
     /// A list of files, from the first of GOG's servers that has it.
-    async fn get_list(&self, manifest_hash: &str) -> Result<Vec<u8>, NebulaError> {
+    async fn get_list(&self, folder: &str, manifest_hash: &str) -> Result<Vec<u8>, NebulaError> {
         let count = self.cdn_base_urls.len();
-        let url = |server: usize| meta_url(&self.cdn_base_urls[server % count], manifest_hash);
+        let url =
+            |server: usize| list_url(&self.cdn_base_urls[server % count], folder, manifest_hash);
         let first = self.cdn_in_use.load(Ordering::Relaxed);
         let mut result = self.get_bytes(&url(first)?).await;
         for server in first + 1..first + count {
