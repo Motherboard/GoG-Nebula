@@ -165,7 +165,7 @@ impl WorkerState {
             let user_id = self.auth_view.user_id.clone();
             let social_generation = self.social_generation;
             let ev_tx = self.ev_tx.clone();
-            self.token_warm_task = Some(tokio::spawn(async move {
+            tokio::spawn(async move {
                 let result = auth_client
                     .ensure_fresh_tokens_for_user(&auth_path, &user_id)
                     .await;
@@ -173,7 +173,7 @@ impl WorkerState {
                     social_generation,
                     result,
                 });
-            }));
+            });
         }
     }
 

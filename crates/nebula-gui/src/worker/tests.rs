@@ -3118,6 +3118,8 @@ async fn test_worker_sign_out_resets_cover_and_discards_late_cover_for_local_gam
     let mut cfg = AppConfig::default_for_host();
     cfg.games.clear();
     let sink = Arc::new(MockSink::default());
+    let mut cover_slot = TaskSlot::default();
+    let gen_before = cover_slot.start(|_| tokio::spawn(std::future::pending()));
     let mut state = WorkerState {
         config: cfg,
         library_cache: Some(LibraryCache {
@@ -3139,21 +3141,22 @@ async fn test_worker_sign_out_resets_cover_and_discards_late_cover_for_local_gam
         }),
         tab: GameTab::Library,
         selected_key: Some(GameKey::Library("9001".into())),
-        cover_gen: 5,
-        cover_task: Some(tokio::spawn(std::future::pending())),
+        cover_slot,
         last_cover_key: Some("9001".into()),
         auth_view: AuthView::of(&tokens_of("42", "acct_a")),
         ..test_state(&cfg_dir, sink.clone())
     };
 
-    let gen_before = state.cover_gen;
     state
         .handle_command(UiCommand::SignOut {
             expected_user_id: "42".into(),
             remove_library: true,
         })
         .await;
-    assert!(state.cover_gen > gen_before, "SignOut must bump cover_gen");
+    assert!(
+        state.cover_slot.generation() > gen_before,
+        "SignOut must end the cover task"
+    );
 
     // Late CoverReady from pre-signout generation must be ignored
     state
@@ -3174,6 +3177,34 @@ async fn test_worker_sign_out_resets_cover_and_discards_late_cover_for_local_gam
             .all(|(g, has_img)| *g != gen_before || !*has_img),
         "stale pre-signout cover must never be pushed to UI"
     );
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
+#[tokio::test]
+async fn test_a_cover_is_loaded_once_and_goes_with_its_game() {
+    let cfg_dir = temp_dir("cover_once");
+    let sink = Arc::new(MockSink::default());
+    let mut state = test_state(&cfg_dir, sink.clone());
+    let exe = cfg_dir.join("g1.sh");
+    state.config.games = BTreeMap::from([("g1", Some("1001")), ("no_cover", None)].map(
+        |(slug, gog_id)| {
+            let game = sample_game(slug, gog_id, GameOs::Linux, exe.clone());
+            (slug.to_string(), game)
+        },
+    ));
+    state.selected_key = Some(GameKey::Installed("g1".into()));
+
+    state.push_snapshot_and_maybe_cover();
+    state.push_snapshot_and_maybe_cover();
+
+    assert!(state.cover_slot.is_running());
+    assert_eq!(*sink.covers.lock().unwrap(), [(1, false)]);
+
+    state.selected_key = Some(GameKey::Installed("no_cover".into()));
+    state.push_snapshot_and_maybe_cover();
+
+    assert!(!state.cover_slot.is_running());
+    assert_eq!(*sink.covers.lock().unwrap(), [(1, false), (2, false)]);
     let _ = std::fs::remove_dir_all(&cfg_dir);
 }
 
@@ -4525,6 +4556,115 @@ async fn test_worker_perform_quit_waits_when_job_enters_critical_phase_during_qu
     let _ = std::fs::remove_dir_all(&cfg_dir);
 }
 
+/// An update for quitting.
+fn update_job(
+    cancel_tx: oneshot::Sender<()>,
+    progress_rx: watch::Receiver<DownloadProgress>,
+    join: JoinHandle<()>,
+) -> ActiveJobHandle {
+    let latest_view = JobView::from_progress(
+        "bg3".into(),
+        None,
+        "Baldur's Gate 3".into(),
+        JobKind::Update,
+        &progress_rx.borrow(),
+        0,
+    );
+    ActiveJobHandle {
+        id: 1,
+        slug: "bg3".into(),
+        gog_id: None,
+        kind: JobKind::Update,
+        cancel_tx: Some(cancel_tx),
+        progress_rx: Some(progress_rx),
+        progress_task: tokio::spawn(async {}),
+        join,
+        latest_view,
+    }
+}
+
+#[tokio::test]
+async fn test_quitting_gives_up_on_a_stuck_game_and_a_stuck_job_that_writes_no_files() {
+    let cfg_dir = temp_dir("quit_stuck");
+    let sink = Arc::new(MockSink::default());
+    let mut state = test_state(&cfg_dir, sink.clone());
+    let (cancel_tx, _cancel_rx) = oneshot::channel();
+    let (_progress_tx, progress_rx) = watch::channel(DownloadProgress::default());
+    let stuck = || tokio::spawn(std::future::pending());
+    state.active_job = Some(update_job(cancel_tx, progress_rx, stuck()));
+    let game = RunningGameHandle {
+        join: stuck(),
+        ..running_game(None, 0)
+    };
+    state.running_games.insert("g1".into(), game);
+
+    let quit = state.perform_quit_with_timeout(Duration::from_millis(40));
+    let quit = tokio::time::timeout(Duration::from_secs(5), quit).await;
+
+    assert!(quit.is_ok(), "quitting waits for what is stuck");
+    assert!(*sink.quit_ready.lock().unwrap());
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
+/// The cancellation may come when all files are written.
+#[tokio::test]
+async fn test_quitting_while_a_job_completes() {
+    let cfg_dir = temp_dir("quit_completing_job");
+    let sink = Arc::new(MockSink::default());
+    let mut state = test_state(&cfg_dir, sink.clone());
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    let (progress_tx, progress_rx) = watch::channel(DownloadProgress::default());
+    let completing = tokio::spawn(async move {
+        let _ = cancel_rx.await;
+        progress_tx.send_modify(|p| p.phase = DownloadPhase::Completed);
+    });
+    state.active_job = Some(update_job(cancel_tx, progress_rx, completing));
+
+    state.perform_quit().await;
+
+    assert!(*sink.quit_ready.lock().unwrap());
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
+/// The process might end before a new token is saved.
+#[tokio::test]
+async fn test_quitting_stops_new_renewals_of_the_sign_in() {
+    let refused = |renewed: Result<AuthTokens, NebulaError>| {
+        let error = renewed.unwrap_err().to_string();
+        assert!(error.contains("shutting down"), "{error}");
+    };
+    let cfg_dir = temp_dir("quit_no_renewal");
+    sign_in_owning(&cfg_dir, &[]);
+    let auth_path = auth_file_path(&cfg_dir);
+
+    // While a job that was cancelled ends.
+    let mut state = test_state(&cfg_dir, Arc::new(MockSink::default()));
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    let (_progress_tx, progress_rx) = watch::channel(DownloadProgress::default());
+    let (renewed_tx, renewed) = oneshot::channel();
+    let (job_auth, job_auth_path) = (state.auth_client.clone(), auth_path.clone());
+    let join = tokio::spawn(async move {
+        let _ = cancel_rx.await;
+        let _ = renewed_tx.send(job_auth.ensure_fresh_tokens(&job_auth_path).await);
+    });
+    state.active_job = Some(update_job(cancel_tx, progress_rx, join));
+    state.perform_quit().await;
+    refused(renewed.await.unwrap());
+
+    // After a critical job, which may renew it itself.
+    let mut state = test_state(&cfg_dir, Arc::new(MockSink::default()));
+    let (cancel_tx, _cancel_rx) = oneshot::channel();
+    let (_progress_tx, progress_rx) = watch::channel(DownloadProgress {
+        in_critical_phase: true,
+        ..DownloadProgress::default()
+    });
+    let join = tokio::spawn(async {});
+    state.active_job = Some(update_job(cancel_tx, progress_rx, join));
+    state.perform_quit().await;
+    refused(state.auth_client.ensure_fresh_tokens(&auth_path).await);
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
 #[tokio::test]
 async fn test_update_scheduler_grants_express_slot_when_limit_lowered_below_active() {
     let mut sched = UpdateScheduler::default();
@@ -4675,9 +4815,6 @@ async fn test_sign_out_ends_the_session() {
     state
         .sync_slot
         .start(|_| tokio::spawn(std::future::pending()));
-    let warm = tokio::spawn(std::future::pending::<()>());
-    let warm_abort = warm.abort_handle();
-    state.token_warm_task = Some(warm);
 
     state.handle_command(sign_out("111")).await;
 
@@ -4685,9 +4822,6 @@ async fn test_sign_out_ends_the_session() {
     assert!(!state.auth_view.logged_in);
     assert_eq!(state.social_generation, 1);
     assert!(!state.sync_slot.is_running());
-    assert!(state.token_warm_task.is_none());
-    tokio::task::yield_now().await;
-    assert!(warm_abort.is_finished());
     assert!(state.library_cache.is_some(), "the library was to be kept");
     assert!(closed_account_modals(&sink));
     assert_eq!(banners(&sink), [(false, "Signed out of GOG.".to_string())]);

@@ -34,9 +34,6 @@ impl WorkerState {
         self.social_generation += 1;
         self.stop_social();
         self.sync_slot.cancel();
-        if let Some(task) = self.token_warm_task.take() {
-            task.abort();
-        }
         self.sink.push_modal_closed(ModalKind::Account);
         self.sink.push_modal_closed(ModalKind::SignOut);
     }

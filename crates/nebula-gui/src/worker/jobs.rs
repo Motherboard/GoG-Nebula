@@ -68,6 +68,23 @@ impl ActiveJobHandle {
         });
         from_rx || !self.latest_view.can_cancel
     }
+
+    /// Ends the job because the program quits. In its critical phase it is
+    /// neither cancelled nor cut short by `timeout`, which would end the
+    /// process in the middle of writing files.
+    pub(super) async fn shutdown(mut self, timeout: Duration) {
+        self.progress_task.abort();
+        if !self.is_in_critical_phase() {
+            // Dropping the sender cancels the job.
+            self.cancel_tx = None;
+            let ended = tokio::time::timeout(timeout, &mut self.join).await.is_ok();
+            // It may have become critical before it noticed.
+            if ended || !self.is_in_critical_phase() {
+                return;
+            }
+        }
+        let _ = self.join.await;
+    }
 }
 
 /// How a job ended. Cancellation is decided from the error type, never from the

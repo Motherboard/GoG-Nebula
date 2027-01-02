@@ -136,7 +136,6 @@ impl WorkerState {
                 if social_generation != self.social_generation {
                     return;
                 }
-                self.token_warm_task = None;
                 match result {
                     Ok(tokens) => self.confirm_sign_in(&tokens),
                     Err(e) if is_terminal_auth_error(&e) => {
@@ -402,7 +401,7 @@ impl WorkerState {
                 self.push_snapshot_and_maybe_cover();
             }
             InternalEvent::CoverReady { generation, cover } => {
-                if generation == self.cover_gen {
+                if self.cover_slot.finish_if_current(generation) {
                     self.sink.push_cover(generation, cover);
                 }
             }
