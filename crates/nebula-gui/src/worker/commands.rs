@@ -668,9 +668,8 @@ impl WorkerState {
                     return true;
                 }
                 self.invalidate_update_state_for_slug(&slug);
-                self.tab = GameTab::Installed;
                 self.friends_open = false;
-                self.selected_key = Some(GameKey::Installed(slug.clone()));
+                self.show_game(GameTab::Installed, GameKey::Installed(slug.clone()));
                 self.banner_ok(format!("Added {name} ({slug}) to GoG-Nebula."));
                 self.install_first_proton(os).await;
                 self.push_snapshot_and_maybe_cover();

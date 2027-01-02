@@ -9,8 +9,13 @@ use crate::error::NebulaError;
 use crate::launcher::{LaunchPhase, RuntimeStep};
 use crate::proton::proton_name;
 
-/// The program that `umu_path` of the settings stands for.
+/// The program that `umu_path` of the settings stands for. The field can be empty.
 pub(crate) fn find_umu(umu_path: &Path) -> Result<PathBuf, NebulaError> {
+    let umu_path = if umu_path.as_os_str().is_empty() {
+        Path::new(UMU_RUN)
+    } else {
+        umu_path
+    };
     let path_var = std::env::var_os("PATH");
     find_umu_in(umu_path, path_var.as_deref(), &home_dir()).ok_or_else(|| {
         NebulaError::UmuNotFound {
@@ -273,6 +278,13 @@ mod tests {
         assert_eq!(find(&own), Some(own.clone()));
         assert_eq!(find(Path::new("my-umu")), Some(first.join("my-umu")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whether this computer has umu or not.
+    #[test]
+    fn test_an_empty_path_finds_the_same_umu_as_the_default() {
+        let find = |umu_path| find_umu(Path::new(umu_path)).map_err(|e| e.to_string());
+        assert_eq!(find(""), find("umu-run"));
     }
 
     #[test]

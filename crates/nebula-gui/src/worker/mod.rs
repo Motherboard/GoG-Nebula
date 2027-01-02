@@ -662,6 +662,14 @@ impl WorkerState {
         selected.or(rows.first().map(|row| &row.key)).cloned()
     }
 
+    /// Selects a game for the user. A search could hide it in the list.
+    fn show_game(&mut self, tab: GameTab, key: GameKey) {
+        self.tab = tab;
+        self.selected_key = Some(key);
+        self.search.clear();
+        self.sink.clear_search();
+    }
+
     fn push_snapshot_and_maybe_cover(&mut self) {
         // The window for one game has no list.
         if self.play.is_some() {

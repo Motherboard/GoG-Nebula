@@ -1359,6 +1359,29 @@ mod tests {
         std::thread::spawn(test).join().unwrap();
     }
 
+    /// The list and the footer cut it off too.
+    #[test]
+    fn test_the_card_of_a_job_does_not_round_its_percent_up() {
+        let test = || {
+            let window = window_in_memory();
+            let ui = MainWindow::new().unwrap();
+            ui.show().unwrap();
+            window.set_size(LogicalSize::new(1000.0, 700.0));
+            ui.set_has_active_job(true);
+            let [at_12_0, at_12_9] = [120, 129].map(|milli| {
+                ui.set_job_fraction_milli(milli);
+                draw(&window)
+            });
+            let width = window.size().width as usize;
+            let rows = at_12_0.chunks(width).zip(at_12_9.chunks(width));
+            let changed = rows.enumerate().filter(|(_, (a, b))| a != b);
+            let changed: Vec<usize> = changed.map(|(y, _)| y).collect();
+            let (top, bottom) = (changed[0], changed[changed.len() - 1]);
+            assert!(bottom - top < 8, "more than the bar: {top} to {bottom}");
+        };
+        std::thread::spawn(test).join().unwrap();
+    }
+
     #[test]
     fn test_add_to_menu_command_line() {
         let cli = GuiCli::try_parse_from(["gog-nebula-gui", "add-to-menu"]);
