@@ -54,6 +54,16 @@ gog-nebula-gui --config-dir /path/to/config
 gog-nebula-gui play <slug>
 ```
 
+### Application menu
+
+To put Nebula itself in your desktop's application menu, run this once after you install it, and again if you move the program:
+
+```bash
+gog-nebula-gui add-to-menu
+```
+
+On Wayland, Nebula's window has its icon only after this. To remove the entry, delete `~/.local/share/applications/gog-nebula.desktop`.
+
 ### Shortcuts
 
 **Create Shortcut**, on the page of an installed game, puts the game in your desktop's application menu. Starting it from there opens a small window that looks for an update first. It asks before it updates, with the size of the download, and you can play without the update or cancel it and play right away. If there is too little free disk space to download the update first, it can change the game's files directly instead. That can't be cancelled, so it asks for it separately. The window goes away when the game starts, and Nebula ends with the game.

@@ -14,14 +14,14 @@ mod ui_social;
 mod ui_test;
 mod worker;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use clap::{Parser, Subcommand};
 use nebula_core::auth::authorization_url;
-use nebula_core::config::{default_cache_dir, default_config_dir, GameOs};
+use nebula_core::config::{default_cache_dir, default_config_dir, default_data_home, GameOs};
 use nebula_core::launcher::is_wayland_session;
 use slint::{
     CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer,
@@ -32,6 +32,8 @@ use tracing_subscriber::EnvFilter;
 use crate::covers::DecodedCover;
 use crate::panel::PanelHandle;
 use crate::play_state::PlayView;
+use crate::program::own_program;
+use crate::shortcut::{app, app::APP_ID, custom_dir, ShortcutError};
 use crate::social_state::SocialSnapshot;
 use crate::state::{
     wayland_mode_from_override, wayland_override_from_mode, AddDetection, AddExistingDraft,
@@ -68,6 +70,8 @@ enum GuiCommand {
         /// The game's name in config.toml, as shown by `gog-nebula games`
         slug: String,
     },
+    /// Put Nebula in the application menu of your desktop
+    AddToMenu,
 }
 
 fn reconcile_install_dir_override(
@@ -747,16 +751,34 @@ fn init_tracing() {
         .try_init();
 }
 
+fn add_to_menu(config_dir: &Path) {
+    let added = own_program().map_err(Into::into).and_then(|program| {
+        let config_dir = custom_dir(config_dir, &default_config_dir())?;
+        app::add_to_menu(&default_data_home(), &program, config_dir.as_deref())
+    });
+    let problem = match added {
+        Ok(entry) => return println!("Created {}", entry.display()),
+        Err(ShortcutError::NameTaken) => "a menu entry with this name already exists".into(),
+        Err(ShortcutError::Io(e)) => e.to_string(),
+    };
+    eprintln!("Nebula could not be added to the application menu: {problem}");
+    std::process::exit(1);
+}
+
 fn main() {
     init_tracing();
     let cli = GuiCli::parse();
     let config_dir = cli.config_dir.unwrap_or_else(default_config_dir);
-    if let Some(GuiCommand::Play { slug }) = cli.command {
-        return play_window::run(config_dir, slug);
+    match cli.command {
+        Some(GuiCommand::Play { slug }) => return play_window::run(config_dir, slug),
+        Some(GuiCommand::AddToMenu) => return add_to_menu(&config_dir),
+        None => {}
     }
     let cache_dir = default_cache_dir();
 
     let ui = MainWindow::new().expect("failed to initialize Slint MainWindow");
+    // Wayland takes the icon from the menu entry of this name.
+    let _ = slint::set_xdg_app_id(APP_ID);
     ui.set_auth_url(SharedString::from(authorization_url()));
     ui.set_wayland_session(is_wayland_session());
 
@@ -1315,6 +1337,12 @@ mod tests {
     };
     use crate::state::{AddDetection, AddExistingDraft, DetectSource};
     use crate::worker::PickContext;
+
+    #[test]
+    fn test_add_to_menu_command_line() {
+        let cli = GuiCli::try_parse_from(["gog-nebula-gui", "add-to-menu"]);
+        assert_eq!(cli.unwrap().command, Some(GuiCommand::AddToMenu));
+    }
 
     #[test]
     fn test_play_command_line() {

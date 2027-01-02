@@ -9,7 +9,7 @@ use tokio::task::spawn_blocking;
 use tracing::{info, warn};
 
 use crate::covers::load_or_fetch_cover;
-use crate::shortcut::{self, icon, Shortcut, ShortcutError};
+use crate::shortcut::{self, custom_dir, icon, Shortcut, ShortcutError};
 use crate::state::find_owned_by_gog_id;
 
 use super::events::InternalEvent;
@@ -126,13 +126,6 @@ impl WorkerState {
             warn!("cannot remove the shortcut of a removed game: {e}");
         }
     }
-}
-
-/// What an entry has to say about the settings, so that they are found from it.
-fn custom_dir(dir: &Path, default: &Path) -> io::Result<Option<PathBuf>> {
-    // The desktop starts programs in another folder.
-    let dir = std::path::absolute(dir)?;
-    Ok((dir != default).then_some(dir))
 }
 
 #[cfg(test)]

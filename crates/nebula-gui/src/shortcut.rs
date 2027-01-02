@@ -1,5 +1,6 @@
 //! The entry of a game in the desktop's application menu.
 
+pub mod app;
 pub mod icon;
 
 use std::fs;
@@ -65,15 +66,19 @@ impl Files {
 
     /// Whether there is an entry that is not for this game.
     fn is_taken(&self, slug: &str) -> io::Result<bool> {
-        match fs::read(&self.entry) {
-            Ok(entry) => {
-                let line = format!("{GAME_KEY}={}", escaped(slug));
-                let mut lines = entry.split(|byte| *byte == b'\n');
-                Ok(lines.all(|l| l != line.as_bytes()))
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e),
+        is_taken(&self.entry, &format!("{GAME_KEY}={}", escaped(slug)))
+    }
+}
+
+/// Whether there is an entry without the line that makes it ours.
+fn is_taken(entry: &Path, our_line: &str) -> io::Result<bool> {
+    match fs::read(entry) {
+        Ok(entry) => {
+            let mut lines = entry.split(|byte| *byte == b'\n');
+            Ok(lines.all(|line| line != our_line.as_bytes()))
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -116,10 +121,7 @@ pub fn remove(data_home: &Path, slug: &str) -> io::Result<()> {
 
 /// By the rules of the Desktop Entry Specification.
 fn desktop_entry(shortcut: &Shortcut<'_>, icon: &str) -> io::Result<String> {
-    let mut exec = quoted(as_text(shortcut.program)?);
-    if let Some(dir) = shortcut.config_dir {
-        exec += &format!(" --config-dir {}", quoted(as_text(dir)?));
-    }
+    let mut exec = command(shortcut.program, shortcut.config_dir)?;
     exec += " play ";
     if shortcut.slug.starts_with('-') {
         exec += "-- ";
@@ -148,6 +150,15 @@ StartupNotify=true
     ))
 }
 
+/// Starts the program with these settings.
+fn command(program: &Path, config_dir: Option<&Path>) -> io::Result<String> {
+    let mut command = quoted(as_text(program)?);
+    if let Some(dir) = config_dir {
+        command += &format!(" --config-dir {}", quoted(as_text(dir)?));
+    }
+    Ok(command)
+}
+
 fn as_text(path: &Path) -> io::Result<&str> {
     path.to_str().ok_or_else(|| {
         let reason = format!("{} is not valid Unicode", path.display());
@@ -173,6 +184,13 @@ fn escaped(value: &str) -> String {
     let value = value.replace('\\', r"\\");
     let value = value.replace('\n', r"\n").replace('\r', r"\r");
     value.replace('\t', r"\t")
+}
+
+/// What an entry has to say about the settings, so that they are found from it.
+pub fn custom_dir(dir: &Path, default: &Path) -> io::Result<Option<PathBuf>> {
+    // The desktop starts programs in another folder.
+    let dir = std::path::absolute(dir)?;
+    Ok((dir != default).then_some(dir))
 }
 
 #[cfg(test)]
