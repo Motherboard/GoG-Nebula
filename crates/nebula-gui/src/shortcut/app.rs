@@ -14,6 +14,8 @@ pub const APP_ID: &str = "gog-nebula";
 /// Tells our entry from one the user wrote.
 const APP_LINE: &str = "X-GoG-Nebula-App=true";
 
+/// Drawn with `rsvg-convert -w <size> -h <size>`: 16 from gog-nebula-16.svg, 32
+/// and 48 from gog-nebula-small.svg, the others from gog-nebula.svg.
 const ICONS: [(u32, &[u8]); 6] = [
     (16, include_bytes!("../../assets/icon/16.png")),
     (32, include_bytes!("../../assets/icon/32.png")),
@@ -115,10 +117,7 @@ X-GoG-Nebula-App=true
     fn test_icon_theme_is_marked_as_changed() {
         let home = temp_dir("app_theme");
         let theme = home.join("icons/hicolor");
-        fs::create_dir_all(&theme).unwrap();
-        for size in [16, 32, 48, 64, 128, 256] {
-            fs::create_dir(theme.join(format!("{size}x{size}"))).unwrap();
-        }
+        add_to_menu(&home, Path::new(PROGRAM), None).unwrap();
         let old = SystemTime::now() - Duration::from_secs(3600);
         fs::File::open(&theme).unwrap().set_modified(old).unwrap();
         add_to_menu(&home, Path::new(PROGRAM), None).unwrap();

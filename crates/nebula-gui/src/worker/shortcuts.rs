@@ -315,15 +315,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn test_relative_config_dir_becomes_absolute() {
-        let here = std::env::current_dir().unwrap();
-        let of = |dir: &str| super::custom_dir(Path::new(dir), &here.join("default")).unwrap();
-        assert_eq!(of("other"), Some(here.join("other")));
-        assert_eq!(of("default"), None);
-        assert_eq!(of("/other"), Some("/other".into()));
-    }
-
     #[tokio::test]
     async fn test_removing_a_game_removes_its_shortcut() {
         let rig = Rig::new("remove", |dir, _| {

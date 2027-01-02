@@ -1,4 +1,4 @@
-//! The entry of a game in the desktop's application menu.
+//! The entries of games and of Nebula itself in the desktop's application menu.
 
 pub mod app;
 pub mod icon;
@@ -337,6 +337,15 @@ X-GoG-Nebula-Game=bg3
         remove(&home, "a b").unwrap();
         assert!(entry.exists());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_relative_config_dir_becomes_absolute() {
+        let here = std::env::current_dir().unwrap();
+        let of = |dir: &str| custom_dir(Path::new(dir), &here.join("default")).unwrap();
+        assert_eq!(of("other"), Some(here.join("other")));
+        assert_eq!(of("default"), None);
+        assert_eq!(of("/other"), Some("/other".into()));
     }
 
     #[test]

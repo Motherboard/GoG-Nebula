@@ -758,7 +758,9 @@ fn add_to_menu(config_dir: &Path) {
     });
     let problem = match added {
         Ok(entry) => return println!("Created {}", entry.display()),
-        Err(ShortcutError::NameTaken) => "a menu entry with this name already exists".into(),
+        Err(ShortcutError::NameTaken) => {
+            format!("{APP_ID}.desktop already exists and is not from Nebula")
+        }
         Err(ShortcutError::Io(e)) => e.to_string(),
     };
     eprintln!("Nebula could not be added to the application menu: {problem}");
