@@ -111,7 +111,9 @@ mod tests {
             .unwrap();
         let touched = caller.exists();
         let _ = fs::remove_dir_all(&caller);
-        assert!(!touched && child.status.success(), "{child:?}");
+        // It succeeds without running anything if there is no such test.
+        let ran = String::from_utf8_lossy(&child.stdout).contains("1 passed");
+        assert!(!touched && ran, "{child:?}");
     }
 
     #[test]

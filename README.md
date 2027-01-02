@@ -43,7 +43,7 @@ cargo install --path crates/nebula-gui
 
 ### Version
 
-`gog-nebula --version` and `gog-nebula-gui --version` show the version and the commit it was built from, such as `0.2.0 (416f474)`. The settings (the gear button) show it too. `modified` after the commit means that the source code had changes that were not committed. A build without Git, for example from a downloaded archive, shows only the version.
+`gog-nebula --version` and `gog-nebula-gui --version` show the version and the commit the program was built from, such as `0.2.0 (416f474)`. The settings (the gear button) show it too. `modified` after the commit means that the source code had changes that were not committed. A build without Git, for example from a downloaded archive, shows only the version.
 
 For a release, change `version` in `Cargo.toml` and run `cargo check`, which also updates `Cargo.lock`. Once that is on `main`, tag it with the version, such as `v0.2.0`. New features raise the second number, and releases with only fixes the third.
 
