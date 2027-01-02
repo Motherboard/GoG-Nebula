@@ -12,6 +12,7 @@ use crate::manifest::{load_install_record, read_local_build_info, BuildItem, Ins
 
 use super::game_files::GameFiles;
 use super::gen2::{fetch_build_and_depots, installed_depots};
+use super::patch::fetch_patches;
 use super::size::{update_size, UpdateSize};
 use super::{
     ensure_product_owned, gen2, mojosetup, until_cancelled, ConcurrencyMode, DownloadOptions,
@@ -96,21 +97,44 @@ pub async fn estimate_update_size(
         return Ok(download.map(|download| UpdateSize {
             download,
             growth: download,
+            patching: 0,
             can_update_in_place: false,
             is_downloaded: false,
         }));
     };
 
-    let (installed, (_, mut new, _)) = tokio::try_join!(
+    let patches = async {
+        let (from, to) = (&local.build_id, &latest.build_id);
+        let patches = fetch_patches(
+            library_client,
+            gog_id,
+            from,
+            to,
+            owned_ids,
+            lang,
+            include_dlcs,
+        );
+        Ok(patches.await)
+    };
+    let (installed, (_, mut new, _), patches) = tokio::try_join!(
         installed_depots(library_client, gog_id, &builds, &local, owned_ids),
         fetch_build_and_depots(library_client, &latest.link, owned_ids, lang, include_dlcs),
+        patches,
     )?;
     let Some(mut installed) = installed else {
         return Ok(None);
     };
     let (gog_id, os) = (gog_id.to_string(), game.os);
     tokio::task::spawn_blocking(move || {
-        update_size(&install_dir, &gog_id, os, &mut installed, &mut new).map(Some)
+        update_size(
+            &install_dir,
+            &gog_id,
+            os,
+            &mut installed,
+            &mut new,
+            &patches,
+        )
+        .map(Some)
     })
     .await
     .map_err(|e| NebulaError::Download(format!("update size task failed: {e}")))?

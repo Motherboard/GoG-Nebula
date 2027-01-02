@@ -2906,6 +2906,7 @@ dependencies = [
  "libc",
  "log",
  "md-5",
+ "oxidelta",
  "prost",
  "prost-build",
  "reqwest",
@@ -3388,6 +3389,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9940e65afd456f5d960fb31337ddc19f3ab0d29683527145bde9b68d6a1cf17f"
 dependencies = [
  "ttf-parser",
+]
+
+[[package]]
+name = "oxidelta"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1754ebd72de1f61efc690ca75beb1f46b07cba4c37c02879c11d1940dd1556f2"
+dependencies = [
+ "bitflags 2.13.2",
+ "log",
+ "simd-adler32",
+ "thiserror 2.0.27",
 ]
 
 [[package]]

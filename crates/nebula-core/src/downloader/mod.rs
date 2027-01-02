@@ -7,6 +7,7 @@ mod game_files;
 mod gen2;
 mod mojosetup;
 mod ops;
+mod patch;
 mod secure_link;
 mod size;
 mod staging;
@@ -28,8 +29,8 @@ pub use adaptive::AdaptiveConcurrency;
 #[cfg(test)]
 pub(crate) use delta::execute_delta_plan;
 pub use delta::{
-    plan_delta, plan_delta_cancellable, DeltaPlan, PlannedChunk, PlannedFile, PlannedLink,
-    PlannedSfcFile, PlannedSmallFiles,
+    plan_delta, DeltaPlan, PlannedChunk, PlannedFile, PlannedLink, PlannedPatch, PlannedSfcFile,
+    PlannedSmallFiles,
 };
 pub use fs_safety::{available_space, check_available_space};
 pub use ops::{estimate_update_size, install_game, update_game, verify_game};

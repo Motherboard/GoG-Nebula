@@ -62,6 +62,12 @@ impl Staging {
         unpack_chunk(&fs::read(&path)?, chunk, &path)
     }
 
+    /// Where a patched file is built. What an interrupted update left there is deleted
+    /// by [`Self::keep_only`].
+    pub(super) fn patched_file(&self) -> PathBuf {
+        self.dir.join("patched")
+    }
+
     /// Deletes everything but the chunks with these names.
     pub(super) fn keep_only(&self, names: &HashSet<String>) -> Result<(), NebulaError> {
         let entries = match fs::read_dir(&self.dir) {
@@ -75,7 +81,11 @@ impl Staging {
                 .to_str()
                 .is_some_and(|n| names.contains(n));
             if !wanted {
-                fs::remove_file(entry.path())?;
+                match fs::remove_file(entry.path()) {
+                    // A write that was still going on has renamed it.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    removed => removed?,
+                }
             }
         }
         Ok(())
@@ -153,6 +163,26 @@ mod tests {
 
         assert!(staging.has(&wanted));
         assert!(!dir.join(STAGING_DIR).join(&other.compressed_md5).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A write goes on for a moment after its download was stopped.
+    #[test]
+    fn test_cleanup_during_a_write() {
+        let dir = unique_test_dir("staging_race");
+        let staging = Staging::new(&dir);
+        let (chunk, packed) = make_chunk(b"content");
+        let writer = staging.clone();
+        let writing = std::thread::spawn(move || {
+            for _ in 0..5000 {
+                // The cleanup can take the file away.
+                let _ = writer.store(&chunk, &packed);
+            }
+        });
+        while !writing.is_finished() {
+            staging.keep_only(&HashSet::new()).unwrap();
+        }
+        writing.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

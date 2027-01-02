@@ -78,6 +78,39 @@ pub struct DepotRef {
     pub os_bitness: Vec<String>,
 }
 
+/// The patches from one build to another.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PatchManifest {
+    pub(crate) algorithm: String,
+    pub(crate) base_product_id: String,
+    #[serde(default)]
+    pub(crate) depots: Vec<DepotRef>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct PatchListEnvelope {
+    pub(crate) depot: PatchList,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct PatchList {
+    #[serde(default)]
+    pub(crate) items: Vec<PatchItem>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type")]
+pub(crate) enum PatchItem {
+    DepotDiff {
+        md5_source: String,
+        md5_target: String,
+        chunks: Vec<DepotChunk>,
+    },
+    #[serde(other)]
+    Other,
+}
+
 /// Holds the content of all files of a depot that have an `sfcRef`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SmallFilesContainer {
@@ -303,7 +336,12 @@ pub fn sanitize_depot_path(raw: &str) -> Result<PathBuf, NebulaError> {
     Ok(clean)
 }
 
-pub fn meta_url(base_cdn: &str, manifest_hash: &str) -> Result<String, NebulaError> {
+/// `folder` is the one below `/content-system/v2` that holds this kind of list.
+pub(crate) fn list_url(
+    base_cdn: &str,
+    folder: &str,
+    manifest_hash: &str,
+) -> Result<String, NebulaError> {
     if manifest_hash.len() < 4 || !manifest_hash.is_ascii() {
         return Err(NebulaError::Download(format!(
             "invalid manifest hash: {manifest_hash}"
@@ -311,7 +349,7 @@ pub fn meta_url(base_cdn: &str, manifest_hash: &str) -> Result<String, NebulaErr
     }
     let base = base_cdn.trim_end_matches('/');
     Ok(format!(
-        "{base}/content-system/v2/meta/{}/{}/{}",
+        "{base}/content-system/v2/{folder}/{}/{}/{}",
         &manifest_hash[0..2],
         &manifest_hash[2..4],
         manifest_hash
@@ -501,8 +539,10 @@ pub fn ensure_language_offered(
     )))
 }
 
+/// Those to install, of a build or of its patches.
 pub fn select_depots<'a>(
-    manifest: &'a BuildManifest,
+    depots: &'a [DepotRef],
+    base_product_id: &str,
     owned_ids: &HashSet<u64>,
     language: &str,
     include_dlcs: bool,
@@ -517,7 +557,7 @@ pub fn select_depots<'a>(
     };
 
     let product_allowed = |product_id: &str| -> bool {
-        if product_id == manifest.base_product_id {
+        if product_id == base_product_id {
             return true;
         }
         if !include_dlcs {
@@ -530,7 +570,7 @@ pub fn select_depots<'a>(
     };
 
     let mut has_64bit: HashMap<&str, bool> = HashMap::new();
-    for depot in &manifest.depots {
+    for depot in depots {
         if product_allowed(&depot.product_id)
             && lang_matches(depot)
             && depot.os_bitness.iter().any(|b| b == "64")
@@ -539,8 +579,7 @@ pub fn select_depots<'a>(
         }
     }
 
-    manifest
-        .depots
+    depots
         .iter()
         .filter(|depot| {
             if !product_allowed(&depot.product_id) || !lang_matches(depot) {
@@ -1024,11 +1063,17 @@ mod tests {
         owned.insert(1456460669);
         owned.insert(1157299235);
 
-        let selected = select_depots(&build, &owned, "en-US", true);
+        let selected = select_depots(&build.depots, &build.base_product_id, &owned, "en-US", true);
         let hashes: Vec<&str> = selected.iter().map(|d| d.manifest.as_str()).collect();
         assert_eq!(hashes, vec!["aaaa1111", "cccc3333"]);
 
-        let base_only = select_depots(&build, &owned, "en-US", false);
+        let base_only = select_depots(
+            &build.depots,
+            &build.base_product_id,
+            &owned,
+            "en-US",
+            false,
+        );
         let base_hashes: Vec<&str> = base_only.iter().map(|d| d.manifest.as_str()).collect();
         assert_eq!(base_hashes, vec!["aaaa1111"]);
 
@@ -1054,7 +1099,14 @@ mod tests {
                 "depots": [{"manifest": "aa", "productId": "1", "languages": [label]}],
             });
             let build: BuildManifest = serde_json::from_value(build).unwrap();
-            !select_depots(&build, &HashSet::new(), wanted, false).is_empty()
+            !select_depots(
+                &build.depots,
+                &build.base_product_id,
+                &HashSet::new(),
+                wanted,
+                false,
+            )
+            .is_empty()
         };
         for (short, full) in [
             ("en", "en-US"),

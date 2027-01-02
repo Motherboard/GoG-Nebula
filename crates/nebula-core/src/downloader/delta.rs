@@ -25,12 +25,13 @@ use super::depot::{
     merge_depots, small_files_container, unify_path_case, unpack_chunk, FileSpec, MergedDepots,
 };
 use super::fs_safety::{
-    check_available_space, growth_of, hash_file_md5, open_to_write, prepare_contained_parent,
-    validate_relative_symlink_target,
+    available_space, check_available_space, growth_of, hash_file_md5, open_to_write,
+    prepare_contained_parent, validate_relative_symlink_target,
 };
 use super::game_files::{FileChange, GameFiles};
+use super::patch::{apply_patch, Patches};
 use super::secure_link::SecureLinkCache;
-use super::size::{room_for_update, Room, UpdateSize};
+use super::size::{room_beside, room_for_update, PatchCost, Room, UpdateSize};
 use super::staging::{chunk_name, Staging};
 use super::{ConcurrencyMode, DownloadPhase, DownloadProgress, ProgressReporter};
 
@@ -77,25 +78,59 @@ pub struct PlannedLink {
     pub target: String,
 }
 
+/// A file that one of GOG's patches turns into the new one.
+#[derive(Debug, Clone)]
+pub struct PlannedPatch {
+    pub product_id: String,
+    pub rel_path: PathBuf,
+    /// Together they are the patch.
+    pub chunks: Vec<DepotChunk>,
+    pub target_md5: String,
+    pub target_size: u64,
+    /// Room for the new file beside the old one.
+    pub beside: u64,
+    /// What to download without the patch.
+    pub instead_of: Vec<PlannedChunk>,
+}
+
 #[derive(Debug, Clone)]
 pub struct DeltaPlan {
     pub directories: Vec<PathBuf>,
     pub files: Vec<PlannedFile>,
     pub links: Vec<PlannedLink>,
     pub chunks_to_download: Vec<PlannedChunk>,
+    /// Files that are not in `chunks_to_download`. Only a staged update has them.
+    pub patches: Vec<PlannedPatch>,
     /// Only containers with files that are needed.
     pub small_files: Vec<PlannedSmallFiles>,
-    pub bytes_to_download: u64,
     pub bytes_reused: u64,
     pub total_installed_bytes: u64,
     pub tracked_relative_paths: Vec<String>,
 }
 
+impl DeltaPlan {
+    /// Downloads the chunks of these files instead of their patches.
+    fn give_up_patches(&mut self, is_given_up: impl Fn(&PlannedPatch) -> bool) {
+        let patches = std::mem::take(&mut self.patches).into_iter();
+        let (given_up, kept): (Vec<_>, _) = patches.partition(is_given_up);
+        self.patches = kept;
+        let chunks = given_up.into_iter().flat_map(|patch| patch.instead_of);
+        self.chunks_to_download.extend(chunks);
+    }
+
+    pub(super) fn without_patches(mut self) -> Self {
+        self.give_up_patches(|_| true);
+        self
+    }
+}
+
+/// `whole` gets the same bytes.
 fn streaming_range_md5(
     file: &mut File,
     offset: u64,
     len: u64,
     cancel_flag: &AtomicBool,
+    mut whole: Option<&mut Md5>,
     on_read: &mut dyn FnMut(u64),
 ) -> Result<String, NebulaError> {
     if cancel_flag.load(Ordering::Relaxed) {
@@ -112,6 +147,9 @@ fn streaming_range_md5(
         let to_read = (remaining as usize).min(buf.len());
         file.read_exact(&mut buf[..to_read])?;
         hasher.update(&buf[..to_read]);
+        if let Some(whole) = &mut whole {
+            whole.update(&buf[..to_read]);
+        }
         remaining -= to_read as u64;
         on_read(len - remaining);
     }
@@ -123,7 +161,13 @@ pub fn plan_delta(
     depots: &[(String, DepotManifestEnvelope)],
 ) -> Result<DeltaPlan, NebulaError> {
     let never_cancel = AtomicBool::new(false);
-    plan_delta_cancellable(install_dir, depots, &never_cancel, &mut |_, _| {})
+    plan_delta_with_patches(
+        install_dir,
+        depots,
+        &Patches::default(),
+        &never_cancel,
+        &mut |_, _| {},
+    )
 }
 
 /// Bytes read between two reports.
@@ -173,9 +217,10 @@ fn file_md5_matches(
     }
 }
 
-pub fn plan_delta_cancellable(
+fn plan_delta_with_patches(
     install_dir: &Path,
     depots: &[(String, DepotManifestEnvelope)],
+    patches: &Patches,
     cancel_flag: &AtomicBool,
     report: &mut dyn FnMut(u64, u64),
 ) -> Result<DeltaPlan, NebulaError> {
@@ -190,8 +235,8 @@ pub fn plan_delta_cancellable(
 
     let mut files = Vec::with_capacity(file_specs.len());
     let mut chunks_to_download = Vec::new();
+    let mut planned_patches = Vec::new();
     let mut small_files: BTreeMap<usize, Vec<PlannedSfcFile>> = BTreeMap::new();
-    let mut bytes_to_download = 0u64;
     let mut bytes_reused = 0u64;
     let total_installed_bytes = file_specs.values().map(FileSpec::size).sum();
     let mut reports = CheckReports {
@@ -255,6 +300,11 @@ pub fn plan_delta_cancellable(
             .and_then(|_| File::open(&abs_path).ok());
         let existing_len = existing_meta.map(|m| m.len()).unwrap_or(0);
 
+        // Only the exact file that a patch is for can be patched.
+        let target_md5 = spec.md5.filter(|md5| patches.make(md5));
+        let mut whole = target_md5.as_ref().map(|_| Md5::new());
+        let mut whole_end = 0;
+        let mut missing = Vec::new();
         let mut offset = 0u64;
         for chunk in spec.chunks {
             if cancel_flag.load(Ordering::Relaxed) {
@@ -263,9 +313,16 @@ pub fn plan_delta_cancellable(
             let chunk_end = offset.saturating_add(chunk.size);
             let reused = if let Some(ref mut f) = existing_file {
                 if chunk_end <= existing_len {
-                    match streaming_range_md5(f, offset, chunk.size, cancel_flag, &mut |read| {
-                        reports.reading(offset + read)
-                    }) {
+                    whole_end = chunk_end;
+                    let whole = whole.as_mut();
+                    match streaming_range_md5(
+                        f,
+                        offset,
+                        chunk.size,
+                        cancel_flag,
+                        whole,
+                        &mut |read| reports.reading(offset + read),
+                    ) {
                         Ok(actual) => actual.eq_ignore_ascii_case(&chunk.md5),
                         Err(NebulaError::Cancelled) => return Err(NebulaError::Cancelled),
                         Err(_) => false,
@@ -280,8 +337,7 @@ pub fn plan_delta_cancellable(
             if reused {
                 bytes_reused = bytes_reused.saturating_add(chunk.size);
             } else {
-                bytes_to_download = bytes_to_download.saturating_add(chunk.compressed_size);
-                chunks_to_download.push(PlannedChunk {
+                missing.push(PlannedChunk {
                     product_id: depots[spec.depot].0.clone(),
                     rel_path: rel_path.clone(),
                     offset,
@@ -289,6 +345,43 @@ pub fn plan_delta_cancellable(
                 });
             }
             offset = chunk_end;
+        }
+
+        let patch = match (target_md5, whole, &mut existing_file) {
+            (Some(target_md5), Some(mut whole), Some(file)) if !missing.is_empty() => {
+                let rest = existing_len.saturating_sub(whole_end);
+                let read_rest = streaming_range_md5(
+                    file,
+                    whole_end,
+                    rest,
+                    cancel_flag,
+                    Some(&mut whole),
+                    &mut |_| {},
+                );
+                if let Err(NebulaError::Cancelled) = read_rest {
+                    return Err(NebulaError::Cancelled);
+                }
+                // After a read error this is the checksum of something else.
+                let source_md5 = hex_encode(&whole.finalize());
+                let instead_of = missing.iter().map(|c| &c.chunk);
+                patches
+                    .choose(&source_md5, &target_md5, instead_of, install_dir, &abs_path)
+                    .map(|patch| (patch, target_md5))
+            }
+            _ => None,
+        };
+        if let Some((patch, target_md5)) = patch {
+            planned_patches.push(PlannedPatch {
+                product_id: patch.product_id.clone(),
+                rel_path,
+                chunks: patch.chunks.clone(),
+                target_md5,
+                target_size: expected_size,
+                beside: expected_size.min(existing_len),
+                instead_of: missing,
+            });
+        } else {
+            chunks_to_download.extend(missing);
         }
         reports.file_done(expected_size);
     }
@@ -315,8 +408,8 @@ pub fn plan_delta_cancellable(
         files,
         links,
         chunks_to_download,
+        patches: planned_patches,
         small_files,
-        bytes_to_download,
         bytes_reused,
         total_installed_bytes,
         tracked_relative_paths,
@@ -472,13 +565,10 @@ struct ConcurrencyBounds {
 }
 
 fn download_totals(plan: &DeltaPlan) -> (usize, u64) {
-    let containers = || plan.small_files.iter().flat_map(|group| &group.container);
-    (
-        plan.chunks_to_download.len() + containers().count(),
-        containers().fold(plan.bytes_to_download, |sum, chunk| {
-            sum.saturating_add(chunk.compressed_size)
-        }),
-    )
+    let containers = plan.small_files.iter().flat_map(|group| &group.container);
+    let chunks = plan.chunks_to_download.iter().map(|c| &c.chunk);
+    let sizes = chunks.chain(containers).map(|chunk| chunk.compressed_size);
+    (sizes.clone().count(), sizes.fold(0, u64::saturating_add))
 }
 
 fn concurrency_bounds(mode: ConcurrencyMode) -> ConcurrencyBounds {
@@ -954,17 +1044,112 @@ pub(super) async fn execute_delta_plan_with_finishing<F: Future<Output = ()>>(
 pub(super) struct StagedUpdate {
     staging: Staging,
     missing: Vec<PlannedChunk>,
-    chunks_total: usize,
+    missing_of_patches: Vec<PlannedChunk>,
+    /// The chunks this update needs.
+    names: HashSet<String>,
     pub(super) size: UpdateSize,
     pub(super) room: Room,
 }
 
-/// Finds out what is still to download, and whether there is room for it.
+impl StagedUpdate {
+    /// Counts from what is already there.
+    fn start_transfer(
+        &self,
+        plan: &DeltaPlan,
+        bounds: &ConcurrencyBounds,
+        progress_tx: Option<watch::Sender<DownloadProgress>>,
+    ) -> DeltaTransfer {
+        let missing = || self.missing.iter().chain(&self.missing_of_patches);
+        let chunks_total = self.names.len();
+        let chunks_there = chunks_total - missing().count();
+        let bytes_total = self.size.download;
+        let bytes_missing = missing().map(|c| c.chunk.compressed_size).sum::<u64>();
+        let bytes_there = bytes_total - bytes_missing;
+        let transfer = DeltaTransfer {
+            counters: TransferCounters {
+                downloaded_bytes: Arc::new(AtomicU64::new(bytes_there)),
+                completed_chunks: Arc::new(AtomicUsize::new(chunks_there)),
+                active_concurrency: Arc::new(AtomicUsize::new(bounds.initial_target)),
+            },
+            progress: ProgressReporter::new(progress_tx).with_totals(
+                bytes_total,
+                plan.bytes_reused,
+                chunks_total,
+                plan.files.len(),
+            ),
+        };
+        transfer
+            .progress
+            .downloading(bytes_there, chunks_there, bounds.initial_target);
+        transfer
+    }
+
+    /// Downloads the patches first. If GOG does not give them, the update is still possible
+    /// without them, and the chunks that are already there are kept for it.
+    pub(super) async fn download_patches<F: Future<Output = ()> + Unpin>(
+        &mut self,
+        plan: &DeltaPlan,
+        secure_links: &SecureLinkCache,
+        http: &reqwest::Client,
+        concurrency_mode: ConcurrencyMode,
+        progress_tx: Option<watch::Sender<DownloadProgress>>,
+        cancel: &mut F,
+    ) -> Result<(), NebulaError> {
+        let bounds = concurrency_bounds(concurrency_mode);
+        let transfer = self.start_transfer(plan, &bounds, progress_tx);
+        download_chunks(
+            ChunkTarget::Staging(self.staging.clone()),
+            &self.missing_of_patches,
+            bounds,
+            http,
+            &secure_links.for_patches(),
+            &transfer,
+            &mut *cancel,
+        )
+        .await?;
+        self.missing_of_patches.clear();
+        let (staging, names) = (self.staging.clone(), self.names.clone());
+        tokio::task::spawn_blocking(move || staging.keep_only(&names))
+            .await
+            .map_err(|e| NebulaError::Download(format!("update cleanup task failed: {e}")))?
+    }
+}
+
+/// Gives up the patches without room, and finds out what is still to download and
+/// whether there is room for it.
 pub(super) async fn prepare_staged_update<F: Future<Output = ()> + Unpin>(
     install_dir: &Path,
-    plan: &DeltaPlan,
+    plan: DeltaPlan,
     cancel: &mut F,
-) -> Result<StagedUpdate, NebulaError> {
+) -> Result<(DeltaPlan, StagedUpdate), NebulaError> {
+    let dir = install_dir.to_path_buf();
+    run_blocking_cancellable(cancel, "staged update check", move |flag| {
+        check_staged_update(&dir, plan, flag)
+    })
+    .await
+}
+
+fn check_staged_update(
+    install_dir: &Path,
+    mut plan: DeltaPlan,
+    cancel_flag: &AtomicBool,
+) -> Result<(DeltaPlan, StagedUpdate), NebulaError> {
+    let growth = plan
+        .files
+        .iter()
+        .map(|file| growth_of(&install_dir.join(&file.rel_path), file.expected_size))
+        .fold(0, u64::saturating_add);
+    let containers = plan.small_files.iter().flat_map(|group| &group.container);
+    let other_chunks = plan.chunks_to_download.iter().map(|c| &c.chunk);
+    let costs = plan.patches.iter().map(|patch| PatchCost {
+        chunks: &patch.chunks,
+        instead_of: patch.instead_of.iter().map(|c| &c.chunk).collect(),
+        beside: patch.beside,
+    });
+    let other_chunks = other_chunks.chain(containers);
+    let patching = room_beside(install_dir, other_chunks, costs.collect(), growth)?;
+    plan.give_up_patches(|patch| patch.beside > patching);
+
     let staging = Staging::new(install_dir);
     let mut chunks = plan.chunks_to_download.clone();
     for group in &plan.small_files {
@@ -975,17 +1160,30 @@ pub(super) async fn prepare_staged_update<F: Future<Output = ()> + Unpin>(
             chunk: chunk.clone(),
         }));
     }
+    let mut chunks_of_patches = Vec::new();
+    for patch in &plan.patches {
+        chunks_of_patches.extend(patch.chunks.iter().map(|chunk| PlannedChunk {
+            product_id: patch.product_id.clone(),
+            rel_path: patch.rel_path.clone(),
+            offset: 0,
+            chunk: chunk.clone(),
+        }));
+    }
     let mut names = HashSet::new();
-    chunks.retain(|planned| names.insert(chunk_name(&planned.chunk)));
+    let mut is_new = |planned: &PlannedChunk| names.insert(chunk_name(&planned.chunk));
+    chunks.retain(&mut is_new);
+    chunks_of_patches.retain(&mut is_new);
 
-    let (dir, files) = (install_dir.to_path_buf(), plan.files.clone());
-    run_blocking_cancellable(cancel, "staged update check", move |flag| {
-        staging.keep_only(&names)?;
-        let chunks_total = chunks.len();
-        let mut download = 0u64;
+    let mut kept = names.clone();
+    let instead_of_patches = plan.patches.iter().flat_map(|patch| &patch.instead_of);
+    kept.extend(instead_of_patches.map(|c| chunk_name(&c.chunk)));
+    staging.keep_only(&kept)?;
+
+    let mut download = 0u64;
+    let mut find_missing = |chunks: Vec<PlannedChunk>| {
         let mut missing = Vec::new();
         for planned in chunks {
-            if flag.load(Ordering::Relaxed) {
+            if cancel_flag.load(Ordering::Relaxed) {
                 return Err(NebulaError::Cancelled);
             }
             download = download.saturating_add(planned.chunk.compressed_size);
@@ -993,29 +1191,36 @@ pub(super) async fn prepare_staged_update<F: Future<Output = ()> + Unpin>(
                 missing.push(planned);
             }
         }
-        let size = UpdateSize {
-            download,
-            growth: files
-                .iter()
-                .map(|file| growth_of(&dir.join(&file.rel_path), file.expected_size))
-                .fold(0, u64::saturating_add),
-            can_update_in_place: true,
-            is_downloaded: missing.is_empty(),
-        };
-        let room = room_for_update(&dir, &size)?;
-        Ok(StagedUpdate {
-            staging,
-            missing,
-            chunks_total,
-            size,
-            room,
-        })
-    })
-    .await
+        Ok(missing)
+    };
+    let missing = find_missing(chunks)?;
+    let missing_of_patches = find_missing(chunks_of_patches)?;
+    let size = UpdateSize {
+        download,
+        growth,
+        patching,
+        can_update_in_place: true,
+        is_downloaded: missing.is_empty() && missing_of_patches.is_empty(),
+    };
+    let room = room_for_update(install_dir, &size)?;
+    // The chunks kept for an update without patches were counted as room.
+    let patches = missing_of_patches.iter().map(|c| c.chunk.compressed_size);
+    if room == Room::Enough && available_space(install_dir)? < patches.sum() {
+        staging.keep_only(&names)?;
+    }
+    let update = StagedUpdate {
+        staging,
+        missing,
+        missing_of_patches,
+        names,
+        size,
+        room,
+    };
+    Ok((plan, update))
 }
 
-/// Downloads everything before it changes the game. Until then the update can be
-/// cancelled or fail, and the game is as before.
+/// Downloads everything but the patches, which must be there, before it changes the
+/// game. Until then the update can be cancelled or fail, and the game is as before.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_staged_update<F: Future<Output = ()> + Unpin>(
     files: &GameFiles,
@@ -1027,41 +1232,13 @@ pub(super) async fn execute_staged_update<F: Future<Output = ()> + Unpin>(
     progress_tx: Option<watch::Sender<DownloadProgress>>,
     cancel: &mut F,
 ) -> Result<(DownloadProgress, FileChange), NebulaError> {
-    let StagedUpdate {
-        staging,
-        missing,
-        chunks_total,
-        size:
-            UpdateSize {
-                download: bytes_total,
-                growth,
-                ..
-            },
-        ..
-    } = update;
-    let bytes_missing = missing.iter().map(|c| c.chunk.compressed_size).sum::<u64>();
     let bounds = concurrency_bounds(concurrency_mode);
-    let transfer = DeltaTransfer {
-        counters: TransferCounters {
-            downloaded_bytes: Arc::new(AtomicU64::new(bytes_total - bytes_missing)),
-            completed_chunks: Arc::new(AtomicUsize::new(chunks_total - missing.len())),
-            active_concurrency: Arc::new(AtomicUsize::new(bounds.initial_target)),
-        },
-        progress: ProgressReporter::new(progress_tx).with_totals(
-            bytes_total,
-            plan.bytes_reused,
-            chunks_total,
-            plan.files.len(),
-        ),
-    };
-    transfer.progress.downloading(
-        bytes_total - bytes_missing,
-        chunks_total - missing.len(),
-        bounds.initial_target,
-    );
+    let mut transfer = update.start_transfer(plan, &bounds, progress_tx);
+    let to_install = update.size.room_to_install();
+    let (bytes_total, chunks_total) = (update.size.download, update.names.len());
     download_chunks(
-        ChunkTarget::Staging(staging.clone()),
-        &missing,
+        ChunkTarget::Staging(update.staging.clone()),
+        &update.missing,
         bounds,
         http,
         secure_links,
@@ -1070,36 +1247,74 @@ pub(super) async fn execute_staged_update<F: Future<Output = ()> + Unpin>(
     )
     .await?;
 
-    let (files, plan, progress) = (files.clone(), plan.clone(), transfer.progress.clone());
-    let change = tokio::task::spawn_blocking(move || {
-        install_staged_update(&files, &plan, &staging, growth, &progress)
+    let (files, owned_plan) = (files.clone(), plan.clone());
+    let (staging, progress) = (update.staging, transfer.progress.clone());
+    let (change, chunks_of_failed) = tokio::task::spawn_blocking(move || {
+        install_staged_update(&files, &owned_plan, &staging, to_install, &progress)
     })
     .await
     .map_err(|e| NebulaError::Download(format!("update install task failed: {e}")))??;
+
+    if !chunks_of_failed.is_empty() {
+        let more = chunks_of_failed.iter().map(|c| c.chunk.compressed_size);
+        transfer.progress = transfer.progress.with_totals(
+            bytes_total.saturating_add(more.sum()),
+            plan.bytes_reused,
+            chunks_total + chunks_of_failed.len(),
+            plan.files.len(),
+        );
+        // The game is already changed, so this can't be cancelled.
+        download_chunks(
+            ChunkTarget::Files(change.dir().to_path_buf()),
+            &chunks_of_failed,
+            concurrency_bounds(concurrency_mode),
+            http,
+            secure_links,
+            &transfer,
+            &mut std::future::pending::<()>(),
+        )
+        .await?;
+    }
+
+    let (dir, plan) = (change.dir().to_path_buf(), plan.clone());
+    tokio::task::spawn_blocking(move || {
+        finish_files(&dir, &plan, &AtomicBool::new(false))?;
+        // Last, so that no file of this plan is ever written through one of them.
+        create_depot_links(&dir, &plan.links)
+    })
+    .await
+    .map_err(|e| NebulaError::Download(format!("file finishing task failed: {e}")))??;
     Ok((transfer.completed(), change))
 }
 
 /// Changes the game, from staged chunks only. If this fails, the next update goes on
 /// from the same chunks.
+///
+/// Also returns what to download for the files whose patch failed. They are as before.
 fn install_staged_update(
     files: &GameFiles,
     plan: &DeltaPlan,
     staging: &Staging,
-    growth: u64,
+    to_install: u64,
     progress: &ProgressReporter,
-) -> Result<FileChange, NebulaError> {
+) -> Result<(FileChange, Vec<PlannedChunk>), NebulaError> {
     let chunks = plan.chunks_to_download.iter().map(|c| &c.chunk);
     let containers = plan.small_files.iter().flat_map(|group| &group.container);
-    let total = chunks.chain(containers).map(|c| c.size).sum();
+    let patched = plan.patches.iter().map(|patch| patch.target_size);
+    let total = chunks
+        .chain(containers)
+        .map(|c| c.size)
+        .chain(patched)
+        .sum();
     progress.installing(0, total);
 
     // Else the mark could survive a power cut that the downloaded pieces do not.
     sync_disk_of(files.dir())?;
     // The download can have taken hours, and something else can have filled the disk.
-    check_available_space(files.dir(), growth)?;
+    check_available_space(files.dir(), to_install)?;
     let change = files.begin_change()?;
-    write_staged_update(&change, plan, staging, total, progress)?;
-    Ok(change)
+    let chunks_of_failed = write_staged_update(&change, plan, staging, total, progress)?;
+    Ok((change, chunks_of_failed))
 }
 
 fn write_staged_update(
@@ -1108,7 +1323,7 @@ fn write_staged_update(
     staging: &Staging,
     total: u64,
     progress: &ProgressReporter,
-) -> Result<(), NebulaError> {
+) -> Result<Vec<PlannedChunk>, NebulaError> {
     let install_dir = change.dir();
     let mut installed = 0;
     let not_cancelled = AtomicBool::new(false);
@@ -1126,15 +1341,27 @@ fn write_staged_update(
             progress.installing(installed, total);
         }
     }
-    finish_files(install_dir, plan, &not_cancelled)?;
-    // Last, so that no file of this plan is ever written through one of them.
-    create_depot_links(install_dir, &plan.links)
+    let mut chunks_of_failed = Vec::new();
+    for patch in &plan.patches {
+        let applied = apply_patch(change, patch, staging, &mut |written| {
+            progress.installing(installed + written, total)
+        });
+        if let Err(error) = applied {
+            let path = patch.rel_path.display();
+            warn!(%path, %error, "patching failed; downloading the chunks");
+            chunks_of_failed.extend_from_slice(&patch.instead_of);
+        }
+        installed += patch.target_size;
+        progress.installing(installed, total);
+    }
+    Ok(chunks_of_failed)
 }
 
 pub(super) async fn plan_delta_async<F: Future<Output = ()> + Unpin>(
     install_dir: &Path,
     mut depots: Vec<(String, DepotManifestEnvelope)>,
     os: GameOs,
+    patches: Patches,
     progress: &ProgressReporter,
     cancel: &mut F,
 ) -> Result<DeltaPlan, NebulaError> {
@@ -1143,9 +1370,13 @@ pub(super) async fn plan_delta_async<F: Future<Output = ()> + Unpin>(
     progress.phase(DownloadPhase::PlanningDelta);
     run_blocking_cancellable(cancel, "delta planning", move |flag| {
         unify_path_case(&dir_owned, os, &mut depots)?;
-        plan_delta_cancellable(&dir_owned, &depots, flag, &mut |checked, total| {
-            progress.checking(checked, total)
-        })
+        plan_delta_with_patches(
+            &dir_owned,
+            &depots,
+            &patches,
+            flag,
+            &mut |checked, total| progress.checking(checked, total),
+        )
     })
     .await
 }
@@ -1446,9 +1677,10 @@ mod tests {
 
         let mut reports = Vec::new();
         let not_cancelled = AtomicBool::new(false);
-        let plan = plan_delta_cancellable(
+        let plan = plan_delta_with_patches(
             &dir,
             &[("100".into(), depot)],
+            &Patches::default(),
             &not_cancelled,
             &mut |checked, total| reports.push((checked / MIB as u64, total / MIB as u64)),
         )
@@ -1483,8 +1715,14 @@ mod tests {
             },
         };
         let flag = std::sync::atomic::AtomicBool::new(true);
-        let err = plan_delta_cancellable(&dir, &[("100".into(), depot)], &flag, &mut |_, _| {})
-            .unwrap_err();
+        let err = plan_delta_with_patches(
+            &dir,
+            &[("100".into(), depot)],
+            &Patches::default(),
+            &flag,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
         assert!(matches!(err, NebulaError::Cancelled));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1523,7 +1761,13 @@ mod tests {
         let flag = Arc::new(AtomicBool::new(false));
         let setter = cancel_after_200ms(&flag);
         let start = std::time::Instant::now();
-        let res = plan_delta_cancellable(&dir, &[("100".into(), depot)], &flag, &mut |_, _| {});
+        let res = plan_delta_with_patches(
+            &dir,
+            &[("100".into(), depot)],
+            &Patches::default(),
+            &flag,
+            &mut |_, _| {},
+        );
         let elapsed = start.elapsed();
         setter.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
