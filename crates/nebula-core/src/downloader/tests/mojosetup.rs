@@ -4,6 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,7 +19,7 @@ use crate::downloader::test_support::{
 };
 use crate::downloader::{
     estimate_update_size, install_game, update_game, verify_game, ConcurrencyMode, DownloadOptions,
-    UpdateOptions,
+    InstallSummary, UpdateOptions,
 };
 use crate::error::NebulaError;
 use crate::library::LibraryClient;
@@ -963,6 +964,101 @@ async fn test_mojosetup_fails_after_exhausting_failed_installer_request_retries(
         "expected exactly MAX_INSTALLER_TRANSIENT_RETRIES + 1 attempts"
     );
     let _ = fs::remove_dir_all(&root);
+}
+
+/// Installs a game whose next `times` installer requests fail with `fault`. The first
+/// `on_disk` bytes are there from an earlier try. Also returns the number of requests.
+async fn install_with_faults(
+    name: &str,
+    on_disk: usize,
+    fault: MockInstallerFault,
+    times: usize,
+) -> (Result<InstallSummary, NebulaError>, usize) {
+    let sh = mojo_v("v1");
+    let root = unique_test_dir(name);
+    let install_dir = root.join("game");
+    fs::create_dir_all(&install_dir).unwrap();
+    let part = install_dir.join(installer_part_name("en3installer0", "1.0.0"));
+    fs::write(part, &sh[..on_disk]).unwrap();
+    let mut offer = MockMojoOffer::new("1.0.0", sh);
+    offer.fail_next_n_with = Some((fault, times));
+    let srv = spawn_mock_mojosetup_server("9117", offer).await;
+
+    let result = install_mock_linux_game(&srv, 9117, &install_dir).await;
+
+    if result.is_ok() {
+        assert_eq!(fs::read(install_dir.join("game.bin")).unwrap(), b"ELF-v1");
+    }
+    let _ = fs::remove_dir_all(&root);
+    (result, srv.installer_requests.load(Ordering::SeqCst))
+}
+
+#[tokio::test]
+async fn test_mojosetup_goes_on_while_each_connection_brings_something() {
+    let interruptions = MAX_INSTALLER_TRANSIENT_RETRIES + 2;
+    let size = mojo_v("v1").len();
+    assert!(size > 30 + 40 * interruptions, "{size}");
+
+    let fault = MockInstallerFault::BreakOff(40);
+    let (result, requests) = install_with_faults("mojo_poor_line", 30, fault, interruptions).await;
+
+    let summary = result.expect("every connection brought something");
+    assert_eq!(requests, interruptions + 1);
+    assert_eq!(summary.bytes_reused, 30, "only what an earlier try left");
+    assert_eq!(summary.bytes_downloaded, size as u64 - 30);
+}
+
+#[tokio::test]
+async fn test_mojosetup_gives_up_if_connections_bring_nothing_new() {
+    for (name, fault) in [
+        ("mojo_no_bytes", MockInstallerFault::BreakOff(0)),
+        ("mojo_no_range", MockInstallerFault::BreakOffFromStart(40)),
+    ] {
+        let attempts = install_with_faults(name, 40, fault, usize::MAX);
+        let (result, requests) = tokio::time::timeout(Duration::from_secs(20), attempts)
+            .await
+            .unwrap_or_else(|_| panic!("{name} never ends"));
+
+        let err = result.expect_err(name);
+        assert!(matches!(err, NebulaError::Http(_)), "{name}: {err:?}");
+        assert_eq!(requests, MAX_INSTALLER_TRANSIENT_RETRIES + 1, "{name}");
+    }
+}
+
+/// The useless file that was deleted was longer than what each connection brings.
+#[tokio::test]
+async fn test_mojosetup_goes_on_after_it_had_to_start_over() {
+    let sh = mojo_v("v1");
+    let interruptions = MAX_INSTALLER_TRANSIENT_RETRIES + 2;
+    let root = unique_test_dir("mojo_start_over");
+    let install_dir = root.join("game");
+    fs::create_dir_all(&install_dir).unwrap();
+    let part = install_dir.join(installer_part_name("en3installer0", "1.0.0"));
+    fs::write(part, vec![b'Z'; sh.len() + 1]).unwrap();
+    let mut offer = MockMojoOffer::new("1.0.0", sh);
+    // Nebula then finds out only from the server that the file is too long.
+    offer.hide_size = true;
+    offer.with_checksum = false;
+    offer.fail_next_n_with = Some((MockInstallerFault::BreakOff(40), interruptions));
+    let srv = spawn_mock_mojosetup_server("9118", offer).await;
+
+    let result = install_mock_linux_game(&srv, 9118, &install_dir).await;
+
+    result.expect("every connection brought something");
+    assert_eq!(fs::read(install_dir.join("game.bin")).unwrap(), b"ELF-v1");
+    let requests = srv.installer_requests.load(Ordering::SeqCst);
+    assert_eq!(requests, 1 + interruptions + 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn test_mojosetup_counts_reused_bytes_if_the_first_request_fails() {
+    let fault = MockInstallerFault::Status(503);
+    let (result, _) = install_with_faults("mojo_reused_after_503", 40, fault, 1).await;
+
+    let summary = result.unwrap();
+    assert_eq!(summary.bytes_reused, 40);
+    assert_eq!(summary.bytes_downloaded, mojo_v("v1").len() as u64 - 40);
 }
 
 /// A Linux game (9001) at `version` with a DLC (9002) of one file each.
