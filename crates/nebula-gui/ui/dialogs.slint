@@ -641,6 +641,7 @@ export component RunnerSettingsModal inherits Rectangle {
 
         Rectangle { height: 1px; background: Theme.border; }
         HorizontalLayout {
+            spacing: 8px;
             Text {
                 text: "GoG-Nebula " + root.version;
                 color: Theme.text-muted;
@@ -648,12 +649,8 @@ export component RunnerSettingsModal inherits Rectangle {
                 vertical-alignment: center;
                 horizontal-stretch: 1;
             }
-            HorizontalLayout {
-                spacing: 8px;
-                alignment: end;
-                NebulaButton { label: "Cancel"; clicked => { root.close(); } }
-                NebulaButton { label: "Save Settings"; primary: true; clicked => { root.save(); } }
-            }
+            NebulaButton { label: "Cancel"; clicked => { root.close(); } }
+            NebulaButton { label: "Save Settings"; primary: true; clicked => { root.save(); } }
         }
     }
 }

@@ -25,8 +25,16 @@ pub fn describe(version: &str, root: &Path) -> String {
 
 /// What it says, if it succeeds.
 pub fn git(root: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git").args(args).current_dir(root).output();
-    let output = output.ok().filter(|output| output.status.success())?;
+    let mut command = Command::new("git");
+    command.args(args).current_dir(root);
+    // A Git that started this, as `git rebase -x` does, may mean another one.
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+        command.env_remove(name);
+    }
+    let output = command
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
     Some(String::from_utf8(output.stdout).ok()?.trim().into())
 }
 
@@ -57,10 +65,7 @@ mod tests {
         }
 
         fn git(&self, args: &[&str]) -> String {
-            let git = Command::new("git").args(args).current_dir(&self.0).output();
-            let git = git.unwrap();
-            assert!(git.status.success(), "{args:?}: {git:?}");
-            String::from_utf8(git.stdout).unwrap().trim().into()
+            git(&self.0, args).unwrap_or_else(|| panic!("git {args:?} failed"))
         }
     }
 
@@ -81,11 +86,32 @@ mod tests {
             fs::write(repo.0.join(file), "new").unwrap();
         }
         assert_eq!(describe("1.2.3", &repo.0), clean);
-        fs::write(repo.0.join("crates/a.rs"), "new").unwrap();
         let changed = format!("1.2.3 ({commit}, modified)");
-        assert_eq!(describe("1.2.3", &repo.0), changed);
+        for file in ["Cargo.toml", "Cargo.lock", "crates/a.rs"] {
+            assert_eq!(describe("1.2.3", &repo.0), clean);
+            fs::write(repo.0.join(file), "new").unwrap();
+            assert_eq!(describe("1.2.3", &repo.0), changed, "{file}");
+            fs::write(repo.0.join(file), "old").unwrap();
+        }
+        fs::write(repo.0.join("crates/a.rs"), "new").unwrap();
         repo.git(&["add", "."]);
         assert_eq!(describe("1.2.3", &repo.0), changed);
+    }
+
+    /// As in `git rebase -x "cargo test"` in a linked worktree.
+    #[test]
+    fn test_repository_of_a_calling_git_is_left_alone() {
+        let name = format!("nebula_version_caller_{}", std::process::id());
+        let caller = std::env::temp_dir().join(name);
+        let other = "build_info::tests::test_sources_without_git_have_only_the_version";
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", other])
+            .env("GIT_DIR", &caller)
+            .output()
+            .unwrap();
+        let touched = caller.exists();
+        let _ = fs::remove_dir_all(&caller);
+        assert!(!touched && child.status.success(), "{child:?}");
     }
 
     #[test]
