@@ -468,8 +468,8 @@ impl UiSink for SlintUiSink {
                     ui.set_has_active_job(true);
                     ui.set_job_heading(SharedString::from(format!(
                         "{} {}",
-                        j.kind.verb(),
-                        j.title
+                        j.job.kind.verb(),
+                        j.job.title
                     )));
                     ui.set_job_phase(SharedString::from(j.phase_label));
                     ui.set_job_fraction_milli(j.progress_fraction_milli);

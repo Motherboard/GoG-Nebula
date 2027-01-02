@@ -16,7 +16,6 @@ use super::SocialRuntime;
 use crate::join_state::{is_plain_code, resolve_join, JoinAction, JoinContext, JoinTarget};
 use crate::social_state::{invite_title, HeldLaunchView};
 use crate::state::{GameKey, GameTab};
-use crate::worker::jobs::ActiveJobHandle;
 use crate::worker::WorkerState;
 
 /// A friend's game session to join.
@@ -56,7 +55,7 @@ impl WorkerState {
                     (slug.as_str(), run)
                 })
                 .collect(),
-            job: self.active_job.as_ref().map(ActiveJobHandle::as_job_ref),
+            job: self.job(),
         }
     }
 
@@ -196,39 +195,33 @@ impl WorkerState {
         };
         let runtime = self.social_runtime.as_ref();
         let held = runtime.and_then(|r| Some((r, r.held_launch.as_ref()?)));
-        if held.is_some_and(|(runtime, held)| is_old(runtime, held)) {
-            self.take_held_launch();
+        let old = held.filter(|(runtime, held)| is_old(runtime, held));
+        if let Some(key) = old.map(|(_, held)| held.key) {
+            self.take_held_launch(key);
         }
     }
 
-    fn take_held_launch(&mut self) -> Option<HeldLaunch> {
-        self.social_runtime.as_mut()?.held_launch.take()
-    }
-
-    fn is_held(&self, key: u64) -> bool {
-        let held = self.social_runtime.as_ref().map(|r| &r.held_launch);
-        held.is_some_and(|held| held.as_ref().is_some_and(|h| h.key == key))
+    fn take_held_launch(&mut self, key: u64) -> Option<HeldLaunch> {
+        let held = &mut self.social_runtime.as_mut()?.held_launch;
+        held.take_if(|held| held.key == key)
     }
 
     /// The user has seen the launch options and wants the game to start.
     pub(super) fn launch_held(&mut self, key: u64) {
         // Things may have changed since the click.
         self.drop_old_held_launch();
-        if !self.is_held(key) {
+        let Some(held) = self.take_held_launch(key) else {
             debug!("cannot launch: the question is gone");
             return;
-        }
-        if let Some(held) = self.take_held_launch() {
-            debug!(slug = held.slug, "the launch options were accepted");
-            let code = held.session.connection_string;
-            self.start_game_launch(&held.slug, false, Some(code));
-        }
+        };
+        debug!(slug = held.slug, "the launch options were accepted");
+        let code = held.session.connection_string;
+        self.start_game_launch(&held.slug, false, Some(code));
     }
 
     pub(super) fn cancel_held(&mut self, key: u64) {
-        if self.is_held(key) {
+        if self.take_held_launch(key).is_some() {
             debug!("the launch options were refused");
-            self.take_held_launch();
         }
     }
 
