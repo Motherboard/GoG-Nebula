@@ -322,8 +322,8 @@ impl WorkerState {
                         }
                         self.refresh_local_info().await;
                         if kind == JobKind::Install {
-                            self.tab = GameTab::Installed;
-                            self.selected_key = Some(GameKey::Installed(summary.slug.clone()));
+                            let key = GameKey::Installed(summary.slug.clone());
+                            self.show_game(GameTab::Installed, key);
                             self.reset_cover();
                         }
                         if matches!(kind, JobKind::Install | JobKind::Update) {

@@ -249,10 +249,7 @@ impl WorkerState {
 
     fn show_in_library(&mut self, game_id: String) {
         self.friends_open = false;
-        self.tab = GameTab::Library;
-        self.selected_key = Some(GameKey::Library(game_id));
-        self.search.clear();
-        self.sink.clear_search();
+        self.show_game(GameTab::Library, GameKey::Library(game_id));
         self.push_snapshot_and_maybe_cover();
     }
 }

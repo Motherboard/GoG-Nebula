@@ -539,7 +539,7 @@ export component ProgressCard inherits VerticalLayout {
         HorizontalLayout {
             spacing: 12px;
             Text {
-                text: root.phase + (root.fraction-milli > 0 ? " (" + Math.round(root.fraction-milli / 10) + "%)" : "");
+                text: root.phase + (root.fraction-milli > 0 ? " (" + Math.floor(root.fraction-milli / 10) + "%)" : "");
                 color: Theme.text;
                 font-size: 12px;
                 font-weight: 600;

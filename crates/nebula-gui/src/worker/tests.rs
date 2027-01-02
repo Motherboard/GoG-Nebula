@@ -4062,6 +4062,63 @@ async fn test_worker_save_added_game_stores_detected_install_dir_when_dir_empty(
 }
 
 #[tokio::test]
+async fn test_a_search_does_not_hide_a_new_game() {
+    let cfg_dir = temp_dir("search_new_game");
+    let exe = cfg_dir.join("start.sh");
+    std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+    let info = r#"{"gameId":"7","rootGameId":"7","name":"Unreal Gold"}"#;
+    std::fs::write(cfg_dir.join("goggame-7.info"), info).unwrap();
+    sign_in_owning(&cfg_dir, &[7]);
+    let mut config = AppConfig::default_for_host();
+    config.games.clear();
+    config.save_atomic(&config_file_path(&cfg_dir)).unwrap();
+    let sink = Arc::new(MockSink::default());
+    let mut state = WorkerState {
+        config,
+        ..test_state(&cfg_dir, sink.clone())
+    };
+    // How many games the list shows, and how often the search field was cleared.
+    let shown = || {
+        let rows = sink.snapshots.lock().unwrap().last().unwrap().rows.len();
+        (rows, *sink.search_cleared.lock().unwrap())
+    };
+    let search = || UiCommand::SetSearch("other".into());
+    let done = || InstallSummary {
+        slug: "unreal-gold".into(),
+        name: "Unreal Gold".into(),
+        build_id: "1".into(),
+        version_name: "1".into(),
+        install_dir: cfg_dir.clone(),
+        exe: exe.clone(),
+        bytes_downloaded: 1,
+        bytes_reused: 0,
+        files_removed: 0,
+    };
+
+    state.handle_command(search()).await;
+    let draft = AddExistingDraft {
+        exe: exe.to_string_lossy().into_owned(),
+        slug: "unreal-gold".into(),
+        name: "Unreal Gold".into(),
+        os: GameOs::Linux,
+        ..AddExistingDraft::default()
+    };
+    state.handle_command(UiCommand::SaveAddedGame(draft)).await;
+    assert_eq!(shown(), (1, 1), "added");
+
+    for (kind, expected) in [(JobKind::Install, (1, 2)), (JobKind::Update, (0, 2))] {
+        state.handle_command(search()).await;
+        assert_eq!(shown().0, 0);
+        state.active_job = Some(active_job(1, sample_job("unreal-gold", kind)));
+        let outcome = JobOutcome::Done(done());
+        let finished = InternalEvent::JobFinished { job_id: 1, outcome };
+        state.handle_internal(finished).await;
+        assert_eq!(shown(), expected, "{kind:?}");
+    }
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
+#[tokio::test]
 async fn test_worker_update_or_verify_cancels_inflight_update_check_for_same_game() {
     for (kind, footer) in [
         (
