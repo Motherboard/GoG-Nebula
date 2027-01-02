@@ -3118,6 +3118,8 @@ async fn test_worker_sign_out_resets_cover_and_discards_late_cover_for_local_gam
     let mut cfg = AppConfig::default_for_host();
     cfg.games.clear();
     let sink = Arc::new(MockSink::default());
+    let mut cover_slot = TaskSlot::default();
+    let gen_before = cover_slot.start(|_| tokio::spawn(std::future::pending()));
     let mut state = WorkerState {
         config: cfg,
         library_cache: Some(LibraryCache {
@@ -3139,21 +3141,22 @@ async fn test_worker_sign_out_resets_cover_and_discards_late_cover_for_local_gam
         }),
         tab: GameTab::Library,
         selected_key: Some(GameKey::Library("9001".into())),
-        cover_gen: 5,
-        cover_task: Some(tokio::spawn(std::future::pending())),
+        cover_slot,
         last_cover_key: Some("9001".into()),
         auth_view: AuthView::of(&tokens_of("42", "acct_a")),
         ..test_state(&cfg_dir, sink.clone())
     };
 
-    let gen_before = state.cover_gen;
     state
         .handle_command(UiCommand::SignOut {
             expected_user_id: "42".into(),
             remove_library: true,
         })
         .await;
-    assert!(state.cover_gen > gen_before, "SignOut must bump cover_gen");
+    assert!(
+        state.cover_slot.generation() > gen_before,
+        "SignOut must end the cover task"
+    );
 
     // Late CoverReady from pre-signout generation must be ignored
     state
@@ -3174,6 +3177,34 @@ async fn test_worker_sign_out_resets_cover_and_discards_late_cover_for_local_gam
             .all(|(g, has_img)| *g != gen_before || !*has_img),
         "stale pre-signout cover must never be pushed to UI"
     );
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
+#[tokio::test]
+async fn test_a_cover_is_loaded_once_and_goes_with_its_game() {
+    let cfg_dir = temp_dir("cover_once");
+    let sink = Arc::new(MockSink::default());
+    let mut state = test_state(&cfg_dir, sink.clone());
+    let exe = cfg_dir.join("g1.sh");
+    state.config.games = BTreeMap::from([("g1", Some("1001")), ("no_cover", None)].map(
+        |(slug, gog_id)| {
+            let game = sample_game(slug, gog_id, GameOs::Linux, exe.clone());
+            (slug.to_string(), game)
+        },
+    ));
+    state.selected_key = Some(GameKey::Installed("g1".into()));
+
+    state.push_snapshot_and_maybe_cover();
+    state.push_snapshot_and_maybe_cover();
+
+    assert!(state.cover_slot.is_running());
+    assert_eq!(*sink.covers.lock().unwrap(), [(1, false)]);
+
+    state.selected_key = Some(GameKey::Installed("no_cover".into()));
+    state.push_snapshot_and_maybe_cover();
+
+    assert!(!state.cover_slot.is_running());
+    assert_eq!(*sink.covers.lock().unwrap(), [(1, false), (2, false)]);
     let _ = std::fs::remove_dir_all(&cfg_dir);
 }
 
@@ -4784,9 +4815,6 @@ async fn test_sign_out_ends_the_session() {
     state
         .sync_slot
         .start(|_| tokio::spawn(std::future::pending()));
-    let warm = tokio::spawn(std::future::pending::<()>());
-    let warm_abort = warm.abort_handle();
-    state.token_warm_task = Some(warm);
 
     state.handle_command(sign_out("111")).await;
 
@@ -4794,9 +4822,6 @@ async fn test_sign_out_ends_the_session() {
     assert!(!state.auth_view.logged_in);
     assert_eq!(state.social_generation, 1);
     assert!(!state.sync_slot.is_running());
-    assert!(state.token_warm_task.is_none());
-    tokio::task::yield_now().await;
-    assert!(warm_abort.is_finished());
     assert!(state.library_cache.is_some(), "the library was to be kept");
     assert!(closed_account_modals(&sink));
     assert_eq!(banners(&sink), [(false, "Signed out of GOG.".to_string())]);

@@ -433,9 +433,7 @@ struct WorkerState {
     running_games: HashMap<String, RunningGameHandle>,
     active_job: Option<ActiveJobHandle>,
     next_job_id: u64,
-    token_warm_task: Option<JoinHandle<()>>,
-    cover_gen: u64,
-    cover_task: Option<JoinHandle<()>>,
+    cover_slot: TaskSlot,
     last_cover_key: Option<String>,
     auth_client: AuthClient,
     library_client: LibraryClient,
@@ -486,9 +484,7 @@ impl WorkerState {
             running_games: HashMap::new(),
             active_job: None,
             next_job_id: 0,
-            token_warm_task: None,
-            cover_gen: 0,
-            cover_task: None,
+            cover_slot: TaskSlot::default(),
             last_cover_key: None,
             auth_client: services.auth_client,
             library_client: services.library_client,
@@ -593,12 +589,9 @@ impl WorkerState {
     }
 
     fn reset_cover(&mut self) {
-        if let Some(handle) = self.cover_task.take() {
-            handle.abort();
-        }
-        self.cover_gen = self.cover_gen.wrapping_add(1);
+        let generation = self.cover_slot.cancel();
         self.last_cover_key = None;
-        self.sink.push_cover(self.cover_gen, None);
+        self.sink.push_cover(generation, None);
     }
 
     fn footer_status(&self) -> String {
@@ -740,27 +733,21 @@ impl WorkerState {
         let new_cover_id = cover_target.as_ref().map(|(id, _)| id.clone());
         if new_cover_id != self.last_cover_key {
             self.last_cover_key = new_cover_id;
-            if let Some(handle) = self.cover_task.take() {
-                handle.abort();
-            }
-            self.cover_gen = self.cover_gen.wrapping_add(1);
-            let gen = self.cover_gen;
-            self.sink.push_cover(gen, None);
-
-            if let Some((gog_id, image_prefix)) = cover_target {
+            let generation = if let Some((gog_id, image_prefix)) = cover_target {
                 let http = self.cover_http.clone();
                 let covers_dir = covers_cache_dir(&self.cache_dir);
                 let ev_tx = self.ev_tx.clone();
-                self.cover_task = Some(tokio::spawn(async move {
-                    let cover =
-                        load_or_fetch_cover(&http, &covers_dir, &gog_id, image_prefix.as_deref())
-                            .await;
-                    let _ = ev_tx.send(InternalEvent::CoverReady {
-                        generation: gen,
-                        cover,
-                    });
-                }));
-            }
+                self.cover_slot.start(|generation| {
+                    tokio::spawn(async move {
+                        let prefix = image_prefix.as_deref();
+                        let cover = load_or_fetch_cover(&http, &covers_dir, &gog_id, prefix).await;
+                        let _ = ev_tx.send(InternalEvent::CoverReady { generation, cover });
+                    })
+                })
+            } else {
+                self.cover_slot.cancel()
+            };
+            self.sink.push_cover(generation, None);
         }
     }
 
@@ -795,9 +782,7 @@ impl WorkerState {
         if !job.is_some_and(ActiveJobHandle::is_in_critical_phase) {
             self.auth_client.begin_shutdown();
         }
-        if let Some(h) = self.cover_task.take() {
-            h.abort();
-        }
+        self.cover_slot.cancel();
         self.sync_slot.cancel();
         self.update_scheduler.abort_all();
         let mut joins: Vec<JoinHandle<()>> = Vec::new();
@@ -829,16 +814,9 @@ impl WorkerState {
             }
         };
         let _ = tokio::join!(games_fut, job_fut, social_fut);
-        self.auth_client.begin_shutdown();
-        let warm_task = self.token_warm_task.take();
-        let auth_client = self.auth_client.clone();
-        let _ = tokio::time::timeout(AuthClient::SHUTDOWN_WAIT_TIMEOUT, async {
-            if let Some(warm) = warm_task {
-                let _ = warm.await;
-            }
-            auth_client.wait_for_inflight_refresh().await;
-        })
-        .await;
+        self.auth_client
+            .shutdown_and_wait(AuthClient::SHUTDOWN_WAIT_TIMEOUT)
+            .await;
         self.sink.push_quit_ready();
     }
 }
