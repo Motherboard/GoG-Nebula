@@ -4151,6 +4151,28 @@ async fn test_worker_cancel_active_job_is_ignored_during_critical_phase() {
     let _ = std::fs::remove_dir_all(&cfg_dir);
 }
 
+/// The view of a job may be a little late.
+#[tokio::test]
+async fn test_cancelling_looks_at_the_newest_progress() {
+    let cfg_dir = temp_dir("cancel_newest_progress");
+    let mut state = test_state(&cfg_dir, Arc::new(MockSink::default()));
+    for (phase, in_critical_phase, can_cancel) in [
+        (DownloadPhase::Downloading, false, true),
+        (DownloadPhase::Finalizing, true, false),
+        (DownloadPhase::Completed, false, false),
+    ] {
+        let (cancel_tx, _cancel_rx) = oneshot::channel();
+        let (_progress_tx, progress_rx) = watch::channel(DownloadProgress {
+            phase,
+            in_critical_phase,
+            ..DownloadProgress::default()
+        });
+        state.active_job = Some(update_job(cancel_tx, progress_rx, tokio::spawn(async {})));
+        assert_eq!(state.cancel_active_job(), can_cancel, "{phase:?}");
+    }
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
 #[tokio::test]
 async fn test_cancelled_update_says_whether_the_game_can_be_played() {
     let cfg_dir = temp_dir("cancelled_update");
@@ -4462,6 +4484,95 @@ async fn test_quitting_stops_new_renewals_of_the_sign_in() {
     state.active_job = Some(update_job(cancel_tx, progress_rx, join));
     state.perform_quit().await;
     refused(state.auth_client.ensure_fresh_tokens(&auth_path).await);
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
+/// Two games whose updates the user checks at once.
+fn state_with_two_games(cfg_dir: &Path, sink: Arc<MockSink>) -> WorkerState {
+    let mut config = AppConfig::default_for_host();
+    config.games.clear();
+    for (slug, gog_id) in [("g1", "901"), ("g2", "902")] {
+        let game = sample_game(slug, Some(gog_id), GameOs::Linux, "/none".into());
+        config.add_game(slug.into(), game);
+    }
+    let mut state = test_state(cfg_dir, sink);
+    state.set_config(config);
+    state
+}
+
+#[tokio::test]
+async fn test_checking_all_games_is_reported_when_the_last_one_drops_out() {
+    type DropOut = fn(&mut WorkerState);
+    let drop_outs: [(&str, DropOut); 3] = [
+        ("a job starts on it", |state| {
+            state.active_job = Some(active_job(1, sample_job("g2", JobKind::Update)));
+            state.cancel_update_checks_for_active_job();
+        }),
+        ("what is known about it is dropped", |state| {
+            state.invalidate_update_state_for_slug("g2");
+        }),
+        ("it was removed", |state| {
+            state.config.games.remove("g2");
+            state.drain_update_queue();
+        }),
+    ];
+    let cfg_dir = temp_dir("batch_drop_out");
+    let up_to_date = Ok(UpdateCheckStatus::UpToDate {
+        build_id: "1".into(),
+        version_name: "1".into(),
+    });
+    for (reason, drop_out) in drop_outs {
+        for first_was_checked in [true, false] {
+            let sink = Arc::new(MockSink::default());
+            let mut state = state_with_two_games(&cfg_dir, sink.clone());
+            let scheduler = &mut state.update_scheduler;
+            if first_was_checked {
+                scheduler.start_manual_batch(vec!["g1".into(), "g2".into()]);
+                scheduler.pop_next_runnable(1).unwrap();
+                scheduler.record_batch_result("g1", &up_to_date);
+            } else {
+                scheduler.start_manual_batch(vec!["g2".into()]);
+            }
+
+            drop_out(&mut state);
+
+            let reports = sink.banners.lock().unwrap().len();
+            assert_eq!(reports, usize::from(first_was_checked), "{reason}");
+            assert!(!state.update_scheduler.is_busy(), "{reason}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
+#[tokio::test]
+async fn test_first_game_is_selected_only_when_the_selected_one_is_gone() {
+    let cfg_dir = temp_dir("selection");
+    let mut state = state_with_two_games(&cfg_dir, Arc::new(MockSink::default()));
+    let owned = nebula_core::library::OwnedGame {
+        id: 903,
+        title: "Not installed".into(),
+        slug: "g3".into(),
+        image: None,
+        works_on: Default::default(),
+        dlc_count: 0,
+    };
+    state.library_cache = Some(LibraryCache {
+        games: vec![owned],
+        ..cache_of("111")
+    });
+    let installed = |slug: &str| GameKey::Installed(slug.into());
+    let library = |id: &str| GameKey::Library(id.into());
+
+    for (selected, expected) in [
+        (installed("g2"), installed("g2")),
+        (library("903"), library("903")),
+        (installed("removed"), installed("g1")),
+        (library("904"), installed("g1")),
+    ] {
+        state.selected_key = Some(selected);
+        state.push_snapshot_and_maybe_cover();
+        assert_eq!(state.selected_key, Some(expected));
+    }
     let _ = std::fs::remove_dir_all(&cfg_dir);
 }
 

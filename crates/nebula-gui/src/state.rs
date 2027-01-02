@@ -1429,6 +1429,36 @@ mod tests {
     }
 
     #[test]
+    fn test_only_the_game_of_the_job_shows_its_progress() {
+        let mut config = AppConfig::default_for_host();
+        config.games.clear();
+        for (slug, gog_id) in [("bg3", "1456460669"), ("other", "42")] {
+            let game = sample_game(slug, Some(gog_id), GameOs::Linux, "/none".into());
+            config.add_game(slug.into(), game);
+        }
+        let progress = DownloadProgress {
+            phase: DownloadPhase::Downloading,
+            bytes_downloaded: 129,
+            bytes_to_download: 1000,
+            ..DownloadProgress::default()
+        };
+        let job = JobView::from_progress(sample_job("bg3", JobKind::Update), &progress, 0);
+        let ctx = ProjectionContext {
+            config: &config,
+            cache: None,
+            updates: &HashMap::new(),
+            running: &HashMap::new(),
+            active_job: Some(&job),
+            logged_in: true,
+        };
+
+        let rows = project_rows(GameTab::Installed, "", &ctx);
+
+        let labels: Vec<_> = rows.iter().map(|row| row.status_label.as_str()).collect();
+        assert_eq!(labels, ["Updating 12%", "Installed"]);
+    }
+
+    #[test]
     fn test_launch_names_the_download_and_shows_no_percentage() {
         let mut cfg = AppConfig::default_for_host();
         cfg.games.clear();
