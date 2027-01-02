@@ -173,9 +173,11 @@ async fn fail_to_install_over(gog: &FakeGog, installed: &Build, lang: &str) -> b
     let dir = container.join("drive_c/Games/Stub");
     install_on_disk(&dir, installed);
     std::fs::write(dir.join("b.bin"), b"damaged").unwrap();
+    let requests = gog.requests_for_chunk(b"new b");
 
     let result = install_from(gog.client(), &container, GameOs::Windows, lang).await;
     assert!(result.is_err(), "{result:?}");
+    assert!(gog.requests_for_chunk(b"new b") > requests);
 
     let unfinished = update_is_unfinished(&dir);
     let _ = std::fs::remove_dir_all(&container);
