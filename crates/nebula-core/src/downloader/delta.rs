@@ -109,6 +109,15 @@ pub struct DeltaPlan {
 }
 
 impl DeltaPlan {
+    /// What a staged update writes, for the progress.
+    fn bytes_to_install(&self) -> u64 {
+        let chunks = self.chunks_to_download.iter().map(|c| &c.chunk);
+        let containers = self.small_files.iter().flat_map(|group| &group.container);
+        let patched = self.patches.iter().map(|patch| patch.target_size);
+        let unpacked = chunks.chain(containers).map(|c| c.size);
+        unpacked.chain(patched).sum()
+    }
+
     /// Downloads the chunks of these files instead of their patches.
     fn give_up_patches(&mut self, is_given_up: impl Fn(&PlannedPatch) -> bool) {
         let patches = std::mem::take(&mut self.patches).into_iter();
@@ -1235,7 +1244,6 @@ pub(super) async fn execute_staged_update<F: Future<Output = ()> + Unpin>(
     let bounds = concurrency_bounds(concurrency_mode);
     let mut transfer = update.start_transfer(plan, &bounds, progress_tx);
     let to_install = update.size.room_to_install();
-    let (bytes_total, chunks_total) = (update.size.download, update.names.len());
     download_chunks(
         ChunkTarget::Staging(update.staging.clone()),
         &update.missing,
@@ -1250,81 +1258,90 @@ pub(super) async fn execute_staged_update<F: Future<Output = ()> + Unpin>(
     let (files, owned_plan) = (files.clone(), plan.clone());
     let (staging, progress) = (update.staging, transfer.progress.clone());
     let (change, chunks_of_failed) = tokio::task::spawn_blocking(move || {
-        install_staged_update(&files, &owned_plan, &staging, to_install, &progress)
+        progress.installing(0, owned_plan.bytes_to_install());
+        let change = begin_staged_change(&files, to_install)?;
+        let chunks_of_failed = write_staged_update(&change, &owned_plan, &staging, &progress)?;
+        Ok::<_, NebulaError>((change, chunks_of_failed))
     })
     .await
     .map_err(|e| NebulaError::Download(format!("update install task failed: {e}")))??;
 
     if !chunks_of_failed.is_empty() {
-        let more = chunks_of_failed.iter().map(|c| c.chunk.compressed_size);
-        transfer.progress = transfer.progress.with_totals(
-            bytes_total.saturating_add(more.sum()),
-            plan.bytes_reused,
-            chunks_total + chunks_of_failed.len(),
-            plan.files.len(),
-        );
-        // The game is already changed, so this can't be cancelled.
-        download_chunks(
-            ChunkTarget::Files(change.dir().to_path_buf()),
+        download_instead_of_patches(
+            &change,
             &chunks_of_failed,
-            concurrency_bounds(concurrency_mode),
-            http,
             secure_links,
-            &transfer,
-            &mut std::future::pending::<()>(),
+            http,
+            concurrency_mode,
+            &mut transfer,
         )
         .await?;
     }
+    let change = finish_staged_update(change, plan.clone()).await?;
+    Ok((transfer.completed(), change))
+}
 
-    let (dir, plan) = (change.dir().to_path_buf(), plan.clone());
+/// The last moment at which the update can fail and leave the game as before.
+fn begin_staged_change(files: &GameFiles, to_install: u64) -> Result<FileChange, NebulaError> {
+    // Else the mark could survive a power cut that the downloaded pieces do not.
+    sync_disk_of(files.dir())?;
+    // The download can have taken hours, and something else can have filled the disk.
+    check_available_space(files.dir(), to_install)?;
+    files.begin_change()
+}
+
+/// Writes `chunks` into the files whose patch failed. The game is already changed, so
+/// this can't be cancelled.
+async fn download_instead_of_patches(
+    change: &FileChange,
+    chunks: &[PlannedChunk],
+    secure_links: &SecureLinkCache,
+    http: &reqwest::Client,
+    concurrency_mode: ConcurrencyMode,
+    transfer: &mut DeltaTransfer,
+) -> Result<(), NebulaError> {
+    let bytes = chunks.iter().map(|c| c.chunk.compressed_size).sum();
+    transfer.progress = transfer.progress.with_more(bytes, chunks.len());
+    download_chunks(
+        ChunkTarget::Files(change.dir().to_path_buf()),
+        chunks,
+        concurrency_bounds(concurrency_mode),
+        http,
+        secure_links,
+        transfer,
+        &mut std::future::pending::<()>(),
+    )
+    .await
+}
+
+/// Takes the change, so that the game stays locked until the last file is written, also
+/// if nobody waits for the result any more.
+async fn finish_staged_update(
+    change: FileChange,
+    plan: DeltaPlan,
+) -> Result<FileChange, NebulaError> {
     tokio::task::spawn_blocking(move || {
-        finish_files(&dir, &plan, &AtomicBool::new(false))?;
+        finish_files(change.dir(), &plan, &AtomicBool::new(false))?;
         // Last, so that no file of this plan is ever written through one of them.
-        create_depot_links(&dir, &plan.links)
+        create_depot_links(change.dir(), &plan.links)?;
+        Ok(change)
     })
     .await
-    .map_err(|e| NebulaError::Download(format!("file finishing task failed: {e}")))??;
-    Ok((transfer.completed(), change))
+    .map_err(|e| NebulaError::Download(format!("file finishing task failed: {e}")))?
 }
 
 /// Changes the game, from staged chunks only. If this fails, the next update goes on
 /// from the same chunks.
 ///
-/// Also returns what to download for the files whose patch failed. They are as before.
-fn install_staged_update(
-    files: &GameFiles,
-    plan: &DeltaPlan,
-    staging: &Staging,
-    to_install: u64,
-    progress: &ProgressReporter,
-) -> Result<(FileChange, Vec<PlannedChunk>), NebulaError> {
-    let chunks = plan.chunks_to_download.iter().map(|c| &c.chunk);
-    let containers = plan.small_files.iter().flat_map(|group| &group.container);
-    let patched = plan.patches.iter().map(|patch| patch.target_size);
-    let total = chunks
-        .chain(containers)
-        .map(|c| c.size)
-        .chain(patched)
-        .sum();
-    progress.installing(0, total);
-
-    // Else the mark could survive a power cut that the downloaded pieces do not.
-    sync_disk_of(files.dir())?;
-    // The download can have taken hours, and something else can have filled the disk.
-    check_available_space(files.dir(), to_install)?;
-    let change = files.begin_change()?;
-    let chunks_of_failed = write_staged_update(&change, plan, staging, total, progress)?;
-    Ok((change, chunks_of_failed))
-}
-
+/// Returns what to download for the files whose patch failed. They are as before.
 fn write_staged_update(
     change: &FileChange,
     plan: &DeltaPlan,
     staging: &Staging,
-    total: u64,
     progress: &ProgressReporter,
 ) -> Result<Vec<PlannedChunk>, NebulaError> {
     let install_dir = change.dir();
+    let total = plan.bytes_to_install();
     let mut installed = 0;
     let not_cancelled = AtomicBool::new(false);
     prepare_install_tree_cancellable(install_dir, &plan.directories, &plan.files, &not_cancelled)?;
@@ -1636,8 +1653,11 @@ fn create_depot_links(install_dir: &Path, links: &[PlannedLink]) -> Result<(), N
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt;
+
     use super::*;
     use crate::downloader::test_support::{make_chunk, run_offline_plan, unique_test_dir};
+    use crate::game_lock::GameLock;
     use crate::manifest::{DepotBody, DepotItem};
 
     #[test]
@@ -1948,5 +1968,33 @@ mod tests {
         );
         assert!(fs::symlink_metadata(dir.join("data/up")).is_err());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_game_stays_locked_while_an_abandoned_update_finishes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let dir = unique_test_dir("abandoned_update");
+        let plan = plan_delta(&dir, &[]).unwrap();
+        let locked = || GameLock::acquire(&dir, "Stub Game").is_err();
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        runtime.block_on(async {
+            let change = FileChange::of_test_dir(&dir).await;
+            // Keeps the only thread for such work busy, so that finishing has to wait.
+            let busy = tokio::task::spawn_blocking(move || wait.recv());
+            let finish = finish_staged_update(change, plan);
+            // Starts it, and drops it as it is not ready.
+            assert!(finish.now_or_never().is_none());
+            assert!(locked());
+
+            go_on.send(()).unwrap();
+            busy.await.unwrap().unwrap();
+            // Runs after the finishing.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert!(!locked());
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

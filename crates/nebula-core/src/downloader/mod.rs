@@ -221,6 +221,15 @@ impl ProgressReporter {
         }
     }
 
+    /// For a download that turned out to need more than was planned.
+    pub(super) fn with_more(&self, bytes: u64, chunks: usize) -> Self {
+        Self {
+            bytes_to_download: self.bytes_to_download.saturating_add(bytes),
+            chunks_total: self.chunks_total + chunks,
+            ..self.clone()
+        }
+    }
+
     pub(super) fn phase(&self, phase: DownloadPhase) {
         if let Some(ref tx) = self.tx {
             let mut p = tx.borrow().clone();

@@ -149,6 +149,33 @@ async fn test_update_downloads_the_patch_instead_of_the_chunks() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Turns the old content of `changed("a", 0, 2000)` into the new one. Made by xdelta3 3.3.0:
+/// `xdelta3 -e -S none -s old new delta`. The other patches here are made by the library
+/// that also reads them, so they would not show that it can't read those of GOG.
+const PATCH_BY_XDELTA3: &[u8] =
+    b"\xd6\xc3\xc4\x00\x04\x09new//old/\x05\xaep\x00)\xaep\x00\x05\x0f\x0bLBiupatc\
+    h\x13\x87h\x06\x13\x8fK%C\x8fK%c\x87c\x00\x87m\x8fP\x8fP\x8fP\x8fP";
+
+#[tokio::test]
+async fn test_patch_by_xdelta3_is_applied() {
+    let a = changed("a", 0, 2000);
+    let patch = Patch {
+        delta: vec![PATCH_BY_XDELTA3.to_vec()],
+        ..a.patch()
+    };
+    let builds = [old_build(&[&a]), new_build(&[&a])];
+    let gog = FakeGog::start_with_patches(&builds, &[patch]).await;
+    let dir = unique_test_dir("patches_xdelta3");
+    install_on_disk(&dir, &builds[0]);
+
+    update(&gog, &dir).await.unwrap();
+
+    assert_updated(&dir, &[&a]);
+    assert_eq!(gog.patch_requests(), 1);
+    assert!(gog.chunk_requests().is_empty(), "the patch failed");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn test_file_changed_by_the_player_is_updated_without_its_patch() {
     let (a, b) = (changed("a", 0, 20_000), changed("b", 10, 10_000));
@@ -207,11 +234,19 @@ async fn test_patch_that_makes_a_wrong_file_is_replaced_by_the_chunks() {
         let dir = unique_test_dir("patches_wrong");
         install_on_disk(&dir, &builds[0]);
 
-        let summary = update(&gog, &dir).await.unwrap();
+        let (tx, rx) = watch::channel(DownloadProgress::default());
+        let never = std::future::pending();
+        let result = update_with(&gog, &dir, false, Some(tx), never).await;
+        let summary = result.unwrap();
 
         assert_updated(&dir, &[&a, &b]);
         let downloaded = bad.packed_size() + b.patch().packed_size() + packed_size(&a.new[1..]);
         assert_eq!(summary.bytes_downloaded, downloaded);
+        // The chunks that replace the patch are part of the total.
+        let shown = rx.borrow();
+        assert_eq!(shown.bytes_to_download, downloaded);
+        assert_eq!(shown.bytes_downloaded, downloaded);
+        assert_eq!(shown.chunks_completed, shown.chunks_total);
         let _ = fs::remove_dir_all(&dir);
     }
 }
