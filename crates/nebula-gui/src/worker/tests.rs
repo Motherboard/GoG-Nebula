@@ -1513,13 +1513,10 @@ async fn test_no_room_asks_before_updating_in_place() {
 }
 
 #[tokio::test]
-async fn test_worker_drops_late_job_progress_after_job_finished() {
+async fn test_events_of_a_job_that_is_not_active_are_ignored() {
     let cfg_dir = temp_dir("late_job_progress");
     let sink = Arc::new(MockSink::default());
-    let mut state = WorkerState {
-        next_job_id: 1,
-        ..test_state(&cfg_dir, sink.clone())
-    };
+    let mut state = test_state(&cfg_dir, sink.clone());
 
     let view_done = JobView::from_progress(
         sample_job("bg3", JobKind::Update),
@@ -1533,7 +1530,13 @@ async fn test_worker_drops_late_job_progress_after_job_finished() {
     );
     state.active_job = Some(active_job(1, sample_job("bg3", JobKind::Update)));
 
-    // The end of another job changes nothing.
+    // Events of another job change nothing.
+    state
+        .handle_internal(InternalEvent::JobProgress {
+            job_id: 2,
+            view: view_done.clone(),
+        })
+        .await;
     state
         .handle_internal(InternalEvent::JobFinished {
             job_id: 2,
@@ -2600,7 +2603,6 @@ async fn test_worker_job_guard_blocks_same_gog_id_under_different_slug() {
                 ..sample_job("slug_a", JobKind::Install)
             },
         )),
-        next_job_id: 1,
         ..test_state(&cfg_dir, sink.clone())
     };
 
@@ -3344,7 +3346,6 @@ async fn test_worker_check_updates_rejects_or_skips_game_with_active_job() {
         config: cfg,
         selected_key: Some(GameKey::Installed("bg3".into())),
         active_job: Some(active_job(1, sample_job("bg3", JobKind::Update))),
-        next_job_id: 1,
         ..test_state(&cfg_dir, sink.clone())
     };
 
@@ -4252,7 +4253,7 @@ async fn test_quitting_lets_a_critical_job_renew_the_sign_in() {
         in_critical_phase: true,
         ..DownloadProgress::default()
     };
-    let (_progress_tx, progress_rx) = watch::channel(progress.clone());
+    let (_progress_tx, progress_rx) = watch::channel(progress);
     let (renewed_tx, renewed) = oneshot::channel();
     let (job_auth, auth_path) = (auth_client.clone(), auth_file_path(&cfg_dir));
     let quit_sink = sink.clone();
@@ -4293,7 +4294,7 @@ async fn test_worker_perform_quit_waits_for_critical_phase_job_without_cancellin
         in_critical_phase: true,
         ..DownloadProgress::default()
     };
-    let (_prog_tx, prog_rx) = watch::channel(critical_progress.clone());
+    let (_prog_tx, prog_rx) = watch::channel(critical_progress);
     let cancel_resolved = Arc::new(AtomicBool::new(false));
     let job_completed = Arc::new(AtomicBool::new(false));
 
@@ -4316,12 +4317,7 @@ async fn test_worker_perform_quit_waits_for_critical_phase_job_without_cancellin
         }
     });
 
-    state.active_job = Some(ActiveJobHandle {
-        cancel_tx: Some(cancel_tx),
-        progress_rx: prog_rx,
-        join,
-        ..active_job(1, sample_job("bg3", JobKind::Update))
-    });
+    state.active_job = Some(update_job(cancel_tx, prog_rx, join));
 
     // Timeout is much shorter than the 150ms critical step: quit MUST wait for
     // completion without firing cancel_tx and without exiting at the 40ms timeout.
@@ -4356,7 +4352,7 @@ async fn test_worker_perform_quit_waits_when_job_enters_critical_phase_during_qu
         in_critical_phase: false,
         ..DownloadProgress::default()
     };
-    let (prog_tx, prog_rx) = watch::channel(initial_progress.clone());
+    let (prog_tx, prog_rx) = watch::channel(initial_progress);
     let job_completed = Arc::new(AtomicBool::new(false));
 
     let job_completed_task = job_completed.clone();
@@ -4371,12 +4367,7 @@ async fn test_worker_perform_quit_waits_when_job_enters_critical_phase_during_qu
         job_completed_task.store(true, Ordering::SeqCst);
     });
 
-    state.active_job = Some(ActiveJobHandle {
-        cancel_tx: Some(cancel_tx),
-        progress_rx: prog_rx,
-        join,
-        ..active_job(2, sample_job("bg3", JobKind::Update))
-    });
+    state.active_job = Some(update_job(cancel_tx, prog_rx, join));
 
     state
         .perform_quit_with_timeout(Duration::from_millis(40))
@@ -4391,7 +4382,7 @@ async fn test_worker_perform_quit_waits_when_job_enters_critical_phase_during_qu
     let _ = std::fs::remove_dir_all(&cfg_dir);
 }
 
-/// An update for quitting.
+/// An update that can be cancelled.
 fn update_job(
     cancel_tx: oneshot::Sender<()>,
     progress_rx: watch::Receiver<DownloadProgress>,
@@ -4579,7 +4570,12 @@ async fn test_first_game_is_selected_only_when_the_selected_one_is_gone() {
 #[test]
 fn test_update_scheduler_queues_a_game_once_and_remembers_that_it_was_asked_for() {
     use UpdatePriority::{High, Low};
-    for (first, second, runs_as) in [(Low, High, High), (High, Low, High), (Low, Low, Low)] {
+    for (first, second, runs_as) in [
+        (Low, High, High),
+        (High, High, High),
+        (High, Low, High),
+        (Low, Low, Low),
+    ] {
         for (first_manual, second_manual) in [(true, false), (false, true), (false, false)] {
             let mut sched = UpdateScheduler::default();
             sched.enqueue("g1".into(), first, first_manual);
@@ -4624,6 +4620,10 @@ async fn test_update_scheduler_grants_express_slot_when_limit_lowered_below_acti
     // Only one high-priority express slot at a time while over limit.
     sched.enqueue("g6".into(), UpdatePriority::High, true);
     assert!(sched.pop_next_runnable(1).is_none());
+
+    // With a free slot it does not have to wait.
+    let (item, prio) = sched.pop_next_runnable(5).unwrap();
+    assert_eq!((item.slug.as_str(), prio), ("g6", UpdatePriority::High));
 }
 
 /// A job that has only just begun, and that nothing ends.

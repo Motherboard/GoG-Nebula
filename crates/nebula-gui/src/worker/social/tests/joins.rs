@@ -15,7 +15,7 @@ use tokio::sync::oneshot;
 use super::*;
 use crate::join_state::ActionView;
 use crate::social_state::{HeldLaunchView, InviteView};
-use crate::state::{sample_game, sample_job, JobKind};
+use crate::state::{sample_game, sample_job, GameKey, GameTab, JobKind};
 use crate::worker::jobs::JobOutcome;
 use crate::worker::tests::active_job;
 
@@ -548,6 +548,8 @@ async fn test_finished_install_changes_the_invite_button() {
         files_removed: 0,
     };
     rig.state.active_job = Some(active_job(1, sample_job("g1", JobKind::Install)));
+    rig.state.tab = GameTab::Library;
+    rig.state.selected_key = Some(GameKey::Library("900".into()));
     rig.state
         .handle_internal(InternalEvent::JobFinished {
             job_id: 1,
@@ -556,6 +558,9 @@ async fn test_finished_install_changes_the_invite_button() {
         .await;
     assert_eq!(rig.button().0, "Launch & Join");
     assert_eq!(rig.state.local_client_ids["g1"], "777");
+    assert_eq!(rig.state.tab, GameTab::Installed);
+    let installed = GameKey::Installed("g1".into());
+    assert_eq!(rig.state.selected_key, Some(installed));
 }
 
 impl Rig {

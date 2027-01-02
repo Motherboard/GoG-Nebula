@@ -493,17 +493,8 @@ pub fn title_monogram(title: &str) -> String {
 }
 
 pub(crate) fn job_matches_game(job: &JobRef, slug: Option<&str>, gog_id: Option<&str>) -> bool {
-    if let Some(s) = slug {
-        if job.slug == s {
-            return true;
-        }
-    }
-    if let (Some(j_id), Some(g_id)) = (job.gog_id.as_deref(), gog_id) {
-        if !g_id.is_empty() && j_id == g_id {
-            return true;
-        }
-    }
-    false
+    slug == Some(job.slug.as_str())
+        || gog_id.is_some_and(|id| !id.is_empty() && job.gog_id.as_deref() == Some(id))
 }
 
 pub fn launch_phase_progress_milli(phase: &LaunchPhase) -> i32 {
@@ -594,6 +585,7 @@ pub struct ProjectionContext<'a> {
     pub cache: Option<&'a LibraryCache>,
     pub updates: &'a HashMap<String, UpdateCheckRecord>,
     pub running: &'a HashMap<String, RunningGameStatus>,
+    /// Show only the percent of its progress: nothing else of it pushes a new snapshot.
     pub active_job: Option<&'a JobView>,
     pub logged_in: bool,
 }
@@ -1429,7 +1421,7 @@ mod tests {
     }
 
     #[test]
-    fn test_only_the_game_of_the_job_shows_its_progress() {
+    fn test_a_job_shows_on_its_game_and_blocks_other_jobs() {
         let mut config = AppConfig::default_for_host();
         config.games.clear();
         for (slug, gog_id) in [("bg3", "1456460669"), ("other", "42")] {
@@ -1443,19 +1435,28 @@ mod tests {
             ..DownloadProgress::default()
         };
         let job = JobView::from_progress(sample_job("bg3", JobKind::Update), &progress, 0);
+        let cache = sample_cache();
         let ctx = ProjectionContext {
             config: &config,
-            cache: None,
+            cache: Some(&cache),
             updates: &HashMap::new(),
             running: &HashMap::new(),
             active_job: Some(&job),
             logged_in: true,
         };
 
-        let rows = project_rows(GameTab::Installed, "", &ctx);
+        let labels = |tab| -> Vec<String> {
+            let rows = project_rows(tab, "", &ctx);
+            rows.into_iter().map(|row| row.status_label).collect()
+        };
+        assert_eq!(labels(GameTab::Installed), ["Updating 12%", "Installed"]);
+        assert_eq!(labels(GameTab::Library), ["Updating 12%", "Not installed"]);
 
-        let labels: Vec<_> = rows.iter().map(|row| row.status_label.as_str()).collect();
-        assert_eq!(labels, ["Updating 12%", "Installed"]);
+        let guards = |key| project_detail(Some(&key), None, &ctx).unwrap().guards;
+        assert!(!guards(GameKey::Installed("bg3".into())).can_play_offline);
+        let other = guards(GameKey::Installed("other".into()));
+        assert!(other.can_play_offline && !other.can_update);
+        assert!(!guards(GameKey::Library("1207666373".into())).can_install);
     }
 
     #[test]

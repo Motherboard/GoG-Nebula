@@ -291,11 +291,10 @@ impl WorkerState {
                 self.push_snapshot_and_maybe_cover();
             }
             InternalEvent::JobProgress { job_id, view } => {
-                let job = self.active_job.as_mut().filter(|job| job.id == job_id);
-                let Some(job) = job else {
+                let Some(job) = self.active_job.as_mut().filter(|job| job.id == job_id) else {
                     return;
                 };
-                // Of the progress, the list of games shows only this.
+                // The rest of the window, also the footer, shows only the percent.
                 let percent_changed = view.percent() != job.latest_view.percent();
                 self.sink.push_job(Some(view.clone()));
                 job.latest_view = view;

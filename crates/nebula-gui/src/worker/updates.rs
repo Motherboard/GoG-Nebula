@@ -51,9 +51,7 @@ impl UpdateScheduler {
 
     pub(super) fn enqueue(&mut self, slug: String, priority: UpdatePriority, manual: bool) {
         if let Some(check) = self.in_flight.get_mut(&slug) {
-            if manual {
-                check.manual = true;
-            }
+            check.manual |= manual;
             return;
         }
         match priority {
@@ -167,15 +165,8 @@ impl UpdateScheduler {
     }
 
     fn take_finished_batch(&mut self) -> Option<ManualUpdateBatch> {
-        if self
-            .manual_batch
-            .as_ref()
-            .is_some_and(|b| b.remaining.is_empty())
-        {
-            self.manual_batch.take()
-        } else {
-            None
-        }
+        self.manual_batch
+            .take_if(|batch| batch.remaining.is_empty())
     }
 
     pub(super) fn cancel_slug(&mut self, slug: &str) -> Option<ManualUpdateBatch> {

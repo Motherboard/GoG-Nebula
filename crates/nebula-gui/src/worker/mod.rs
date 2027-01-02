@@ -659,13 +659,12 @@ impl WorkerState {
             return self.push_social();
         }
         let running = self.running_status_map();
-        let job_view = self.active_job.as_ref().map(|j| j.latest_view.clone());
         let ctx = ProjectionContext {
             config: &self.config,
             cache: self.library_cache.as_ref(),
             updates: &self.updates,
             running: &running,
-            active_job: job_view.as_ref(),
+            active_job: self.active_job.as_ref().map(|job| &job.latest_view),
             logged_in: self.auth_view.logged_in,
         };
         let rows = project_rows(self.tab, &self.search, &ctx);
