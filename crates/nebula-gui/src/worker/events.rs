@@ -12,7 +12,7 @@ use tracing::{debug, info, warn};
 use crate::covers::DecodedCover;
 use crate::shortcut::ShortcutError;
 use crate::state::{
-    format_bytes, AddDetection, GameKey, GameTab, JobKind, JobView, UpdateCheckRecord,
+    format_bytes, AddDetection, GameKey, GameTab, JobKind, JobRef, JobView, UpdateCheckRecord,
 };
 
 use super::jobs::JobOutcome;
@@ -69,12 +69,9 @@ pub(super) enum InternalEvent {
     JobProgress {
         job_id: u64,
         view: JobView,
-        update_snapshot: bool,
     },
     JobFinished {
         job_id: u64,
-        kind: JobKind,
-        slug: String,
         outcome: JobOutcome,
     },
     CoverReady {
@@ -293,36 +290,25 @@ impl WorkerState {
                 }
                 self.push_snapshot_and_maybe_cover();
             }
-            InternalEvent::JobProgress {
-                job_id,
-                view,
-                update_snapshot,
-            } => {
-                if let Some(ref mut job) = self.active_job {
-                    if job.id != job_id {
-                        return;
-                    }
-                    self.sink.push_job(Some(view.clone()));
-                    job.latest_view = view;
-                    if update_snapshot || self.play.is_some() {
-                        self.push_snapshot_and_maybe_cover();
-                    }
+            InternalEvent::JobProgress { job_id, view } => {
+                let job = self.active_job.as_mut().filter(|job| job.id == job_id);
+                let Some(job) = job else {
+                    return;
+                };
+                // Of the progress, the list of games shows only this.
+                let percent_changed = view.percent() != job.latest_view.percent();
+                self.sink.push_job(Some(view.clone()));
+                job.latest_view = view;
+                if percent_changed || self.play.is_some() {
+                    self.push_snapshot_and_maybe_cover();
                 }
             }
-            InternalEvent::JobFinished {
-                job_id,
-                kind,
-                slug,
-                outcome,
-            } => {
-                match self.active_job.take() {
-                    Some(job) if job.id != job_id => {
-                        self.active_job = Some(job);
-                        return;
-                    }
-                    Some(job) => job.progress_task.abort(),
-                    None => {}
-                }
+            InternalEvent::JobFinished { job_id, outcome } => {
+                let Some(job) = self.active_job.take_if(|job| job.id == job_id) else {
+                    return;
+                };
+                job.progress_task.abort();
+                let JobRef { slug, kind, .. } = job.latest_view.job;
                 self.sink.push_job(None);
                 match &outcome {
                     JobOutcome::Done(summary) => {

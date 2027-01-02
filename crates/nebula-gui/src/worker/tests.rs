@@ -13,8 +13,8 @@ use tokio::sync::{watch, Notify};
 
 use crate::covers::DecodedCover;
 use crate::state::{
-    detect_add_existing, sample_game, AddExistingDraft, BannerMessage, GameKey, JobKind, JobView,
-    LaunchOptionsDraft, RunnerSettingsDraft,
+    detect_add_existing, sample_game, sample_job, AddExistingDraft, BannerMessage, GameKey,
+    JobKind, JobRef, JobView, LaunchOptionsDraft, RunnerSettingsDraft,
 };
 
 use super::*;
@@ -557,69 +557,36 @@ async fn test_worker_modal_errors_stay_inline_and_only_close_on_valid_save() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_progress_forwarder_throttles_internal_events_to_integer_percent_changes() {
+async fn test_the_list_of_games_is_shown_again_once_per_percent() {
+    let cfg_dir = temp_dir("percent_snapshots");
+    let sink = Arc::new(MockSink::default());
+    let mut state = test_state(&cfg_dir, sink.clone());
+    state.active_job = Some(active_job(7, sample_job("bg3", JobKind::Update)));
     let (prog_tx, prog_rx) = watch::channel(DownloadProgress::default());
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-
-    let _handle = spawn_progress_forwarder(
-        7,
-        "bg3".into(),
-        Some("1456460669".into()),
-        "Baldur's Gate 3".into(),
-        JobKind::Update,
-        prog_rx,
-        ev_tx,
-    );
+    let job = sample_job("bg3", JobKind::Update);
+    let _handle = spawn_progress_forwarder(7, job, prog_rx, ev_tx);
     tokio::task::yield_now().await;
 
-    // Send 5 updates all within 10% (100..104 out of 1000) spaced >100ms apart:
-    // only ONE snapshot-updating JobProgress should be emitted for 10%!
-    for bytes in [100u64, 101, 102, 103, 104] {
-        prog_tx
-            .send(DownloadProgress {
-                phase: DownloadPhase::Downloading,
-                bytes_downloaded: bytes,
-                bytes_to_download: 1000,
-                ..DownloadProgress::default()
-            })
-            .unwrap();
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(115)).await;
-        tokio::task::yield_now().await;
-    }
-    // Now advance to 11% (112/1000) -> emits a second snapshot-updating JobProgress
-    prog_tx
-        .send(DownloadProgress {
-            phase: DownloadPhase::Downloading,
-            bytes_downloaded: 112,
-            bytes_to_download: 1000,
-            ..DownloadProgress::default()
-        })
-        .unwrap();
-    tokio::task::yield_now().await;
-    tokio::time::advance(Duration::from_millis(150)).await;
-    tokio::task::yield_now().await;
-    drop(prog_tx);
-
-    let mut events = Vec::new();
-    while let Ok(ev) = ev_rx.try_recv() {
-        if let InternalEvent::JobProgress {
-            job_id,
-            view,
-            update_snapshot,
-        } = ev
-        {
-            assert_eq!(job_id, 7);
-            if update_snapshot {
-                events.push(view.progress_fraction_milli / 10);
-            }
+    let bytes = [100, 101, 102, 103, 104, 112];
+    for bytes_downloaded in bytes {
+        prog_tx.send_modify(|progress| {
+            progress.phase = DownloadPhase::Downloading;
+            progress.bytes_downloaded = bytes_downloaded;
+            progress.bytes_to_download = 1000;
+        });
+        tokio::time::sleep(Duration::from_millis(115)).await;
+        while let Ok(event) = ev_rx.try_recv() {
+            state.handle_internal(event).await;
         }
     }
-    assert_eq!(
-        events,
-        vec![10, 11],
-        "expected one snapshot-updating JobProgress event per integer percent, got: {events:?}"
-    );
+
+    let snapshots = sink.snapshots.lock().unwrap();
+    let footers: Vec<_> = snapshots.iter().map(|s| s.footer_status.as_str()).collect();
+    let expected = [10, 11].map(|percent| format!("Updating Baldur's Gate 3: {percent}%"));
+    assert_eq!(footers, expected);
+    assert_eq!(sink.jobs.lock().unwrap().len(), bytes.len());
+    let _ = std::fs::remove_dir_all(&cfg_dir);
 }
 
 /// An update that goes on after a cancel starts with bytes it already has.
@@ -627,15 +594,7 @@ async fn test_progress_forwarder_throttles_internal_events_to_integer_percent_ch
 async fn test_bytes_from_an_earlier_download_do_not_count_as_speed() {
     let (prog_tx, prog_rx) = watch::channel(DownloadProgress::default());
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-    let _handle = spawn_progress_forwarder(
-        7,
-        "bg3".into(),
-        None,
-        "Baldur's Gate 3".into(),
-        JobKind::Update,
-        prog_rx,
-        ev_tx,
-    );
+    let _handle = spawn_progress_forwarder(7, sample_job("bg3", JobKind::Update), prog_rx, ev_tx);
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_millis(900)).await;
 
@@ -1467,24 +1426,7 @@ async fn test_is_job_on_game_matches_slug_or_same_non_empty_gog_id() {
     let cfg_dir = temp_dir("job_on_game");
     let mut state = test_state(&cfg_dir, Arc::new(MockSink::default()));
     assert!(!state.is_job_on_game("bg3", Some("1456460669")));
-    state.active_job = Some(ActiveJobHandle {
-        id: 1,
-        slug: "bg3".into(),
-        gog_id: Some("1456460669".into()),
-        kind: JobKind::Update,
-        cancel_tx: None,
-        progress_rx: None,
-        progress_task: tokio::spawn(async {}),
-        join: tokio::spawn(async {}),
-        latest_view: JobView::from_progress(
-            "bg3".into(),
-            Some("1456460669".into()),
-            "Baldur's Gate 3".into(),
-            JobKind::Update,
-            &DownloadProgress::default(),
-            0,
-        ),
-    });
+    state.active_job = Some(active_job(1, sample_job("bg3", JobKind::Update)));
     assert!(state.is_job_on_game("bg3", None));
     assert!(state.is_job_on_game("bg3-copy", Some("1456460669")));
     assert!(!state.is_job_on_game("other", Some("42")));
@@ -1498,11 +1440,10 @@ async fn test_job_failure_mentioning_cancelled_shows_error_banner() {
     let sink = Arc::new(MockSink::default());
     let mut state = test_state(&cfg_dir, sink.clone());
 
+    state.active_job = Some(active_job(1, sample_job("bg3", JobKind::Verify)));
     state
         .handle_internal(InternalEvent::JobFinished {
             job_id: 1,
-            kind: JobKind::Verify,
-            slug: "bg3".into(),
             outcome: JobOutcome::Failed(NebulaError::Download(
                 "blocking task failed: task 12 was cancelled".into(),
             )),
@@ -1515,11 +1456,10 @@ async fn test_job_failure_mentioning_cancelled_shows_error_banner() {
     );
     assert!(last.text.contains("failed"), "{last:?}");
 
+    state.active_job = Some(active_job(2, sample_job("bg3", JobKind::Verify)));
     state
         .handle_internal(InternalEvent::JobFinished {
             job_id: 2,
-            kind: JobKind::Verify,
-            slug: "bg3".into(),
             outcome: JobOutcome::from(Err(NebulaError::Cancelled)),
         })
         .await;
@@ -1552,11 +1492,10 @@ async fn test_no_room_asks_before_updating_in_place() {
         download: 30,
         available: 20,
     };
+    state.active_job = Some(active_job(1, sample_job("bg3", JobKind::Update)));
     state
         .handle_internal(InternalEvent::JobFinished {
             job_id: 1,
-            kind: JobKind::Update,
-            slug: "bg3".into(),
             outcome: JobOutcome::from(Err(no_room)),
         })
         .await;
@@ -1583,10 +1522,7 @@ async fn test_worker_drops_late_job_progress_after_job_finished() {
     };
 
     let view_done = JobView::from_progress(
-        "bg3".into(),
-        Some("1456460669".into()),
-        "Baldur's Gate 3".into(),
-        JobKind::Update,
+        sample_job("bg3", JobKind::Update),
         &DownloadProgress {
             phase: DownloadPhase::Completed,
             bytes_downloaded: 100,
@@ -1595,24 +1531,22 @@ async fn test_worker_drops_late_job_progress_after_job_finished() {
         },
         0,
     );
-    state.active_job = Some(ActiveJobHandle {
-        id: 1,
-        slug: "bg3".into(),
-        gog_id: None,
-        kind: JobKind::Update,
-        cancel_tx: None,
-        progress_rx: None,
-        progress_task: tokio::spawn(async {}),
-        join: tokio::spawn(async {}),
-        latest_view: view_done.clone(),
-    });
+    state.active_job = Some(active_job(1, sample_job("bg3", JobKind::Update)));
+
+    // The end of another job changes nothing.
+    state
+        .handle_internal(InternalEvent::JobFinished {
+            job_id: 2,
+            outcome: JobOutcome::Cancelled,
+        })
+        .await;
+    assert!(state.active_job.is_some());
+    assert!(sink.jobs.lock().unwrap().is_empty());
 
     // Job finishes -> clears panel (push_job(None))
     state
         .handle_internal(InternalEvent::JobFinished {
             job_id: 1,
-            kind: JobKind::Update,
-            slug: "bg3".into(),
             outcome: JobOutcome::Cancelled,
         })
         .await;
@@ -1623,7 +1557,6 @@ async fn test_worker_drops_late_job_progress_after_job_finished() {
         .handle_internal(InternalEvent::JobProgress {
             job_id: 1,
             view: view_done,
-            update_snapshot: true,
         })
         .await;
     assert!(
@@ -2597,11 +2530,10 @@ async fn test_worker_job_finished_keeps_up_to_date_against_late_update_check() {
     );
 
     // Update job completes with build 200
+    state.active_job = Some(active_job(1, sample_job("bg3", JobKind::Update)));
     state
         .handle_internal(InternalEvent::JobFinished {
             job_id: 1,
-            kind: JobKind::Update,
-            slug: "bg3".into(),
             outcome: JobOutcome::Done(InstallSummary {
                 slug: "bg3".into(),
                 name: "Baldur's Gate 3".into(),
@@ -2661,24 +2593,13 @@ async fn test_worker_job_guard_blocks_same_gog_id_under_different_slug() {
     let mut state = WorkerState {
         config: cfg,
         selected_key: Some(GameKey::Installed("slug_b".into())),
-        active_job: Some(ActiveJobHandle {
-            id: 1,
-            slug: "slug_a".into(),
-            gog_id: Some("9999".into()),
-            kind: JobKind::Install,
-            cancel_tx: None,
-            progress_rx: None,
-            progress_task: tokio::spawn(async {}),
-            join: tokio::spawn(async {}),
-            latest_view: JobView::from_progress(
-                "slug_a".into(),
-                Some("9999".into()),
-                "Game Under Library Slug".into(),
-                JobKind::Install,
-                &DownloadProgress::default(),
-                0,
-            ),
-        }),
+        active_job: Some(active_job(
+            1,
+            JobRef {
+                gog_id: Some("9999".into()),
+                ..sample_job("slug_a", JobKind::Install)
+            },
+        )),
         next_job_id: 1,
         ..test_state(&cfg_dir, sink.clone())
     };
@@ -2711,15 +2632,7 @@ async fn test_progress_forwarder_decays_speed_to_zero_during_stall() {
     let (prog_tx, prog_rx) = watch::channel(DownloadProgress::default());
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
 
-    let _handle = spawn_progress_forwarder(
-        9,
-        "bg3".into(),
-        Some("1456460669".into()),
-        "Baldur's Gate 3".into(),
-        JobKind::Update,
-        prog_rx,
-        ev_tx,
-    );
+    let _handle = spawn_progress_forwarder(9, sample_job("bg3", JobKind::Update), prog_rx, ev_tx);
     tokio::task::yield_now().await;
 
     // Send realistic updates every 100ms for 900ms so trailing bytes arrive
@@ -2823,15 +2736,7 @@ async fn test_progress_forwarder_throttles_burst_within_100ms() {
     let (prog_tx, prog_rx) = watch::channel(DownloadProgress::default());
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
 
-    let _handle = spawn_progress_forwarder(
-        11,
-        "bg3".into(),
-        Some("1456460669".into()),
-        "Baldur's Gate 3".into(),
-        JobKind::Update,
-        prog_rx,
-        ev_tx,
-    );
+    let _handle = spawn_progress_forwarder(11, sample_job("bg3", JobKind::Update), prog_rx, ev_tx);
     tokio::task::yield_now().await;
 
     // First enter Downloading phase so phase-change doesn't bypass the 100ms throttle
@@ -3438,24 +3343,7 @@ async fn test_worker_check_updates_rejects_or_skips_game_with_active_job() {
     let mut state = WorkerState {
         config: cfg,
         selected_key: Some(GameKey::Installed("bg3".into())),
-        active_job: Some(ActiveJobHandle {
-            id: 1,
-            slug: "bg3".into(),
-            gog_id: Some("1456460669".into()),
-            kind: JobKind::Update,
-            cancel_tx: None,
-            progress_rx: None,
-            progress_task: tokio::spawn(async {}),
-            join: tokio::spawn(async {}),
-            latest_view: JobView::from_progress(
-                "bg3".into(),
-                Some("1456460669".into()),
-                "Baldur's Gate 3".into(),
-                JobKind::Update,
-                &DownloadProgress::default(),
-                0,
-            ),
-        }),
+        active_job: Some(active_job(1, sample_job("bg3", JobKind::Update))),
         next_job_id: 1,
         ..test_state(&cfg_dir, sink.clone())
     };
@@ -4227,32 +4115,14 @@ async fn test_worker_cancel_active_job_is_ignored_during_critical_phase() {
     let mut state = test_state(&cfg_dir, sink.clone());
 
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
-    let initial_view = JobView::from_progress(
-        "bg3".into(),
-        Some("1456460669".into()),
-        "Baldur's Gate 3".into(),
-        JobKind::Update,
-        &DownloadProgress::default(),
-        0,
-    );
     state.active_job = Some(ActiveJobHandle {
-        id: 1,
-        slug: "bg3".into(),
-        gog_id: Some("1456460669".into()),
-        kind: JobKind::Update,
         cancel_tx: Some(cancel_tx),
-        progress_rx: None,
-        progress_task: tokio::spawn(async {}),
-        join: tokio::spawn(async {}),
-        latest_view: initial_view,
+        ..active_job(1, sample_job("bg3", JobKind::Update))
     });
 
-    // Critical phase progress update (even with update_snapshot=false) must make cancel_active_job a no-op.
+    // Critical phase progress update must make cancel_active_job a no-op.
     let critical_view = JobView::from_progress(
-        "bg3".into(),
-        Some("1456460669".into()),
-        "Baldur's Gate 3".into(),
-        JobKind::Update,
+        sample_job("bg3", JobKind::Update),
         &DownloadProgress {
             phase: DownloadPhase::Finalizing,
             in_critical_phase: true,
@@ -4265,7 +4135,6 @@ async fn test_worker_cancel_active_job_is_ignored_during_critical_phase() {
         .handle_internal(InternalEvent::JobProgress {
             job_id: 1,
             view: critical_view,
-            update_snapshot: false,
         })
         .await;
 
@@ -4306,29 +4175,10 @@ async fn test_cancelled_update_says_whether_the_game_can_be_played() {
     state.set_config(config);
 
     let mut banner_after_cancel = async |job_id| {
-        state.active_job = Some(ActiveJobHandle {
-            id: job_id,
-            slug: "bg3".into(),
-            gog_id: Some("1456460669".into()),
-            kind: JobKind::Update,
-            cancel_tx: None,
-            progress_rx: None,
-            progress_task: tokio::spawn(async {}),
-            join: tokio::spawn(async {}),
-            latest_view: JobView::from_progress(
-                "bg3".into(),
-                Some("1456460669".into()),
-                "Baldur's Gate 3".into(),
-                JobKind::Update,
-                &DownloadProgress::default(),
-                0,
-            ),
-        });
+        state.active_job = Some(active_job(job_id, sample_job("bg3", JobKind::Update)));
         state
             .handle_internal(InternalEvent::JobFinished {
                 job_id,
-                kind: JobKind::Update,
-                slug: "bg3".into(),
                 outcome: JobOutcome::Cancelled,
             })
             .await;
@@ -4390,22 +4240,9 @@ async fn test_quitting_lets_a_critical_job_renew_the_sign_in() {
         let _ = renewed_tx.send(job_auth.ensure_fresh_tokens(&auth_path).await);
     });
     state.active_job = Some(ActiveJobHandle {
-        id: 1,
-        slug: "bg3".into(),
-        gog_id: Some("1456460669".into()),
-        kind: JobKind::Update,
-        cancel_tx: None,
-        progress_rx: Some(progress_rx),
-        progress_task: tokio::spawn(async {}),
+        progress_rx,
         join,
-        latest_view: JobView::from_progress(
-            "bg3".into(),
-            Some("1456460669".into()),
-            "Baldur's Gate 3".into(),
-            JobKind::Update,
-            &progress,
-            0,
-        ),
+        ..active_job(1, sample_job("bg3", JobKind::Update))
     });
 
     state.perform_quit().await;
@@ -4458,22 +4295,10 @@ async fn test_worker_perform_quit_waits_for_critical_phase_job_without_cancellin
     });
 
     state.active_job = Some(ActiveJobHandle {
-        id: 1,
-        slug: "bg3".into(),
-        gog_id: Some("1456460669".into()),
-        kind: JobKind::Update,
         cancel_tx: Some(cancel_tx),
-        progress_rx: Some(prog_rx),
-        progress_task: tokio::spawn(async {}),
+        progress_rx: prog_rx,
         join,
-        latest_view: JobView::from_progress(
-            "bg3".into(),
-            Some("1456460669".into()),
-            "Baldur's Gate 3".into(),
-            JobKind::Update,
-            &critical_progress,
-            0,
-        ),
+        ..active_job(1, sample_job("bg3", JobKind::Update))
     });
 
     // Timeout is much shorter than the 150ms critical step: quit MUST wait for
@@ -4525,22 +4350,10 @@ async fn test_worker_perform_quit_waits_when_job_enters_critical_phase_during_qu
     });
 
     state.active_job = Some(ActiveJobHandle {
-        id: 2,
-        slug: "bg3".into(),
-        gog_id: Some("1456460669".into()),
-        kind: JobKind::Update,
         cancel_tx: Some(cancel_tx),
-        progress_rx: Some(prog_rx),
-        progress_task: tokio::spawn(async {}),
+        progress_rx: prog_rx,
         join,
-        latest_view: JobView::from_progress(
-            "bg3".into(),
-            Some("1456460669".into()),
-            "Baldur's Gate 3".into(),
-            JobKind::Update,
-            &initial_progress,
-            0,
-        ),
+        ..active_job(2, sample_job("bg3", JobKind::Update))
     });
 
     state
@@ -4562,24 +4375,11 @@ fn update_job(
     progress_rx: watch::Receiver<DownloadProgress>,
     join: JoinHandle<()>,
 ) -> ActiveJobHandle {
-    let latest_view = JobView::from_progress(
-        "bg3".into(),
-        None,
-        "Baldur's Gate 3".into(),
-        JobKind::Update,
-        &progress_rx.borrow(),
-        0,
-    );
     ActiveJobHandle {
-        id: 1,
-        slug: "bg3".into(),
-        gog_id: None,
-        kind: JobKind::Update,
         cancel_tx: Some(cancel_tx),
-        progress_rx: Some(progress_rx),
-        progress_task: tokio::spawn(async {}),
+        progress_rx,
         join,
-        latest_view,
+        ..active_job(1, sample_job("bg3", JobKind::Update))
     }
 }
 
@@ -4713,6 +4513,19 @@ async fn test_update_scheduler_grants_express_slot_when_limit_lowered_below_acti
     // Only one high-priority express slot at a time while over limit.
     sched.enqueue("g6".into(), UpdatePriority::High, true);
     assert!(sched.pop_next_runnable(1).is_none());
+}
+
+/// A job that has only just begun, and that nothing ends.
+pub(super) fn active_job(id: u64, job: JobRef) -> ActiveJobHandle {
+    let progress = DownloadProgress::default();
+    ActiveJobHandle {
+        id,
+        cancel_tx: None,
+        latest_view: JobView::from_progress(job, &progress, 0),
+        progress_rx: watch::channel(progress).1,
+        progress_task: tokio::spawn(async {}),
+        join: tokio::spawn(async {}),
+    }
 }
 
 pub(super) fn tokens_of(user_id: &str, username: &str) -> AuthTokens {

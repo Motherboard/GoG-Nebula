@@ -16,7 +16,6 @@ use super::SocialRuntime;
 use crate::join_state::{is_plain_code, resolve_join, JoinAction, JoinContext, JoinTarget};
 use crate::social_state::{invite_title, HeldLaunchView};
 use crate::state::{GameKey, GameTab};
-use crate::worker::jobs::ActiveJobHandle;
 use crate::worker::WorkerState;
 
 /// A friend's game session to join.
@@ -56,7 +55,7 @@ impl WorkerState {
                     (slug.as_str(), run)
                 })
                 .collect(),
-            job: self.active_job.as_ref().map(ActiveJobHandle::as_job_ref),
+            job: self.job(),
         }
     }
 

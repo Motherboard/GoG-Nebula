@@ -15,8 +15,9 @@ use tokio::sync::oneshot;
 use super::*;
 use crate::join_state::ActionView;
 use crate::social_state::{HeldLaunchView, InviteView};
-use crate::state::{sample_game, JobKind};
+use crate::state::{sample_game, sample_job, JobKind};
 use crate::worker::jobs::JobOutcome;
+use crate::worker::tests::active_job;
 
 /// What Baldur's Gate 3 calls a lobby.
 const LOBBY: &str = "109775243012345678";
@@ -546,11 +547,10 @@ async fn test_finished_install_changes_the_invite_button() {
         bytes_reused: 0,
         files_removed: 0,
     };
+    rig.state.active_job = Some(active_job(1, sample_job("g1", JobKind::Install)));
     rig.state
         .handle_internal(InternalEvent::JobFinished {
             job_id: 1,
-            kind: JobKind::Install,
-            slug: "g1".into(),
             outcome: JobOutcome::Done(summary),
         })
         .await;

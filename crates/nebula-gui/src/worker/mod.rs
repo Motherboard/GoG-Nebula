@@ -576,8 +576,7 @@ impl WorkerState {
         is_installed: bool,
     ) -> ActionGuards {
         let running = self.running_status_map();
-        let job_ref = self.active_job.as_ref().map(ActiveJobHandle::as_job_ref);
-        compute_action_guards(slug, gog_id, is_installed, true, &running, job_ref.as_ref())
+        compute_action_guards(slug, gog_id, is_installed, true, &running, self.job())
     }
 
     pub(super) fn session_guards_for_configured_slug(&self, slug: &str) -> ActionGuards {
@@ -626,11 +625,12 @@ impl WorkerState {
             }
         }
         if let Some(ref job) = self.active_job {
+            let view = &job.latest_view;
             parts.push(format!(
                 "{} {}: {}%",
-                job.kind.verb(),
-                job.latest_view.title,
-                job.latest_view.progress_fraction_milli / 10
+                view.job.kind.verb(),
+                view.job.title,
+                view.percent()
             ));
         }
         if self.update_scheduler.is_busy() {

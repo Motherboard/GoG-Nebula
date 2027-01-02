@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nebula_core::config::{config_file_path, library_cache_path, AppConfig, GameConfig, GameOs};
-use nebula_core::downloader::{DownloadProgress, Room};
+use nebula_core::downloader::Room;
 use nebula_core::library::{save_library_cache_atomic, UpdateCheckStatus};
 use nebula_core::manifest::{save_install_record_atomic, InstallRecord, InstallSource};
 use tokio::sync::mpsc;
@@ -16,11 +16,12 @@ use tokio::task::JoinSet;
 use crate::play_state::PlayAction::{OpenNebula, PlayOffline, PlayWithoutUpdate, TryAgain};
 use crate::play_state::PlayCommand::{Action, CancelAndPlay, Skip, Update, UpdateInPlace};
 use crate::play_state::{PlayAction, PlayCommand, PlayStateView, PlayView, Problem};
-use crate::state::{sample_game, JobKind, JobView};
+use crate::state::{sample_game, sample_job, JobKind, JobView};
 use crate::worker::events::InternalEvent;
-use crate::worker::jobs::{ActiveJobHandle, JobOutcome};
+use crate::worker::jobs::JobOutcome;
 use crate::worker::tests::{
-    cache_of, save_user, spawn_worker_with, temp_dir, test_state, tokens_of, wait_until, MockSink,
+    active_job, cache_of, save_user, spawn_worker_with, temp_dir, test_state, tokens_of,
+    wait_until, MockSink,
 };
 use crate::worker::{run_worker_loop_with_shutdown, UiCommand, WorkerServices, WorkerState};
 
@@ -611,25 +612,9 @@ async fn test_unfinished_update_waits_for_the_library() {
 #[tokio::test]
 async fn test_all_progress_of_the_update_is_shown() {
     let (dir, sink, mut state) = state_of("progress", |_| {}).await;
-    let view = JobView::from_progress(
-        SLUG.into(),
-        None,
-        TITLE.into(),
-        JobKind::Update,
-        &DownloadProgress::default(),
-        0,
-    );
-    state.active_job = Some(ActiveJobHandle {
-        id: 1,
-        slug: SLUG.into(),
-        gog_id: None,
-        kind: JobKind::Update,
-        cancel_tx: None,
-        progress_rx: None,
-        progress_task: tokio::spawn(async {}),
-        join: tokio::spawn(async {}),
-        latest_view: view.clone(),
-    });
+    let job = active_job(1, sample_job(SLUG, JobKind::Update));
+    let view = job.latest_view.clone();
+    state.active_job = Some(job);
     state.set_step(Step::Updating { in_place: false });
     let view = JobView {
         bytes_label: "1 MB more".into(),
@@ -638,7 +623,6 @@ async fn test_all_progress_of_the_update_is_shown() {
     let progress = InternalEvent::JobProgress {
         job_id: 1,
         view: view.clone(),
-        update_snapshot: false,
     };
     state.handle_internal(progress).await;
     let shown = sink.plays.lock().unwrap().last().unwrap().state.clone();

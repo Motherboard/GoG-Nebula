@@ -65,6 +65,7 @@ impl JobKind {
 pub struct JobRef {
     pub slug: String,
     pub gog_id: Option<String>,
+    pub title: String,
     pub kind: JobKind,
 }
 
@@ -148,10 +149,7 @@ pub struct GameDetailView {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobView {
-    pub slug: String,
-    pub gog_id: Option<String>,
-    pub title: String,
-    pub kind: JobKind,
+    pub job: JobRef,
     pub phase_label: String,
     pub progress_fraction_milli: i32,
     pub bytes_label: String,
@@ -162,14 +160,7 @@ pub struct JobView {
 }
 
 impl JobView {
-    pub fn from_progress(
-        slug: String,
-        gog_id: Option<String>,
-        title: String,
-        kind: JobKind,
-        prog: &DownloadProgress,
-        speed_bps: u64,
-    ) -> Self {
+    pub fn from_progress(job: JobRef, prog: &DownloadProgress, speed_bps: u64) -> Self {
         let (done, total, reused) = match prog.phase {
             DownloadPhase::PlanningDelta => (prog.bytes_checked, prog.bytes_to_check, 0),
             DownloadPhase::Installing => (prog.bytes_installed, prog.bytes_to_install, 0),
@@ -205,10 +196,7 @@ impl JobView {
             String::new()
         };
         Self {
-            slug,
-            gog_id,
-            title,
-            kind,
+            job,
             phase_label: phase_label(prog.phase).to_string(),
             progress_fraction_milli: fraction.clamp(0, 1000),
             bytes_label,
@@ -221,6 +209,10 @@ impl JobView {
             concurrency_label,
             can_cancel: !prog.in_critical_phase && prog.phase != DownloadPhase::Completed,
         }
+    }
+
+    pub fn percent(&self) -> i32 {
+        self.progress_fraction_milli / 10
     }
 }
 
@@ -606,6 +598,14 @@ pub struct ProjectionContext<'a> {
     pub logged_in: bool,
 }
 
+impl ProjectionContext<'_> {
+    fn job_status(&self, slug: &str, gog_id: Option<&str>) -> Option<String> {
+        let view = self.active_job?;
+        job_matches_game(&view.job, Some(slug), gog_id)
+            .then(|| format!("{} {}%", view.job.kind.verb(), view.percent()))
+    }
+}
+
 pub fn compute_action_guards(
     slug: Option<&str>,
     gog_id: Option<&str>,
@@ -664,11 +664,6 @@ pub fn find_owned_by_gog_id<'a>(
 }
 
 pub fn project_rows(tab: GameTab, search: &str, ctx: &ProjectionContext<'_>) -> Vec<GameRowView> {
-    let job_ref = ctx.active_job.map(|j| JobRef {
-        slug: j.slug.clone(),
-        gog_id: j.gog_id.clone(),
-        kind: j.kind,
-    });
     let mut rows = Vec::new();
 
     match tab {
@@ -687,14 +682,9 @@ pub fn project_rows(tab: GameTab, search: &str, ctx: &ProjectionContext<'_>) -> 
                 );
                 let update_failed =
                     matches!(ctx.updates.get(slug), Some(UpdateCheckRecord::Failed(_)));
-                let job_status = ctx.active_job.and_then(|j| {
-                    job_ref
-                        .as_ref()
-                        .filter(|jr| job_matches_game(jr, Some(slug), game.gog_id.as_deref()))
-                        .map(|_| format!("{} {}%", j.kind.verb(), j.progress_fraction_milli / 10))
-                });
-                let status_label = if let Some(js) = job_status {
-                    js
+                let job_status = ctx.job_status(slug, game.gog_id.as_deref());
+                let status_label = if let Some(status) = job_status {
+                    status
                 } else if let Some(rs) = run_state {
                     if !rs.launch_phase.is_running() {
                         launching_status_label(&rs.launch_phase)
@@ -757,22 +747,10 @@ pub fn project_rows(tab: GameTab, search: &str, ctx: &ProjectionContext<'_>) -> 
                     let update_failed = cfg_slug.is_some_and(|s| {
                         matches!(ctx.updates.get(s), Some(UpdateCheckRecord::Failed(_)))
                     });
-                    let job_status = ctx.active_job.and_then(|j| {
-                        job_ref
-                            .as_ref()
-                            .filter(|jr| {
-                                job_matches_game(
-                                    jr,
-                                    cfg_slug.or(Some(owned.slug.as_str())),
-                                    Some(&id_str),
-                                )
-                            })
-                            .map(|_| {
-                                format!("{} {}%", j.kind.verb(), j.progress_fraction_milli / 10)
-                            })
-                    });
-                    let status_label = if let Some(js) = job_status {
-                        js
+                    let listed_slug = cfg_slug.unwrap_or(&owned.slug);
+                    let job_status = ctx.job_status(listed_slug, Some(&id_str));
+                    let status_label = if let Some(status) = job_status {
+                        status
                     } else if let Some(rs) = run_state {
                         if !rs.launch_phase.is_running() {
                             launching_status_label(&rs.launch_phase)
@@ -795,7 +773,7 @@ pub fn project_rows(tab: GameTab, search: &str, ctx: &ProjectionContext<'_>) -> 
                     rows.push(GameRowView {
                         key,
                         title: owned.title.clone(),
-                        slug: cfg_slug.unwrap_or(&owned.slug).to_string(),
+                        slug: listed_slug.to_string(),
                         os_badge: format_works_on(&owned.works_on),
                         is_installed,
                         is_running,
@@ -823,11 +801,7 @@ pub fn project_detail(
     ctx: &ProjectionContext<'_>,
 ) -> Option<GameDetailView> {
     let key = selected?;
-    let job_ref = ctx.active_job.map(|j| JobRef {
-        slug: j.slug.clone(),
-        gog_id: j.gog_id.clone(),
-        kind: j.kind,
-    });
+    let job = ctx.active_job.map(|view| &view.job);
 
     match key {
         GameKey::Installed(slug) => {
@@ -856,7 +830,7 @@ pub fn project_detail(
                 true,
                 ctx.logged_in,
                 ctx.running,
-                job_ref.as_ref(),
+                job,
             );
             let (update_label, has_update, update_failed) = match ctx.updates.get(slug) {
                 Some(UpdateCheckRecord::Checked(UpdateCheckStatus::UpToDate {
@@ -956,7 +930,7 @@ pub fn project_detail(
                 false,
                 ctx.logged_in,
                 ctx.running,
-                job_ref.as_ref(),
+                job,
             );
             Some(GameDetailView {
                 key: key.clone(),
@@ -1232,6 +1206,16 @@ pub(crate) fn sample_game(
         use_wayland: None,
         args: vec![],
         env: BTreeMap::new(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn sample_job(slug: &str, kind: JobKind) -> JobRef {
+    JobRef {
+        slug: slug.into(),
+        gog_id: Some("1456460669".into()),
+        title: "Baldur's Gate 3".into(),
+        kind,
     }
 }
 
@@ -1570,11 +1554,7 @@ mod tests {
         assert!(g_other.can_update);
         assert!(g_other.can_edit_launch_options);
 
-        let job = JobRef {
-            slug: "bg3".into(),
-            gog_id: Some("1456460669".into()),
-            kind: JobKind::Update,
-        };
+        let job = sample_job("bg3", JobKind::Update);
         let empty_running = HashMap::new();
         let g_busy = compute_action_guards(
             Some("bg3"),
@@ -1645,10 +1625,7 @@ mod tests {
     fn test_job_view_shows_checked_bytes() {
         const GIB: u64 = 1024 * 1024 * 1024;
         let view = JobView::from_progress(
-            "bg3".into(),
-            None,
-            "Baldur's Gate 3".into(),
-            JobKind::Update,
+            sample_job("bg3", JobKind::Update),
             &DownloadProgress {
                 phase: DownloadPhase::PlanningDelta,
                 bytes_checked: 25 * GIB,
@@ -1666,10 +1643,7 @@ mod tests {
     #[test]
     fn test_job_view_shows_how_far_installing_an_update_is() {
         let view = JobView::from_progress(
-            "bg3".into(),
-            None,
-            "Baldur's Gate 3".into(),
-            JobKind::Update,
+            sample_job("bg3", JobKind::Update),
             &DownloadProgress {
                 phase: DownloadPhase::Installing,
                 in_critical_phase: true,

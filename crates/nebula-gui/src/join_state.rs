@@ -33,7 +33,7 @@ pub struct JoinContext<'a> {
     pub known: KnownGames<'a>,
     /// The running games by slug.
     pub running: HashMap<&'a str, GameRun>,
-    pub job: Option<JobRef>,
+    pub job: Option<&'a JobRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,7 +104,7 @@ pub fn resolve_join(target: &JoinTarget<'_>, ctx: &JoinContext<'_>) -> JoinActio
         };
     };
     let slug = slug.to_string();
-    let job = ctx.job.as_ref();
+    let job = ctx.job;
     match ctx.running.get(slug.as_str()) {
         Some(GameRun::Online) => JoinAction::Join { slug },
         Some(GameRun::NotConnected) => JoinAction::Disabled("The game is not connected to GOG yet"),
@@ -148,7 +148,7 @@ mod tests {
     use nebula_core::library::{LibraryCache, OwnedGame};
 
     use super::*;
-    use crate::state::{sample_game, JobKind};
+    use crate::state::{sample_game, sample_job, JobKind};
 
     /// The game `g1` with the product ID `900` signs in as `555`. The library
     /// also has `901`, which is not installed.
@@ -256,19 +256,13 @@ mod tests {
         assert_eq!(resolve("555", None, &ctx), other);
 
         let mut ctx = known.context();
-        let job = |slug: &str| {
-            Some(JobRef {
-                slug: slug.into(),
-                gog_id: None,
-                kind: JobKind::Update,
-            })
-        };
-        ctx.job = job("g1");
+        let [this, other] = ["g1", "g2"].map(|slug| sample_job(slug, JobKind::Update));
+        ctx.job = Some(&this);
         assert!(matches!(
             resolve("555", None, &ctx),
             JoinAction::Disabled(_)
         ));
-        ctx.job = job("g2");
+        ctx.job = Some(&other);
         assert_eq!(resolve("555", None, &ctx), launch("g1"));
     }
 

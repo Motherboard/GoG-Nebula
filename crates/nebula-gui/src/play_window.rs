@@ -428,7 +428,7 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
-    use crate::state::JobKind;
+    use crate::state::{sample_job, JobKind};
     use crate::ui_test::{click, draw, window_in_memory};
 
     const NAME: &str = "Baldur's Gate 3";
@@ -459,8 +459,7 @@ mod tests {
             in_critical_phase,
             ..DownloadProgress::default()
         };
-        let (slug, title) = ("bg3".into(), NAME.into());
-        let job = JobView::from_progress(slug, None, title, JobKind::Update, &progress, 0);
+        let job = JobView::from_progress(sample_job("bg3", JobKind::Update), &progress, 0);
         PlayStateView::Updating {
             job: Some(job),
             can_play,
