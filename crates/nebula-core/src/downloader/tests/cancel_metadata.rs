@@ -27,6 +27,7 @@ use crate::downloader::{
 use crate::error::NebulaError;
 use crate::library::{LibraryCache, LibraryClient};
 use crate::manifest::{md5_hex, save_install_record_atomic, InstallRecord, InstallSource};
+use crate::update_marker::update_is_unfinished;
 
 const PID: &str = "7301";
 const DEPOT_HASH: &str = "ab120000000000000000000000000001";
@@ -332,6 +333,22 @@ async fn test_cancel_interrupts_stalled_gen2_depot_manifest_on_install() {
         install_with_cancel(&server, &dir, GameOs::Windows),
     )
     .await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The links are fetched before the first file is changed.
+#[tokio::test]
+async fn test_cancel_interrupts_stalled_download_link_on_install() {
+    let server = spawn_stalling_server(gen2_routes, "/secure_link").await;
+    let dir = unique_test_dir("cancel_gen2_link");
+    assert_cancels_promptly(
+        "gen2 install, download link",
+        install_with_cancel(&server, &dir, GameOs::Windows),
+    )
+    .await;
+    let game = dir.join("game/drive_c/Games/CancelGame");
+    assert!(game.is_dir());
+    assert!(!update_is_unfinished(&game));
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -9,6 +9,7 @@ use crate::config::{AppConfig, GameConfig, GameOs};
 use crate::error::NebulaError;
 use crate::library::{LibraryCache, LibraryClient};
 use crate::manifest::{load_install_record, read_local_build_info, BuildItem, InstallSource};
+use crate::update_marker::update_is_unfinished;
 
 use super::game_files::GameFiles;
 use super::gen2::{fetch_build_and_depots, installed_depots};
@@ -102,6 +103,12 @@ pub async fn estimate_update_size(
             is_downloaded: false,
         }));
     };
+
+    // The files can differ from the record, for example after an installation in
+    // another language that was cut off. So it does not say what is missing.
+    if local.build_id == latest.build_id && update_is_unfinished(&install_dir) {
+        return Ok(None);
+    }
 
     let patches = async {
         let (from, to) = (&local.build_id, &latest.build_id);

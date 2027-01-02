@@ -494,7 +494,7 @@ pub fn update_goggame_info_build_id(
 
 /// The full code of a language that GOG may also label with a short one: `en` and
 /// `en-US` are the same language, but `es-ES` and `es-MX` are not.
-fn full_language_code(label: &str) -> String {
+pub(crate) fn full_language_code(label: &str) -> String {
     let code = label.trim().to_ascii_lowercase().replace('_', "-");
     let full = match code.as_str() {
         "en" => "en-us",

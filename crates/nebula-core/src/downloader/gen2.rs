@@ -12,8 +12,8 @@ use crate::config::GameOs;
 use crate::error::NebulaError;
 use crate::library::LibraryClient;
 use crate::manifest::{
-    detect_primary_executable_for_os, ensure_language_offered, kept_info_file,
-    read_local_build_info, sanitize_depot_path, select_depots, BuildItem, BuildManifest,
+    detect_primary_executable_for_os, ensure_language_offered, full_language_code, kept_info_file,
+    load_install_record, sanitize_depot_path, select_depots, BuildItem, BuildManifest,
     DepotManifestEnvelope, InstallRecord, InstallSource, LocalBuildInfo,
 };
 
@@ -199,12 +199,18 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
         None => lock().await?,
     };
     let secure_links = make_secure_link_cache(library_client, tokens, auth_refresher);
-    let installed = read_local_build_info(&install_dir, product_id);
-    let change = if matches!(installed, Ok(Some(local)) if local.build_id != latest.build_id) {
+    // The same depots, so only missing and damaged files are written.
+    let repairs_same_game = matches!(
+        load_install_record(&install_dir),
+        Ok(Some(record)) if record.build_id == latest.build_id
+            && full_language_code(&record.language) == full_language_code(&options.lang)
+            && record.installed_dlcs == installed_dlcs
+    );
+    let change = if repairs_same_game {
+        files.begin_unmarked_change()
+    } else {
         until_cancelled(cancel, fetch_links(&plan, &secure_links)).await?;
         files.begin_change_async().await?
-    } else {
-        files.begin_unmarked_change()
     };
     let final_prog = execute_delta_plan_with_finishing(
         &change,
