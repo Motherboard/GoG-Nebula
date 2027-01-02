@@ -275,6 +275,7 @@ export component MainWindow inherits Window {
     in-out property <string> launch-working-dir: "";
     // Whether this desktop is a Wayland one.
     in property <bool> wayland-session;
+    in property <string> version;
     in-out property <int> launch-wayland-mode: 0;
     in-out property <bool> launch-global-use-wayland: false;
     in-out property <string> launch-args: "";
@@ -1110,6 +1111,7 @@ export component MainWindow inherits Window {
         install-root <=> root.runner-install-root;
         use-wayland <=> root.runner-use-wayland;
         wayland-session: root.wayland-session;
+        version: root.version;
         env <=> root.runner-env;
         auto-check-updates <=> root.runner-auto-check-updates;
         max-parallel-update-checks <=> root.runner-max-parallel-update-checks;
