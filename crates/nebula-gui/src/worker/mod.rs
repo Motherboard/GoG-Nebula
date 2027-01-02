@@ -24,7 +24,6 @@ use nebula_core::config::{
     auth_file_path, config_file_path, covers_cache_dir, default_config_dir, default_data_home,
     library_cache_path, AppConfig, GameOs,
 };
-use nebula_core::downloader::DownloadPhase;
 use nebula_core::error::NebulaError;
 use nebula_core::launcher::{LaunchOptions, LaunchPhase};
 use nebula_core::library::{LibraryCache, LibraryClient};
@@ -793,8 +792,7 @@ impl WorkerState {
         // in-flight refresh to persist its rotated token. An update in place
         // still downloads in its critical phase, so it may need one.
         let job = self.active_job.as_ref();
-        let job_was_critical = job.is_some_and(ActiveJobHandle::is_in_critical_phase);
-        if !job_was_critical {
+        if !job.is_some_and(ActiveJobHandle::is_in_critical_phase) {
             self.auth_client.begin_shutdown();
         }
         if let Some(h) = self.cover_task.take() {
@@ -813,64 +811,24 @@ impl WorkerState {
         // Takes the panel off the screen: nobody listens to its buttons now.
         self.push_social();
 
-        // Handle active job separately so critical-phase extraction / Gen 2
-        // finalization is never cancelled and never cut short by the quit
-        // timeout (which would exit the process mid-write).
-        let (mut remaining_job_join, job_progress_rx, _held_cancel_tx) =
-            if let Some(mut job) = self.active_job.take() {
-                job.progress_task.abort();
-                let held_cancel_tx = if job_was_critical {
-                    // Keep `cancel_tx` alive (unsent) until `job.join` finishes
-                    // so `cancel_rx` does not resolve via sender drop.
-                    job.cancel_tx.take()
-                } else {
-                    if let Some(tx) = job.cancel_tx.take() {
-                        let _ = tx.send(());
-                    }
-                    None
-                };
-                (Some(job.join), job.progress_rx, held_cancel_tx)
-            } else {
-                (None, None, None)
-            };
-
+        let games_fut = tokio::time::timeout(shutdown_timeout, async {
+            for j in joins {
+                let _ = j.await;
+            }
+        });
+        let job = self.active_job.take();
+        let job_fut = async {
+            if let Some(job) = job {
+                job.shutdown(shutdown_timeout).await;
+            }
+        };
         let social = self.social_runtime.take();
         let social_fut = async {
             if let Some(social) = social {
                 social.shutdown().await;
             }
         };
-        let work_fut = tokio::time::timeout(shutdown_timeout, async {
-            let games_fut = async {
-                for j in joins {
-                    let _ = j.await;
-                }
-            };
-            let job_fut = async {
-                if !job_was_critical {
-                    if let Some(j) = remaining_job_join.as_mut() {
-                        let _ = j.await;
-                        remaining_job_join = None;
-                    }
-                }
-            };
-            tokio::join!(games_fut, job_fut);
-        });
-        let _ = tokio::join!(work_fut, social_fut);
-
-        // If the active job was already in a critical phase, or raced into one
-        // while we were cancelling/waiting, wait for it to finish cleanly
-        // instead of exiting the process mid-write.
-        if let Some(j) = remaining_job_join {
-            let now_critical = job_was_critical
-                || job_progress_rx.as_ref().is_some_and(|rx| {
-                    let p = rx.borrow();
-                    p.in_critical_phase || p.phase == DownloadPhase::Completed
-                });
-            if now_critical {
-                let _ = j.await;
-            }
-        }
+        let _ = tokio::join!(games_fut, job_fut, social_fut);
         self.auth_client.begin_shutdown();
         let warm_task = self.token_warm_task.take();
         let auth_client = self.auth_client.clone();

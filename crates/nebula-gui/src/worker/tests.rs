@@ -4525,6 +4525,115 @@ async fn test_worker_perform_quit_waits_when_job_enters_critical_phase_during_qu
     let _ = std::fs::remove_dir_all(&cfg_dir);
 }
 
+/// An update for quitting.
+fn update_job(
+    cancel_tx: oneshot::Sender<()>,
+    progress_rx: watch::Receiver<DownloadProgress>,
+    join: JoinHandle<()>,
+) -> ActiveJobHandle {
+    let latest_view = JobView::from_progress(
+        "bg3".into(),
+        None,
+        "Baldur's Gate 3".into(),
+        JobKind::Update,
+        &progress_rx.borrow(),
+        0,
+    );
+    ActiveJobHandle {
+        id: 1,
+        slug: "bg3".into(),
+        gog_id: None,
+        kind: JobKind::Update,
+        cancel_tx: Some(cancel_tx),
+        progress_rx: Some(progress_rx),
+        progress_task: tokio::spawn(async {}),
+        join,
+        latest_view,
+    }
+}
+
+#[tokio::test]
+async fn test_quitting_gives_up_on_a_stuck_game_and_a_stuck_job_that_writes_no_files() {
+    let cfg_dir = temp_dir("quit_stuck");
+    let sink = Arc::new(MockSink::default());
+    let mut state = test_state(&cfg_dir, sink.clone());
+    let (cancel_tx, _cancel_rx) = oneshot::channel();
+    let (_progress_tx, progress_rx) = watch::channel(DownloadProgress::default());
+    let stuck = || tokio::spawn(std::future::pending());
+    state.active_job = Some(update_job(cancel_tx, progress_rx, stuck()));
+    let game = RunningGameHandle {
+        join: stuck(),
+        ..running_game(None, 0)
+    };
+    state.running_games.insert("g1".into(), game);
+
+    let quit = state.perform_quit_with_timeout(Duration::from_millis(40));
+    let quit = tokio::time::timeout(Duration::from_secs(5), quit).await;
+
+    assert!(quit.is_ok(), "quitting waits for what is stuck");
+    assert!(*sink.quit_ready.lock().unwrap());
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
+/// The cancellation may come when all files are written.
+#[tokio::test]
+async fn test_quitting_while_a_job_completes() {
+    let cfg_dir = temp_dir("quit_completing_job");
+    let sink = Arc::new(MockSink::default());
+    let mut state = test_state(&cfg_dir, sink.clone());
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    let (progress_tx, progress_rx) = watch::channel(DownloadProgress::default());
+    let completing = tokio::spawn(async move {
+        let _ = cancel_rx.await;
+        progress_tx.send_modify(|p| p.phase = DownloadPhase::Completed);
+    });
+    state.active_job = Some(update_job(cancel_tx, progress_rx, completing));
+
+    state.perform_quit().await;
+
+    assert!(*sink.quit_ready.lock().unwrap());
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
+/// The process might end before a new token is saved.
+#[tokio::test]
+async fn test_quitting_stops_new_renewals_of_the_sign_in() {
+    let refused = |renewed: Result<AuthTokens, NebulaError>| {
+        let error = renewed.unwrap_err().to_string();
+        assert!(error.contains("shutting down"), "{error}");
+    };
+    let cfg_dir = temp_dir("quit_no_renewal");
+    sign_in_owning(&cfg_dir, &[]);
+    let auth_path = auth_file_path(&cfg_dir);
+
+    // While a job that was cancelled ends.
+    let mut state = test_state(&cfg_dir, Arc::new(MockSink::default()));
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    let (_progress_tx, progress_rx) = watch::channel(DownloadProgress::default());
+    let (renewed_tx, renewed) = oneshot::channel();
+    let (job_auth, job_auth_path) = (state.auth_client.clone(), auth_path.clone());
+    let join = tokio::spawn(async move {
+        let _ = cancel_rx.await;
+        let _ = renewed_tx.send(job_auth.ensure_fresh_tokens(&job_auth_path).await);
+    });
+    state.active_job = Some(update_job(cancel_tx, progress_rx, join));
+    state.perform_quit().await;
+    refused(renewed.await.unwrap());
+
+    // After a critical job, which may renew it itself.
+    let mut state = test_state(&cfg_dir, Arc::new(MockSink::default()));
+    let (cancel_tx, _cancel_rx) = oneshot::channel();
+    let (_progress_tx, progress_rx) = watch::channel(DownloadProgress {
+        in_critical_phase: true,
+        ..DownloadProgress::default()
+    });
+    let join = tokio::spawn(async {});
+    state.active_job = Some(update_job(cancel_tx, progress_rx, join));
+    state.perform_quit().await;
+    refused(state.auth_client.ensure_fresh_tokens(&auth_path).await);
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
 #[tokio::test]
 async fn test_update_scheduler_grants_express_slot_when_limit_lowered_below_active() {
     let mut sched = UpdateScheduler::default();
