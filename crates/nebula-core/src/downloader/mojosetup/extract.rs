@@ -18,6 +18,7 @@ use crate::downloader::fs_safety::{
     check_available_space, ensure_existing_ancestors_within, growth_of, prepare_contained_parent,
     validate_relative_symlink_target,
 };
+use crate::downloader::game_files::FileChange;
 
 fn strip_mojosetup_prefix(name: &str, has_x86_64: bool) -> Option<&str> {
     let normalized = name.trim_start_matches("./");
@@ -238,10 +239,10 @@ fn extract_mojosetup_archive(
 /// that must finish cleanly rather than leaving files half-overwritten on disk.
 pub(super) async fn extract_mojosetup_archive_async(
     archive_path: &Path,
-    install_dir: &Path,
+    change: &FileChange,
 ) -> Result<MojoSetupExtractResult, NebulaError> {
     let arch = archive_path.to_path_buf();
-    let dir = install_dir.to_path_buf();
+    let dir = change.dir().to_path_buf();
     tokio::task::spawn_blocking(move || extract_mojosetup_archive(&arch, &dir))
         .await
         .map_err(|e| NebulaError::Download(format!("MojoSetup extraction task failed: {e}")))?

@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::auth::{refresh_and_persist, AuthClient, AuthTokens};
 use crate::config::GameOs;
 use crate::error::NebulaError;
-use crate::game_lock::GameLock;
 use crate::library::{
     installer_matches_local, installer_version_key, select_linux_installer, LibraryClient,
     ProductInstaller,
@@ -19,7 +18,6 @@ use crate::manifest::{
     detect_primary_executable_for_os, sanitize_depot_path, InstallRecord, InstallSource,
     LocalBuildInfo,
 };
-use crate::update_marker::{mark_update_unfinished_async, update_is_unfinished};
 
 pub(super) use download::downloaded_size;
 use download::{download_mojosetup_parts, extract_mojosetup_parts};
@@ -28,7 +26,8 @@ pub(super) use download::{installer_part_name, MAX_INSTALLER_TRANSIENT_RETRIES};
 use extract::check_mojosetup_parts_async;
 
 use super::blocking::run_blocking_cancellable;
-use super::fs_safety::{hash_file_md5, remove_obsolete_files};
+use super::fs_safety::hash_file_md5;
+use super::game_files::{FileChange, GameFiles};
 use super::{
     ensure_product_owned, product_ids_for_local, until_cancelled, DownloadOptions, DownloadPhase,
     InstallOutcome, ProgressReporter, UpdateOutcome, VerifyOutcome,
@@ -282,13 +281,14 @@ async fn download_mojosetup_set<F: Future<Output = ()> + Unpin>(
 /// unfinished until the caller has recorded the version.
 async fn unpack_installers<F: Future<Output = ()> + Unpin>(
     part_paths: &[PathBuf],
-    install_dir: &Path,
+    files: &GameFiles,
     progress: &ProgressReporter,
     cancel: &mut F,
-) -> Result<MojoSetupExtractResult, NebulaError> {
-    check_mojosetup_parts_async(part_paths, install_dir, cancel).await?;
-    mark_update_unfinished_async(install_dir).await?;
-    extract_mojosetup_parts(part_paths, install_dir, progress).await
+) -> Result<(MojoSetupExtractResult, FileChange), NebulaError> {
+    check_mojosetup_parts_async(part_paths, files.dir(), cancel).await?;
+    let change = files.begin_change_async().await?;
+    let extracted = extract_mojosetup_parts(part_paths, &change, progress).await?;
+    Ok((extracted, change))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -320,7 +320,7 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     .await?;
 
     tokio::fs::create_dir_all(&install_dir).await?;
-    let lock = GameLock::acquire_async(install_dir.clone(), title.to_string()).await?;
+    let files = GameFiles::lock(install_dir.clone(), title).await?;
     let (bytes_downloaded, bytes_reused, part_paths) = download_mojosetup_set(
         library_client,
         &base_installer,
@@ -333,7 +333,7 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     )
     .await?;
 
-    let extracted = unpack_installers(&part_paths, &install_dir, progress, cancel).await?;
+    let (extracted, change) = unpack_installers(&part_paths, &files, progress, cancel).await?;
 
     let rel_paths: Vec<PathBuf> = extracted.tracked_files.iter().map(PathBuf::from).collect();
     let empty_flags: Vec<String> = Vec::new();
@@ -370,13 +370,12 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     };
 
     Ok(InstallOutcome {
+        change,
         record,
-        install_dir,
         exe,
         working_dir,
         bytes_downloaded,
         bytes_reused,
-        _lock: lock,
     })
 }
 
@@ -384,7 +383,7 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
 pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     library_client: &LibraryClient,
     gog_id: &str,
-    install_dir: &Path,
+    files: &GameFiles,
     prior_record: Option<InstallRecord>,
     local_info: Option<&LocalBuildInfo>,
     owned_ids: &HashSet<u64>,
@@ -395,6 +394,7 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     progress: &ProgressReporter,
     cancel: &mut F,
 ) -> Result<UpdateOutcome, NebulaError> {
+    let install_dir = files.dir();
     let mut live_tokens = tokens.clone();
     let (base_installer, dlc_installers, installed_dlcs) = until_cancelled(
         cancel,
@@ -415,8 +415,9 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     let same_prefs = prior_record.as_ref().is_some_and(|p| {
         same_install_prefs(p, &effective_lang, effective_include_dlcs, &installed_dlcs)
     });
-    if same_version && same_prefs && !update_is_unfinished(install_dir) {
+    if same_version && same_prefs && !files.is_unfinished() {
         return Ok(UpdateOutcome::UpToDate {
+            change: files.begin_unmarked_change(),
             build_id: build_key,
             version_name,
         });
@@ -434,21 +435,12 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     )
     .await?;
 
-    let extracted = unpack_installers(&part_paths, install_dir, progress, cancel).await?;
+    let (extracted, change) = unpack_installers(&part_paths, files, progress, cancel).await?;
 
     progress.enter_critical_phase(DownloadPhase::Finalizing);
-    let files_removed = match prior_record {
-        Some(prev) => {
-            let dir_owned = install_dir.to_path_buf();
-            let tracked = extracted.tracked_files.clone();
-            tokio::task::spawn_blocking(move || {
-                remove_obsolete_files(&dir_owned, &prev.files, &tracked)
-            })
-            .await
-            .map_err(|e| NebulaError::Download(format!("obsolete cleanup task failed: {e}")))?
-        }
-        None => 0,
-    };
+    let files_removed = change
+        .remove_obsolete(prior_record, &extracted.tracked_files)
+        .await?;
 
     let record = InstallRecord {
         product_id: gog_id.to_string(),
@@ -465,6 +457,7 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     };
 
     Ok(UpdateOutcome::Updated {
+        change,
         record,
         bytes_downloaded,
         bytes_reused,
@@ -477,7 +470,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
     library_client: &LibraryClient,
     slug: &str,
     gog_id: &str,
-    install_dir: &Path,
+    files: &GameFiles,
     prior_record: Option<&InstallRecord>,
     local: LocalBuildInfo,
     owned_ids: &HashSet<u64>,
@@ -486,6 +479,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
     progress: &ProgressReporter,
     cancel: &mut F,
 ) -> Result<VerifyOutcome, NebulaError> {
+    let install_dir = files.dir();
     progress.phase(DownloadPhase::PlanningDelta);
     let mut hashes_checked = false;
     if let Some(rec) = prior_record {
@@ -494,6 +488,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
             verify_mojosetup_files_async(install_dir, rec, cancel).await?;
         if intact {
             return Ok(VerifyOutcome {
+                change: files.begin_unmarked_change(),
                 build_id: rec.build_id.clone(),
                 version_name: rec.version_name.clone(),
                 record: None,
@@ -555,7 +550,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
         cancel,
     )
     .await?;
-    let extracted = unpack_installers(&part_paths, install_dir, progress, cancel).await?;
+    let (extracted, change) = unpack_installers(&part_paths, files, progress, cancel).await?;
 
     let record = InstallRecord {
         product_id: gog_id.to_string(),
@@ -572,6 +567,7 @@ pub(super) async fn verify<F: Future<Output = ()> + Unpin>(
     };
 
     Ok(VerifyOutcome {
+        change,
         build_id: build_key,
         version_name,
         record: Some(record),

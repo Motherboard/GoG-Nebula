@@ -18,7 +18,9 @@ use crate::downloader::{
 use crate::error::NebulaError;
 use crate::game_lock::GameLock;
 use crate::library::LibraryClient;
-use crate::manifest::{save_install_record_atomic, InstallRecord, InstallSource};
+use crate::manifest::{
+    load_install_record, save_install_record_atomic, InstallRecord, InstallSource,
+};
 use crate::update_marker::{mark_update_unfinished, update_is_unfinished};
 
 async fn install_from(
@@ -282,6 +284,22 @@ async fn test_only_a_completed_verify_finishes_an_unfinished_update() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn test_a_failed_repair_does_not_make_the_game_unplayable() {
+    let (old, _) = two_changed_files();
+    let gog = FakeGog::start(std::slice::from_ref(&old)).await;
+    gog.answer_chunk(b"old b", RouteAction::Status("404 Not Found"));
+    let dir = unique_test_dir("failed_repair");
+    install_on_disk(&dir, &old);
+    std::fs::write(dir.join("b.bin"), b"damaged").unwrap();
+
+    assert!(verify(&gog, &dir).await.is_err());
+
+    assert!(gog.requests_for_chunk(b"old b") > 0);
+    assert!(!update_is_unfinished(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The `gameinfo` in the folder may already come from the new version.
 #[tokio::test]
 async fn test_unfinished_linux_update_is_not_taken_for_up_to_date() {
@@ -455,5 +473,8 @@ async fn test_linux_verify_that_fails_while_unpacking_is_unfinished() {
     verify_linux(&server, &dir).await.unwrap();
     assert_eq!(std::fs::read(dir.join("game.bin")).unwrap(), game);
     assert!(!update_is_unfinished(&dir));
+    // Without it, the next Verify would download the installer again.
+    let record = load_install_record(&dir).unwrap().unwrap();
+    assert!(record.file_md5s.contains_key("game.bin"));
     let _ = std::fs::remove_dir_all(&dir);
 }

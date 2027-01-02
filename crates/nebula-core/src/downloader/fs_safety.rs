@@ -192,6 +192,8 @@ pub(super) fn validate_relative_symlink_target(
     Ok(())
 }
 
+/// Call it through `FileChange::remove_obsolete`, so that the caller has decided
+/// whether the game has to be marked.
 pub(super) fn remove_obsolete_files(
     install_dir: &Path,
     prev_files: &[String],
