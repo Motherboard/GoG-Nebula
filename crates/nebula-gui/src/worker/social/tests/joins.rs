@@ -561,6 +561,11 @@ async fn test_finished_install_changes_the_invite_button() {
     assert_eq!(rig.state.tab, GameTab::Installed);
     let installed = GameKey::Installed("g1".into());
     assert_eq!(rig.state.selected_key, Some(installed));
+
+    rig.state.active_job = Some(active_job(2, sample_job("g1", JobKind::Update)));
+    rig.state.push_social();
+    let hint = "The game is being updated or verified";
+    assert_eq!(rig.button(), ("Join Game".into(), hint.into(), false));
 }
 
 impl Rig {

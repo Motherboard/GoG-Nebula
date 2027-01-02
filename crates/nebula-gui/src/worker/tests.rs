@@ -848,6 +848,8 @@ async fn test_update_scheduler_priority_promotion_concurrency_limit_and_express_
 
     // Clicking manual on already in-flight g1 upgrades its manual flag without duplicating
     sched.enqueue("g1".into(), UpdatePriority::High, true);
+    // An automatic check does not make the running one automatic.
+    sched.enqueue("g3".into(), UpdatePriority::Low, false);
     assert_eq!(sched.complete("g1", id1), Some(true));
     assert_eq!(sched.complete("g2", id2), Some(false));
     assert_eq!(sched.complete("g3", id3), Some(true));
@@ -4020,9 +4022,15 @@ async fn test_worker_save_added_game_stores_detected_install_dir_when_dir_empty(
 
 #[tokio::test]
 async fn test_worker_update_or_verify_cancels_inflight_update_check_for_same_game() {
-    for kind in [
-        jobs::ExistingJobKind::Update { in_place: false },
-        jobs::ExistingJobKind::Verify,
+    for (kind, footer) in [
+        (
+            jobs::ExistingJobKind::Update { in_place: false },
+            "Updating Baldur's Gate 3: 0%",
+        ),
+        (
+            jobs::ExistingJobKind::Verify,
+            "Verifying Baldur's Gate 3: 0%",
+        ),
     ] {
         let cfg_dir = temp_dir("job_cancels_update_check");
         let exe = cfg_dir.join("start.sh");
@@ -4078,6 +4086,8 @@ async fn test_worker_update_or_verify_cancels_inflight_update_check_for_same_gam
             !state.update_scheduler.in_flight.contains_key("bg3"),
             "{kind:?} must cancel the in-flight update check for the same game"
         );
+        let snapshot = sink.snapshots.lock().unwrap().last().cloned();
+        assert_eq!(snapshot.unwrap().footer_status, footer);
 
         // Even if an UpdateCheckFinished event was already queued before abort, it must be ignored.
         sink.banners.lock().unwrap().clear();
