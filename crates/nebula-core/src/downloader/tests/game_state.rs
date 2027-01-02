@@ -20,6 +20,7 @@ use crate::game_lock::GameLock;
 use crate::library::LibraryClient;
 use crate::manifest::{
     load_install_record, save_install_record_atomic, InstallRecord, InstallSource,
+    INSTALL_RECORD_FILE,
 };
 use crate::update_marker::{mark_update_unfinished, update_is_unfinished};
 
@@ -27,18 +28,22 @@ async fn install_from(
     client: LibraryClient,
     container: &Path,
     os: GameOs,
+    lang: &str,
 ) -> Result<InstallSummary, NebulaError> {
+    let mut cache = mock_owned_cache(7788, TITLE, SLUG, os);
+    cache.owned_ids.push(DLC.parse().unwrap());
     install_game(
         &mut config_with_game(container, os),
         &container.join("config.toml"),
         &client,
-        &mock_owned_cache(7788, TITLE, SLUG, os),
+        &cache,
         &mock_tokens(),
         None,
         SLUG,
         Some(container),
         DownloadOptions {
             os,
+            lang: lang.into(),
             ..DownloadOptions::default()
         },
         None,
@@ -48,7 +53,7 @@ async fn install_from(
 }
 
 async fn install(gog: &FakeGog, container: &Path) -> Result<InstallSummary, NebulaError> {
-    install_from(gog.client(), container, GameOs::Windows).await
+    install_from(gog.client(), container, GameOs::Windows, "en-US").await
 }
 
 async fn update_linux(server: &MockMojoServer, dir: &Path) -> Result<InstallSummary, NebulaError> {
@@ -161,23 +166,85 @@ async fn test_installing_again_finishes_an_unfinished_update() {
     let _ = std::fs::remove_dir_all(&container);
 }
 
+/// Installs in `lang` over `installed`, which is in en-US, until the second file
+/// fails. Returns whether the game counts as unfinished.
+async fn fail_to_install_over(gog: &FakeGog, installed: &Build, lang: &str) -> bool {
+    let container = unique_test_dir("install_over");
+    let dir = container.join("drive_c/Games/Stub");
+    install_on_disk(&dir, installed);
+    std::fs::write(dir.join("b.bin"), b"damaged").unwrap();
+
+    let result = install_from(gog.client(), &container, GameOs::Windows, lang).await;
+    assert!(result.is_err(), "{result:?}");
+
+    let unfinished = update_is_unfinished(&dir);
+    let _ = std::fs::remove_dir_all(&container);
+    unfinished
+}
+
 #[tokio::test]
-async fn test_failing_to_install_over_another_version_is_unfinished() {
-    let (old, new) = two_changed_files();
+async fn test_failing_to_install_something_else_over_a_game_is_unfinished() {
+    let (mut old, mut new) = two_changed_files();
+    let without_dlc = new.clone();
+    for build in [&mut old, &mut new] {
+        let dlc = vec![Item::File("dlc.bin", vec![b"dlc".to_vec()])];
+        build.depots.push((DLC, dlc));
+    }
     let gog = FakeGog::start(&[old.clone(), new.clone()]).await;
     gog.answer_chunk(b"new b", RouteAction::Status("404 Not Found"));
-    // Installing the same version again changes no file that is intact.
-    for (installed, unfinished) in [(&old, true), (&new, false)] {
-        let container = unique_test_dir("install_over");
+
+    assert!(fail_to_install_over(&gog, &old, "en-US").await);
+    assert!(fail_to_install_over(&gog, &new, "de-DE").await);
+    assert!(fail_to_install_over(&gog, &without_dlc, "en-US").await);
+    // Installing the same again changes no file that is intact.
+    assert!(!fail_to_install_over(&gog, &new, "en-US").await);
+    assert!(!fail_to_install_over(&gog, &new, "en").await);
+}
+
+/// The record is broken or gone, and `goggame-<id>.info` does not tell the whole story.
+#[tokio::test]
+async fn test_failing_to_install_over_an_unknown_version_is_unfinished() {
+    let (old, new) = two_changed_files();
+    let gog = FakeGog::start(&[old.clone(), new]).await;
+    gog.answer_chunk(b"new b", RouteAction::Status("404 Not Found"));
+    let newest = r#"{"buildId": "200"}"#;
+    for (record, info) in [(Some("broken"), None), (None, None), (None, Some(newest))] {
+        let container = unique_test_dir("install_over_unknown");
         let dir = container.join("drive_c/Games/Stub");
-        install_on_disk(&dir, installed);
-        std::fs::write(dir.join("b.bin"), b"damaged").unwrap();
+        install_on_disk(&dir, &old);
+        let path = dir.join(INSTALL_RECORD_FILE);
+        match record {
+            Some(text) => std::fs::write(path, text).unwrap(),
+            None => std::fs::remove_file(path).unwrap(),
+        }
+        if let Some(text) = info {
+            std::fs::write(dir.join("goggame-7788.info"), text).unwrap();
+        }
 
         assert!(install(&gog, &container).await.is_err());
 
-        assert_eq!(update_is_unfinished(&dir), unfinished, "{}", installed.id);
+        assert!(update_is_unfinished(&dir), "{record:?} {info:?}");
         let _ = std::fs::remove_dir_all(&container);
     }
+}
+
+/// The game can still be in the list, if the player only deleted its folder.
+#[tokio::test]
+async fn test_a_new_installation_is_unfinished_until_it_succeeds() {
+    let (_, new) = two_changed_files();
+    let gog = FakeGog::start(&[new]).await;
+    gog.answer_chunk(b"new b", RouteAction::Status("404 Not Found"));
+    let container = unique_test_dir("install_new");
+    let dir = container.join("drive_c/Games/Stub");
+
+    assert!(install(&gog, &container).await.is_err());
+    assert!(update_is_unfinished(&dir));
+
+    gog.answer_chunk(b"new b", RouteAction::Serve);
+    install(&gog, &container).await.unwrap();
+    assert!(!update_is_unfinished(&dir));
+    assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), b"new b");
+    let _ = std::fs::remove_dir_all(&container);
 }
 
 #[tokio::test]
@@ -212,7 +279,7 @@ async fn test_failing_to_install_over_a_linux_game_is_unfinished() {
         std::fs::write(dir.join("gameinfo"), gameinfo).unwrap();
         std::fs::create_dir_all(dir.join("game.bin/in_the_way")).unwrap();
 
-        let result = install_from(server.lib_client(), &dir, GameOs::Linux).await;
+        let result = install_from(server.lib_client(), &dir, GameOs::Linux, "en-US").await;
 
         assert!(result.is_err(), "{result:?}");
         assert!(update_is_unfinished(&dir), "{installed}");

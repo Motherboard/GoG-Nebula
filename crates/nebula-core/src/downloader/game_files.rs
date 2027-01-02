@@ -77,8 +77,8 @@ impl GameFiles {
             .map_err(|e| NebulaError::Download(format!("update marker task failed: {e}")))?
     }
 
-    /// Only for changes that cannot break a game that works: a new installation, or
-    /// a repair that writes nothing but missing and damaged parts.
+    /// Only for changes that cannot break a game that works, like a repair that writes
+    /// nothing but missing and damaged parts.
     pub(super) fn begin_unmarked_change(&self) -> FileChange {
         FileChange {
             files: self.clone(),

@@ -9,6 +9,7 @@ use crate::downloader::test_support::{
     RouteAction,
 };
 use crate::downloader::{estimate_update_size, room_for, room_for_update, Room, UpdateSize};
+use crate::update_marker::mark_update_unfinished;
 
 fn packed_size(chunks: &[&[u8]]) -> u64 {
     chunks.iter().map(|c| make_chunk(c).0.compressed_size).sum()
@@ -407,5 +408,26 @@ fn test_room_for_an_update_on_disk() {
     std::fs::create_dir(&staged).unwrap();
     std::fs::write(staged.join("piece"), b"12345").unwrap();
     assert_eq!(room(true), Room::Enough);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An installation of the newest build in another language was cut off. The record
+/// still describes the language before, so it does not say what is missing.
+#[tokio::test]
+async fn test_size_of_an_unfinished_game_at_the_newest_build_is_unknown() {
+    let newest = build("100", vec![file("a", &[b"english"])]);
+    let gog = FakeGog::start(std::slice::from_ref(&newest)).await;
+    let dir = unique_test_dir("size_unfinished");
+    install_on_disk(&dir, &newest);
+    let size = estimate(&gog, &dir).await.unwrap();
+    assert_eq!(size.unwrap().download, 0);
+
+    std::fs::write(dir.join("a"), b"deutsch").unwrap();
+    mark_update_unfinished(&dir).unwrap();
+
+    assert_eq!(estimate(&gog, &dir).await.unwrap(), None);
+
+    let updated = update(&gog, &dir).await.unwrap();
+    assert_eq!(updated.bytes_downloaded, packed_size(&[b"english"]));
     let _ = std::fs::remove_dir_all(&dir);
 }
