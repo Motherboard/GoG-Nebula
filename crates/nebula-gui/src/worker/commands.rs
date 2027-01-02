@@ -489,6 +489,7 @@ impl WorkerState {
                 lang,
                 include_dlcs,
                 dir_override,
+                in_place,
             } => {
                 if self.active_job.is_some() {
                     self.banner_err("Another download/verify job is already running.");
@@ -518,6 +519,14 @@ impl WorkerState {
                     return true;
                 }
 
+                self.in_place_job = Some(UiCommand::InstallGame {
+                    id_or_slug: id_or_slug.clone(),
+                    os,
+                    lang: lang.clone(),
+                    include_dlcs,
+                    dir_override: dir_override.clone(),
+                    in_place: true,
+                });
                 let mut cfg_clone = self.config.clone();
                 let cfg_path = self.cfg_path();
                 let lib_client = self.library_client.clone();
@@ -545,6 +554,7 @@ impl WorkerState {
                                 include_dlcs,
                                 concurrency: ConcurrencyMode::default(),
                                 os,
+                                in_place,
                             },
                             Some(prog_tx),
                             async move {
@@ -555,6 +565,11 @@ impl WorkerState {
                     },
                 );
                 self.install_first_proton(os).await;
+            }
+            UiCommand::ChangeInPlace => {
+                if let Some(job) = self.in_place_job.take() {
+                    return Box::pin(self.handle_command(job)).await;
+                }
             }
             UiCommand::UpdateGame { slug, in_place } => {
                 self.start_existing_game_job(slug, ExistingJobKind::Update { in_place });

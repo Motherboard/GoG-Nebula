@@ -34,6 +34,7 @@ async fn install(
         lang: lang.into(),
         include_dlcs: true,
         concurrency: ConcurrencyMode::Fixed(1),
+        in_place: false,
     };
     let mut cache = mock_owned_cache(GAME.parse().unwrap(), "Stub", "stub", GameOs::Windows);
     cache.owned_ids.push(DLC.parse().unwrap());

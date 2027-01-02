@@ -393,17 +393,13 @@ async fn test_update_asks_before_it_reads_or_changes_anything() {
     let result = update_with(&gog, &dir, false, Some(tx), std::future::pending()).await;
 
     let Err(NebulaError::NoRoomToDownloadFirst {
-        slug,
         download,
         available,
     }) = result
     else {
         panic!("{result:?}");
     };
-    assert_eq!(
-        (slug.as_str(), download, available),
-        (SLUG, size.download, free)
-    );
+    assert_eq!((download, available), (size.download, free));
     assert_eq!(rx.borrow().phase, DownloadPhase::FetchingManifest);
     assert_eq!(gog.chunk_requests(), Vec::<String>::new());
     assert_installed(&dir, &old);

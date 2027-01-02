@@ -15,8 +15,8 @@ use crate::library::{
     ProductInstaller,
 };
 use crate::manifest::{
-    detect_primary_executable_for_os, sanitize_depot_path, InstallRecord, InstallSource,
-    LocalBuildInfo,
+    detect_primary_executable_for_os, load_install_record, sanitize_depot_path, InstallRecord,
+    InstallSource, LocalBuildInfo,
 };
 
 pub(super) use download::downloaded_size;
@@ -27,7 +27,7 @@ use extract::check_mojosetup_parts_async;
 
 use super::blocking::run_blocking_cancellable;
 use super::fs_safety::hash_file_md5;
-use super::game_files::{FileChange, GameFiles};
+use super::game_files::{record_of_product, FileChange, GameFiles};
 use super::{
     ensure_product_owned, product_ids_for_local, until_cancelled, DownloadOptions, DownloadPhase,
     InstallOutcome, ProgressReporter, UpdateOutcome, VerifyOutcome,
@@ -333,7 +333,12 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     )
     .await?;
 
+    let before = record_of_product(load_install_record(&install_dir), product_id);
     let (extracted, change) = unpack_installers(&part_paths, &files, progress, cancel).await?;
+    progress.enter_critical_phase(DownloadPhase::Finalizing);
+    let files_removed = change
+        .remove_obsolete(before, &extracted.tracked_files)
+        .await?;
 
     let rel_paths: Vec<PathBuf> = extracted.tracked_files.iter().map(PathBuf::from).collect();
     let empty_flags: Vec<String> = Vec::new();
@@ -376,6 +381,7 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
         working_dir,
         bytes_downloaded,
         bytes_reused,
+        files_removed,
     })
 }
 

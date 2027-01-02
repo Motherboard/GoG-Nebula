@@ -171,6 +171,11 @@ enum Commands {
         /// Fixed concurrent chunk worker count (defaults to adaptive 2..=16 auto-scaling)
         #[arg(long)]
         concurrency: Option<usize>,
+        /// If another version is installed and there is no room to download this one first, change
+        /// the game's files directly. This can't be cancelled, and the game can't be played until
+        /// the installation is finished
+        #[arg(long)]
+        in_place: bool,
     },
     /// Delta-update an installed GOG game to the latest Gen 2 build
     Update {
@@ -466,6 +471,7 @@ async fn run(cli: Cli, writes_files: &Cell<bool>) -> Result<i32, NebulaError> {
             dir,
             no_dlcs,
             concurrency,
+            in_place,
         } => {
             let mut ctx =
                 download_context(&cfg_path, &auth_path, &cache_path, shutdown.as_mut()).await?;
@@ -475,6 +481,7 @@ async fn run(cli: Cli, writes_files: &Cell<bool>) -> Result<i32, NebulaError> {
                 include_dlcs: !no_dlcs,
                 concurrency: concurrency_mode(concurrency),
                 os: os.into(),
+                in_place,
             };
 
             let res = install_game(
@@ -826,11 +833,10 @@ fn cli_error_hint(e: &NebulaError) -> Option<String> {
             format!(" — run `gog-nebula update {slug}`")
         }
         NebulaError::NoRoomToDownloadFirst {
-            slug,
             download,
             available,
         } => format!(
-            ". It is about {}, and {} are free. Run `gog-nebula update {slug} --in-place` to change the game's files directly. This can't be cancelled, and the game can't be played until the update is finished.",
+            ". It is about {}, and {} are free. Run the command again with `--in-place` to change the game's files directly. This can't be cancelled, and the game can't be played until it is finished.",
             format_bytes(*download),
             format_bytes(*available)
         ),
@@ -1270,25 +1276,20 @@ mod tests {
     #[test]
     fn test_no_room_names_the_in_place_option() {
         let no_room = NebulaError::NoRoomToDownloadFirst {
-            slug: "bg3".into(),
             download: 3 << 30,
             available: 1 << 30,
         };
         assert_eq!(
             format!("{no_room}{}", cli_error_hint(&no_room).unwrap_or_default()),
-            "There is not enough free disk space to download this update first. \
+            "There is not enough free disk space to download this version first. \
              It is about 3.00 GiB, and 1.00 GiB are free. \
-             Run `gog-nebula update bg3 --in-place` to change the game's files directly. \
-             This can't be cancelled, and the game can't be played until the update is finished."
+             Run the command again with `--in-place` to change the game's files directly. \
+             This can't be cancelled, and the game can't be played until it is finished."
         );
-        let Commands::Update { in_place, .. } =
-            Cli::try_parse_from(["gog-nebula", "update", "bg3", "--in-place"])
-                .unwrap()
-                .command
-        else {
-            panic!("another command");
-        };
-        assert!(in_place);
+        for command in ["update", "install"] {
+            let args = ["gog-nebula", command, "bg3", "--in-place"];
+            assert!(Cli::try_parse_from(args).is_ok(), "{command}");
+        }
     }
 
     #[tokio::test]

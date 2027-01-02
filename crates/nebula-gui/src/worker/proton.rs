@@ -777,6 +777,7 @@ mod tests {
             lang: "en-US".into(),
             include_dlcs: false,
             dir_override: None,
+            in_place: false,
         }
     }
 

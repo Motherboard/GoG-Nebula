@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 use crate::state::{job_matches_game, JobKind, JobRef, JobView};
 
 use super::events::InternalEvent;
-use super::WorkerState;
+use super::{UiCommand, WorkerState};
 
 const PROGRESS_THROTTLE_MS: u64 = 100;
 
@@ -235,6 +235,12 @@ impl WorkerState {
             return;
         };
 
+        if let ExistingJobKind::Update { .. } = existing_kind {
+            self.in_place_job = Some(UiCommand::UpdateGame {
+                slug: slug.clone(),
+                in_place: true,
+            });
+        }
         let cfg_clone = self.config.clone();
         let lib_client = self.library_client.clone();
         let auth_client = self.auth_client.clone();

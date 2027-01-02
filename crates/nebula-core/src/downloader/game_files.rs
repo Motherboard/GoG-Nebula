@@ -86,6 +86,16 @@ impl GameFiles {
     }
 }
 
+/// What an installation replaces. `None` if the record is broken or of another game,
+/// whose files are not obsolete.
+pub(super) fn record_of_product(
+    before: Result<Option<InstallRecord>, NebulaError>,
+    product_id: &str,
+) -> Option<InstallRecord> {
+    let record = before.ok().flatten();
+    record.filter(|record| record.product_id == product_id)
+}
+
 fn save_record(dir: &Path, record: &InstallRecord) -> Result<(), NebulaError> {
     save_install_record_atomic(dir, record)?;
     if record.source == InstallSource::Gen2 {

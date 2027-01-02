@@ -385,10 +385,13 @@ impl WorkerState {
                         available,
                         ..
                     }) => {
-                        let game = self.config.games.get(&slug);
+                        let installed = self.config.games.get(&slug).map(|g| &g.name);
+                        let library = self.library_cache.as_ref();
+                        let owned = library.and_then(|library| library.resolve_game(&slug));
+                        let title = installed.or(owned.map(|game| &game.title));
                         self.sink.push_in_place_question(InPlaceQuestion {
-                            title: game.map_or_else(|| slug.clone(), |game| game.name.clone()),
-                            slug,
+                            title: title.unwrap_or(&slug).clone(),
+                            is_install: kind == JobKind::Install,
                             download: *download,
                             available: *available,
                         });
