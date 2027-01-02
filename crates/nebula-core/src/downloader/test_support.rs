@@ -515,6 +515,7 @@ pub(super) fn linux_install_opts() -> DownloadOptions {
         lang: "en-US".into(),
         include_dlcs: false,
         concurrency: ConcurrencyMode::Fixed(1),
+        in_place: false,
     }
 }
 

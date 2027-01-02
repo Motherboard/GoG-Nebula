@@ -194,6 +194,7 @@ async fn test_small_files_are_installed_updated_and_repaired() {
             lang: "en-US".into(),
             include_dlcs: true,
             concurrency: ConcurrencyMode::Fixed(1),
+            in_place: false,
         },
         None,
         std::future::pending(),

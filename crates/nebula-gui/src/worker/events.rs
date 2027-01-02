@@ -307,7 +307,9 @@ impl WorkerState {
                     return;
                 };
                 job.progress_task.abort();
-                let JobRef { slug, kind, .. } = job.latest_view.job;
+                let JobRef {
+                    slug, title, kind, ..
+                } = job.latest_view.job;
                 self.sink.push_job(None);
                 match &outcome {
                     JobOutcome::Done(summary) => {
@@ -367,10 +369,9 @@ impl WorkerState {
                         available,
                         ..
                     }) => {
-                        let game = self.config.games.get(&slug);
                         self.sink.push_in_place_question(InPlaceQuestion {
-                            title: game.map_or_else(|| slug.clone(), |game| game.name.clone()),
-                            slug,
+                            title,
+                            is_install: kind == JobKind::Install,
                             download: *download,
                             available: *available,
                         });

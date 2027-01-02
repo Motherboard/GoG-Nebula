@@ -30,6 +30,20 @@ async fn install_from(
     os: GameOs,
     lang: &str,
 ) -> Result<InstallSummary, NebulaError> {
+    let options = DownloadOptions {
+        os,
+        lang: lang.into(),
+        ..DownloadOptions::default()
+    };
+    install_with(client, container, options).await
+}
+
+async fn install_with(
+    client: LibraryClient,
+    container: &Path,
+    options: DownloadOptions,
+) -> Result<InstallSummary, NebulaError> {
+    let os = options.os;
     let mut cache = mock_owned_cache(7788, TITLE, SLUG, os);
     cache.owned_ids.push(DLC.parse().unwrap());
     install_game(
@@ -41,11 +55,7 @@ async fn install_from(
         None,
         SLUG,
         Some(container),
-        DownloadOptions {
-            os,
-            lang: lang.into(),
-            ..DownloadOptions::default()
-        },
+        options,
         None,
         std::future::pending(),
     )
@@ -167,26 +177,37 @@ async fn test_installing_again_finishes_an_unfinished_update() {
 }
 
 /// Installs in `lang` over `installed`, which is in en-US, until the second file
-/// fails. Returns whether the game counts as unfinished.
+/// fails. The game must be as before. Returns whether files were written directly,
+/// without downloading everything first.
 async fn fail_to_install_over(gog: &FakeGog, installed: &Build, lang: &str) -> bool {
     let container = unique_test_dir("install_over");
     let dir = container.join("drive_c/Games/Stub");
     install_on_disk(&dir, installed);
     std::fs::write(dir.join("b.bin"), b"damaged").unwrap();
+    std::fs::remove_file(dir.join("empty.bin")).unwrap();
+    let before = std::fs::read(dir.join("a.bin")).unwrap();
     let requests = gog.requests_for_chunk(b"new b");
 
     let result = install_from(gog.client(), &container, GameOs::Windows, lang).await;
     assert!(result.is_err(), "{result:?}");
     assert!(gog.requests_for_chunk(b"new b") > requests);
 
-    let unfinished = update_is_unfinished(&dir);
+    assert!(!update_is_unfinished(&dir));
+    assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), before);
+    let record = load_install_record(&dir).unwrap().unwrap();
+    assert_eq!(record.build_id, installed.id);
+    let is_written_directly = dir.join("empty.bin").exists();
     let _ = std::fs::remove_dir_all(&container);
-    unfinished
+    is_written_directly
 }
 
 #[tokio::test]
-async fn test_failing_to_install_something_else_over_a_game_is_unfinished() {
+async fn test_failing_to_install_over_a_game_leaves_it_as_it_was() {
     let (mut old, mut new) = two_changed_files();
+    for build in [&mut old, &mut new] {
+        // Created before the first download, if the files are written directly.
+        build.depots[0].1.push(Item::File("empty.bin", vec![]));
+    }
     let without_dlc = new.clone();
     for build in [&mut old, &mut new] {
         let dlc = vec![Item::File("dlc.bin", vec![b"dlc".to_vec()])];
@@ -195,22 +216,183 @@ async fn test_failing_to_install_something_else_over_a_game_is_unfinished() {
     let gog = FakeGog::start(&[old.clone(), new.clone()]).await;
     gog.answer_chunk(b"new b", RouteAction::Status("404 Not Found"));
 
-    assert!(fail_to_install_over(&gog, &old, "en-US").await);
-    assert!(fail_to_install_over(&gog, &new, "de-DE").await);
-    assert!(fail_to_install_over(&gog, &without_dlc, "en-US").await);
-    // Installing the same again changes no file that is intact.
-    assert!(!fail_to_install_over(&gog, &new, "en-US").await);
-    assert!(!fail_to_install_over(&gog, &new, "en").await);
+    assert!(!fail_to_install_over(&gog, &old, "en-US").await);
+    assert!(!fail_to_install_over(&gog, &new, "de-DE").await);
+    assert!(!fail_to_install_over(&gog, &without_dlc, "en-US").await);
+    // Installing the same again only repairs, so it needs no room to download first.
+    assert!(fail_to_install_over(&gog, &new, "en-US").await);
+    assert!(fail_to_install_over(&gog, &new, "en").await);
 }
 
-/// The record is broken or gone, and `goggame-<id>.info` does not tell the whole story.
+/// The old build has a file that the new one lacks.
+fn old_with_dropped_file() -> (Build, Build) {
+    let (mut old, new) = two_changed_files();
+    let dropped = Item::File("dropped.bin", vec![b"dropped".to_vec()]);
+    old.depots[0].1.push(dropped);
+    (old, new)
+}
+
 #[tokio::test]
-async fn test_failing_to_install_over_an_unknown_version_is_unfinished() {
+async fn test_installing_over_another_version_deletes_only_its_old_files() {
+    let (old, new) = old_with_dropped_file();
+    let gog = FakeGog::start(&[old.clone(), new]).await;
+    let container = unique_test_dir("install_over_obsolete");
+    let dir = container.join("drive_c/Games/Stub");
+    install_on_disk(&dir, &old);
+    std::fs::write(dir.join("save.dat"), b"save").unwrap();
+
+    let summary = install(&gog, &container).await.unwrap();
+
+    assert_eq!(summary.files_removed, 1);
+    assert!(!dir.join("dropped.bin").exists());
+    assert_eq!(std::fs::read(dir.join("save.dat")).unwrap(), b"save");
+    assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), b"new b");
+    assert!(!update_is_unfinished(&dir));
+    assert!(!dir.join(".nebula-update").exists());
+    let _ = std::fs::remove_dir_all(&container);
+}
+
+/// Two Linux games can be installed into one folder. The record is of the last one.
+#[tokio::test]
+async fn test_files_of_another_game_in_the_folder_are_kept() {
+    let (old, new) = old_with_dropped_file();
+    let gog = FakeGog::start(&[old.clone(), new]).await;
+    for installs in [true, false] {
+        let container = unique_test_dir("other_game_in_folder");
+        let dir = container.join("drive_c/Games/Stub");
+        install_on_disk(&dir, &old);
+        let mut record = load_install_record(&dir).unwrap().unwrap();
+        record.product_id = "1".into();
+        save_install_record_atomic(&dir, &record).unwrap();
+
+        let summary = match installs {
+            true => install(&gog, &container).await,
+            false => update(&gog, &dir).await,
+        };
+
+        assert_eq!(summary.unwrap().files_removed, 0, "installs: {installs}");
+        assert!(dir.join("dropped.bin").exists());
+        let _ = std::fs::remove_dir_all(&container);
+    }
+}
+
+#[tokio::test]
+async fn test_installing_over_a_broken_record_deletes_nothing() {
+    let (old, new) = old_with_dropped_file();
+    let gog = FakeGog::start(&[old.clone(), new]).await;
+    let container = unique_test_dir("install_over_broken_record");
+    let dir = container.join("drive_c/Games/Stub");
+    install_on_disk(&dir, &old);
+    std::fs::write(dir.join(INSTALL_RECORD_FILE), "broken").unwrap();
+
+    let summary = install(&gog, &container).await.unwrap();
+
+    assert_eq!(summary.files_removed, 0);
+    assert!(dir.join("dropped.bin").exists());
+    let record = load_install_record(&dir).unwrap().unwrap();
+    assert_eq!(record.build_id, "200");
+    let _ = std::fs::remove_dir_all(&container);
+}
+
+/// The installed language has a file that the new one lacks, in the same version.
+#[tokio::test]
+async fn test_installing_another_language_deletes_the_files_of_the_one_before() {
+    let (old, new) = old_with_dropped_file();
+    let gog = FakeGog::start(std::slice::from_ref(&new)).await;
+    let container = unique_test_dir("install_over_language");
+    let dir = container.join("drive_c/Games/Stub");
+    install_on_disk(&dir, &Build { id: new.id, ..old });
+
+    let summary = install_from(gog.client(), &container, GameOs::Windows, "de-DE")
+        .await
+        .unwrap();
+
+    assert_eq!(summary.files_removed, 1);
+    assert!(!dir.join("dropped.bin").exists());
+    assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"new a");
+    let record = load_install_record(&dir).unwrap().unwrap();
+    assert_eq!(record.language, "de-DE");
+    let _ = std::fs::remove_dir_all(&container);
+}
+
+#[tokio::test]
+async fn test_installing_over_a_game_in_place_needs_a_yes() {
+    let (old, new) = two_changed_files();
+    let gog = FakeGog::start(&[old.clone(), new]).await;
+    let container = unique_test_dir("install_over_no_room");
+    let dir = container.join("drive_c/Games/Stub");
+    install_on_disk(&dir, &old);
+    let size = estimate(&gog, &dir).await.unwrap().unwrap();
+    set_free_space(&dir, size.download + size.growth - 1);
+
+    let result = install(&gog, &container).await;
+
+    let Err(NebulaError::NoRoomToDownloadFirst {
+        download,
+        available,
+    }) = result
+    else {
+        panic!("{result:?}");
+    };
+    assert_eq!(download, size.download);
+    assert_eq!(available, size.download + size.growth - 1);
+    assert!(gog.chunk_requests().is_empty());
+    assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"old a");
+    assert!(!update_is_unfinished(&dir));
+
+    let in_place = DownloadOptions {
+        in_place: true,
+        ..DownloadOptions::default()
+    };
+    install_with(gog.client(), &container, in_place)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"new a");
+    assert!(!update_is_unfinished(&dir));
+    let _ = std::fs::remove_dir_all(&container);
+}
+
+/// Its files are there in part, and there was never a game to keep playable.
+#[tokio::test]
+async fn test_a_first_installation_that_was_cut_off_goes_on_directly() {
+    let (_, mut new) = two_changed_files();
+    // Created before the first download, if the files are written directly.
+    new.depots[0].1.push(Item::File("empty.bin", vec![]));
+    let gog = FakeGog::start(&[new]).await;
+    let container = unique_test_dir("install_goes_on");
+    let dir = container.join("drive_c/Games/Stub");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("goggame-7788.info"), r#"{"buildId": "200"}"#).unwrap();
+    std::fs::write(dir.join("a.bin"), b"new a").unwrap();
+    mark_update_unfinished(&dir).unwrap();
+
+    // Also with room to download first.
+    gog.answer_chunk(b"new b", RouteAction::Status("404 Not Found"));
+    assert!(install(&gog, &container).await.is_err());
+    assert!(dir.join("empty.bin").exists(), "not written directly");
+
+    gog.answer_chunk(b"new b", RouteAction::Serve);
+    set_free_space(&dir, b"new b".len() as u64);
+    install(&gog, &container).await.unwrap();
+
+    assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), b"new b");
+    assert!(!update_is_unfinished(&dir));
+    let _ = std::fs::remove_dir_all(&container);
+}
+
+/// The record is broken or gone. Without any sign of a game, its files are written
+/// directly, as for a new installation.
+#[tokio::test]
+async fn test_failing_to_install_over_an_unknown_version() {
     let (old, new) = two_changed_files();
     let gog = FakeGog::start(&[old.clone(), new]).await;
     gog.answer_chunk(b"new b", RouteAction::Status("404 Not Found"));
     let newest = r#"{"buildId": "200"}"#;
-    for (record, info) in [(Some("broken"), None), (None, None), (None, Some(newest))] {
+    for (record, info, unfinished) in [
+        (Some("broken"), None, false),
+        (None, Some(newest), false),
+        (None, None, true),
+    ] {
         let container = unique_test_dir("install_over_unknown");
         let dir = container.join("drive_c/Games/Stub");
         install_on_disk(&dir, &old);
@@ -225,7 +407,14 @@ async fn test_failing_to_install_over_an_unknown_version_is_unfinished() {
 
         assert!(install(&gog, &container).await.is_err());
 
-        assert!(update_is_unfinished(&dir), "{record:?} {info:?}");
+        assert_eq!(
+            update_is_unfinished(&dir),
+            unfinished,
+            "{record:?} {info:?}"
+        );
+        if !unfinished {
+            assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"old a");
+        }
         let _ = std::fs::remove_dir_all(&container);
     }
 }
@@ -285,6 +474,40 @@ async fn test_failing_to_install_over_a_linux_game_is_unfinished() {
 
         assert!(result.is_err(), "{result:?}");
         assert!(update_is_unfinished(&dir), "{installed}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test]
+async fn test_installing_over_a_linux_game_deletes_only_its_old_files() {
+    let installer = |file: &str| {
+        build_fake_mojosetup_sh(&[
+            ("data/noarch/start.sh", b"#!/bin/sh\n", 0o100755),
+            (&format!("data/noarch/{file}"), b"data", 0o100644),
+        ])
+    };
+    let offer = |version, file| MockMojoOffer::new(version, installer(file));
+    for (record_of, removed) in [("this game", 1), ("another game", 0), ("broken", 0)] {
+        let server = spawn_mock_mojosetup_server(GAME, offer("1.0.0", "old.bin")).await;
+        let dir = unique_test_dir("install_over_linux_obsolete");
+        let install = || install_from(server.lib_client(), &dir, GameOs::Linux, "en-US");
+        install().await.unwrap();
+        std::fs::write(dir.join("save.dat"), b"save").unwrap();
+        if record_of == "another game" {
+            let mut record = load_install_record(&dir).unwrap().unwrap();
+            record.product_id = "1".into();
+            save_install_record_atomic(&dir, &record).unwrap();
+        } else if record_of == "broken" {
+            std::fs::write(dir.join(INSTALL_RECORD_FILE), "broken").unwrap();
+        }
+        *server.offer.lock().unwrap() = offer("2.0.0", "new.bin");
+
+        let summary = install().await.unwrap();
+
+        assert_eq!(summary.files_removed, removed, "{record_of}");
+        assert_eq!(dir.join("old.bin").exists(), removed == 0, "{record_of}");
+        assert!(dir.join("new.bin").exists());
+        assert!(dir.join("save.dat").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

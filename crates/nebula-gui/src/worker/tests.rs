@@ -1471,46 +1471,86 @@ async fn test_job_failure_mentioning_cancelled_shows_error_banner() {
     let _ = std::fs::remove_dir_all(&cfg_dir);
 }
 
+/// The player can have selected another game or other options meanwhile.
 #[tokio::test]
-async fn test_no_room_asks_before_updating_in_place() {
-    let cfg_dir = temp_dir("in_place_question");
+async fn test_no_room_asks_and_a_yes_repeats_the_same_job() {
+    let cfg_dir = temp_dir("in_place_yes");
     let sink = Arc::new(MockSink::default());
     let mut state = test_state(&cfg_dir, sink.clone());
     let mut config = AppConfig::default_for_host();
     config.games.clear();
-    config.add_game(
-        "bg3".into(),
-        sample_game(
-            "Baldur's Gate 3",
-            Some("1456460669"),
-            GameOs::Windows,
-            cfg_dir.join("bg3.exe"),
-        ),
-    );
+    let exe = cfg_dir.join("bg3.exe");
+    let bg3 = sample_game("Baldur's Gate 3", Some("7"), GameOs::Linux, exe);
+    config.add_game("bg3".into(), bg3);
     state.set_config(config);
-
-    let no_room = NebulaError::NoRoomToDownloadFirst {
-        slug: "bg3".into(),
-        download: 30,
-        available: 20,
+    state.library_cache = Some(LibraryCache {
+        owned_ids: vec![7, 8],
+        games: vec![nebula_core::library::OwnedGame {
+            id: 8,
+            slug: "stub".into(),
+            title: "Stub Game".into(),
+            image: None,
+            works_on: Default::default(),
+            dlc_count: 0,
+        }],
+        ..LibraryCache::default()
+    });
+    let install = |in_place| UiCommand::InstallGame {
+        id_or_slug: "8".into(),
+        os: GameOs::Linux,
+        lang: "de-DE".into(),
+        include_dlcs: false,
+        dir_override: Some(cfg_dir.join("elsewhere")),
+        in_place,
     };
-    state.active_job = Some(active_job(1, sample_job("bg3", JobKind::Update)));
-    state
-        .handle_internal(InternalEvent::JobFinished {
-            job_id: 1,
-            outcome: JobOutcome::from(Err(no_room)),
-        })
-        .await;
-
-    let question = InPlaceQuestion {
+    let update = |in_place| UiCommand::UpdateGame {
         slug: "bg3".into(),
-        title: "Baldur's Gate 3".into(),
-        download: 30,
-        available: 20,
+        in_place,
     };
-    assert_eq!(*sink.in_place_questions.lock().unwrap(), [question]);
-    assert!(sink.banners.lock().unwrap().is_empty());
-    assert!(state.active_job.is_none(), "nothing starts without a yes");
+    let cases = [
+        (install(false), install(true), JobKind::Install, "Stub Game"),
+        (
+            update(false),
+            update(true),
+            JobKind::Update,
+            "Baldur's Gate 3",
+        ),
+    ];
+    for (command, in_place, kind, title) in cases {
+        state.handle_command(command).await;
+        let job_id = state.active_job.as_ref().unwrap().id;
+        let job = state.job().unwrap().clone();
+        let no_room = NebulaError::NoRoomToDownloadFirst {
+            download: 30,
+            available: 20,
+        };
+        state
+            .handle_internal(InternalEvent::JobFinished {
+                job_id,
+                outcome: JobOutcome::from(Err(no_room)),
+            })
+            .await;
+        let question = sink.in_place_questions.lock().unwrap().pop().unwrap();
+        let expected = InPlaceQuestion {
+            title: title.into(),
+            is_install: kind == JobKind::Install,
+            download: 30,
+            available: 20,
+        };
+        assert_eq!(question, expected);
+        assert_eq!(job.kind, kind);
+        assert!(sink.in_place_questions.lock().unwrap().is_empty());
+        assert!(sink.banners.lock().unwrap().is_empty());
+        assert!(state.active_job.is_none(), "nothing starts without a yes");
+        let repeated = format!("{:?}", state.in_place_job);
+        assert_eq!(repeated, format!("{:?}", Some(in_place)));
+
+        state.handle_command(UiCommand::ChangeInPlace).await;
+
+        let again = state.active_job.take().expect("the job starts again");
+        assert_eq!(again.latest_view.job, job);
+        assert_ne!(again.id, job_id);
+    }
     let _ = std::fs::remove_dir_all(&cfg_dir);
 }
 
@@ -3517,6 +3557,7 @@ async fn test_install_of_a_game_gone_from_the_library_names_no_gog_id() {
             lang: "en-US".into(),
             include_dlcs: false,
             dir_override: None,
+            in_place: false,
         })
         .await;
     let banner = sink.banners.lock().unwrap().last().cloned().unwrap();

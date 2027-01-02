@@ -25,6 +25,7 @@ async fn install(client: &LibraryClient, config: &mut AppConfig, dir: &Path) -> 
         lang: "en-US".into(),
         include_dlcs: true,
         concurrency: ConcurrencyMode::Fixed(1),
+        in_place: false,
     };
     let config_path = dir.join("config.toml");
     let (tokens, container) = (mock_tokens(), dir.join("game"));

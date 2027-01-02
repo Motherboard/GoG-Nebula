@@ -113,6 +113,10 @@ gog-nebula friends remove <username>
 # Install an owned GOG game natively (Windows via GE-Proton by default, or --os linux)
 gog-nebula install <id-or-slug> [--os windows|linux] [--lang en-US] [--dir /path/to/game] [--no-dlcs] [--concurrency <N>]
 
+# Installing over another version downloads everything first, so that the game stays playable if that fails.
+# If there is no room for that: changes the game's files directly (cannot be cancelled)
+gog-nebula install <id-or-slug> --in-place
+
 # Delta-update an installed game (preserves installed language, DLC preference, custom exe/args/playTasks & untracked mods/saves)
 gog-nebula update bg3 [--lang en-US] [--no-dlcs | --with-dlcs] [--concurrency <N>]
 

@@ -233,6 +233,7 @@ async fn test_mojosetup_linux_install_resume_symlinks_verify_and_update() {
             lang: "en-US".into(),
             include_dlcs: true,
             concurrency: ConcurrencyMode::Fixed(2),
+            in_place: false,
         },
         None,
         std::future::pending(),

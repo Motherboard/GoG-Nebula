@@ -157,18 +157,21 @@ pub trait UiSink: Send + Sync + 'static {
     fn push_modal_error(&self, modal: ModalKind, message: String);
     fn push_modal_closed(&self, modal: ModalKind);
     fn push_login_busy(&self, busy: bool);
-    /// An update found too little room to be downloaded first.
+    /// There is too little room to download an update, or a game to install over
+    /// another version, first.
     fn push_in_place_question(&self, question: InPlaceQuestion);
     fn push_confirm_close(&self);
     fn push_shutting_down(&self);
     fn push_quit_ready(&self);
 }
 
-/// Whether to update a game by changing its files directly.
+/// Whether to change the files of a game directly. The answer yes is
+/// [`UiCommand::ChangeInPlace`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InPlaceQuestion {
-    pub slug: String,
     pub title: String,
+    /// Else it is an update.
+    pub is_install: bool,
     /// Bytes, as it is downloaded.
     pub download: u64,
     pub available: u64,
@@ -215,12 +218,16 @@ pub enum UiCommand {
         lang: String,
         include_dlcs: bool,
         dir_override: Option<PathBuf>,
+        /// The user agreed to change the files directly if there is too little room.
+        in_place: bool,
     },
     UpdateGame {
         slug: String,
         /// The user agreed to change the files directly if there is too little room.
         in_place: bool,
     },
+    /// Yes to the last [`InPlaceQuestion`].
+    ChangeInPlace,
     VerifyGame {
         slug: String,
     },
@@ -433,6 +440,8 @@ struct WorkerState {
     update_scheduler: UpdateScheduler,
     running_games: HashMap<String, RunningGameHandle>,
     active_job: Option<ActiveJobHandle>,
+    /// The last installation or update, with the files changed directly if needed.
+    in_place_job: Option<UiCommand>,
     next_job_id: u64,
     cover_slot: TaskSlot,
     last_cover_key: Option<String>,
@@ -484,6 +493,7 @@ impl WorkerState {
             update_scheduler: UpdateScheduler::default(),
             running_games: HashMap::new(),
             active_job: None,
+            in_place_job: None,
             next_job_id: 0,
             cover_slot: TaskSlot::default(),
             last_cover_key: None,

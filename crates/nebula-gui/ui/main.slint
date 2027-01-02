@@ -298,9 +298,9 @@ export component MainWindow inherits Window {
 
     in-out property <bool> confirm-close-open: false;
 
-    // An update that has no room to be downloaded first.
+    // An update or installation that has no room to be downloaded first.
     in-out property <bool> in-place-open: false;
-    in property <string> in-place-slug;
+    in property <bool> in-place-is-install;
     in property <string> in-place-title;
     in property <string> in-place-size;
     in property <string> in-place-free;
@@ -337,7 +337,7 @@ export component MainWindow inherits Window {
     callback play-game(bool);
     callback stop-game();
     callback update-game();
-    callback update-in-place();
+    callback change-in-place();
     callback verify-game();
     callback install-game();
     callback cancel-job();
@@ -1164,13 +1164,14 @@ export component MainWindow inherits Window {
         width: 100%;
         height: 100%;
         game: root.in-place-title;
+        is-install: root.in-place-is-install;
         size: root.in-place-size;
         free: root.in-place-free;
         focus-active: !root.overlay-above-in-place;
         keep => { root.in-place-open = false; }
         confirm => {
             root.in-place-open = false;
-            root.update-in-place();
+            root.change-in-place();
         }
     }
 

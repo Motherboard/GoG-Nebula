@@ -13,8 +13,8 @@ use crate::error::NebulaError;
 use crate::library::LibraryClient;
 use crate::manifest::{
     detect_primary_executable_for_os, ensure_language_offered, full_language_code, kept_info_file,
-    load_install_record, sanitize_depot_path, select_depots, BuildItem, BuildManifest,
-    DepotManifestEnvelope, InstallRecord, InstallSource, LocalBuildInfo,
+    load_install_record, read_local_build_info, sanitize_depot_path, select_depots, BuildItem,
+    BuildManifest, DepotManifestEnvelope, InstallRecord, InstallSource, LocalBuildInfo,
 };
 
 use super::delta::{
@@ -29,7 +29,8 @@ use super::size::{room_for_update, update_size, Room, UpdateSize};
 use super::staging::Staging;
 use super::{
     ensure_product_owned, product_ids_for_local, until_cancelled, ConcurrencyMode, DownloadOptions,
-    DownloadPhase, InstallOutcome, ProgressReporter, UpdateOutcome, VerifyOutcome,
+    DownloadPhase, DownloadProgress, InstallOutcome, ProgressReporter, UpdateOutcome,
+    VerifyOutcome,
 };
 
 const DEPOT_LISTS_AT_A_TIME: usize = 8;
@@ -190,39 +191,71 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
         cancel,
     )
     .await?;
-    // Before the folders, so that a refused installation leaves none behind.
-    check_room_for(&install_dir, &plan)?;
-    fs::create_dir_all(container).await?;
-    fs::create_dir_all(&install_dir).await?;
-    let files = match held {
-        Some(files) => files,
-        None => lock().await?,
-    };
     let secure_links = make_secure_link_cache(library_client, tokens, auth_refresher);
+    let http = library_client.http_client();
+    let before = load_install_record(&install_dir);
     // The same depots, so only missing and damaged files are written.
     let repairs_same_game = matches!(
-        load_install_record(&install_dir),
+        &before,
         Ok(Some(record)) if record.build_id == latest.build_id
             && full_language_code(&record.language) == full_language_code(&options.lang)
             && record.installed_dlcs == installed_dlcs
     );
-    let change = if repairs_same_game {
-        files.begin_unmarked_change()
+    let over_game = held.as_ref().filter(|files| {
+        let has_game = !matches!(read_local_build_info(&install_dir, product_id), Ok(None));
+        // Without a record, the first installation was cut off. It just goes on.
+        let was_never_complete = files.is_unfinished() && matches!(before, Ok(None));
+        has_game && !was_never_complete && !repairs_same_game
+    });
+    let (plan, final_prog, change) = if let Some(files) = over_game {
+        change_installed_game(
+            files,
+            plan,
+            options.in_place,
+            &secure_links,
+            http,
+            options.concurrency,
+            progress,
+            cancel,
+        )
+        .await?
     } else {
-        until_cancelled(cancel, fetch_links(&plan, &secure_links)).await?;
-        files.begin_change_async().await?
+        // Before the folders, so that a refused installation leaves none behind.
+        check_room_for(&install_dir, &plan)?;
+        fs::create_dir_all(container).await?;
+        fs::create_dir_all(&install_dir).await?;
+        let files = match held {
+            Some(files) => files,
+            None => lock().await?,
+        };
+        let change = if repairs_same_game {
+            files.begin_unmarked_change()
+        } else {
+            until_cancelled(cancel, fetch_links(&plan, &secure_links)).await?;
+            files.begin_change_async().await?
+        };
+        let final_prog = execute_delta_plan_with_finishing(
+            &change,
+            &plan,
+            &secure_links,
+            http,
+            options.concurrency,
+            progress.sender(),
+            Finishing::Uninterrupted,
+            cancel,
+        )
+        .await?;
+        (plan, final_prog, change)
     };
-    let final_prog = execute_delta_plan_with_finishing(
-        &change,
-        &plan,
-        &secure_links,
-        library_client.http_client(),
-        options.concurrency,
-        progress.sender(),
-        Finishing::Uninterrupted,
-        cancel,
-    )
-    .await?;
+
+    progress.enter_critical_phase(DownloadPhase::Finalizing);
+    let files_removed = change
+        .remove_obsolete(
+            before.ok().flatten(),
+            product_id,
+            &plan.tracked_relative_paths,
+        )
+        .await?;
 
     let depot_file_refs: Vec<(&PathBuf, &[String])> = plan
         .files
@@ -264,22 +297,17 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
         working_dir,
         bytes_downloaded: final_prog.bytes_downloaded,
         bytes_reused: final_prog.bytes_reused,
+        files_removed,
     })
 }
 
-/// Whether an update can only be made by changing the game's files directly. That
-/// is an error unless the user agreed to it, and also if even that has no room.
-fn must_update_in_place(
-    room: Room,
-    size: &UpdateSize,
-    slug: &str,
-    agreed: bool,
-) -> Result<bool, NebulaError> {
+/// Whether a game can only be changed by writing its files directly. That is an error
+/// unless the user agreed to it, and also if even that has no room.
+fn must_change_in_place(room: Room, size: &UpdateSize, agreed: bool) -> Result<bool, NebulaError> {
     match room {
         Room::Enough => Ok(false),
         Room::OnlyInPlace { .. } if agreed => Ok(true),
         Room::OnlyInPlace { available } => Err(NebulaError::NoRoomToDownloadFirst {
-            slug: slug.to_string(),
             download: size.download,
             available,
         }),
@@ -320,10 +348,86 @@ async fn begin_update_in_place(
     files.begin_change_async().await
 }
 
+/// Downloads everything and only then changes the game, which stays as it was if the
+/// download fails or is cancelled. Without room for that it is
+/// changed in place, if that is allowed.
+#[allow(clippy::too_many_arguments)]
+async fn change_installed_game<F: Future<Output = ()> + Unpin>(
+    files: &GameFiles,
+    plan: DeltaPlan,
+    may_change_in_place: bool,
+    secure_links: &SecureLinkCache,
+    http: &reqwest::Client,
+    concurrency: ConcurrencyMode,
+    progress: &ProgressReporter,
+    cancel: &mut F,
+) -> Result<(DeltaPlan, DownloadProgress, FileChange), NebulaError> {
+    let install_dir = files.dir();
+    let (mut plan, mut staged) = prepare_staged_update(install_dir, plan, cancel).await?;
+    let mut in_place = must_change_in_place(staged.room, &staged.size, may_change_in_place)?;
+
+    let sender = progress.sender();
+    if !in_place && !plan.patches.is_empty() {
+        let downloaded = staged
+            .download_patches(
+                &plan,
+                secure_links,
+                http,
+                concurrency,
+                sender.clone(),
+                cancel,
+            )
+            .await;
+        match downloaded {
+            Ok(()) => {}
+            // Without a connection or room on the disk the chunks can't be downloaded either.
+            Err(error @ (NebulaError::Cancelled | NebulaError::Http(_) | NebulaError::Io(_))) => {
+                return Err(error)
+            }
+            Err(error) => {
+                warn!(%error, "no patches from GOG; updating without them");
+                (plan, staged) =
+                    prepare_staged_update(install_dir, plan.without_patches(), cancel).await?;
+                in_place = must_change_in_place(staged.room, &staged.size, may_change_in_place)?;
+            }
+        }
+    }
+    if in_place {
+        // There is no room to build files beside the old ones.
+        plan = plan.without_patches();
+        until_cancelled(cancel, fetch_links(&plan, secure_links)).await?;
+        let change = begin_update_in_place(files, progress).await?;
+        let final_prog = execute_delta_plan_with_finishing(
+            &change,
+            &plan,
+            secure_links,
+            http,
+            concurrency,
+            sender,
+            Finishing::Uninterrupted,
+            std::future::pending(),
+        )
+        .await?;
+        Ok((plan, final_prog, change))
+    } else {
+        let (final_prog, change) = execute_staged_update(
+            files,
+            &plan,
+            staged,
+            secure_links,
+            http,
+            concurrency,
+            sender,
+            cancel,
+        )
+        .await?;
+        Ok((plan, final_prog, change))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     library_client: &LibraryClient,
-    slug: &str,
     gog_id: &str,
     os: GameOs,
     files: &GameFiles,
@@ -391,77 +495,26 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
     .await
     .map_err(|e| NebulaError::Download(format!("update size task failed: {e}")))?;
     if let Some((size, room)) = estimate? {
-        must_update_in_place(room, &size, slug, may_update_in_place)?;
+        must_change_in_place(room, &size, may_update_in_place)?;
     }
 
     let mut plan = plan_delta_async(install_dir, depots, os, patches, progress, cancel).await?;
     preserve_existing_goggame_info(install_dir, gog_id, &mut plan);
-    let (mut plan, mut staged) = prepare_staged_update(install_dir, plan, cancel).await?;
-    let mut in_place = must_update_in_place(staged.room, &staged.size, slug, may_update_in_place)?;
-
-    let secure_links = make_secure_link_cache(library_client, tokens, auth_refresher);
-    let http = library_client.http_client();
-    let sender = progress.sender();
-    if !in_place && !plan.patches.is_empty() {
-        let downloaded = staged
-            .download_patches(
-                &plan,
-                &secure_links,
-                http,
-                concurrency,
-                sender.clone(),
-                cancel,
-            )
-            .await;
-        match downloaded {
-            Ok(()) => {}
-            // Without a connection or room on the disk the chunks can't be downloaded either.
-            Err(error @ (NebulaError::Cancelled | NebulaError::Http(_) | NebulaError::Io(_))) => {
-                return Err(error)
-            }
-            Err(error) => {
-                warn!(%error, "no patches from GOG; updating without them");
-                (plan, staged) =
-                    prepare_staged_update(install_dir, plan.without_patches(), cancel).await?;
-                in_place =
-                    must_update_in_place(staged.room, &staged.size, slug, may_update_in_place)?;
-            }
-        }
-    }
-    let (final_prog, change) = if in_place {
-        // There is no room to build files beside the old ones.
-        plan = plan.without_patches();
-        until_cancelled(cancel, fetch_links(&plan, &secure_links)).await?;
-        let change = begin_update_in_place(files, progress).await?;
-        let final_prog = execute_delta_plan_with_finishing(
-            &change,
-            &plan,
-            &secure_links,
-            http,
-            concurrency,
-            sender,
-            Finishing::Uninterrupted,
-            std::future::pending(),
-        )
-        .await?;
-        (final_prog, change)
-    } else {
-        execute_staged_update(
-            files,
-            &plan,
-            staged,
-            &secure_links,
-            http,
-            concurrency,
-            sender,
-            cancel,
-        )
-        .await?
-    };
+    let (plan, final_prog, change) = change_installed_game(
+        files,
+        plan,
+        may_update_in_place,
+        &make_secure_link_cache(library_client, tokens, auth_refresher),
+        library_client.http_client(),
+        concurrency,
+        progress,
+        cancel,
+    )
+    .await?;
 
     progress.enter_critical_phase(DownloadPhase::Finalizing);
     let files_removed = change
-        .remove_obsolete(prior_record, &plan.tracked_relative_paths)
+        .remove_obsolete(prior_record, gog_id, &plan.tracked_relative_paths)
         .await?;
 
     let record = InstallRecord {

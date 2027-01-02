@@ -302,7 +302,7 @@ pub async fn install_game<F: Future<Output = ()>>(
         exe: outcome.exe,
         bytes_downloaded: outcome.bytes_downloaded,
         bytes_reused: outcome.bytes_reused,
-        files_removed: 0,
+        files_removed: outcome.files_removed,
     })
 }
 
@@ -378,7 +378,6 @@ pub async fn update_game<F: Future<Output = ()>>(
         })?;
         gen2::update(
             library_client,
-            slug,
             gog_id,
             game.os,
             &files,

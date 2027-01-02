@@ -119,6 +119,8 @@ pub struct DownloadOptions {
     pub include_dlcs: bool,
     pub concurrency: ConcurrencyMode,
     pub os: GameOs,
+    /// As in [`UpdateOptions::in_place`], when installing over a game.
+    pub in_place: bool,
 }
 
 impl Default for DownloadOptions {
@@ -128,6 +130,7 @@ impl Default for DownloadOptions {
             include_dlcs: true,
             concurrency: ConcurrencyMode::default(),
             os: GameOs::Windows,
+            in_place: false,
         }
     }
 }
@@ -162,6 +165,7 @@ struct InstallOutcome {
     pub(super) working_dir: Option<PathBuf>,
     pub(super) bytes_downloaded: u64,
     pub(super) bytes_reused: u64,
+    pub(super) files_removed: usize,
 }
 
 enum UpdateOutcome {

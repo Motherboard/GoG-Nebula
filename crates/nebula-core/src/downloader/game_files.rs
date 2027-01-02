@@ -103,13 +103,15 @@ impl FileChange {
         self.files.dir()
     }
 
-    /// Deletes the files that only the version before had. Returns how many.
+    /// Deletes the files that only the version before had. Returns how many. If the
+    /// record before is of another product, its files are not obsolete.
     pub(super) async fn remove_obsolete(
         &self,
         before: Option<InstallRecord>,
+        product_id: &str,
         now: &[String],
     ) -> Result<usize, NebulaError> {
-        let Some(before) = before else {
+        let Some(before) = before.filter(|before| before.product_id == product_id) else {
             return Ok(0);
         };
         let (files, now) = (self.files.clone(), now.to_vec());

@@ -15,8 +15,8 @@ use crate::library::{
     ProductInstaller,
 };
 use crate::manifest::{
-    detect_primary_executable_for_os, sanitize_depot_path, InstallRecord, InstallSource,
-    LocalBuildInfo,
+    detect_primary_executable_for_os, load_install_record, sanitize_depot_path, InstallRecord,
+    InstallSource, LocalBuildInfo,
 };
 
 pub(super) use download::downloaded_size;
@@ -333,7 +333,12 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     )
     .await?;
 
+    let before = load_install_record(&install_dir).ok().flatten();
     let (extracted, change) = unpack_installers(&part_paths, &files, progress, cancel).await?;
+    progress.enter_critical_phase(DownloadPhase::Finalizing);
+    let files_removed = change
+        .remove_obsolete(before, product_id, &extracted.tracked_files)
+        .await?;
 
     let rel_paths: Vec<PathBuf> = extracted.tracked_files.iter().map(PathBuf::from).collect();
     let empty_flags: Vec<String> = Vec::new();
@@ -376,6 +381,7 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
         working_dir,
         bytes_downloaded,
         bytes_reused,
+        files_removed,
     })
 }
 
@@ -439,7 +445,7 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
 
     progress.enter_critical_phase(DownloadPhase::Finalizing);
     let files_removed = change
-        .remove_obsolete(prior_record, &extracted.tracked_files)
+        .remove_obsolete(prior_record, gog_id, &extracted.tracked_files)
         .await?;
 
     let record = InstallRecord {

@@ -974,6 +974,7 @@ fn main() {
                         lang,
                         include_dlcs: u.get_install_include_dlcs(),
                         dir_override,
+                        in_place: false,
                     });
                 }
             }

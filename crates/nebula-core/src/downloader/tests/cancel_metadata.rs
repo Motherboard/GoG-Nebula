@@ -215,6 +215,7 @@ async fn install_with_cancel(
             lang: "en-US".into(),
             include_dlcs: false,
             concurrency: ConcurrencyMode::Fixed(1),
+            in_place: false,
         },
         None,
         server.cancel_on_stall(),
