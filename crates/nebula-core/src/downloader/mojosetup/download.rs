@@ -393,7 +393,7 @@ async fn run_download_attempt<F: Future<Output = ()> + Unpin>(
     Ok(AttemptOutcome::Complete)
 }
 
-/// Goes on after a broken connection, as long as each one adds something to the file.
+/// Goes on after broken connections, until several in a row add nothing to the file.
 async fn download_with_resume<F: Future<Output = ()> + Unpin>(
     http: &reqwest::Client,
     target: &DownloadTarget<'_>,
@@ -409,18 +409,21 @@ async fn download_with_resume<F: Future<Output = ()> + Unpin>(
         bytes_downloaded: 0,
     };
 
+    let mut longest = part_len(target.part_path).await;
     loop {
-        let len_before = part_len(target.part_path).await;
         match run_download_attempt(http, target, &mut state, progress, cancel).await? {
             AttemptOutcome::Complete => break,
             AttemptOutcome::RestartClean => {
                 state.clean_restart_used = true;
+                longest = 0;
                 state.file_reused = 0;
             }
             AttemptOutcome::RetryTransient(kind) => {
-                // Not the downloaded bytes: a server without Range support begins
-                // again each time, which could go on for ever.
-                if part_len(target.part_path).await > len_before {
+                // A server without Range support begins again each time. Only what is
+                // longer than ever before is progress, or this could go on for ever.
+                let len = part_len(target.part_path).await;
+                if len > longest {
+                    longest = len;
                     state.transient_retries = 0;
                 }
                 if state.transient_retries < MAX_INSTALLER_TRANSIENT_RETRIES {

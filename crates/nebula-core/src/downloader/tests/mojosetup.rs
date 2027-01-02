@@ -1025,6 +1025,32 @@ async fn test_mojosetup_gives_up_if_connections_bring_nothing_new() {
     }
 }
 
+/// The useless file that was deleted was longer than what each connection brings.
+#[tokio::test]
+async fn test_mojosetup_goes_on_after_it_had_to_start_over() {
+    let sh = mojo_v("v1");
+    let interruptions = MAX_INSTALLER_TRANSIENT_RETRIES + 2;
+    let root = unique_test_dir("mojo_start_over");
+    let install_dir = root.join("game");
+    fs::create_dir_all(&install_dir).unwrap();
+    let part = install_dir.join(installer_part_name("en3installer0", "1.0.0"));
+    fs::write(part, vec![b'Z'; sh.len() + 1]).unwrap();
+    let mut offer = MockMojoOffer::new("1.0.0", sh);
+    // Nebula then finds out only from the server that the file is too long.
+    offer.hide_size = true;
+    offer.with_checksum = false;
+    offer.fail_next_n_with = Some((MockInstallerFault::BreakOff(40), interruptions));
+    let srv = spawn_mock_mojosetup_server("9118", offer).await;
+
+    let result = install_mock_linux_game(&srv, 9118, &install_dir).await;
+
+    result.expect("every connection brought something");
+    assert_eq!(fs::read(install_dir.join("game.bin")).unwrap(), b"ELF-v1");
+    let requests = srv.installer_requests.load(Ordering::SeqCst);
+    assert_eq!(requests, 1 + interruptions + 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[tokio::test]
 async fn test_mojosetup_counts_reused_bytes_if_the_first_request_fails() {
     let fault = MockInstallerFault::Status(503);

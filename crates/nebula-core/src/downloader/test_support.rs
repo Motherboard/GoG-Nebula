@@ -279,7 +279,8 @@ pub(super) enum MockInstallerFault {
     HangUp,
     /// Send this many bytes of what was asked for, then close the connection.
     BreakOff(usize),
-    /// The same, but ignore the Range header and begin with the first byte.
+    /// The same, but ignore the Range header and begin with the first byte. Every
+    /// second time, send only half as many.
     BreakOffFromStart(usize),
 }
 
@@ -312,7 +313,8 @@ pub(super) struct MockMojoOffer {
     pub(super) truncate_next_full_download_at: Option<usize>,
     /// Report the installer size as 0 (unknown) in the products API.
     pub(super) hide_size: bool,
-    /// Fail the next N `/cdn/game.sh` requests this way.
+    /// Fail the next N `/cdn/game.sh` requests this way, but not those for a range
+    /// past the end.
     pub(super) fail_next_n_with: Option<(MockInstallerFault, usize)>,
 }
 
@@ -440,11 +442,18 @@ pub(super) async fn spawn_mock_mojosetup_server(
                     );
                     write_http(&mut stream, "200 OK", body.as_bytes()).await;
                 } else if line.contains("/cdn/game.sh") {
-                    installer_requests.fetch_add(1, Ordering::SeqCst);
+                    let earlier = installer_requests.fetch_add(1, Ordering::SeqCst);
+                    let range_start = req.lines().find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("range: bytes=")
+                            .and_then(|r| r.split('-').next())
+                            .and_then(|s| s.trim().parse::<usize>().ok())
+                    });
+                    let past_the_end = range_start.is_some_and(|start| start >= sh.len());
                     let forced_fault = {
                         let mut o = offer.lock().unwrap();
                         if let Some((fault, rem)) = o.fail_next_n_with.as_mut() {
-                            if *rem > 0 {
+                            if *rem > 0 && !past_the_end {
                                 *rem -= 1;
                                 Some(*fault)
                             } else {
@@ -454,12 +463,6 @@ pub(super) async fn spawn_mock_mojosetup_server(
                             None
                         }
                     };
-                    let range_start = req.lines().find_map(|l| {
-                        l.to_ascii_lowercase()
-                            .strip_prefix("range: bytes=")
-                            .and_then(|r| r.split('-').next())
-                            .and_then(|s| s.trim().parse::<usize>().ok())
-                    });
                     if let Some(fault) = forced_fault {
                         match fault {
                             MockInstallerFault::Status(code) => {
@@ -471,12 +474,17 @@ pub(super) async fn spawn_mock_mojosetup_server(
                                 break_off(&mut stream, start, &sh[start..], len).await;
                             }
                             MockInstallerFault::BreakOffFromStart(len) => {
+                                let len = if earlier.is_multiple_of(2) {
+                                    len
+                                } else {
+                                    len / 2
+                                };
                                 break_off(&mut stream, 0, &sh, len).await;
                             }
                         }
                     } else if let Some(start) = range_start {
                         range_requests.lock().unwrap().push(start);
-                        if start >= sh.len() {
+                        if past_the_end {
                             write_http(&mut stream, "416 Range Not Satisfiable", b"").await;
                         } else {
                             write_http(&mut stream, "206 Partial Content", &sh[start..]).await;
