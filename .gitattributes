@@ -14,3 +14,5 @@
 *.exe filter=lfs diff=lfs merge=lfs -text
 *.dll filter=lfs diff=lfs merge=lfs -text
 *.so filter=lfs diff=lfs merge=lfs -text
+# Part of the program, so a build without Git LFS needs them too.
+crates/nebula-gui/assets/icon/*.png -filter -diff -merge
