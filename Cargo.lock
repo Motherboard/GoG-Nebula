@@ -2883,12 +2883,13 @@ dependencies = [
 
 [[package]]
 name = "nebula-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "futures-util",
  "libc",
  "nebula-core",
+ "nebula-version",
  "prost",
  "tokio",
  "tokio-tungstenite",
@@ -2898,7 +2899,7 @@ dependencies = [
 
 [[package]]
 name = "nebula-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "flate2",
@@ -2928,11 +2929,12 @@ dependencies = [
 
 [[package]]
 name = "nebula-gui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "image",
  "nebula-core",
+ "nebula-version",
  "prost",
  "reqwest",
  "rfd",
@@ -2943,6 +2945,10 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
 ]
+
+[[package]]
+name = "nebula-version"
+version = "0.2.0"
 
 [[package]]
 name = "nix"

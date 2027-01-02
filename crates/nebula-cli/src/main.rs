@@ -56,7 +56,7 @@ impl From<CliOs> for GameOs {
 #[derive(Parser)]
 #[command(
     name = "gog-nebula",
-    version,
+    version = nebula_version::VERSION,
     about = "Minimalist native Linux GOG launcher with local Galaxy communication service"
 )]
 struct Cli {

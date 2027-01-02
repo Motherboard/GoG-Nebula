@@ -519,6 +519,7 @@ export component RunnerSettingsModal inherits Rectangle {
     in-out property <bool> use-wayland: false;
     // Without it, there is no choice to offer.
     in property <bool> wayland-session;
+    in property <string> version;
     in-out property <string> env;
     in-out property <bool> auto-check-updates: true;
     in-out property <string> max-parallel-update-checks: "4";
@@ -640,10 +641,19 @@ export component RunnerSettingsModal inherits Rectangle {
 
         Rectangle { height: 1px; background: Theme.border; }
         HorizontalLayout {
-            spacing: 8px;
-            alignment: end;
-            NebulaButton { label: "Cancel"; clicked => { root.close(); } }
-            NebulaButton { label: "Save Settings"; primary: true; clicked => { root.save(); } }
+            Text {
+                text: "GoG-Nebula " + root.version;
+                color: Theme.text-muted;
+                font-size: 11px;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                NebulaButton { label: "Cancel"; clicked => { root.close(); } }
+                NebulaButton { label: "Save Settings"; primary: true; clicked => { root.save(); } }
+            }
         }
     }
 }

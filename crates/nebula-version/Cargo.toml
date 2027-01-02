@@ -1,0 +1,5 @@
+[package]
+name = "nebula-version"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
