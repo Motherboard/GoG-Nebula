@@ -21,12 +21,12 @@ use tracing::info;
 
 use crate::state::{
     add_refusal_text, default_tab, detect_add_existing, parse_env_lines, parse_ipv4_timeout_ms,
-    parse_parallel_update_checks, DetectSource, GameKey, GameTab, JobKind, LaunchOptionsDraft,
-    RunnerSettingsDraft, TabKind,
+    parse_parallel_update_checks, DetectSource, GameKey, GameTab, JobKind, JobRef,
+    LaunchOptionsDraft, RunnerSettingsDraft, TabKind,
 };
 
 use super::events::InternalEvent;
-use super::jobs::{ExistingJobKind, JobSpec};
+use super::jobs::ExistingJobKind;
 use super::updates::UpdatePriority;
 use super::{ModalKind, PickContext, PickerTarget, RunningGameHandle, UiCommand, WorkerState};
 
@@ -533,7 +533,7 @@ impl WorkerState {
                 let auth_client = self.auth_client.clone();
                 let auth_path = self.auth_path();
                 self.spawn_job(
-                    JobSpec {
+                    JobRef {
                         slug: owned.slug,
                         gog_id: Some(id_str),
                         title: owned.title,

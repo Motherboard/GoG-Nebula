@@ -285,7 +285,7 @@ impl WorkerState {
             .as_ref()
             .is_some_and(|o| !o.is_installed());
         // A game that is being installed is not in the settings yet.
-        let is_installing = matches!(&self.active_job, Some(job) if job.kind == JobKind::Install);
+        let is_installing = self.job().is_some_and(|job| job.kind == JobKind::Install);
         let has_game =
             self.newest_proton_env().is_some() || (is_installing && self.new_game_env().is_some());
         let is_wanted = self.proton.install.is_some() || (is_offered && has_game);

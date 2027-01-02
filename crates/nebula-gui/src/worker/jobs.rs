@@ -18,13 +18,6 @@ use super::{UiCommand, WorkerState};
 
 const PROGRESS_THROTTLE_MS: u64 = 100;
 
-pub(super) struct JobSpec {
-    pub(super) slug: String,
-    pub(super) gog_id: Option<String>,
-    pub(super) title: String,
-    pub(super) kind: JobKind,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ExistingJobKind {
     Update { in_place: bool },
@@ -42,31 +35,19 @@ impl ExistingJobKind {
 
 pub(super) struct ActiveJobHandle {
     pub(super) id: u64,
-    pub(super) slug: String,
-    pub(super) gog_id: Option<String>,
-    pub(super) kind: JobKind,
     pub(super) cancel_tx: Option<oneshot::Sender<()>>,
-    pub(super) progress_rx: Option<watch::Receiver<DownloadProgress>>,
+    pub(super) progress_rx: watch::Receiver<DownloadProgress>,
     pub(super) progress_task: JoinHandle<()>,
     pub(super) join: JoinHandle<()>,
     pub(super) latest_view: JobView,
 }
 
 impl ActiveJobHandle {
-    pub(super) fn as_job_ref(&self) -> JobRef {
-        JobRef {
-            slug: self.slug.clone(),
-            gog_id: self.gog_id.clone(),
-            kind: self.kind,
-        }
-    }
-
     pub(super) fn is_in_critical_phase(&self) -> bool {
-        let from_rx = self.progress_rx.as_ref().is_some_and(|rx| {
-            let p = rx.borrow();
-            p.in_critical_phase || p.phase == DownloadPhase::Completed
-        });
-        from_rx || !self.latest_view.can_cancel
+        let progress = self.progress_rx.borrow();
+        progress.in_critical_phase
+            || progress.phase == DownloadPhase::Completed
+            || !self.latest_view.can_cancel
     }
 
     /// Ends the job because the program quits. In its critical phase it is
@@ -107,10 +88,13 @@ impl From<Result<InstallSummary, NebulaError>> for JobOutcome {
 }
 
 impl WorkerState {
+    pub(super) fn job(&self) -> Option<&JobRef> {
+        self.active_job.as_ref().map(|job| &job.latest_view.job)
+    }
+
     pub(super) fn is_job_on_game(&self, slug: &str, gog_id: Option<&str>) -> bool {
-        self.active_job
-            .as_ref()
-            .is_some_and(|job| job_matches_game(&job.as_job_ref(), Some(slug), gog_id))
+        self.job()
+            .is_some_and(|job| job_matches_game(job, Some(slug), gog_id))
     }
 
     pub(super) fn is_job_on_configured_slug(&self, slug: &str) -> bool {
@@ -135,7 +119,7 @@ impl WorkerState {
         self.next_job_id
     }
 
-    pub(super) fn spawn_job<Run, Fut>(&mut self, spec: JobSpec, run: Run)
+    pub(super) fn spawn_job<Run, Fut>(&mut self, job: JobRef, run: Run)
     where
         Run: FnOnce(AuthTokens, watch::Sender<DownloadProgress>, oneshot::Receiver<()>) -> Fut
             + Send
@@ -146,28 +130,12 @@ impl WorkerState {
         let (cancel_tx, mut cancel_rx) = oneshot::channel();
         let (prog_tx, prog_rx) = watch::channel(DownloadProgress::default());
         let state_progress_rx = prog_tx.subscribe();
-        let initial_view = JobView::from_progress(
-            spec.slug.clone(),
-            spec.gog_id.clone(),
-            spec.title.clone(),
-            spec.kind,
-            &DownloadProgress::default(),
-            0,
-        );
-        let progress_task = spawn_progress_forwarder(
-            job_id,
-            spec.slug.clone(),
-            spec.gog_id.clone(),
-            spec.title.clone(),
-            spec.kind,
-            prog_rx,
-            self.ev_tx.clone(),
-        );
+        let progress_task =
+            spawn_progress_forwarder(job_id, job.clone(), prog_rx, self.ev_tx.clone());
+        let initial_view = JobView::from_progress(job, &DownloadProgress::default(), 0);
 
         let auth_client = self.auth_client.clone();
         let auth_path = self.auth_path();
-        let slug_for_ev = spec.slug.clone();
-        let kind = spec.kind;
         let ev_tx = self.ev_tx.clone();
         let join = tokio::spawn(async move {
             let res = async {
@@ -181,8 +149,6 @@ impl WorkerState {
             .await;
             let _ = ev_tx.send(InternalEvent::JobFinished {
                 job_id,
-                kind,
-                slug: slug_for_ev,
                 outcome: res.into(),
             });
         });
@@ -190,11 +156,8 @@ impl WorkerState {
         self.sink.push_job(Some(initial_view.clone()));
         self.active_job = Some(ActiveJobHandle {
             id: job_id,
-            slug: spec.slug,
-            gog_id: spec.gog_id,
-            kind,
             cancel_tx: Some(cancel_tx),
-            progress_rx: Some(state_progress_rx),
+            progress_rx: state_progress_rx,
             progress_task,
             join,
             latest_view: initial_view,
@@ -247,7 +210,7 @@ impl WorkerState {
         let auth_path = self.auth_path();
         let slug_clone = slug.clone();
         self.spawn_job(
-            JobSpec {
+            JobRef {
                 slug,
                 gog_id: game.gog_id,
                 title: game.name,
@@ -314,10 +277,7 @@ fn sample_speed(
 
 pub(super) fn spawn_progress_forwarder(
     job_id: u64,
-    slug: String,
-    gog_id: Option<String>,
-    title: String,
-    kind: JobKind,
+    job: JobRef,
     mut rx: watch::Receiver<DownloadProgress>,
     ev_tx: mpsc::UnboundedSender<InternalEvent>,
 ) -> JoinHandle<()> {
@@ -325,7 +285,6 @@ pub(super) fn spawn_progress_forwarder(
         let mut last_emit: Option<tokio::time::Instant> = None;
         let mut last_phase = DownloadPhase::FetchingManifest;
         let mut last_in_critical = false;
-        let mut last_emitted_pct: i32 = -1;
         let mut speed_anchor_time = tokio::time::Instant::now();
         let mut speed_anchor_bytes = 0u64;
         let mut current_bps = 0u64;
@@ -337,36 +296,10 @@ pub(super) fn spawn_progress_forwarder(
         );
         stall_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        let emit = |snap: &DownloadProgress,
-                    bps: u64,
-                    force_snapshot: bool,
-                    last_emitted_pct: Option<&mut i32>|
-         -> bool {
-            let view = JobView::from_progress(
-                slug.clone(),
-                gog_id.clone(),
-                title.clone(),
-                kind,
-                snap,
-                bps,
-            );
-            let update_snapshot = match last_emitted_pct {
-                Some(prev_pct) => {
-                    let pct = view.progress_fraction_milli / 10;
-                    let changed = force_snapshot || pct != *prev_pct;
-                    if changed {
-                        *prev_pct = pct;
-                    }
-                    changed
-                }
-                None => force_snapshot,
-            };
+        let emit = |snap: &DownloadProgress, bps: u64| {
+            let view = JobView::from_progress(job.clone(), snap, bps);
             ev_tx
-                .send(InternalEvent::JobProgress {
-                    job_id,
-                    view,
-                    update_snapshot,
-                })
+                .send(InternalEvent::JobProgress { job_id, view })
                 .is_ok()
         };
 
@@ -403,9 +336,7 @@ pub(super) fn spawn_progress_forwarder(
                         last_phase = snap.phase;
                         last_in_critical = snap.in_critical_phase;
                         last_emit = Some(now);
-                        let force_snapshot =
-                            phase_changed || snap.phase == DownloadPhase::Completed;
-                        if !emit(&snap, current_bps, force_snapshot, Some(&mut last_emitted_pct)) {
+                        if !emit(&snap, current_bps) {
                             break;
                         }
                     }
@@ -424,7 +355,7 @@ pub(super) fn spawn_progress_forwarder(
                                 if new_bps != current_bps {
                                     current_bps = new_bps;
                                     last_emit = Some(now);
-                                    if !emit(snap, current_bps, false, None) {
+                                    if !emit(snap, current_bps) {
                                         break;
                                     }
                                 }

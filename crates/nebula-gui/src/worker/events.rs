@@ -12,7 +12,7 @@ use tracing::{debug, info, warn};
 use crate::covers::DecodedCover;
 use crate::shortcut::ShortcutError;
 use crate::state::{
-    format_bytes, AddDetection, GameKey, GameTab, JobKind, JobView, UpdateCheckRecord,
+    format_bytes, AddDetection, GameKey, GameTab, JobKind, JobRef, JobView, UpdateCheckRecord,
 };
 
 use super::jobs::JobOutcome;
@@ -69,12 +69,9 @@ pub(super) enum InternalEvent {
     JobProgress {
         job_id: u64,
         view: JobView,
-        update_snapshot: bool,
     },
     JobFinished {
         job_id: u64,
-        kind: JobKind,
-        slug: String,
         outcome: JobOutcome,
     },
     CoverReady {
@@ -185,9 +182,8 @@ impl WorkerState {
                     return;
                 };
                 if !self.config.games.contains_key(&slug) {
-                    if let Some(finished) = self.update_scheduler.remove_from_batch(&slug) {
-                        self.report_finished_batch(finished);
-                    }
+                    let finished = self.update_scheduler.remove_from_batch(&slug);
+                    self.report_finished_batch(finished);
                     self.drain_update_queue();
                     self.push_snapshot_and_maybe_cover();
                     return;
@@ -208,9 +204,7 @@ impl WorkerState {
                 // Batch summary reporting for manual bulk `↑ Updates`
                 let (handled_by_batch, finished_batch) =
                     self.update_scheduler.record_batch_result(&slug, &result);
-                if let Some(finished) = finished_batch {
-                    self.report_finished_batch(finished);
-                }
+                self.report_finished_batch(finished_batch);
 
                 // Single-game manual Check Update reports immediately via banner;
                 // automatic background checks stay completely silent (badge only).
@@ -296,39 +290,26 @@ impl WorkerState {
                 }
                 self.push_snapshot_and_maybe_cover();
             }
-            InternalEvent::JobProgress {
-                job_id,
-                view,
-                update_snapshot,
-            } => {
-                if let Some(ref mut job) = self.active_job {
-                    if job.id != job_id {
-                        return;
-                    }
-                    self.sink.push_job(Some(view.clone()));
-                    job.latest_view = view;
-                    if update_snapshot || self.play.is_some() {
-                        self.push_snapshot_and_maybe_cover();
-                    }
+            InternalEvent::JobProgress { job_id, view } => {
+                let Some(job) = self.active_job.as_mut().filter(|job| job.id == job_id) else {
+                    return;
+                };
+                // The rest of the window, also the footer, shows only the percent.
+                let percent_changed = view.percent() != job.latest_view.percent();
+                self.sink.push_job(Some(view.clone()));
+                job.latest_view = view;
+                if percent_changed || self.play.is_some() {
+                    self.push_snapshot_and_maybe_cover();
                 }
             }
-            InternalEvent::JobFinished {
-                job_id,
-                kind,
-                slug,
-                outcome,
-            } => {
-                let title = match self.active_job.take() {
-                    Some(job) if job.id != job_id => {
-                        self.active_job = Some(job);
-                        return;
-                    }
-                    Some(job) => {
-                        job.progress_task.abort();
-                        job.latest_view.title
-                    }
-                    None => slug.clone(),
+            InternalEvent::JobFinished { job_id, outcome } => {
+                let Some(job) = self.active_job.take_if(|job| job.id == job_id) else {
+                    return;
                 };
+                job.progress_task.abort();
+                let JobRef {
+                    slug, title, kind, ..
+                } = job.latest_view.job;
                 self.sink.push_job(None);
                 match &outcome {
                     JobOutcome::Done(summary) => {

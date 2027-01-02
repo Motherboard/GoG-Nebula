@@ -51,7 +51,7 @@ slint::include_modules!();
 #[derive(Parser)]
 #[command(
     name = "gog-nebula-gui",
-    version,
+    version = nebula_version::VERSION,
     about = "Minimalist native Linux GOG desktop launcher (Slint software renderer)"
 )]
 struct GuiCli {
@@ -468,8 +468,8 @@ impl UiSink for SlintUiSink {
                     ui.set_has_active_job(true);
                     ui.set_job_heading(SharedString::from(format!(
                         "{} {}",
-                        j.kind.verb(),
-                        j.title
+                        j.job.kind.verb(),
+                        j.job.title
                     )));
                     ui.set_job_phase(SharedString::from(j.phase_label));
                     ui.set_job_fraction_milli(j.progress_fraction_milli);
@@ -783,6 +783,7 @@ fn main() {
     let _ = slint::set_xdg_app_id(APP_ID);
     ui.set_auth_url(SharedString::from(authorization_url()));
     ui.set_wayland_session(is_wayland_session());
+    ui.set_version(nebula_version::VERSION.into());
 
     let add_detect_gen = Arc::new(AtomicU64::new(0));
     let add_auto_filled = Arc::new(Mutex::new(AddAutoFill::default()));
@@ -1332,14 +1333,31 @@ fn main() {
 mod tests {
     use clap::Parser;
     use nebula_core::config::GameOs;
+    use slint::{ComponentHandle, LogicalSize};
 
     use super::{
         reconcile_add_draft, reconcile_install_dir_override, should_apply_add_draft,
         should_apply_picked_path, should_open_base_modal, AddAutoFill, GuiCli, GuiCommand,
-        PickState,
+        MainWindow, PickState,
     };
     use crate::state::{AddDetection, AddExistingDraft, DetectSource};
+    use crate::ui_test::{draw, window_in_memory};
     use crate::worker::PickContext;
+
+    #[test]
+    fn test_settings_show_the_version() {
+        let test = || {
+            let window = window_in_memory();
+            let ui = MainWindow::new().unwrap();
+            ui.show().unwrap();
+            window.set_size(LogicalSize::new(1000.0, 700.0));
+            ui.set_runner_modal_open(true);
+            let without = draw(&window);
+            ui.set_version("1.2.3 (abcdef0)".into());
+            assert!(draw(&window) != without);
+        };
+        std::thread::spawn(test).join().unwrap();
+    }
 
     #[test]
     fn test_add_to_menu_command_line() {
