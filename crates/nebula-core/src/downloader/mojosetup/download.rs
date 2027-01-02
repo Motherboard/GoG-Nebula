@@ -38,6 +38,7 @@ fn sanitize_part_id(raw: &str) -> String {
     }
 }
 
+/// How often in a row an attempt may be repeated that added nothing to the file.
 pub(in crate::downloader) const MAX_INSTALLER_TRANSIENT_RETRIES: usize = 3;
 const INSTALLER_WRITE_BUF_BYTES: usize = 1024 * 1024;
 
@@ -245,8 +246,8 @@ async fn stream_response_to_part<F: Future<Output = ()> + Unpin>(
 ) -> Result<(bool, Option<reqwest::Error>), NebulaError> {
     let status = resp.status();
     let (resumed, file, mut offset) = if status.as_u16() == 206 && current_len > 0 {
-        // A transient-retry resume keeps the bytes counted on the first attempt
-        if state.transient_retries == 0 {
+        // Once something was downloaded, not all of the file is from an earlier try.
+        if state.bytes_downloaded == 0 {
             state.file_reused = current_len;
         }
         let mut f = OpenOptions::new()
@@ -303,6 +304,10 @@ async fn stream_response_to_part<F: Future<Output = ()> + Unpin>(
     Ok((resumed, stream_err))
 }
 
+async fn part_len(part_path: &Path) -> u64 {
+    fs::metadata(part_path).await.map_or(0, |m| m.len())
+}
+
 async fn run_download_attempt<F: Future<Output = ()> + Unpin>(
     http: &reqwest::Client,
     target: &DownloadTarget<'_>,
@@ -311,10 +316,7 @@ async fn run_download_attempt<F: Future<Output = ()> + Unpin>(
     cancel: &mut F,
 ) -> Result<AttemptOutcome, NebulaError> {
     let expected_size = target.file.expected_size;
-    let current_len = fs::metadata(target.part_path)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0);
+    let current_len = part_len(target.part_path).await;
     let resumed = if expected_size == 0 || current_len < expected_size {
         let mut req = http.get(&target.file.downlink);
         if current_len > 0 {
@@ -391,6 +393,7 @@ async fn run_download_attempt<F: Future<Output = ()> + Unpin>(
     Ok(AttemptOutcome::Complete)
 }
 
+/// Goes on after a broken connection, as long as each one adds something to the file.
 async fn download_with_resume<F: Future<Output = ()> + Unpin>(
     http: &reqwest::Client,
     target: &DownloadTarget<'_>,
@@ -407,6 +410,7 @@ async fn download_with_resume<F: Future<Output = ()> + Unpin>(
     };
 
     loop {
+        let len_before = part_len(target.part_path).await;
         match run_download_attempt(http, target, &mut state, progress, cancel).await? {
             AttemptOutcome::Complete => break,
             AttemptOutcome::RestartClean => {
@@ -414,6 +418,11 @@ async fn download_with_resume<F: Future<Output = ()> + Unpin>(
                 state.file_reused = 0;
             }
             AttemptOutcome::RetryTransient(kind) => {
+                // Not the downloaded bytes: a server without Range support begins
+                // again each time, which could go on for ever.
+                if part_len(target.part_path).await > len_before {
+                    state.transient_retries = 0;
+                }
                 if state.transient_retries < MAX_INSTALLER_TRANSIENT_RETRIES {
                     state.transient_retries += 1;
                     match kind {

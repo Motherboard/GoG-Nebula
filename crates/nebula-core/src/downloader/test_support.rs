@@ -277,6 +277,27 @@ pub(super) enum MockInstallerFault {
     Status(u16),
     /// Read the request, then close the connection without sending a response.
     HangUp,
+    /// Send this many bytes of what was asked for, then close the connection.
+    BreakOff(usize),
+    /// The same, but ignore the Range header and begin with the first byte.
+    BreakOffFromStart(usize),
+}
+
+/// Promises all of `body`, which begins at byte `start` of the file, but hangs up
+/// after `len` bytes.
+async fn break_off(stream: &mut tokio::net::TcpStream, start: usize, body: &[u8], len: usize) {
+    let status = if start > 0 {
+        "206 Partial Content"
+    } else {
+        "200 OK"
+    };
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes()).await;
+    let _ = stream.write_all(&body[..len.min(body.len())]).await;
+    let _ = stream.shutdown().await;
 }
 
 /// What the mock GOG server currently offers for a Gen 1 (MojoSetup) Linux product.
@@ -445,6 +466,13 @@ pub(super) async fn spawn_mock_mojosetup_server(
                                 write_http(&mut stream, &format!("{code} Error"), b"").await;
                             }
                             MockInstallerFault::HangUp => drop(stream),
+                            MockInstallerFault::BreakOff(len) => {
+                                let start = range_start.unwrap_or(0);
+                                break_off(&mut stream, start, &sh[start..], len).await;
+                            }
+                            MockInstallerFault::BreakOffFromStart(len) => {
+                                break_off(&mut stream, 0, &sh, len).await;
+                            }
                         }
                     } else if let Some(start) = range_start {
                         range_requests.lock().unwrap().push(start);
@@ -455,14 +483,7 @@ pub(super) async fn spawn_mock_mojosetup_server(
                         }
                     } else if let Some(cut) = truncate_at {
                         offer.lock().unwrap().truncate_next_full_download_at = None;
-                        // Promise the full length but hang up early (mid-stream reset)
-                        let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            sh.len()
-                        );
-                        let _ = stream.write_all(hdr.as_bytes()).await;
-                        let _ = stream.write_all(&sh[..cut.min(sh.len())]).await;
-                        let _ = stream.shutdown().await;
+                        break_off(&mut stream, 0, &sh, cut).await;
                     } else {
                         write_http(&mut stream, "200 OK", &sh).await;
                     }
