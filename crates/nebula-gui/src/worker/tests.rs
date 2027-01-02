@@ -1529,52 +1529,9 @@ async fn test_job_failure_mentioning_cancelled_shows_error_banner() {
     let _ = std::fs::remove_dir_all(&cfg_dir);
 }
 
-#[tokio::test]
-async fn test_no_room_asks_before_updating_in_place() {
-    let cfg_dir = temp_dir("in_place_question");
-    let sink = Arc::new(MockSink::default());
-    let mut state = test_state(&cfg_dir, sink.clone());
-    let mut config = AppConfig::default_for_host();
-    config.games.clear();
-    config.add_game(
-        "bg3".into(),
-        sample_game(
-            "Baldur's Gate 3",
-            Some("1456460669"),
-            GameOs::Windows,
-            cfg_dir.join("bg3.exe"),
-        ),
-    );
-    state.set_config(config);
-
-    let no_room = NebulaError::NoRoomToDownloadFirst {
-        download: 30,
-        available: 20,
-    };
-    state
-        .handle_internal(InternalEvent::JobFinished {
-            job_id: 1,
-            kind: JobKind::Update,
-            slug: "bg3".into(),
-            outcome: JobOutcome::from(Err(no_room)),
-        })
-        .await;
-
-    let question = InPlaceQuestion {
-        title: "Baldur's Gate 3".into(),
-        is_install: false,
-        download: 30,
-        available: 20,
-    };
-    assert_eq!(*sink.in_place_questions.lock().unwrap(), [question]);
-    assert!(sink.banners.lock().unwrap().is_empty());
-    assert!(state.active_job.is_none(), "nothing starts without a yes");
-    let _ = std::fs::remove_dir_all(&cfg_dir);
-}
-
 /// The player can have selected another game or other options meanwhile.
 #[tokio::test]
-async fn test_yes_to_in_place_repeats_the_same_job() {
+async fn test_no_room_asks_and_a_yes_repeats_the_same_job() {
     let cfg_dir = temp_dir("in_place_yes");
     let sink = Arc::new(MockSink::default());
     let mut state = test_state(&cfg_dir, sink.clone());
@@ -1634,8 +1591,15 @@ async fn test_yes_to_in_place_repeats_the_same_job() {
             })
             .await;
         let question = sink.in_place_questions.lock().unwrap().pop().unwrap();
-        assert_eq!(question.title, title);
-        assert_eq!(question.is_install, kind == JobKind::Install);
+        let expected = InPlaceQuestion {
+            title: title.into(),
+            is_install: kind == JobKind::Install,
+            download: 30,
+            available: 20,
+        };
+        assert_eq!(question, expected);
+        assert!(sink.in_place_questions.lock().unwrap().is_empty());
+        assert!(sink.banners.lock().unwrap().is_empty());
         assert!(state.active_job.is_none(), "nothing starts without a yes");
         let repeated = format!("{:?}", state.in_place_job);
         assert_eq!(repeated, format!("{:?}", Some(in_place)));

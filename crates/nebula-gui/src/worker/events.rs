@@ -318,14 +318,17 @@ impl WorkerState {
                 slug,
                 outcome,
             } => {
-                match self.active_job.take() {
+                let title = match self.active_job.take() {
                     Some(job) if job.id != job_id => {
                         self.active_job = Some(job);
                         return;
                     }
-                    Some(job) => job.progress_task.abort(),
-                    None => {}
-                }
+                    Some(job) => {
+                        job.progress_task.abort();
+                        job.latest_view.title
+                    }
+                    None => slug.clone(),
+                };
                 self.sink.push_job(None);
                 match &outcome {
                     JobOutcome::Done(summary) => {
@@ -385,12 +388,8 @@ impl WorkerState {
                         available,
                         ..
                     }) => {
-                        let installed = self.config.games.get(&slug).map(|g| &g.name);
-                        let library = self.library_cache.as_ref();
-                        let owned = library.and_then(|library| library.resolve_game(&slug));
-                        let title = installed.or(owned.map(|game| &game.title));
                         self.sink.push_in_place_question(InPlaceQuestion {
-                            title: title.unwrap_or(&slug).clone(),
+                            title,
                             is_install: kind == JobKind::Install,
                             download: *download,
                             available: *available,

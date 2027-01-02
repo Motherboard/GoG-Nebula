@@ -22,7 +22,7 @@ use super::delta::{
     prepare_staged_update, DeltaPlan, Finishing,
 };
 use super::fs_safety::check_available_space;
-use super::game_files::{record_of_product, FileChange, GameFiles};
+use super::game_files::{FileChange, GameFiles};
 use super::patch::{fetch_patches, Patches};
 use super::secure_link::{make_secure_link_cache, SecureLinkCache};
 use super::size::{room_for_update, update_size, Room, UpdateSize};
@@ -251,7 +251,8 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     progress.enter_critical_phase(DownloadPhase::Finalizing);
     let files_removed = change
         .remove_obsolete(
-            record_of_product(before, product_id),
+            before.ok().flatten(),
+            product_id,
             &plan.tracked_relative_paths,
         )
         .await?;
@@ -513,7 +514,7 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
 
     progress.enter_critical_phase(DownloadPhase::Finalizing);
     let files_removed = change
-        .remove_obsolete(prior_record, &plan.tracked_relative_paths)
+        .remove_obsolete(prior_record, gog_id, &plan.tracked_relative_paths)
         .await?;
 
     let record = InstallRecord {

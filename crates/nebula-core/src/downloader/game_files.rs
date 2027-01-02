@@ -86,16 +86,6 @@ impl GameFiles {
     }
 }
 
-/// What an installation replaces. `None` if the record is broken or of another game,
-/// whose files are not obsolete.
-pub(super) fn record_of_product(
-    before: Result<Option<InstallRecord>, NebulaError>,
-    product_id: &str,
-) -> Option<InstallRecord> {
-    let record = before.ok().flatten();
-    record.filter(|record| record.product_id == product_id)
-}
-
 fn save_record(dir: &Path, record: &InstallRecord) -> Result<(), NebulaError> {
     save_install_record_atomic(dir, record)?;
     if record.source == InstallSource::Gen2 {
@@ -113,13 +103,15 @@ impl FileChange {
         self.files.dir()
     }
 
-    /// Deletes the files that only the version before had. Returns how many.
+    /// Deletes the files that only the version before had. Returns how many. If the
+    /// record before is of another product, its files are not obsolete.
     pub(super) async fn remove_obsolete(
         &self,
         before: Option<InstallRecord>,
+        product_id: &str,
         now: &[String],
     ) -> Result<usize, NebulaError> {
-        let Some(before) = before else {
+        let Some(before) = before.filter(|before| before.product_id == product_id) else {
             return Ok(0);
         };
         let (files, now) = (self.files.clone(), now.to_vec());

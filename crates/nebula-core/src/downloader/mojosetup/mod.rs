@@ -27,7 +27,7 @@ use extract::check_mojosetup_parts_async;
 
 use super::blocking::run_blocking_cancellable;
 use super::fs_safety::hash_file_md5;
-use super::game_files::{record_of_product, FileChange, GameFiles};
+use super::game_files::{FileChange, GameFiles};
 use super::{
     ensure_product_owned, product_ids_for_local, until_cancelled, DownloadOptions, DownloadPhase,
     InstallOutcome, ProgressReporter, UpdateOutcome, VerifyOutcome,
@@ -333,11 +333,11 @@ pub(super) async fn install<F: Future<Output = ()> + Unpin>(
     )
     .await?;
 
-    let before = record_of_product(load_install_record(&install_dir), product_id);
+    let before = load_install_record(&install_dir).ok().flatten();
     let (extracted, change) = unpack_installers(&part_paths, &files, progress, cancel).await?;
     progress.enter_critical_phase(DownloadPhase::Finalizing);
     let files_removed = change
-        .remove_obsolete(before, &extracted.tracked_files)
+        .remove_obsolete(before, product_id, &extracted.tracked_files)
         .await?;
 
     let rel_paths: Vec<PathBuf> = extracted.tracked_files.iter().map(PathBuf::from).collect();
@@ -445,7 +445,7 @@ pub(super) async fn update<F: Future<Output = ()> + Unpin>(
 
     progress.enter_critical_phase(DownloadPhase::Finalizing);
     let files_removed = change
-        .remove_obsolete(prior_record, &extracted.tracked_files)
+        .remove_obsolete(prior_record, gog_id, &extracted.tracked_files)
         .await?;
 
     let record = InstallRecord {
